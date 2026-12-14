@@ -1,0 +1,53 @@
+import { Lang, PageId } from './types';
+
+export const NAV_LABELS: Record<PageId, { en: string; ar: string; group: string }> = {
+  command: { en: 'Command Center', ar: 'مركز القيادة', group: 'Overview' },
+  storage: { en: 'Storage Explorer', ar: 'مستكشف التخزين', group: 'Storage & Files' },
+  files: { en: 'File Intelligence', ar: 'ذكاء الملفات', group: 'Storage & Files' },
+  duplicates: { en: 'Duplicate Finder', ar: 'المكررات المؤكدة', group: 'Storage & Files' },
+  forgotten: { en: 'Forgotten Files', ar: 'الملفات المنسية', group: 'Storage & Files' },
+  projects: { en: 'Project Observatory', ar: 'مرصد المشاريع', group: 'Engineering & Dev' },
+  git: { en: 'Git Repositories', ar: 'مستودعات Git', group: 'Engineering & Dev' },
+  worktrees: { en: 'Worktree Manager', ar: 'إدارة Worktrees', group: 'Engineering & Dev' },
+  ai_workspaces: { en: 'Scratch & AI Workspaces', ar: 'مساحات الذكاء الاصطناعي', group: 'Engineering & Dev' },
+  applications: { en: 'Applications', ar: 'التطبيقات المثبتة', group: 'System & Health' },
+  hardware: { en: 'Hardware Health', ar: 'صحة العتاد', group: 'System & Health' },
+  os_health: { en: 'System Health', ar: 'صحة النظام', group: 'System & Health' },
+  performance: { en: 'RAM & Performance', ar: 'الذاكرة والأداء', group: 'System & Health' },
+  security: { en: 'Security & Privacy', ar: 'الأمان والخصوصية', group: 'System & Health' },
+  cleanup: { en: 'Cleanup Planner', ar: 'مخطط التنظيف', group: 'Action & Audit' },
+  tools: { en: 'Skills & Tools', ar: 'الأدوات والمهارات', group: 'Action & Audit' },
+  history: { en: 'Audit History', ar: 'سجل التدقيق', group: 'Action & Audit' },
+  settings: { en: 'Settings', ar: 'الإعدادات', group: 'Action & Audit' },
+};
+
+export const UI_TEXT: Record<Lang, Record<string, string>> = {
+  en: {
+    brandSub: 'Personal Computer Intelligence Center',
+    searchPlaceholder: 'Search files, repos, apps, issues, paths...',
+    refreshAudit: 'Refresh Audit',
+    scanning: 'Scanning...',
+    snapshotNote: 'Snapshot data (non-live) · Measured:',
+    readOnlyBadge: 'Non-Destructive Read-Only Audit',
+    recoverable: 'Estimated Recoverable',
+    overallHealth: 'Overall Health',
+    copyPath: 'Copy path',
+    openFolder: 'Open in Explorer',
+    noData: 'No data collected for this section yet.',
+    approvalNotice: 'Approval Queue Only — No files are modified or deleted automatically.',
+  },
+  ar: {
+    brandSub: 'مركز ذكاء الحاسوب الشخصي',
+    searchPlaceholder: 'ابحث في الملفات، المستودعات، التطبيقات، المشاكل...',
+    refreshAudit: 'تحديث التدقيق',
+    scanning: 'جارٍ الفحص...',
+    snapshotNote: 'بيانات لقطة تدقيق (ليست بثاً حياً) · وقت القياس:',
+    readOnlyBadge: 'تدقيق قراءة فقط غير مُتلف',
+    recoverable: 'المساحة القابلة للاسترداد',
+    overallHealth: 'الصحة العامة',
+    copyPath: 'نسخ المسار',
+    openFolder: 'فتح المجلد',
+    noData: 'لا توجد بيانات متاحة لهذا القسم حالياً.',
+    approvalNotice: 'قائمة موافقات فقط — لا يتم حذف أو تعديل أي ملف تلقائياً.',
+  },
+};

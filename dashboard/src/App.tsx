@@ -1,0 +1,451 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import {
+  LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
+  FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
+  Wrench, History, Settings, Search, RefreshCw, Globe, Menu, X, Compass,
+  Command, Volume2, VolumeX,
+} from 'lucide-react';
+import {
+  AmbientAurora, AtlasCompanionOrb, CommandPalette, FloatingMagicDock,
+  MagneticButton, ToastBanner, fireConfettiBurst, playSpellSound, setSoundEnabled,
+} from './components/DesignSpells';
+import { AtlasBundle, Lang, PageId } from './types';
+import { NAV_LABELS, UI_TEXT } from './i18n';
+import {
+  CommandCenterPage, StorageExplorerPage, FileIntelligencePage, DuplicateFinderPage, ForgottenFilesPage,
+} from './pages/OverviewAndStorage';
+import {
+  ProjectObservatoryPage, GitRepositoriesPage, WorktreeManagerPage, AiWorkspacesPage,
+} from './pages/ProjectsAndDev';
+import {
+  ApplicationsPage, HardwareHealthPage, SystemHealthPage, PerformancePage, SecurityPage,
+} from './pages/SystemAndSecurity';
+import {
+  CleanupPlannerPage, SkillsAndToolsPage, AuditHistoryPage, SettingsPage,
+} from './pages/PlanningAndMeta';
+import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
+import { SectionPromptBar } from './components/SectionPromptBar';
+
+const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
+  { id: 'command', icon: LayoutDashboard },
+  { id: 'storage', icon: HardDrive },
+  { id: 'files', icon: FileSearch },
+  { id: 'duplicates', icon: Copy },
+  { id: 'forgotten', icon: Clock },
+  { id: 'projects', icon: Briefcase },
+  { id: 'git', icon: GitBranch },
+  { id: 'worktrees', icon: FolderGit2 },
+  { id: 'ai_workspaces', icon: Sparkles },
+  { id: 'applications', icon: AppWindow },
+  { id: 'hardware', icon: Cpu },
+  { id: 'os_health', icon: Activity },
+  { id: 'performance', icon: Gauge },
+  { id: 'security', icon: Shield },
+  { id: 'cleanup', icon: Trash2 },
+  { id: 'tools', icon: Wrench },
+  { id: 'history', icon: History },
+  { id: 'settings', icon: Settings },
+];
+
+export default function App() {
+  const [bundle, setBundle] = useState<AtlasBundle | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState<PageId>('command');
+  const [lang, setLang] = useState<Lang>('en');
+  const [search, setSearch] = useState('');
+  const [mobileNav, setMobileNav] = useState(false);
+  const [scanStatus, setScanStatus] = useState<any>({ running: false });
+  const [inspectPath, setInspectPath] = useState<string | null>(null);
+  const [recyclePaths, setRecyclePaths] = useState<string[] | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [soundOn, setSoundOn] = useState(true);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        playSpellSound('pop');
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const toggleSound = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    setSoundEnabled(next);
+    if (next) playSpellSound('pop');
+    showToast(next ? 'Tactile Sound FX Enabled' : 'Tactile Sound FX Muted');
+  };
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('atlas_favorites') || '[]');
+    } catch {
+      return [];
+    }
+  });
+
+  const loadBundle = async () => {
+    try {
+      const res = await fetch('/api/bundle');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setBundle(data);
+      setError(null);
+    } catch (e: any) {
+      setError(e.message || 'Failed to load ATLAS audit bundle');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadBundle();
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  }, [lang]);
+
+  useEffect(() => {
+    if (!scanStatus.running) return;
+    const id = setInterval(async () => {
+      try {
+        const r = await fetch('/api/rescan/status');
+        const st = await r.json();
+        setScanStatus(st);
+        if (!st.running) {
+          loadBundle();
+        }
+      } catch {
+        // ignore
+      }
+    }, 2000);
+    return () => clearInterval(id);
+  }, [scanStatus.running]);
+
+  const triggerRescan = async (cat: string) => {
+    try {
+      const r = await fetch(`/api/rescan/${cat}`, { method: 'POST' });
+      if (r.ok) {
+        setScanStatus({ running: true, category: cat, log_tail: [`Started ${cat} rescan...`] });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleFavorite = (p: string) => {
+    const next = favorites.includes(p) ? favorites.filter((x) => x !== p) : [...favorites, p];
+    setFavorites(next);
+    localStorage.setItem('atlas_favorites', JSON.stringify(next));
+  };
+
+  // Global search results across files, repos, apps, issues
+  const searchResults = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q || !bundle) return [];
+    const hits: { type: string; title: string; sub: string; target: PageId }[] = [];
+    (bundle.storage?.largest_files || []).forEach((f: any) => {
+      if (f.name?.toLowerCase().includes(q) || f.path?.toLowerCase().includes(q)) {
+        hits.push({ type: 'File', title: f.name, sub: f.path, target: 'files' });
+      }
+    });
+    (bundle.git_repos?.repositories || []).forEach((r: any) => {
+      if (r.name?.toLowerCase().includes(q) || r.path?.toLowerCase().includes(q)) {
+        hits.push({ type: 'Git Repo', title: r.name, sub: r.path, target: 'git' });
+      }
+    });
+    (bundle.applications?.applications || []).forEach((a: any) => {
+      if (a.name?.toLowerCase().includes(q)) {
+        hits.push({ type: 'App', title: a.name, sub: a.publisher, target: 'applications' });
+      }
+    });
+    (bundle.classification?.items || []).forEach((i: any) => {
+      if (i.title?.toLowerCase().includes(q) || i.evidence?.toLowerCase().includes(q)) {
+        hits.push({ type: i.classification, title: i.title, sub: i.category, target: 'cleanup' });
+      }
+    });
+    return hits.slice(0, 14);
+  }, [search, bundle]);
+
+  const t = UI_TEXT[lang];
+
+  const renderPage = () => {
+    if (!bundle) return null;
+    const props = {
+      bundle,
+      favorites,
+      onToggleFavorite: toggleFavorite,
+      onNavigate: setPage,
+      onInspectPath: setInspectPath,
+      onRequestRecycle: setRecyclePaths,
+      lang,
+      onSetLang: setLang,
+      onTriggerRescan: triggerRescan,
+      scanStatus,
+    };
+    switch (page) {
+      case 'command': return <CommandCenterPage {...props} />;
+      case 'storage': return <StorageExplorerPage {...props} />;
+      case 'files': return <FileIntelligencePage {...props} />;
+      case 'duplicates': return <DuplicateFinderPage {...props} />;
+      case 'forgotten': return <ForgottenFilesPage {...props} />;
+      case 'projects': return <ProjectObservatoryPage {...props} />;
+      case 'git': return <GitRepositoriesPage {...props} />;
+      case 'worktrees': return <WorktreeManagerPage {...props} />;
+      case 'ai_workspaces': return <AiWorkspacesPage {...props} />;
+      case 'applications': return <ApplicationsPage {...props} />;
+      case 'hardware': return <HardwareHealthPage {...props} />;
+      case 'os_health': return <SystemHealthPage {...props} />;
+      case 'performance': return <PerformancePage {...props} />;
+      case 'security': return <SecurityPage {...props} />;
+      case 'cleanup': return <CleanupPlannerPage {...props} />;
+      case 'tools': return <SkillsAndToolsPage {...props} />;
+      case 'history': return <AuditHistoryPage {...props} />;
+      case 'settings': return <SettingsPage {...props} />;
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex bg-[#FAF9F6] text-slate-800 relative">
+      <AmbientAurora />
+      <ToastBanner message={toast} />
+      {/* Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-64 border-r border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
+          mobileNav ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[#F1EFEA]">
+          <div className="flex items-center gap-2.5">
+            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm">
+              <Compass className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="text-sm font-extrabold tracking-tight text-slate-900">ATLAS</div>
+              <div className="text-[10px] font-medium text-slate-400">PC Intelligence Center</div>
+            </div>
+          </div>
+          <button onClick={() => setMobileNav(false)} className="lg:hidden p-1 text-slate-400">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
+          {NAV_ITEMS.map(({ id, icon: Icon }) => {
+            const active = page === id;
+            return (
+              <button
+                key={id}
+                onClick={() => {
+                  playSpellSound('click');
+                  setPage(id);
+                  setMobileNav(false);
+                }}
+                className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                  active ? 'text-blue-700 font-semibold' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                {active && (
+                  <motion.div
+                    layoutId="atlas-nav-pill"
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    className="absolute inset-0 rounded-xl bg-blue-50 border border-blue-200/70 shadow-2xs"
+                  />
+                )}
+                <Icon className={`relative z-10 h-4 w-4 shrink-0 ${active ? 'text-blue-600' : 'text-slate-400'}`} />
+                <span className="relative z-10 truncate">{NAV_LABELS[id][lang]}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <AtlasCompanionOrb
+          healthScore={bundle?.summary?.health_scores?.overall ?? 75}
+          cUsedPct={bundle?.storage?.drives?.find((d: any) => d.drive === 'C:')?.used_percent ?? 50}
+        />
+
+        <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between">
+          <span>127.0.0.1 · Local Only</span>
+          <span className="font-semibold text-blue-600">Rust + Read-Only</span>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 border-b border-[#ECEAE4] bg-[#FAF9F6]/90 backdrop-blur px-4 sm:px-6 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <button onClick={() => setMobileNav(true)} className="lg:hidden rounded-xl border border-slate-200 bg-white p-2">
+                <Menu className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 truncate">
+                  {NAV_LABELS[page][lang]}
+                </h1>
+              </div>
+            </div>
+
+            {/* Global Search */}
+            <div className="relative flex-1 max-w-md hidden md:block">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t.searchPlaceholder}
+                className="w-full rounded-xl border border-[#E5E2DC] bg-white pl-9 pr-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+              />
+              {searchResults.length > 0 && (
+                <div className="absolute left-0 right-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                  {searchResults.map((h, i) => (
+                    <button
+                      key={i}
+                      onClick={() => {
+                        setPage(h.target);
+                        setSearch('');
+                      }}
+                      className="w-full text-left rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 truncate">{h.title}</span>
+                        <span className="text-[10px] font-medium text-blue-600 shrink-0">{h.type}</span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 truncate">{h.sub}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Right controls */}
+            <div className="flex items-center gap-2 shrink-0">
+              <MagneticButton
+                onClick={() => setPaletteOpen(true)}
+                title="Command Palette (Ctrl+K)"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
+              >
+                <Command className="h-3.5 w-3.5 text-blue-500" />
+                <span className="hidden sm:inline font-mono text-[11px]">Ctrl+K</span>
+              </MagneticButton>
+              <button
+                onClick={toggleSound}
+                title={soundOn ? 'Mute Tactile Sound FX' : 'Enable Tactile Sound FX'}
+                className="inline-flex items-center justify-center rounded-xl border border-[#E5E2DC] bg-white p-2 text-slate-600 hover:bg-slate-50 cursor-pointer"
+              >
+                {soundOn ? <Volume2 className="h-3.5 w-3.5 text-violet-600" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
+              </button>
+              <button
+                onClick={() => {
+                  playSpellSound('click');
+                  setLang(lang === 'en' ? 'ar' : 'en');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                title="Switch Language"
+              >
+                <Globe className="h-3.5 w-3.5 text-violet-600" />
+                {lang === 'en' ? 'AR' : 'EN'}
+              </button>
+              <MagneticButton
+                disabled={scanStatus.running}
+                onClick={() => triggerRescan('all')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shadow-sm"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{scanStatus.running ? t.scanning : t.refreshAudit}</span>
+              </MagneticButton>
+            </div>
+          </div>
+
+          {scanStatus.running && (
+            <div className="mt-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 flex items-center justify-between">
+              <span>Running read-only rescan ({scanStatus.category})...</span>
+              <span className="font-mono text-[11px] truncate max-w-md">{scanStatus.log_tail?.[scanStatus.log_tail.length - 1]}</span>
+            </div>
+          )}
+        </header>
+
+        {/* Page Body */}
+        <main className="flex-1 p-4 sm:p-6 pb-24 max-w-[1480px] w-full mx-auto">
+          {loading ? (
+            <div className="bento-card p-10 text-center text-sm text-slate-500">Loading ATLAS Intelligence Center...</div>
+          ) : error ? (
+            <div className="bento-card p-8 text-center">
+              <p className="text-sm font-semibold text-rose-600">{error}</p>
+              <button onClick={loadBundle} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
+                Retry
+              </button>
+            </div>
+          ) : (
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={page}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ type: 'spring', stiffness: 360, damping: 30 }}
+              >
+                <SectionPromptBar
+                  section={page}
+                  lang={lang}
+                  onExecuted={loadBundle}
+                  onToast={showToast}
+                />
+                {renderPage()}
+              </motion.div>
+            </AnimatePresence>
+          )}
+        </main>
+      </div>
+
+      {/* Floating macOS-Style Magnification Dock */}
+      <FloatingMagicDock
+        activePage={page}
+        onNavigate={(p) => setPage(p)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+
+      {/* Raycast-Style Command Palette (Ctrl+K) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        lang={lang}
+        onNavigate={setPage}
+        onToggleLang={() => setLang(lang === 'en' ? 'ar' : 'en')}
+        onRescan={triggerRescan}
+        onToggleSound={toggleSound}
+        soundOn={soundOn}
+      />
+
+      {/* Live Slide-Over Disk Inspector Drawer */}
+      <InspectorDrawer
+        path={inspectPath}
+        onClose={() => setInspectPath(null)}
+        onInspectPath={setInspectPath}
+        onRequestRecycle={(paths) => setRecyclePaths(paths)}
+      />
+
+      {/* Safe Confirmation Modal for Moving to Windows Recycle Bin */}
+      <RecycleConfirmModal
+        paths={recyclePaths}
+        onCancel={() => setRecyclePaths(null)}
+        onDone={(res) => {
+          if (res?.moved_count > 0) fireConfettiBurst();
+          if (inspectPath) setInspectPath(null);
+          loadBundle();
+        }}
+      />
+    </div>
+  );
+}

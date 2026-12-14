@@ -1,0 +1,117 @@
+# ==============================================================================
+# ATLAS — Personal Computer Intelligence Center (.gitignore)
+# Protects personal PC audit data, secrets, build artifacts, and heavy media.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. CRITICAL PRIVACY & PERSONAL AUDIT DATA (NEVER COMMIT TO GIT!)
+# Contains personal file paths, machine specs, installed apps, repos & ports.
+# ------------------------------------------------------------------------------
+data/
+reports/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+snapshots/
+battery_report.xml
+_rust_exec_queue.json
+
+# ------------------------------------------------------------------------------
+# 2. SECRETS, CREDENTIALS, KEYS & CERTIFICATES (SECURITY RISK)
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+*credentials*
+*secret*
+*secrets*
+*.token
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
+
+# ------------------------------------------------------------------------------
+# 3. RUST BUILD ARTIFACTS & COMPILED BINARIES (HEAVY / REPRODUCIBLE)
+# ------------------------------------------------------------------------------
+rust-scanner/target/
+target/
+**/*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+
+# ------------------------------------------------------------------------------
+# 4. NODE.JS / REACT / VITE DASHBOARD DEPENDENCIES & BUILDS
+# ------------------------------------------------------------------------------
+node_modules/
+dashboard/node_modules/
+dashboard/dist/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ------------------------------------------------------------------------------
+# 5. PYTHON CACHES & VIRTUAL ENVIRONMENTS
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ------------------------------------------------------------------------------
+# 6. RENDERED VIDEOS, AUDIO TRACKS & PREVIEW SCREENSHOTS (HEAVY MEDIA)
+# ------------------------------------------------------------------------------
+video/*.mp4
+video/*.wav
+video/*.png
+video/*.mov
+video/*.mkv
+*.mp4
+*.wav
+*.avi
+*.mkv
+
+# ------------------------------------------------------------------------------
+# 7. OS, EDITOR & TEMPORARY FILES
+# ------------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.suo
+*.user

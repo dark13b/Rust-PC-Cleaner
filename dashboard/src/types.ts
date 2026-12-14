@@ -1,0 +1,116 @@
+export type Lang = 'en' | 'ar';
+
+export type PageId =
+  | 'command'
+  | 'storage'
+  | 'files'
+  | 'duplicates'
+  | 'forgotten'
+  | 'projects'
+  | 'git'
+  | 'worktrees'
+  | 'ai_workspaces'
+  | 'applications'
+  | 'hardware'
+  | 'os_health'
+  | 'performance'
+  | 'security'
+  | 'cleanup'
+  | 'tools'
+  | 'history'
+  | 'settings';
+
+export interface AtlasBundle {
+  summary: any;
+  system_inventory: any;
+  hardware_health: any;
+  performance: any;
+  storage: any;
+  duplicates: any;
+  forgotten_files: any;
+  projects: any;
+  unnecessary_files: any;
+  git_repos: any;
+  worktrees: any;
+  ai_workspaces: any;
+  dev_dependencies: any;
+  applications: any;
+  os_health: any;
+  security: any;
+  classification: any;
+  cleanup_plan: any;
+  tools_registry: any;
+  audit_history: any;
+}
+
+export function fmtTime(iso?: string | null): string {
+  if (!iso) return 'N/A';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export function fmtGB(val?: number | null): string {
+  if (val === undefined || val === null || Number.isNaN(val)) return '—';
+  if (val >= 1000) return `${(val / 1024).toFixed(2)} TB`;
+  if (val < 0.01 && val > 0) return `${(val * 1024).toFixed(1)} MB`;
+  return `${val.toFixed(2)} GB`;
+}
+
+export function exportJSON(data: any, filename: string) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function exportCSV(rows: Record<string, any>[], filename: string) {
+  if (!rows.length) return;
+  const headers = Object.keys(rows[0]);
+  const esc = (v: any) => {
+    const s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return `"${s.replace(/"/g, '""')}"`;
+  };
+  const lines = [headers.join(','), ...rows.map((r) => headers.map((h) => esc(r[h])).join(','))];
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openLocalFolder(path: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/open-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
