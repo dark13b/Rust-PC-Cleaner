@@ -1,26 +1,29 @@
 ---
 name: Bug Report
-about: Report a bug or unexpected behavior in ATLAS
+about: Report a reproducible bug in ATLAS
 title: "[Bug]: "
 labels: bug
 assignees: ''
 ---
 
-## Describe the Bug
-A clear and concise description of what happened and what you expected to happen.
+## Actual vs Expected
 
-## Steps to Reproduce
-1. Run command / open view '...'
-2. Enter prompt or click '...'
-3. Observe error '...'
+- **Actual:**
+- **Expected:**
+
+## Shortest Repro
+
+1.
+2.
+3.
 
 ## Environment
-- **Windows Version:** (e.g., Windows 11 23H2)
-- **Rust Version (`rustc --version`):**
-- **Python Version (`python --version`):**
-- **Node.js Version (`node --version`):**
-- **ATLAS Commit / Tag:** (e.g., `v1.0.0`)
 
-## Logs or Screenshots
-Paste sanitized logs or screenshots here.
-> **Privacy reminder:** Redact personal file paths, usernames, and machine names before posting.
+- **ATLAS Version / Commit:** (e.g., `v1.3.0` or commit SHA)
+- **OS:** (e.g., Windows 11 24H2 x64)
+- **Elevated (Administrator)?:** Yes / No
+
+## Evidence
+
+<!-- Paste sanitized logs, JSON output, or screenshots. Write `NOT_ENOUGH_INFO` if evidence is not yet available. -->
+<!-- Privacy: redact personal usernames, file paths, and machine names before posting. -->

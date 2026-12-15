@@ -1,20 +1,28 @@
 ---
 name: Feature Request
-about: Suggest an improvement or new capability for ATLAS
+about: Propose a focused improvement or capability for ATLAS
 title: "[Feature]: "
 labels: enhancement
 assignees: ''
 ---
 
-## Problem Statement
-Describe the problem or workflow gap you are trying to solve.
+## Problem & Expected Outcome
 
-## Proposed Solution
-Describe the behavior, UI, CLI flag, or engine capability you would like to see.
+- **Current gap / actual behavior:**
+- **Desired behavior:**
 
-## Safety & Privacy Considerations
-- Does this feature touch the filesystem? If yes, how does it preserve Recycle Bin (`SHFileOperationW`), Dry-Run Preview, and protected path/extension denylists?
-- Does it keep all processing 100% local (`127.0.0.1` only, zero telemetry)?
+## Shortest Usage Example
 
-## Alternatives Considered
-Any alternative approaches or workarounds you have considered.
+<!-- CLI command, UI flow, or MCP call illustrating the proposal. -->
+
+## Environment / Context
+
+- **ATLAS Version:** (e.g., `v1.3.0`)
+- **OS:** (e.g., Windows 11 24H2 x64)
+- **Elevated (Administrator) required?:** Yes / No / Optional
+
+## Safety, Scope & Maintenance Cost
+
+- **Filesystem / security impact:** (How does this preserve `IFileOperation` Recycle Bin safety, two-step plans, fail-closed `safety.rs`, strict `127.0.0.1`, and zero telemetry?)
+- **UI / i18n impact:** (Needs EN + AR translations and RTL support? Yes / No)
+- **Evidence / rationale (or `NOT_ENOUGH_INFO`):**
