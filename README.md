@@ -1,12 +1,51 @@
-# ATLAS — Rust PC Cleaner & Personal Computer Intelligence Center
+# ATLAS — Rust Windows PC Cleaner, Disk Space Analyzer & Storage Intelligence Center
 
 [![CI](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dark13b/Rust-PC-Cleaner?color=blue)](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](#prerequisites)
+[![Languages](https://img.shields.io/badge/Languages-8_%28Full_Arabic_RTL%29-6366F1.svg)](#languages--full-rtl-support)
 
-**ATLAS** is a 100% local, privacy-first Windows PC auditor, storage intelligence center, and fail-closed cleaner. It ships as a **single portable Rust executable (`atlas-windows-x64.exe`)** with an embedded 19-view React + TypeScript dashboard, full **Arabic RTL** localization (8 languages total), a JSON CLI, and a **read-only stdio MCP server** for AI coding assistants.
+**ATLAS** is a 100% local, privacy-first **Windows PC cleaner**, **Rust disk space analyzer**, and **storage intelligence center** with fail-closed Recycle Bin safety. It ships as a **single portable Rust executable (`atlas-windows-x64.exe`)** with an embedded 19-view React + TypeScript dashboard, **8 languages including full Arabic RTL**, NTFS MFT/USN scanning, BLAKE3 duplicate file & Merkle-tree duplicate folder detection, reversible NTFS LZX compression, a scriptable JSON CLI, and a **read-only stdio MCP server** for AI coding assistants.
 
 **Free, Apache-2.0 licensed, zero upsells, zero dark patterns, zero telemetry, single portable `.exe`.**
+
+![ATLAS Command Center Dashboard (English)](docs/screenshots/command-center-en.png)
+
+### Dashboard Preview
+
+| Storage Explorer & Interactive Treemap | Full Arabic RTL Interface (`العربية`) |
+| :---: | :---: |
+| ![ATLAS Storage Explorer Treemap](docs/screenshots/storage-cleanup.png) | ![ATLAS Arabic RTL Dashboard](docs/screenshots/arabic-rtl.png) |
+
+---
+
+## Languages & Full RTL Support
+
+ATLAS includes a built-in **8-language interface** with one-click switching from the top bar (persisted locally in your browser) and **first-class Right-to-Left (RTL) layout mirroring** for Arabic (`dir="rtl"`, mirrored navigation, cards, tables, and filters).
+
+| Code | Language | Native Name | Layout Direction |
+| :---: | --- | --- | :---: |
+| `en` | English | English | LTR |
+| `ar` | Arabic | العربية | **RTL (Full mirrored layout)** |
+| `de` | German | Deutsch | LTR |
+| `es` | Spanish | Español | LTR |
+| `zh` | Simplified Chinese | 中文 | LTR |
+| `tr` | Turkish | Türkçe | LTR |
+| `ja` | Japanese | 日本語 | LTR |
+| `ko` | Korean | 한국어 | LTR |
+
+All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-motion`, full keyboard navigation, accessible table fallbacks for charts, and CI-verified `axe-core` accessibility checks.
+
+---
+
+## Who ATLAS Is Built For
+
+- **Windows 10 & 11 Power Users** looking for a fast, open-source alternative to WizTree, BleachBit, Czkawka, Mole, or RCleaner — with safe Recycle Bin undo and zero telemetry.
+- **Architects, Engineers & 3D/Media Creators** cleaning Revit, AutoCAD, Blender, and Adobe Photoshop/Premiere/After Effects caches and backups without ever risking master project files.
+- **Developers & Local AI Builders** reclaiming gigabytes from stale build artifacts, `node_modules`, Cargo targets, inactive Git worktrees, and large AI caches (such as Ollama and Hugging Face model directories) while keeping active repos and AI-agent configs protected.
+- **Arabic-Speaking & Multilingual Windows Users** who want a native RTL PC maintenance and storage analysis tool rather than a broken LTR port.
+- **Automation & AI Agent Workflows** needing a deterministic JSON CLI (`atlas scan`, `atlas plan`, `atlas clean`) or a safe, read-only MCP server (`atlas mcp`) for Claude Code and Gemini CLI.
 
 ---
 
@@ -24,7 +63,7 @@
 
 ## Comparison with Other Tools
 
-| Capability | ATLAS v1.2 | Mole | BleachBit | Czkawka | WizTree | RCleaner |
+| Capability | ATLAS v1.3 | Mole | BleachBit | Czkawka | WizTree | RCleaner |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | License & Cost | Apache-2.0 (Free, no upsell) | MIT (Free) | GPL-3.0 (Free) | MIT (Free) | Freeware / Paid Pro | MIT / Open Source |
 | Single portable Windows `.exe` | Yes | Yes | Installer / Portable | Yes | Installer / Portable | Yes |
