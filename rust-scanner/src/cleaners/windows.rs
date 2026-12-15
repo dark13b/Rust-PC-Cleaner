@@ -1,0 +1,495 @@
+use crate::cleaners::{
+    age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
+    now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+};
+use crate::mft;
+use std::env;
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+pub const DEFAULT_WINDOWS_CLEANER_MIN_AGE_DAYS: u64 = 7;
+pub const DISM_COMMAND_PREVIEW: &str = "DISM.exe /Online /Cleanup-Image /StartComponentCleanup";
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const MAX_WIN_WALK_ENTRIES: usize = 50_000;
+
+/// Targets that ATLAS explicitly refuses to clean (documented in "Honest limits").
+pub const EXPLICITLY_NOT_CLEANED: &[&str] = &[
+    "Windows Registry (registry cleaners are unsafe and yield no measurable benefit)",
+    "Windows Prefetch (C:\\Windows\\Prefetch improves app launch speed)",
+    "Browser passwords, cookies, and active login sessions",
+    "RAM boosters / memory flushers (Windows manages standby RAM automatically)",
+];
+
+/// Configurable paths for deterministic temp-dir testing (never touches real OS paths in tests).
+#[derive(Clone, Debug, Default)]
+pub struct WindowsCleanerRoots {
+    pub wu_download_cache: Option<PathBuf>,
+    pub delivery_optimization_caches: Vec<PathBuf>,
+    pub crash_dump_dirs: Vec<(PathBuf, bool)>, // (path, requires_admin)
+    pub wer_dirs: Vec<(PathBuf, bool)>,        // (path, requires_admin)
+    pub hiberfil_path: Option<PathBuf>,
+    pub pagefile_path: Option<PathBuf>,
+    pub include_dism: bool,
+}
+
+impl WindowsCleanerRoots {
+    pub fn from_env() -> Self {
+        let sys_root = env::var("SystemRoot")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let sys_drive = env::var("SystemDrive")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "C:".to_string());
+        let sys_drive_root = PathBuf::from(format!("{}\\", sys_drive.trim_end_matches('\\')));
+        let program_data = env::var("ProgramData")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let local_app_data = env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+
+        let wu_download_cache = Some(sys_root.join("SoftwareDistribution").join("Download"));
+
+        let delivery_optimization_caches = vec![
+            sys_root
+                .join("ServiceProfiles")
+                .join("NetworkService")
+                .join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("Windows")
+                .join("DeliveryOptimization")
+                .join("Cache"),
+            program_data
+                .join("Microsoft")
+                .join("Windows")
+                .join("DeliveryOptimization")
+                .join("Cache"),
+        ];
+
+        let mut crash_dump_dirs = Vec::new();
+        if let Some(ref local) = local_app_data {
+            crash_dump_dirs.push((local.join("CrashDumps"), false));
+        }
+        crash_dump_dirs.push((sys_root.join("Minidump"), true));
+
+        let mut wer_dirs = Vec::new();
+        if let Some(ref local) = local_app_data {
+            wer_dirs.push((
+                local
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("WER")
+                    .join("ReportArchive"),
+                false,
+            ));
+            wer_dirs.push((
+                local
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("WER")
+                    .join("ReportQueue"),
+                false,
+            ));
+        }
+        wer_dirs.push((
+            program_data
+                .join("Microsoft")
+                .join("Windows")
+                .join("WER")
+                .join("ReportArchive"),
+            true,
+        ));
+        wer_dirs.push((
+            program_data
+                .join("Microsoft")
+                .join("Windows")
+                .join("WER")
+                .join("ReportQueue"),
+            true,
+        ));
+
+        Self {
+            wu_download_cache,
+            delivery_optimization_caches,
+            crash_dump_dirs,
+            wer_dirs,
+            hiberfil_path: Some(sys_drive_root.join("hiberfil.sys")),
+            pagefile_path: Some(sys_drive_root.join("pagefile.sys")),
+            include_dism: true,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dir_files_for_windows(
+    dir: &Path,
+    subcategory: &str,
+    id_prefix: &str,
+    requires_admin: bool,
+    risk: &str,
+    min_age_days: u64,
+    now_secs: u64,
+    reason_prefix: &str,
+    items: &mut Vec<CleanerItem>,
+    next_id: &mut usize,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if meta.is_dir() {
+            let (sz, newest_mt, file_count) = dir_stats_bounded(&p, MAX_WIN_WALK_ENTRIES);
+            if file_count == 0 && sz == 0 {
+                continue;
+            }
+            let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+            if age_days.unwrap_or(0) < min_age_days {
+                continue;
+            }
+            items.push(CleanerItem {
+                id: format!("{}-{}", id_prefix, *next_id),
+                cleaner: "windows".to_string(),
+                subcategory: subcategory.to_string(),
+                label: fname,
+                path: p.to_string_lossy().to_string(),
+                size_bytes: sz,
+                size_mb: bytes_to_mb(sz),
+                age_days,
+                last_used: newest_mt.and_then(unix_secs_to_rfc3339),
+                risk: risk.to_string(),
+                preselected: risk == "safe" && !requires_admin,
+                action_kind: "recycle_dir".to_string(),
+                command_preview: None,
+                requires_admin,
+                info_only: false,
+                reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
+                blocked_reason: None,
+                model_name: None,
+                is_dir: true,
+            });
+            *next_id += 1;
+        } else {
+            let (_mtime, age_days, last_used) = metadata_age_and_last_used(&meta, now_secs);
+            if age_days.unwrap_or(0) < min_age_days {
+                continue;
+            }
+            let sz = meta.len();
+            items.push(CleanerItem {
+                id: format!("{}-{}", id_prefix, *next_id),
+                cleaner: "windows".to_string(),
+                subcategory: subcategory.to_string(),
+                label: fname,
+                path: p.to_string_lossy().to_string(),
+                size_bytes: sz,
+                size_mb: bytes_to_mb(sz),
+                age_days,
+                last_used,
+                risk: risk.to_string(),
+                preselected: risk == "safe" && !requires_admin,
+                action_kind: "recycle_file".to_string(),
+                command_preview: None,
+                requires_admin,
+                info_only: false,
+                reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
+                blocked_reason: None,
+                model_name: None,
+                is_dir: false,
+            });
+            *next_id += 1;
+        }
+    }
+}
+
+/// Scans Windows cleaners using explicit `WindowsCleanerRoots`.
+pub fn scan_windows_cleaners_with_roots(
+    roots: &WindowsCleanerRoots,
+    min_age_days: u64,
+) -> CleanerScanReport {
+    let now_secs = now_unix_secs();
+    let mut scanned_roots = Vec::new();
+    let mut items = Vec::new();
+    let mut info_items = Vec::new();
+    let mut next_id = 1usize;
+
+    // 1. Windows Update download cache (admin, moderate, never preselected)
+    if let Some(ref wu_dir) = roots.wu_download_cache {
+        if wu_dir.is_dir() {
+            scanned_roots.push(wu_dir.to_string_lossy().to_string());
+            let (sz, newest_mt, file_count) = dir_stats_bounded(wu_dir, MAX_WIN_WALK_ENTRIES);
+            let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+            if (sz > 0 || file_count > 0) && age_days.unwrap_or(0) >= min_age_days {
+                items.push(CleanerItem {
+                    id: format!("WIN-WU-{}", next_id),
+                    cleaner: "windows".to_string(),
+                    subcategory: "windows_update_cache".to_string(),
+                    label: "Windows Update Download Cache".to_string(),
+                    path: wu_dir.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
+                    age_days,
+                    last_used: newest_mt.and_then(unix_secs_to_rfc3339),
+                    risk: "moderate".to_string(),
+                    preselected: false,
+                    action_kind: "info".to_string(),
+                    command_preview: Some(
+                        "net stop wuauserv && clean %SystemRoot%\\SoftwareDistribution\\Download && net start wuauserv"
+                            .to_string(),
+                    ),
+                    requires_admin: true,
+                    info_only: false,
+                    reason: format!(
+                        "Windows Update download cache ({} files, {:.2} MB); requires administrator approval",
+                        file_count,
+                        bytes_to_mb(sz)
+                    ),
+                    blocked_reason: if mft::is_elevated() {
+                        None
+                    } else {
+                        Some("Requires Administrator privileges".to_string())
+                    },
+                    model_name: None,
+                    is_dir: true,
+                });
+                next_id += 1;
+            }
+        }
+    }
+
+    // 2. DISM /Online /Cleanup-Image /StartComponentCleanup (admin, explicit opt-in, command preview first)
+    if roots.include_dism {
+        let elevated = mft::is_elevated();
+        items.push(CleanerItem {
+            id: format!("WIN-DISM-{}", next_id),
+            cleaner: "windows".to_string(),
+            subcategory: "dism_component_cleanup".to_string(),
+            label: "DISM WinSxS Component Store Cleanup".to_string(),
+            path: r"C:\Windows\WinSxS".to_string(),
+            size_bytes: 0,
+            size_mb: 0.0,
+            age_days: None,
+            last_used: None,
+            risk: "advanced".to_string(),
+            preselected: false,
+            action_kind: "dism_cleanup".to_string(),
+            command_preview: Some(DISM_COMMAND_PREVIEW.to_string()),
+            requires_admin: true,
+            info_only: false,
+            reason: "Reclaims superseded Windows component updates via official DISM servicing (admin, explicit opt-in)".to_string(),
+            blocked_reason: if elevated {
+                None
+            } else {
+                Some("Requires Administrator privileges to run DISM".to_string())
+            },
+            model_name: None,
+            is_dir: true,
+        });
+        next_id += 1;
+    }
+
+    // 3. Delivery Optimization cache
+    for do_dir in &roots.delivery_optimization_caches {
+        if do_dir.is_dir() {
+            scanned_roots.push(do_dir.to_string_lossy().to_string());
+            let (sz, newest_mt, file_count) = dir_stats_bounded(do_dir, MAX_WIN_WALK_ENTRIES);
+            let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+            if (sz > 0 || file_count > 0) && age_days.unwrap_or(0) >= min_age_days {
+                items.push(CleanerItem {
+                    id: format!("WIN-DO-{}", next_id),
+                    cleaner: "windows".to_string(),
+                    subcategory: "delivery_optimization".to_string(),
+                    label: "Delivery Optimization Cache".to_string(),
+                    path: do_dir.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
+                    age_days,
+                    last_used: newest_mt.and_then(unix_secs_to_rfc3339),
+                    risk: "moderate".to_string(),
+                    preselected: false,
+                    action_kind: "info".to_string(),
+                    command_preview: Some("Delete-DeliveryOptimizationCache -Force".to_string()),
+                    requires_admin: true,
+                    info_only: false,
+                    reason: format!(
+                        "Windows Delivery Optimization peer cache ({} files)",
+                        file_count
+                    ),
+                    blocked_reason: if mft::is_elevated() {
+                        None
+                    } else {
+                        Some("Requires Administrator privileges".to_string())
+                    },
+                    model_name: None,
+                    is_dir: true,
+                });
+                next_id += 1;
+            }
+        }
+    }
+
+    // 4. Old crash dumps & WER reports
+    for (dump_dir, requires_admin) in &roots.crash_dump_dirs {
+        if dump_dir.is_dir() {
+            scanned_roots.push(dump_dir.to_string_lossy().to_string());
+            scan_dir_files_for_windows(
+                dump_dir,
+                "crash_dumps",
+                "WIN-DMP",
+                *requires_admin,
+                "safe",
+                min_age_days,
+                now_secs,
+                "Old Windows crash dump",
+                &mut items,
+                &mut next_id,
+            );
+        }
+    }
+
+    for (wer_dir, requires_admin) in &roots.wer_dirs {
+        if wer_dir.is_dir() {
+            scanned_roots.push(wer_dir.to_string_lossy().to_string());
+            scan_dir_files_for_windows(
+                wer_dir,
+                "wer_reports",
+                "WIN-WER",
+                *requires_admin,
+                "safe",
+                min_age_days,
+                now_secs,
+                "Old Windows Error Reporting (WER) archive",
+                &mut items,
+                &mut next_id,
+            );
+        }
+    }
+
+    // 5. Info-only system files: hiberfil.sys & pagefile.sys (NEVER cleanable)
+    for (opt_path, subcat, label, desc) in [
+        (
+            &roots.hiberfil_path,
+            "hiberfil_info",
+            "hiberfil.sys (Hibernation file)",
+            "Windows hibernation image — reported for storage visibility only (never cleaned by ATLAS)",
+        ),
+        (
+            &roots.pagefile_path,
+            "pagefile_info",
+            "pagefile.sys (Virtual memory pagefile)",
+            "Windows virtual memory pagefile — reported for storage visibility only (never cleaned by ATLAS)",
+        ),
+    ] {
+        if let Some(ref p) = opt_path {
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                let sz = meta.len();
+                let (_mtime, age_days, last_used) = metadata_age_and_last_used(&meta, now_secs);
+                info_items.push(CleanerItem {
+                    id: format!("WIN-INFO-{}", next_id),
+                    cleaner: "windows".to_string(),
+                    subcategory: subcat.to_string(),
+                    label: label.to_string(),
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
+                    age_days,
+                    last_used,
+                    risk: "advanced".to_string(),
+                    preselected: false,
+                    action_kind: "info".to_string(),
+                    command_preview: None,
+                    requires_admin: false,
+                    info_only: true,
+                    reason: desc.to_string(),
+                    blocked_reason: Some("Info only: Windows system file is never cleaned".to_string()),
+                    model_name: None,
+                    is_dir: false,
+                });
+                next_id += 1;
+            }
+        }
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only)
+        .map(|i| i.size_bytes)
+        .sum();
+
+    let mut notes: Vec<String> = vec![
+        "hiberfil.sys and pagefile.sys are reported as info-only and are NEVER cleanable."
+            .to_string(),
+    ];
+    for ex in EXPLICITLY_NOT_CLEANED {
+        notes.push(format!("Explicitly NOT cleaned: {}", ex));
+    }
+
+    CleanerScanReport {
+        cleaner: "windows".to_string(),
+        min_age_days,
+        scanned_roots,
+        total_cleanable_bytes,
+        total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
+        item_count: items.len(),
+        info_items,
+        items,
+        notes,
+    }
+}
+
+/// Top-level Windows cleaners scan.
+pub fn scan_windows_cleaners(opts: &CleanerOptions) -> CleanerScanReport {
+    let min_age_days = opts
+        .min_age_days
+        .unwrap_or(DEFAULT_WINDOWS_CLEANER_MIN_AGE_DAYS);
+    let roots = WindowsCleanerRoots::from_env();
+    scan_windows_cleaners_with_roots(&roots, min_age_days)
+}
+
+/// Executes `DISM.exe /Online /Cleanup-Image /StartComponentCleanup`.
+/// Refuses immediately if not elevated (fail-closed).
+pub fn execute_dism_cleanup() -> Result<String, String> {
+    if !mft::is_elevated() {
+        return Err(
+            "Blocked: DISM StartComponentCleanup requires Administrator privileges".to_string(),
+        );
+    }
+
+    let output = Command::new("DISM.exe")
+        .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to launch DISM.exe: {}", e))?;
+
+    if output.status.success() {
+        Ok("DISM /Online /Cleanup-Image /StartComponentCleanup completed successfully".to_string())
+    } else {
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!(
+            "DISM exited with code {}: {}",
+            code,
+            detail.lines().take(3).collect::<Vec<_>>().join(" | ")
+        ))
+    }
+}

@@ -242,6 +242,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/section-prompt/execute",
             post(api_section_prompt_execute),
         )
+        .route("/api/cleaners/scan", get(api_cleaners_scan))
+        .route("/api/cleaners/plan", post(api_cleaners_plan))
+        .route(
+            "/api/cleaners/compress/preview",
+            post(api_cleaners_compress_preview),
+        )
+        .route(
+            "/api/cleaners/compress/execute",
+            post(api_cleaners_compress_execute),
+        )
+        .route(
+            "/api/cleaners/compress/undo",
+            post(api_cleaners_compress_undo),
+        )
         .route("/api/history", get(api_history))
         .route("/api/restore", post(api_restore))
         .route("/api/snapshots/diff", get(api_snapshots_diff))
@@ -1015,6 +1029,237 @@ async fn api_section_prompt_execute(
     .unwrap_or_else(|_| json!({"error": "Executor failed"}));
 
     (StatusCode::OK, Json(res))
+}
+
+#[derive(Deserialize)]
+struct CleanersScanQuery {
+    category: Option<String>,
+    min_age_days: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CleanersPlanRequest {
+    category: Option<String>,
+    min_age_days: Option<u64>,
+    #[serde(default)]
+    scan_roots: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CompressPreviewRequest {
+    path: String,
+    min_age_days: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompressUndoRequest {
+    confirmed: Option<bool>,
+    path: String,
+}
+
+async fn api_cleaners_scan(Query(query): Query<CleanersScanQuery>) -> Json<Value> {
+    let opts = crate::cleaners::CleanerOptions {
+        min_age_days: query.min_age_days,
+        scan_roots: Vec::new(),
+    };
+    let cat = query.category;
+    let res = tokio::task::spawn_blocking(move || {
+        let report = crate::cleaners::scan_cleaners(cat.as_deref(), &opts);
+        serde_json::to_value(report).unwrap_or_else(|_| json!({"error": "Serialization failed"}))
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "Cleaners scan failed"}));
+    Json(res)
+}
+
+async fn api_cleaners_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CleanersPlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    let opts = crate::cleaners::CleanerOptions {
+        min_age_days: req.min_age_days,
+        scan_roots: req
+            .scan_roots
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    };
+    let cat = req.category;
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cleaners::build_cleaner_plan(cat.as_deref(), &opts, Some(&data_dir))
+    })
+    .await;
+
+    match res {
+        Ok((stored, body)) => {
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+            (StatusCode::OK, Json(body))
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to build cleaner plan"})),
+        ),
+    }
+}
+
+async fn api_cleaners_compress_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressPreviewRequest>,
+) -> (StatusCode, Json<Value>) {
+    let min_age = req
+        .min_age_days
+        .unwrap_or(crate::cleaners::compress::DEFAULT_COMPRESS_MIN_AGE_DAYS);
+    let path_str = req.path.trim().to_string();
+    if path_str.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing folder path"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cleaners::compress::preview_compress(Path::new(&path_str), min_age, Some(&data_dir))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(preview)) => {
+            let plan_id = crate::action::generate_plan_id();
+            let item = crate::action::PlannedItem {
+                id: "CMP-1".to_string(),
+                kind: "compress_folder".to_string(),
+                label: Path::new(&preview.canonical_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| preview.canonical_path.clone()),
+                target: preview.canonical_path.clone(),
+                size_mb: preview.estimated_saved_mb,
+                reason: format!(
+                    "NTFS LZX compression via `{}` (reversible, zero data loss)",
+                    preview.command_preview
+                ),
+                risk: "safe".to_string(),
+                category: "compress:ntfs_lzx".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
+            };
+            let stored = crate::action::StoredPlan {
+                plan_id: plan_id.clone(),
+                section: "cleaners:compress".to_string(),
+                prompt: format!("compress {}", preview.canonical_path),
+                created_at: Instant::now(),
+                items: vec![item.clone()],
+            };
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "plan_id": plan_id,
+                    "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
+                    "item_id": item.id,
+                    "preview": preview,
+                })),
+            )
+        }
+        Ok(Err(reason)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": reason.message,
+                "block_code": reason.code,
+            })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Compression preview failed"})),
+        ),
+    }
+}
+
+async fn api_cleaners_compress_execute(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExecutePlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+    let items = match resolve_plan_items_from_store(&state, &req.plan_id, &req.item_ids) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if items.iter().any(|it| it.kind != "compress_folder") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Plan contains non-compression items"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let plan_id = req.plan_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id))
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "Compression execution failed"}));
+
+    (StatusCode::OK, Json(res))
+}
+
+async fn api_cleaners_compress_undo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressUndoRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+    let path_str = req.path.trim().to_string();
+    if path_str.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing folder path"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cleaners::compress::undo_compress(Path::new(&path_str), Some(&data_dir))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(reason)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": reason.message,
+                "block_code": reason.code,
+            })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Decompression failed"})),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2069,5 +2314,84 @@ mod tests {
         assert_eq!(ok_json["baseline"], "last_week");
         assert_eq!(ok_json["entries"][0]["path"], r"C:\Users\Test\Downloads");
         assert_eq!(ok_json["entries"][0]["delta_bytes"], 600 * mb);
+    }
+
+    #[tokio::test]
+    async fn cleaners_routes_enforce_auth_and_two_step_compress_flow() {
+        let data_dir =
+            std::env::temp_dir().join(format!("atlas_cleaners_route_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Missing token on /api/cleaners/scan -> 401
+        let unauth_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/cleaners/scan?category=pro_apps")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Protected root rejected on /api/cleaners/compress/preview -> 400
+        let prot_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/cleaners/compress/preview")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"C:\\Windows"}"#))
+            .unwrap();
+        let prot_resp = app.clone().oneshot(prot_req).await.unwrap();
+        assert_eq!(prot_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Temp dir preview returns plan_id + command_preview
+        let cold_dir = data_dir.join("cold_archive");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::write(cold_dir.join("sample.txt"), "hello world\n".repeat(1000)).unwrap();
+
+        let prev_body = json!({
+            "path": cold_dir.to_string_lossy().to_string(),
+            "min_age_days": 0
+        });
+        let prev_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/cleaners/compress/preview")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(prev_body.to_string()))
+            .unwrap();
+        let prev_resp = app.clone().oneshot(prev_req).await.unwrap();
+        assert_eq!(prev_resp.status(), StatusCode::OK);
+        let prev_bytes = prev_resp.into_body().collect().await.unwrap().to_bytes();
+        let prev_json: Value = serde_json::from_slice(&prev_bytes).unwrap();
+        let plan_id = prev_json["plan_id"].as_str().expect("plan_id").to_string();
+        assert!(prev_json["preview"]["command_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/EXE:LZX"));
+
+        // 4. Execute without confirmed: true -> 400
+        let unconf_body = json!({
+            "confirmed": false,
+            "plan_id": plan_id,
+            "item_ids": ["CMP-1"]
+        });
+        let unconf_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/cleaners/compress/execute")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(unconf_body.to_string()))
+            .unwrap();
+        let unconf_resp = app.oneshot(unconf_req).await.unwrap();
+        assert_eq!(unconf_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

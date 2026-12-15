@@ -2618,6 +2618,118 @@ pub fn execute_plan_items_with_journal(
                     "message": format!("Safely moved {} unlocked temp file(s) to Recycle Bin ({} skipped/locked)", cleared, child_failed)
                 }));
             }
+            "package_cache_cmd" => {
+                match crate::cleaners::packages::execute_allowlisted_package_cmd(&it.target) {
+                    Ok(msg) => {
+                        succeeded += 1;
+                        let est_bytes = (it.size_mb * 1_048_576.0).max(0.0) as u64;
+                        estimated_freed_bytes = estimated_freed_bytes.saturating_add(est_bytes);
+                        freed_mb += it.size_mb;
+                        log_journal(&it.kind, it.target.clone(), est_bytes, None, "ok", None);
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": true,
+                            "message": msg
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "error",
+                            Some(e.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": e
+                        }));
+                    }
+                }
+            }
+            "dism_cleanup" => match crate::cleaners::windows::execute_dism_cleanup() {
+                Ok(msg) => {
+                    succeeded += 1;
+                    log_journal(&it.kind, it.target.clone(), 0, None, "ok", None);
+                    logs.push(json!({
+                        "id": it.id,
+                        "target": it.target,
+                        "ok": true,
+                        "message": msg
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(e.clone()),
+                    );
+                    logs.push(json!({
+                        "id": it.id,
+                        "target": it.target,
+                        "ok": false,
+                        "message": e
+                    }));
+                }
+            },
+            "compress_folder" => {
+                match crate::cleaners::compress::execute_compress(
+                    Path::new(it.target.trim()),
+                    data_dir,
+                    plan_id,
+                ) {
+                    Ok(res) if res.ok => {
+                        succeeded += 1;
+                        estimated_freed_bytes =
+                            estimated_freed_bytes.saturating_add(res.measured_saved_bytes);
+                        freed_mb += res.measured_saved_mb;
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": res.path,
+                            "ok": true,
+                            "measured_saved_bytes": res.measured_saved_bytes,
+                            "measured_saved_mb": res.measured_saved_mb,
+                            "message": res.message
+                        }));
+                    }
+                    Ok(res) => {
+                        failed += 1;
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": res.path,
+                            "ok": false,
+                            "message": res.message
+                        }));
+                    }
+                    Err(reason) => {
+                        failed += 1;
+                        let msg = format!("Blocked: {}", reason.message);
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": msg
+                        }));
+                    }
+                }
+            }
             _ => {
                 failed += 1;
                 let msg = format!("Blocked: unsupported action kind '{}'", it.kind);

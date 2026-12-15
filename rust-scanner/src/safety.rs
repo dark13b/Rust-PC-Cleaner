@@ -439,7 +439,67 @@ pub fn check_ai_agent_protection(norm: &str, user_home_norm: Option<&str>) -> Op
     ))
 }
 
+/// Parses a lowercase Revit backup filename matching `<model>.NNNN.(rvt|rfa)` (`\.\d{4}\.(rvt|rfa)$`).
+/// Returns `Some((model_stem, backup_number, ext))` only when a non-empty stem precedes `.NNNN`.
+/// Master files like `tower.rvt` or `family.rfa` return `None`.
+pub fn parse_revit_backup_filename(file_name_lower: &str) -> Option<(&str, u32, &str)> {
+    let (stem_with_num, ext) = if let Some(s) = file_name_lower.strip_suffix(".rvt") {
+        (s, "rvt")
+    } else {
+        let s = file_name_lower.strip_suffix(".rfa")?;
+        (s, "rfa")
+    };
+    let (model_stem, num_str) = stem_with_num.rsplit_once('.')?;
+    if model_stem.is_empty() || num_str.len() != 4 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = num_str.parse::<u32>().ok()?;
+    Some((model_stem, num, ext))
+}
+
+/// Returns true for Blender backup filenames `.blend1` .. `.blend32` (never master `.blend`).
+pub fn is_blender_backup_filename(file_name_lower: &str) -> bool {
+    let Some((stem, ext)) = file_name_lower.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let Some(num_str) = ext.strip_prefix("blend") else {
+        return false;
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(num_str.parse::<u8>(), Ok(n) if (1..=32).contains(&n) && num_str == n.to_string())
+}
+
+/// Returns true for AutoCAD backup/lock filenames `.bak`, `.sv$`, `.dwl`, `.dwl2` (never master `.dwg`).
+pub fn is_autocad_backup_filename(file_name_lower: &str) -> bool {
+    let Some((stem, ext)) = file_name_lower.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && matches!(ext, "bak" | "sv$" | "dwl" | "dwl2")
+}
+
+/// WS8 item 1: Returns true ONLY for the exact pro-app backup patterns exempted from
+/// `PROTECTED_PRO_EXTS`:
+/// - Revit backups `*.NNNN.rvt` / `*.NNNN.rfa`
+/// - Blender backups `.blend1` .. `.blend32`
+/// - AutoCAD backups/locks `.bak`, `.sv$`, `.dwl`, `.dwl2`
+///
+/// Master files (`.rvt`, `.rfa`, `.dwg`, `.blend`, `.psd`, etc.) remain strictly protected.
+pub fn is_exempt_pro_app_backup(norm_lower: &str) -> bool {
+    let fname = norm_lower.rsplit('\\').next().unwrap_or(norm_lower);
+    parse_revit_backup_filename(fname).is_some()
+        || is_blender_backup_filename(fname)
+        || is_autocad_backup_filename(fname)
+}
+
 fn check_protected_extension(norm: &str) -> Option<BlockReason> {
+    if is_exempt_pro_app_backup(norm) {
+        return None;
+    }
     if let Some(ext) = Path::new(norm).extension() {
         let e = format!(".{}", ext.to_string_lossy().to_lowercase());
         if PROTECTED_PRO_EXTS.contains(&e.as_str()) {

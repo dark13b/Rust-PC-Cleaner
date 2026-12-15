@@ -1,4 +1,5 @@
 pub mod action;
+pub mod cleaners;
 pub mod cli;
 pub mod collectors;
 pub mod index;
