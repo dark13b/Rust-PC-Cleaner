@@ -7,11 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
 ### Added
-- Open-source governance files: Apache-2.0 `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
-- GitHub Actions CI workflow (`.github/workflows/ci.yml`) running on `windows-latest` for Rust (`cargo check` / `cargo test`), React dashboard (`npm ci` / `npm run build`), and Python syntax/test verification.
-- GitHub issue templates (bug report, feature request) and pull request template.
-- Expanded `README.md` with architecture overview, verified benchmark metrics, safety guarantees table, and quick start guide.
+- **Standalone Zero-Dependency Windows Executable (`atlas-windows-x64.exe`)**:
+  - Unified single-binary Rust server (`axum` + `tokio`) with the compiled 18-view React dashboard embedded directly via `rust-embed` (~5 MB, zero Python/Node/Rust runtime dependencies).
+  - 100% native Rust audit collectors (`src/collectors.rs`) covering instant startup system bootstrap, hardware health, live telemetry (`sysinfo`), Git repos/worktrees, AI workspaces/dev caches, Windows Uninstall/Startup registry (`winreg`), OS/security posture, and disjoint cleanup classification.
+  - Native thread-safe atomic JSON state sync (`src/sync.rs`) after Recycle Bin moves, automatically pruning resolved duplicate groups and refreshing KPIs.
+  - Smart writable data directory resolution (`ATLAS_DATA_DIR` -> portable `./atlas-data` -> `%LOCALAPPDATA%\ATLAS\data`) and automatic localhost port-in-use detection (reuses existing ATLAS instance or auto-binds `8743..=8752`).
+  - CLI flags: `--portable`, `--no-browser`, `--port <PORT>`, and graceful `Ctrl+C` shutdown.
+- **First-Run Experience & Clean-Data Overhaul (`dashboard/`)**:
+  - Bilingual (English + Arabic RTL) **Welcome to ATLAS — Run Your First Deep Scan** banner on Command Center when no storage scan has run yet, with one-click **Start Full PC Scan** CTA and live progress log.
+  - 100% dynamic 4-Step Guided Action Roadmap and Companion Orb tips computed from live audit data (removed all hardcoded sample machine numbers).
+  - Comprehensive null/undefined guards across all 18 views for crash-free rendering on brand-new PCs and partial datasets.
+- **Governance, CI & Documentation**:
+  - Open-source governance files: Apache-2.0 `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and issue/PR templates.
+  - Updated GitHub Actions CI (`.github/workflows/ci.yml`) so `dashboard` builds and passes `dashboard/dist` artifact to `rust` (`cargo check` / `cargo test`).
+  - Added Zero-Install `atlas-windows-x64.exe` Quick Start instructions in `README.md`.
+
+### Fixed
+- Replaced hardcoded `10,126` protected-file count in `rust-scanner/src/action.rs` with dynamic interpolation from `projects.json`.
+- Fixed duplicate hash label in Command Center from `SHA-256 groups` to `BLAKE3 groups`.
 
 ## [1.0.0] - 2026-12-15
 
@@ -33,5 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dark13b/Rust-PC-Cleaner/releases/tag/v1.0.0
