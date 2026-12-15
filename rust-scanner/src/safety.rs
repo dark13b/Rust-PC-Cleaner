@@ -116,6 +116,8 @@ pub struct SafetyContext {
     pub extra_recursive_protected: Vec<PathBuf>,
     pub max_walk_entries: usize,
     pub max_walk_duration: Duration,
+    /// Optional override for WS4 build-artifact minimum project age in days (defaults to settings.json / 14).
+    pub min_project_age_days_override: Option<u64>,
     /// Extension hook for WS4 (`project_guard.rs`) / WS5 (`settings.json` user exclusions).
     pub custom_check: Option<CustomSafetyCheck>,
 }
@@ -129,6 +131,7 @@ impl Default for SafetyContext {
             extra_recursive_protected: Vec::new(),
             max_walk_entries: MAX_DIR_WALK_ENTRIES,
             max_walk_duration: MAX_DIR_WALK_DURATION,
+            min_project_age_days_override: None,
             custom_check: None,
         }
     }
@@ -864,7 +867,14 @@ pub fn check_deletable_with_context(
     // 7. Recycle Bin check (policy, SHQueryRecycleBinW, and volume max capacity)
     check_recycle_bin_capacity(&volume_root, size_bytes)?;
 
-    // 8. Optional Phase B extension hook (WS4 project_guard / WS5 settings exclusions)
+    // 8. WS4 project- and git-aware guard (dirty/unpushed/untracked git trees & build-artifact age)
+    crate::project_guard::check_path_for_safety(
+        &canonical_path,
+        ctx.data_dir.as_deref(),
+        ctx.min_project_age_days_override,
+    )?;
+
+    // 9. Optional Phase B extension hook (WS5 settings exclusions / custom tests)
     if let Some(ref hook) = ctx.custom_check {
         hook(&canonical_path)?;
     }

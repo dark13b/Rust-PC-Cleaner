@@ -1480,6 +1480,9 @@ pub fn build_section_plan_with_store(
                 if !is_safe_inactive {
                     continue;
                 }
+                let blocked = crate::project_guard::validate_worktree_removal(&repo, &path)
+                    .err()
+                    .map(|r| r.to_block_reason().message);
                 items.push(PlannedItem {
                     id: format!("WT-{}", idx + 1),
                     kind: "git_worktree_remove".to_string(),
@@ -1492,7 +1495,7 @@ pub fn build_section_plan_with_store(
                     size_mb: mb,
                     reason: format!("{} · Clean working tree (0 uncommitted changes)", st),
                     exists_live: exists,
-                    blocked_reason: None,
+                    blocked_reason: blocked,
                     snapshot_size_bytes: None,
                     snapshot_mtime_secs: None,
                 });
@@ -1678,7 +1681,15 @@ pub fn build_section_plan_with_store(
                 if !ex || mb < min_mb {
                     continue;
                 }
-                let blocked = check_deletable(Path::new(&p)).err().map(|r| r.message);
+                let pg_cfg =
+                    crate::project_guard::ProjectGuardConfig::from_settings(Some(data_dir));
+                let safety_ctx = safety::SafetyContext {
+                    min_project_age_days_override: Some(pg_cfg.min_project_age_days),
+                    ..Default::default()
+                };
+                let blocked = safety::check_deletable_with_context(Path::new(&p), &safety_ctx)
+                    .err()
+                    .map(|r| r.message);
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
                 items.push(PlannedItem {
                     id: format!("PRO-{}", idx + 1),
@@ -1964,36 +1975,16 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                     continue;
                 }
                 let (repo, wt_path) = (parts[0].trim(), parts[1].trim());
-                if let Some(reason) = check_path_syntactic(wt_path) {
-                    failed += 1;
-                    logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": format!("Blocked: {}", reason.message)}));
-                    continue;
-                }
-                if wt_path.starts_with('-') {
-                    failed += 1;
-                    logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": "Blocked: invalid worktree path"}));
-                    continue;
-                }
-                let out = Command::new("git")
-                    .args(["-C", repo, "worktree", "remove", wt_path])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => {
+                match crate::project_guard::remove_worktree_safely(repo, wt_path) {
+                    Ok(()) => {
                         succeeded += 1;
                         freed_mb += it.size_mb;
                         logs.push(json!({"id": it.id, "target": wt_path, "ok": true, "message": "Removed clean Git worktree safely"}));
                     }
-                    Ok(o) => {
+                    Err(reason) => {
                         failed += 1;
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        logs.push(
-                            json!({"id": it.id, "target": wt_path, "ok": false, "message": err}),
-                        );
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": e.to_string()}));
+                        let br = reason.to_block_reason();
+                        logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": format!("Blocked: {}", br.message)}));
                     }
                 }
             }
