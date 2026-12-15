@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-15
+
+### Security
+- **Hardened Localhost Server (WS1)**:
+  - Removed `CorsLayer` completely (zero `Access-Control-Allow-Origin` headers).
+  - Added strict `Host` header validation (`127.0.0.1:<port>` or `localhost:<port>` only; rejects DNS-rebinding attempts with `403`).
+  - Added `Origin` validation on non-`GET` requests and `Sec-Fetch-Site: cross-site` rejection (`403`).
+  - Added 32-byte OS-CSPRNG per-launch session token (`getrandom`) injected into served `index.html` as `<meta name="atlas-token">` and verified in constant time (`subtle`) via `X-Atlas-Token` on all `/api/*` routes except `/api/health`.
+  - Added `1 MiB` request body size limit (`DefaultBodyLimit`).
+  - Migrated all dashboard API calls to a shared `apiFetch` helper sending `X-Atlas-Token`.
+  - Removed legacy Python stack (`server/`, `engine/`, and CI Python job) after migrating remaining sync tests to Rust.
+
+### Added
+- **Fail-Closed Safety Engine & COM Recycle Bin (WS2, WS12 #1–#2, #8)**:
+  - Added `rust-scanner/src/safety.rs` (`check_deletable`) used by every destructive path: canonicalizes via `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives (`GetDriveTypeW != DRIVE_FIXED`), checks `SHQueryRecycleBinW` to block items that exceed Recycle Bin quota or live on volumes with the bin disabled, dynamically protects OS/drive/profile/known-folder/ATLAS roots, and recursively checks directories (200k entries / 10s fail-closed cap) to protect CAD/BIM/creative masters.
+  - Added AI-agent user data protection (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`, `.aider*`, `~/.ollama/` config, and `memory` folders), allowing only explicit `cache`, `logs`, and `temp` subfolders as `moderate`.
+  - Replaced `SHFileOperationW` with COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are aborted instead of silently nuked.
+  - Added server-side 15-minute `PlanStore` (`plan_id` + `item_ids`) with execution-time TOCTOU re-validation (existence, size, mtime, `check_deletable`), allowlisted cache-clean targets, server-side duplicate keep-one-copy enforcement, isolated per-item failure handling, and measured free-space delta reporting (`GetDiskFreeSpaceExW`).
+  - Added hardlink deduplication via `GetFileInformationByHandle` (`(volume serial, file index)`) so WinSxS and pnpm-store hardlinks are excluded from duplicates and never double-counted.
+- **Append-Only Operations Journal & Undo (WS3)**:
+  - Added `rust-scanner/src/journal.rs` recording every executed action atomically to `<data_dir>/journal.jsonl`.
+  - Added `GET /api/history` and `POST /api/restore` enumerating `FOLDERID_RecycleBinFolder` and restoring items without overwriting (`name (restored).ext` on conflict).
+  - Added Command Center **Undo last cleanup** bar and full **History & Undo** dashboard view (`HistoryAndUndo.tsx`).
+- **Project- & Git-Aware Guard (WS4)**:
+  - Added `rust-scanner/src/project_guard.rs` blocking cleanup inside dirty/unpushed Git worktrees and untracked non-ignored files, guarding build artifacts (`node_modules`, `target`, `.next`, `dist`, `build`, `.venv`, `__pycache__`, etc.) for active projects (< `N` days inactive, default 14, configurable in Settings), and validating `git worktree remove` (without `--force`) against `git worktree list --porcelain` absolute paths.
+- **Risk Tiers, User Exclusions, Honest UI & Accessibility (WS5, WS12 #3, #5–#6)**:
+  - Added `safe` / `moderate` / `advanced` risk tiers across cleanable items (only `safe` preselected; AI models, Downloads, installers, and user-authored files are `advanced`).
+  - Added user exclusions (paths & globs) and permanently ignored duplicate groups persisted in `<data_dir>/settings.json` and enforced server-side, with `"Excluded by your rules: N items"` echoed in every plan.
+  - Renamed keyword/threshold prompt bar to **Smart Filter**, surfaced block reasons on blocked items, and displayed estimated vs. measured freed space.
+  - Added Duplicate Finder ergonomics (sort by size/count/path, ignore forever, select duplicates inside folder, open in Explorer, Recycle Bin only).
+  - Added HiDPI font scaling (`90%–150%`), `prefers-reduced-motion` support, keyboard navigation, accessible table fallbacks for charts, and CI `axe-core` accessibility tests (`npm run test:a11y`).
+- **Fast MFT + USN Incremental Index, Merkle Duplicate Folders & Live Treemap (WS6, WS12 #4, #9–#11)**:
+  - Added `rust-scanner/src/mft.rs` and `rust-scanner/src/index.rs` for elevated NTFS MFT enumeration (`FSCTL_ENUM_USN_DATA`), LZ4-compressed persistent index keyed by volume serial + USN journal ID, and incremental `FSCTL_READ_USN_JOURNAL` delta rescans with automatic `rayon` fallback when non-elevated or non-NTFS.
+  - Added Merkle-tree duplicate and similar folder detection, live SSE folder-delta streaming (`/api/storage/stream`), explicit reporting of inaccessible other-user profile folders, cloud placeholder non-hydration tests, and `atlas --bench <drive>`.
+- **CLI, JSON Envelope & Read-Only MCP Server (WS7)**:
+  - Added `rust-scanner/src/cli.rs` with `atlas scan`, `atlas plan`, `atlas clean` (dry-run default; `--apply` required), `atlas history`, `atlas restore`, `atlas status`, `atlas selftest`, and `atlas mcp`.
+  - Shipped read-only stdio MCP server exposing 5 tools (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`) with no execute/delete tool.
+  - Added `docs/AGENTS.md`, `docs/skills/atlas/SKILL.md`, and `llms.txt`.
+- **Pro-App, AI Model, Package, Windows Cleaners & NTFS LZX Compression (WS8, WS12 #7, #12)**:
+  - Added `rust-scanner/src/cleaners/` covering pro-app junk (Revit `*.NNNN.rvt`/`*.NNNN.rfa` keeping newest 3, Revit journals >30d, AutoCAD `.bak`/`.sv$`/`.dwl`/`.dwl2` with newer `.dwg`, Blender `.blend1`–`.blend32`, Adobe media caches), AI model caches (Ollama, Hugging Face, LM Studio, ComfyUI, torch hub, whisper — always `advanced`), package caches (npm, pnpm, yarn, bun, cargo, pip, uv, poetry, conda, NuGet, Gradle, Maven, Go), Windows Update / Delivery Optimization / WER / crash dumps, `DISM` opt-in preview, and info-only hiberfil/pagefile reporting.
+  - Added `min_age_days` filtering across cleaners.
+  - Added reversible NTFS LZX cold-folder compression (`compact.exe /C /S /EXE:LZX` with `compact /U` undo) for zero-data-loss space reclamation.
+- **Reversible Startup Manager & Uninstall Leftovers (WS9)**:
+  - Added `rust-scanner/src/startup.rs` and `StartupAndUninstallPanel.tsx` for reversible `StartupApproved\Run` toggling (journaled for undo), read-only boot duration from `Microsoft-Windows-Diagnostics-Performance` (Event 100), visible native uninstall (stripping silent flags), leftover file scanning through `check_deletable` → Recycle Bin, and orphaned `Uninstall` registry key reporting with mandatory `.reg` backup before opt-in removal.
+- **"What Grew?" Snapshot Diff (WS10)**:
+  - Added `rust-scanner/src/snapshots.rs` saving up to 12 compact storage snapshots in `<data_dir>/snapshots/` and `WhatGrewPanel.tsx` on the Command Center comparing top 20 growing folders since last scan or last week with Inspect and Clean actions.
+- **Packaging, Release Checksums, Trust Docs & Arabic RTL Polish (WS11, WS12 #13–#14)**:
+  - Added WinGet manifests (`packaging/winget/`), Scoop manifest (`packaging/scoop/atlas.json`), Authenticode code-signing guide (`packaging/README.md`), and GitHub Actions release workflow (`.github/workflows/release.yml`) publishing `SHA256SUMS.txt`.
+  - Updated `README.md` (with factual competitor comparison table, Honest Limits, and no-dark-patterns pledge) and `SECURITY.md` (full localhost threat model).
+  - Completed Arabic (`ar`) localization and RTL layout/accessibility polish across all new v1.3 dashboard views.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added
@@ -70,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dark13b/Rust-PC-Cleaner/releases/tag/v1.0.0

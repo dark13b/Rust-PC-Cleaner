@@ -3,6 +3,7 @@ import {
   X, FolderOpen, Copy, Check, Trash2, AlertTriangle, CheckCircle2,
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
 } from 'lucide-react';
+import { apiFetch } from '../api';
 import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
 
@@ -25,7 +26,7 @@ export function InspectorDrawer({
   const load = async (target: string) => {
     setLoading(true);
     try {
-      const r = await fetch('/api/inspect-path', {
+      const r = await apiFetch('/api/inspect-path', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: target }),
@@ -42,21 +43,41 @@ export function InspectorDrawer({
     if (path) load(path);
   }, [path]);
 
+  useEffect(() => {
+    if (!path) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [path, onClose]);
+
   if (!path) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/20 backdrop-blur-[1px]" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-900/20 backdrop-blur-[1px]"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="inspector-drawer-title"
+    >
       <div
         className="w-full max-w-lg bg-white h-full shadow-2xl border-s border-slate-200 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-[#FAF9F6]">
           <div className="min-w-0 pe-3">
-            <div className="text-xs font-semibold text-blue-600 uppercase tracking-wider">{t('modal.inspectorTitle')}</div>
+            <div id="inspector-drawer-title" className="text-xs font-semibold text-blue-600 uppercase tracking-wider">{t('modal.inspectorTitle')}</div>
             <div className="text-sm font-bold text-slate-900 truncate" dir="ltr">{info?.name || path}</div>
           </div>
-          <button onClick={onClose} className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 cursor-pointer">
-            <X className="h-5 w-5" />
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('a11y.closeDialog')}
+            className="rounded-xl p-1.5 text-slate-500 hover:bg-slate-200/60 hover:text-slate-700 cursor-pointer"
+          >
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
@@ -206,10 +227,12 @@ export function InspectorDrawer({
 
 export function RecycleConfirmModal({
   paths,
+  groupHash,
   onCancel,
   onDone,
 }: {
   paths: string[] | null;
+  groupHash?: string | null;
   onCancel: () => void;
   onDone: (result: any) => void;
 }) {
@@ -217,15 +240,41 @@ export function RecycleConfirmModal({
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
 
+  useEffect(() => {
+    if (!paths || paths.length === 0) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paths, busy, onCancel]);
+
   if (!paths || paths.length === 0) return null;
 
   const execute = async () => {
     setBusy(true);
     try {
-      const r = await fetch('/api/recycle', {
+      let body: Record<string, any>;
+      if (groupHash) {
+        body = { confirmed: true, group_hash: groupHash, paths };
+      } else {
+        const planResp = await apiFetch('/api/recycle/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths }),
+        });
+        const planData = await planResp.json();
+        if (!planResp.ok || !planData.plan_id) {
+          throw new Error(planData.error || t('prompt.execError'));
+        }
+        const itemIds = (planData.items || []).map((it: any) => it.id);
+        body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
+      }
+
+      const r = await apiFetch('/api/recycle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, paths }),
+        body: JSON.stringify(body),
       });
       const data = await r.json();
       setResult(data);
@@ -237,16 +286,32 @@ export function RecycleConfirmModal({
     }
   };
 
+  const failedEntries: { path: string; reason: string }[] = result
+    ? [
+        ...((result.results || [])
+          .filter((r: any) => !r.ok)
+          .map((r: any) => ({ path: r.path, reason: r.error || 'Blocked' }))),
+        ...((result.logs || [])
+          .filter((l: any) => !l.ok)
+          .map((l: any) => ({ path: l.target, reason: l.message || 'Blocked' }))),
+      ]
+    : [];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-[2px] p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-[2px] p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="recycle-modal-title"
+    >
       <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
         <div className="flex items-start gap-3">
           <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600 shrink-0">
-            <ShieldAlert className="h-5 w-5" />
+            <ShieldAlert className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-slate-900">{t('modal.recycleTitle')}</h3>
-            <p className="mt-1 text-xs text-slate-500">{t('modal.recycleSubtitle')}</p>
+            <h3 id="recycle-modal-title" className="text-base font-bold text-slate-900">{t('modal.recycleTitle')}</h3>
+            <p className="mt-1 text-xs text-slate-600">{t('modal.recycleSubtitle')}</p>
           </div>
         </div>
 
@@ -257,16 +322,41 @@ export function RecycleConfirmModal({
         </div>
 
         {result && (
-          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900">
-            {t('modal.recycleMoved', { moved: result.moved_count || 0, freed: result.freed_mb || 0 })}
-            {result.failed_count > 0 && (
-              <span className="text-rose-700 ms-1">{t('modal.recycleFailed', { failed: result.failed_count })}</span>
+          <div role="status" aria-live="polite" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 space-y-1.5">
+            {result.error ? (
+              <div className="text-rose-700 font-semibold">{result.error}</div>
+            ) : (
+              <>
+                <div>
+                  {t('modal.recycleMoved', { moved: result.moved_count || 0, freed: result.freed_mb || 0 })}
+                  {result.failed_count > 0 && (
+                    <span className="text-rose-700 ms-1">{t('modal.recycleFailed', { failed: result.failed_count })}</span>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] font-semibold text-blue-800">
+                  {t('modal.recycleEstimatedMeasured', {
+                    estimated: result.freed_mb ?? 0,
+                    measured: result.measured_freed_mb ?? 0,
+                  })}
+                </div>
+              </>
+            )}
+            {failedEntries.length > 0 && (
+              <div className="pt-1.5 border-t border-blue-200/60 space-y-1">
+                <div className="font-semibold text-rose-800">{t('modal.blockedItemsTitle')}</div>
+                {failedEntries.slice(0, 10).map((f, i) => (
+                  <div key={i} className="text-[11px] text-rose-700 break-all">
+                    <span className="font-mono" dir="ltr">{f.path}</span> — {f.reason}
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}
 
         <div className="flex justify-end gap-2 pt-2">
           <button
+            type="button"
             onClick={onCancel}
             className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
@@ -274,11 +364,12 @@ export function RecycleConfirmModal({
           </button>
           {!result && (
             <button
+              type="button"
               disabled={busy}
               onClick={execute}
               className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" />{' '}
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}
               {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: paths.length })}
             </button>
           )}

@@ -1,6 +1,6 @@
 import type { TranslationDict } from './en';
 
-export const tr: TranslationDict = {
+export const tr: Partial<TranslationDict> = {
   // Navigation labels (18 views)
   'nav.command': 'Komuta Merkezi',
   'nav.storage': 'Depolama Gezgini',

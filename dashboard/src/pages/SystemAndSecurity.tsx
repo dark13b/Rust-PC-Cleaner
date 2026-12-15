@@ -3,9 +3,15 @@ import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, CartesianGrid,
 } from 'recharts';
 import { Battery, Lock, Play, Pause } from 'lucide-react';
+import { apiFetch } from '../api';
 import { AtlasBundle, PageId, fmtGB } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, LimitationsBox, severityTone } from '../components/UiPrimitives';
+import {
+  SelectedAppForAction,
+  StartupManagerPanel,
+  UninstallLeftoversModal,
+} from '../components/StartupAndUninstallPanel';
 
 interface CommonProps {
   bundle: AtlasBundle;
@@ -22,6 +28,7 @@ export function ApplicationsPage({ bundle }: CommonProps) {
   const appsData = bundle.applications || {};
   const sum = appsData.summary || {};
   const [query, setQuery] = useState('');
+  const [selectedApp, setSelectedApp] = useState<SelectedAppForAction | null>(null);
   const apps = (appsData.applications || []).filter((a: any) =>
     !query || String(a.name || '').toLowerCase().includes(query.toLowerCase()) || String(a.publisher || '').toLowerCase().includes(query.toLowerCase())
   );
@@ -66,26 +73,37 @@ export function ApplicationsPage({ bundle }: CommonProps) {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <BentoCard
-          className="lg:col-span-8"
+          className="lg:col-span-7"
           title={t('apps.registryTitle')}
           subtitle={t('apps.registrySub', { shown: Math.min(apps.length, 80), total: apps.length })}
           action={
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('apps.filterPlaceholder')}
-              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-400"
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedApp({ name: '', mode: 'orphans' })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+              >
+                {t('ws9.scanOrphansBtn')}
+              </button>
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t('apps.filterPlaceholder')}
+                aria-label={t('apps.filterPlaceholder')}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-400"
+              />
+            </div>
           }
         >
-          <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
+          <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
             <table className="w-full text-start text-xs">
               <thead className="sticky top-0 bg-white">
                 <tr className="border-b border-slate-200 text-slate-500">
                   <th className="py-2 pe-3">{t('apps.colApp')}</th>
                   <th className="py-2 pe-3">{t('apps.colVersion')}</th>
                   <th className="py-2 pe-3">{t('apps.colPublisher')}</th>
-                  <th className="py-2 text-end">{t('apps.colEstSize')}</th>
+                  <th className="py-2 pe-3 text-end">{t('apps.colEstSize')}</th>
+                  <th className="py-2 text-end">{t('ws9.colActions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -94,8 +112,47 @@ export function ApplicationsPage({ bundle }: CommonProps) {
                     <td className="py-2 pe-3 font-medium text-slate-900">{a.name}</td>
                     <td className="py-2 pe-3 font-mono text-[11px] text-slate-500" dir="ltr">{a.version}</td>
                     <td className="py-2 pe-3 text-slate-600">{a.publisher}</td>
-                    <td className="py-2 text-end font-mono text-slate-700" dir="ltr">
+                    <td className="py-2 pe-3 text-end font-mono text-slate-700" dir="ltr">
                       {a.estimated_size_mb ? (a.estimated_size_mb >= 1024 ? fmtGB(a.estimated_size_mb / 1024) : `${a.estimated_size_mb} MB`) : '—'}
+                    </td>
+                    <td className="py-2 text-end">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {a.has_uninstall_string && a.registry_hive && a.registry_subkey && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedApp({
+                                name: a.name,
+                                publisher: a.publisher,
+                                registry_hive: a.registry_hive,
+                                registry_subkey: a.registry_subkey,
+                                has_uninstall_string: true,
+                                mode: 'uninstall',
+                              })
+                            }
+                            aria-label={t('ws9.uninstallAria', { name: a.name })}
+                            className="rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer"
+                          >
+                            {t('ws9.uninstallBtn')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedApp({
+                              name: a.name,
+                              publisher: a.publisher,
+                              registry_hive: a.registry_hive,
+                              registry_subkey: a.registry_subkey,
+                              mode: 'leftovers',
+                            })
+                          }
+                          aria-label={t('ws9.leftoversAria', { name: a.name })}
+                          className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+                        >
+                          {t('ws9.leftoversBtn')}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -104,20 +161,16 @@ export function ApplicationsPage({ bundle }: CommonProps) {
           </div>
         </BentoCard>
 
-        <BentoCard className="lg:col-span-4" title={t('apps.startupTitle')} subtitle={t('apps.startupSub')}>
-          <div className="space-y-2 max-h-[460px] overflow-y-auto pe-1">
-            {(appsData.startup_run_keys || []).map((s: any, i: number) => (
-              <div key={i} className="rounded-xl border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-900">{s.Name}</span>
-                  <Badge tone="blue">{s.Scope}</Badge>
-                </div>
-                <div className="mt-1 font-mono text-[10px] text-slate-500 break-all" dir="ltr">{s.Command}</div>
-              </div>
-            ))}
-          </div>
-        </BentoCard>
+        <StartupManagerPanel
+          initialEntries={appsData.startup_run_keys}
+          initialBootDuration={appsData.boot_duration}
+        />
       </div>
+
+      <UninstallLeftoversModal
+        target={selectedApp}
+        onClose={() => setSelectedApp(null)}
+      />
     </div>
   );
 }
@@ -342,7 +395,7 @@ export function PerformancePage({ bundle }: CommonProps) {
     let active = true;
     const poll = async () => {
       try {
-        const r = await fetch('/api/live-telemetry');
+        const r = await apiFetch('/api/live-telemetry');
         if (!r.ok || !active) return;
         const pt = await r.json();
         setLivePoints((prev) => [

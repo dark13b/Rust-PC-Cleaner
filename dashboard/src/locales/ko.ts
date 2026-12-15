@@ -1,6 +1,6 @@
 import type { TranslationDict } from './en';
 
-export const ko: TranslationDict = {
+export const ko: Partial<TranslationDict> = {
   // Navigation labels (18 views)
   'nav.command': '커맨드 센터',
   'nav.storage': '스토리지 탐색기',

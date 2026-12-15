@@ -1,0 +1,1082 @@
+use crate::safety::normalize_path_lower;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{Interface, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_RecycleBinFolder, FileOperation, IEnumShellItems, IFileOperation,
+    IShellItem, IShellItem2, SHCreateItemFromParsingName, SHGetKnownFolderItem, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+};
+
+pub const JOURNAL_FILENAME: &str = "journal.jsonl";
+const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+const DELETION_TIME_TOLERANCE_SECS: u64 = 120;
+
+// Shell property keys for Recycle Bin items
+// FMTID_Displaced = {9B174B33-40FF-11D2-A27E-00C04FC30871}
+const PKEY_DISPLACED_FROM: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 2,
+};
+const PKEY_DISPLACED_DATE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 3,
+};
+// PKEY_FileName = {41CF5AE0-F75A-4806-BD87-59C7D9248EB9}, pid 100
+const PKEY_FILE_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x41cf5ae0_f75a_4806_bd87_59c7d9248eb9),
+    pid: 100,
+};
+// PKEY_Size = {B725F130-47EF-101A-A5F1-02608C9EEBAC}, pid 12
+const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 12,
+};
+
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JournalRecord {
+    #[serde(default = "default_item_id")]
+    pub item_id: String,
+    pub session_id: String,
+    pub timestamp: String,
+    pub action_kind: String,
+    pub original_path: String,
+    pub size: u64,
+    pub mtime: Option<u64>,
+    pub plan_id: Option<String>,
+    pub result: String,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_item_id: Option<String>,
+}
+
+fn default_item_id() -> String {
+    new_item_id()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryItemView {
+    pub item_id: String,
+    pub session_id: String,
+    pub timestamp: String,
+    pub action_kind: String,
+    pub original_path: String,
+    pub size: u64,
+    pub mtime: Option<u64>,
+    pub plan_id: Option<String>,
+    pub result: String,
+    pub error: Option<String>,
+    pub restorable: bool,
+    pub already_restored: bool,
+    pub restored_to: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistorySession {
+    pub session_id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub plan_id: Option<String>,
+    pub action_kinds: Vec<String>,
+    pub total_items: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub total_bytes: u64,
+    pub restorable_count: usize,
+    pub restored_count: usize,
+    pub items: Vec<HistoryItemView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryResponse {
+    pub total_sessions: usize,
+    pub returned_sessions: usize,
+    pub last_restorable_session_id: Option<String>,
+    pub last_restorable_item_count: usize,
+    pub last_restorable_bytes: u64,
+    pub sessions: Vec<HistorySession>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RestoreItemResult {
+    pub item_id: String,
+    pub original_path: String,
+    pub restored_path: Option<String>,
+    pub renamed_on_conflict: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    pub restore_session_id: String,
+    pub requested_count: usize,
+    pub restored_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<RestoreItemResult>,
+}
+
+pub fn journal_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(JOURNAL_FILENAME)
+}
+
+pub fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn new_session_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::getrandom(&mut rnd);
+    format!(
+        "ses_{}_{:02x}{:02x}{:02x}{:02x}_{}",
+        ms, rnd[0], rnd[1], rnd[2], rnd[3], seq
+    )
+}
+
+pub fn new_item_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("itm_{}_{}", ms, seq)
+}
+
+/// Atomically appends a single JSONL record to `<data_dir>/journal.jsonl`.
+/// The journal file is strictly append-only and is never rewritten or truncated.
+pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = journal_path(data_dir);
+
+    let mut line = serde_json::to_vec(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(&line)?;
+    file.flush()?;
+    let _ = file.sync_data();
+    Ok(())
+}
+
+/// Reads all valid records from `<data_dir>/journal.jsonl` in chronological append order.
+/// Missing journal files return an empty list; corrupted/partial lines are skipped safely.
+pub fn read_all_records(data_dir: &Path) -> Vec<JournalRecord> {
+    let path = journal_path(data_dir);
+    let Ok(file) = fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<JournalRecord>(trimmed) {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+fn is_recycle_action_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "recycle_file" | "recycle_dir" | "recycle_duplicate" | "run_cache_clean_item"
+    )
+}
+
+/// Returns journal records grouped by `session_id`, sorted newest-first, capped at `limit`.
+pub fn read_history(data_dir: &Path, limit: Option<usize>) -> HistoryResponse {
+    let records = read_all_records(data_dir);
+    let max_sessions = limit.unwrap_or(50).clamp(1, 500);
+
+    // Map restored item_ids -> restored_path from append-only restore records
+    let mut restored_map: HashMap<String, String> = HashMap::new();
+    for rec in &records {
+        if rec.action_kind == "restore" && rec.result == "ok" {
+            if let Some(ref target_item_id) = rec.restored_item_id {
+                let dest = rec
+                    .restored_path
+                    .clone()
+                    .unwrap_or_else(|| rec.original_path.clone());
+                restored_map.insert(target_item_id.clone(), dest);
+            }
+        }
+    }
+
+    // Group records by session_id preserving order
+    let mut session_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<JournalRecord>> = HashMap::new();
+    for rec in records {
+        if !groups.contains_key(&rec.session_id) {
+            session_order.push(rec.session_id.clone());
+        }
+        groups.entry(rec.session_id.clone()).or_default().push(rec);
+    }
+
+    let mut sessions: Vec<HistorySession> = Vec::with_capacity(groups.len());
+    for sid in session_order {
+        let Some(recs) = groups.remove(&sid) else {
+            continue;
+        };
+        if recs.is_empty() {
+            continue;
+        }
+        let started_at = recs
+            .first()
+            .map(|r| r.timestamp.clone())
+            .unwrap_or_default();
+        let ended_at = recs.last().map(|r| r.timestamp.clone()).unwrap_or_default();
+        let plan_id = recs.iter().find_map(|r| r.plan_id.clone());
+
+        let mut kinds_set: Vec<String> = Vec::new();
+        let mut succeeded_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut restorable_count = 0usize;
+        let mut restored_count = 0usize;
+        let mut items: Vec<HistoryItemView> = Vec::with_capacity(recs.len());
+
+        for r in recs {
+            if !kinds_set.contains(&r.action_kind) {
+                kinds_set.push(r.action_kind.clone());
+            }
+            if r.result == "ok" {
+                succeeded_count += 1;
+                total_bytes = total_bytes.saturating_add(r.size);
+            } else {
+                failed_count += 1;
+            }
+            let restored_to = restored_map.get(&r.item_id).cloned();
+            let already_restored = restored_to.is_some();
+            let restorable =
+                is_recycle_action_kind(&r.action_kind) && r.result == "ok" && !already_restored;
+            if restorable {
+                restorable_count += 1;
+            }
+            if already_restored {
+                restored_count += 1;
+            }
+            items.push(HistoryItemView {
+                item_id: r.item_id,
+                session_id: r.session_id,
+                timestamp: r.timestamp,
+                action_kind: r.action_kind,
+                original_path: r.original_path,
+                size: r.size,
+                mtime: r.mtime,
+                plan_id: r.plan_id,
+                result: r.result,
+                error: r.error,
+                restorable,
+                already_restored,
+                restored_to,
+            });
+        }
+
+        sessions.push(HistorySession {
+            session_id: sid,
+            started_at,
+            ended_at,
+            plan_id,
+            action_kinds: kinds_set,
+            total_items: items.len(),
+            succeeded_count,
+            failed_count,
+            total_bytes,
+            restorable_count,
+            restored_count,
+            items,
+        });
+    }
+
+    // Sort newest first by ended_at (RFC3339 sorts lexicographically)
+    sessions.sort_by(|a, b| b.ended_at.cmp(&a.ended_at));
+
+    let total_sessions = sessions.len();
+    let last_restorable = sessions.iter().find(|s| s.restorable_count > 0);
+    let last_restorable_session_id = last_restorable.map(|s| s.session_id.clone());
+    let last_restorable_item_count = last_restorable.map(|s| s.restorable_count).unwrap_or(0);
+    let last_restorable_bytes = last_restorable
+        .map(|s| {
+            s.items
+                .iter()
+                .filter(|i| i.restorable)
+                .map(|i| i.size)
+                .sum::<u64>()
+        })
+        .unwrap_or(0);
+
+    sessions.truncate(max_sessions);
+    let returned_sessions = sessions.len();
+
+    HistoryResponse {
+        total_sessions,
+        returned_sessions,
+        last_restorable_session_id,
+        last_restorable_item_count,
+        last_restorable_bytes,
+        sessions,
+    }
+}
+
+/// Computes a non-overwriting destination path.
+/// If `original` does not exist (including broken symlinks), returns `(original, file_name, false)`.
+/// Otherwise returns `name (restored).ext`, `name (restored 2).ext`, etc. with `renamed = true`.
+pub fn resolve_non_overwriting_path(original: &Path) -> Result<(PathBuf, String, bool), String> {
+    let parent = original.parent().ok_or_else(|| {
+        format!(
+            "Cannot determine parent directory for '{}'",
+            original.display()
+        )
+    })?;
+    let file_name = original
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Cannot determine file name for '{}'", original.display()))?;
+
+    if fs::symlink_metadata(original).is_err() {
+        return Ok((original.to_path_buf(), file_name, false));
+    }
+
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.clone());
+    let ext = original
+        .extension()
+        .map(|e| e.to_string_lossy().to_string());
+
+    for n in 1..=10_000usize {
+        let candidate_name = match (&ext, n) {
+            (Some(e), 1) => format!("{} (restored).{}", stem, e),
+            (None, 1) => format!("{} (restored)", stem),
+            (Some(e), k) => format!("{} (restored {}).{}", stem, k, e),
+            (None, k) => format!("{} (restored {})", stem, k),
+        };
+        let candidate_path = parent.join(&candidate_name);
+        if fs::symlink_metadata(&candidate_path).is_err() {
+            return Ok((candidate_path, candidate_name, true));
+        }
+    }
+
+    Err(format!(
+        "Could not find an available non-overwriting filename for '{}'",
+        original.display()
+    ))
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn pwstr_to_string_and_free(pw: PWSTR) -> Option<String> {
+    if pw.is_null() {
+        return None;
+    }
+    let s = pw.to_string().ok();
+    CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+    s
+}
+
+fn filetime_to_unix_secs(ft: FILETIME) -> Option<u64> {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let secs = ticks / 10_000_000;
+    secs.checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+}
+
+fn parse_rfc3339_unix_secs(ts: &str) -> Option<u64> {
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp()).ok())
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: {:?}", hr))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct RecycleBinEntry {
+    shell_item: IShellItem,
+    original_path_lower: String,
+    deleted_unix_secs: Option<u64>,
+    size_bytes: Option<u64>,
+    is_dir: bool,
+}
+
+/// Enumerates all items currently in `FOLDERID_RecycleBinFolder` via Windows Shell API
+/// (`SHGetKnownFolderItem` + `IEnumShellItems` + `IShellItem2` property queries).
+fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
+    unsafe {
+        let rb_folder: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| format!("SHGetKnownFolderItem(RecycleBin) failed: {}", e))?;
+
+        let enum_items: IEnumShellItems = rb_folder
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| format!("BindToHandler(BHID_EnumItems) failed: {}", e))?;
+
+        let mut entries = Vec::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 16] = Default::default();
+            let mut fetched = 0u32;
+            let hr = enum_items.Next(&mut batch, Some(&mut fetched));
+            if fetched == 0 {
+                break;
+            }
+            for item in batch.into_iter().take(fetched as usize).flatten() {
+                let Ok(item2) = item.cast::<IShellItem2>() else {
+                    continue;
+                };
+
+                // Original directory (PKEY_DISPLACED_FROM)
+                let orig_dir = item2
+                    .GetString(&PKEY_DISPLACED_FROM)
+                    .ok()
+                    .and_then(|pw| pwstr_to_string_and_free(pw));
+                let Some(orig_dir) = orig_dir else {
+                    continue;
+                };
+
+                // Original filename: prefer PKEY_FileName (preserves extension even when Explorer hides extensions)
+                let orig_name = item2
+                    .GetString(&PKEY_FILE_NAME)
+                    .ok()
+                    .and_then(|pw| pwstr_to_string_and_free(pw))
+                    .or_else(|| {
+                        item.GetDisplayName(SIGDN_NORMALDISPLAY)
+                            .ok()
+                            .and_then(|pw| pwstr_to_string_and_free(pw))
+                    });
+                let Some(orig_name) = orig_name else {
+                    continue;
+                };
+
+                let full_orig = PathBuf::from(&orig_dir).join(&orig_name);
+                let original_path_lower = normalize_path_lower(&full_orig.to_string_lossy());
+
+                // Deletion timestamp (PKEY_DISPLACED_DATE)
+                let deleted_unix_secs = item2
+                    .GetFileTime(&PKEY_DISPLACED_DATE)
+                    .ok()
+                    .and_then(filetime_to_unix_secs);
+
+                // Filesystem path of the `$R...` entry inside `$Recycle.Bin` for fallback metadata
+                let fs_path = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .ok()
+                    .and_then(|pw| pwstr_to_string_and_free(pw));
+
+                let fs_meta = fs_path
+                    .as_deref()
+                    .and_then(|p| fs::symlink_metadata(p).ok());
+                let is_dir = fs_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+
+                // Size: prefer PKEY_Size, fallback to actual `$R` file metadata len
+                let size_bytes = item2
+                    .GetUInt64(&PKEY_SIZE)
+                    .ok()
+                    .or_else(|| fs_meta.as_ref().filter(|m| !m.is_dir()).map(|m| m.len()));
+
+                entries.push(RecycleBinEntry {
+                    shell_item: item,
+                    original_path_lower,
+                    deleted_unix_secs,
+                    size_bytes,
+                    is_dir,
+                });
+            }
+
+            if hr.is_err() || fetched < 16 {
+                break;
+            }
+        }
+
+        Ok(entries)
+    }
+}
+
+/// Finds the best matching Recycle Bin entry by original path, deletion time, and size.
+fn find_matching_entry_index(
+    entries: &[RecycleBinEntry],
+    claimed: &HashSet<usize>,
+    record: &JournalRecord,
+) -> Option<usize> {
+    let target_lower = normalize_path_lower(&record.original_path);
+    let record_unix = parse_rfc3339_unix_secs(&record.timestamp);
+    let is_dir_action = record.action_kind == "recycle_dir";
+
+    let mut best: Option<(usize, u64)> = None;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if claimed.contains(&idx) {
+            continue;
+        }
+        // 1. Exact case-insensitive original path match
+        if entry.original_path_lower != target_lower {
+            continue;
+        }
+        // 2. Deletion timestamp match (must be within tolerance when both timestamps exist)
+        let time_delta = match (record_unix, entry.deleted_unix_secs) {
+            (Some(rec_t), Some(del_t)) => {
+                let d = rec_t.abs_diff(del_t);
+                if d > DELETION_TIME_TOLERANCE_SECS {
+                    continue;
+                }
+                d
+            }
+            // If deletion timestamp is missing from Shell metadata, refuse ambiguous match
+            _ => continue,
+        };
+        // 3. Size match (exact for files; for directories allow PKEY_Size match or directory kind match)
+        if !is_dir_action {
+            match entry.size_bytes {
+                Some(sz) if sz == record.size => {}
+                _ => continue,
+            }
+        } else if !entry.is_dir {
+            continue;
+        }
+
+        match best {
+            None => best = Some((idx, time_delta)),
+            Some((_, best_delta)) if time_delta < best_delta => best = Some((idx, time_delta)),
+            _ => {}
+        }
+    }
+
+    best.map(|(idx, _)| idx)
+}
+
+/// Moves a Recycle Bin `IShellItem` to `dest_path` using `IFileOperation::MoveItem`
+/// without overwriting any existing file.
+fn move_recycle_item_to_path(
+    shell_item: &IShellItem,
+    dest_path: &Path,
+    new_name: &str,
+) -> Result<(), String> {
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| format!("Invalid restore destination '{}'", dest_path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "Failed to create parent directory '{}': {}",
+            parent.display(),
+            e
+        )
+    })?;
+
+    // Final non-overwrite safety check immediately prior to Shell MoveItem
+    if fs::symlink_metadata(dest_path).is_ok() {
+        return Err(format!(
+            "Refused to overwrite existing destination '{}'",
+            dest_path.display()
+        ));
+    }
+
+    let parent_wide = to_wide_null(parent.as_os_str());
+    let new_name_wide = to_wide_null(OsStr::new(new_name));
+
+    unsafe {
+        let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|e| format!("Failed to create IFileOperation for restore: {}", e))?;
+
+        let flags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        file_op
+            .SetOperationFlags(flags)
+            .map_err(|e| format!("IFileOperation::SetOperationFlags failed: {}", e))?;
+
+        let dest_folder: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
+                .map_err(|e| format!("SHCreateItemFromParsingName(dest) failed: {}", e))?;
+
+        file_op
+            .MoveItem(
+                shell_item,
+                &dest_folder,
+                PCWSTR(new_name_wide.as_ptr()),
+                None,
+            )
+            .map_err(|e| format!("IFileOperation::MoveItem failed: {}", e))?;
+
+        file_op
+            .PerformOperations()
+            .map_err(|e| format!("IFileOperation::PerformOperations (restore) failed: {}", e))?;
+
+        let aborted = file_op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if aborted {
+            return Err("Restore operation was aborted by Windows Shell".to_string());
+        }
+    }
+
+    if fs::symlink_metadata(dest_path).is_err() {
+        return Err(format!(
+            "Restore verification failed: '{}' does not exist after MoveItem",
+            dest_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Restores items from the Windows Recycle Bin by `session_id` or explicit `item_ids`.
+/// Matches each item by original path, deletion time, and size. Never overwrites existing files.
+/// Appends restore outcome records to `<data_dir>/journal.jsonl`.
+pub fn restore_items(
+    data_dir: &Path,
+    session_id: Option<&str>,
+    item_ids: Option<&[String]>,
+) -> Result<RestoreSummary, String> {
+    let all_records = read_all_records(data_dir);
+
+    let targets: Vec<JournalRecord> = if let Some(ids) = item_ids.filter(|v| !v.is_empty()) {
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.trim()).collect();
+        all_records
+            .into_iter()
+            .filter(|r| {
+                id_set.contains(r.item_id.as_str())
+                    && is_recycle_action_kind(&r.action_kind)
+                    && r.result == "ok"
+            })
+            .collect()
+    } else if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        all_records
+            .into_iter()
+            .filter(|r| {
+                r.session_id == sid && is_recycle_action_kind(&r.action_kind) && r.result == "ok"
+            })
+            .collect()
+    } else {
+        return Err("Provide either session_id or item_ids to restore".to_string());
+    };
+
+    if targets.is_empty() {
+        return Err("No restorable recycled items found for the requested selection".to_string());
+    }
+
+    let _com = ComGuard::init()?;
+    let entries = enumerate_recycle_bin_entries()?;
+    let mut claimed: HashSet<usize> = HashSet::new();
+
+    let restore_session_id = new_session_id();
+    let mut results = Vec::with_capacity(targets.len());
+    let mut restored_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for rec in &targets {
+        let Some(entry_idx) = find_matching_entry_index(&entries, &claimed, rec) else {
+            failed_count += 1;
+            let err_msg =
+                "Item not found in Recycle Bin (may have been emptied or already restored)"
+                    .to_string();
+            let _ = append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: new_item_id(),
+                    session_id: restore_session_id.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: "restore".to_string(),
+                    original_path: rec.original_path.clone(),
+                    size: rec.size,
+                    mtime: rec.mtime,
+                    plan_id: rec.plan_id.clone(),
+                    result: "error".to_string(),
+                    error: Some(err_msg.clone()),
+                    restored_path: None,
+                    restored_item_id: Some(rec.item_id.clone()),
+                },
+            );
+            results.push(RestoreItemResult {
+                item_id: rec.item_id.clone(),
+                original_path: rec.original_path.clone(),
+                restored_path: None,
+                renamed_on_conflict: false,
+                ok: false,
+                error: Some(err_msg),
+            });
+            continue;
+        };
+
+        let (dest_path, new_name, renamed) =
+            match resolve_non_overwriting_path(Path::new(&rec.original_path)) {
+                Ok(v) => v,
+                Err(e) => {
+                    failed_count += 1;
+                    results.push(RestoreItemResult {
+                        item_id: rec.item_id.clone(),
+                        original_path: rec.original_path.clone(),
+                        restored_path: None,
+                        renamed_on_conflict: false,
+                        ok: false,
+                        error: Some(e),
+                    });
+                    continue;
+                }
+            };
+
+        match move_recycle_item_to_path(&entries[entry_idx].shell_item, &dest_path, &new_name) {
+            Ok(()) => {
+                claimed.insert(entry_idx);
+                restored_count += 1;
+                let dest_str = dest_path.to_string_lossy().to_string();
+                let _ = append_record(
+                    data_dir,
+                    &JournalRecord {
+                        item_id: new_item_id(),
+                        session_id: restore_session_id.clone(),
+                        timestamp: now_rfc3339(),
+                        action_kind: "restore".to_string(),
+                        original_path: rec.original_path.clone(),
+                        size: rec.size,
+                        mtime: rec.mtime,
+                        plan_id: rec.plan_id.clone(),
+                        result: "ok".to_string(),
+                        error: None,
+                        restored_path: Some(dest_str.clone()),
+                        restored_item_id: Some(rec.item_id.clone()),
+                    },
+                );
+                results.push(RestoreItemResult {
+                    item_id: rec.item_id.clone(),
+                    original_path: rec.original_path.clone(),
+                    restored_path: Some(dest_str),
+                    renamed_on_conflict: renamed,
+                    ok: true,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                failed_count += 1;
+                let _ = append_record(
+                    data_dir,
+                    &JournalRecord {
+                        item_id: new_item_id(),
+                        session_id: restore_session_id.clone(),
+                        timestamp: now_rfc3339(),
+                        action_kind: "restore".to_string(),
+                        original_path: rec.original_path.clone(),
+                        size: rec.size,
+                        mtime: rec.mtime,
+                        plan_id: rec.plan_id.clone(),
+                        result: "error".to_string(),
+                        error: Some(e.clone()),
+                        restored_path: None,
+                        restored_item_id: Some(rec.item_id.clone()),
+                    },
+                );
+                results.push(RestoreItemResult {
+                    item_id: rec.item_id.clone(),
+                    original_path: rec.original_path.clone(),
+                    restored_path: None,
+                    renamed_on_conflict: renamed,
+                    ok: false,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    Ok(RestoreSummary {
+        restore_session_id,
+        requested_count: targets.len(),
+        restored_count,
+        failed_count,
+        results,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::recycle_path_native;
+    use std::env;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "atlas_ws3_{}_{}_{}",
+            label,
+            std::process::id(),
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn journal_append_only_and_grouped_history() {
+        let data_dir = make_temp_dir("journal_group");
+        let s1 = "ses_test_1".to_string();
+        let s2 = "ses_test_2".to_string();
+
+        append_record(
+            &data_dir,
+            &JournalRecord {
+                item_id: "i1".to_string(),
+                session_id: s1.clone(),
+                timestamp: "2026-01-01T10:00:00.000Z".to_string(),
+                action_kind: "recycle_file".to_string(),
+                original_path: r"C:\Temp\a.txt".to_string(),
+                size: 100,
+                mtime: Some(1700000000),
+                plan_id: Some("plan_1".to_string()),
+                result: "ok".to_string(),
+                error: None,
+                restored_path: None,
+                restored_item_id: None,
+            },
+        )
+        .expect("append 1");
+
+        append_record(
+            &data_dir,
+            &JournalRecord {
+                item_id: "i2".to_string(),
+                session_id: s2.clone(),
+                timestamp: "2026-01-01T11:00:00.000Z".to_string(),
+                action_kind: "recycle_file".to_string(),
+                original_path: r"C:\Temp\b.txt".to_string(),
+                size: 250,
+                mtime: Some(1700000001),
+                plan_id: Some("plan_2".to_string()),
+                result: "ok".to_string(),
+                error: None,
+                restored_path: None,
+                restored_item_id: None,
+            },
+        )
+        .expect("append 2");
+
+        let hist = read_history(&data_dir, Some(10));
+        assert_eq!(hist.total_sessions, 2);
+        assert_eq!(hist.sessions[0].session_id, s2);
+        assert_eq!(hist.sessions[1].session_id, s1);
+        assert_eq!(
+            hist.last_restorable_session_id.as_deref(),
+            Some(s2.as_str())
+        );
+        assert_eq!(hist.last_restorable_item_count, 1);
+        assert_eq!(hist.last_restorable_bytes, 250);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn non_overwriting_path_naming() {
+        let dir = make_temp_dir("non_overwrite_name");
+        let f = dir.join("report.txt");
+
+        let (p0, _, r0) = resolve_non_overwriting_path(&f).expect("free path");
+        assert_eq!(p0, f);
+        assert!(!r0);
+
+        fs::write(&f, b"new content").expect("write existing");
+        let (p1, n1, r1) = resolve_non_overwriting_path(&f).expect("first conflict");
+        assert!(r1);
+        assert_eq!(n1, "report (restored).txt");
+        assert_eq!(p1, dir.join("report (restored).txt"));
+
+        fs::write(&p1, b"second existing").expect("write restored");
+        let (p2, n2, r2) = resolve_non_overwriting_path(&f).expect("second conflict");
+        assert!(r2);
+        assert_eq!(n2, "report (restored 2).txt");
+        assert_eq!(p2, dir.join("report (restored 2).txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_three_temp_files_and_restore_session_identical_bytes() {
+        let work_dir = make_temp_dir("recycle_restore_3");
+        let data_dir = work_dir.join("atlas_data");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        let files: Vec<(PathBuf, Vec<u8>)> = vec![
+            (
+                work_dir.join("alpha.txt"),
+                b"ATLAS WS3 Alpha payload - 0123456789".to_vec(),
+            ),
+            (
+                work_dir.join("beta.log"),
+                b"ATLAS WS3 Beta payload with\nmultiple lines\nand bytes!".to_vec(),
+            ),
+            (
+                work_dir.join("gamma.bin"),
+                (0u8..=255u8).cycle().take(4096).collect(),
+            ),
+        ];
+
+        for (p, bytes) in &files {
+            fs::write(p, bytes).expect("write temp file");
+        }
+
+        let sid = new_session_id();
+        for (p, bytes) in &files {
+            let meta = fs::metadata(p).expect("meta");
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let p_str = p.to_string_lossy().to_string();
+            recycle_path_native(&p_str).expect("recycle temp file");
+            assert!(!p.exists(), "file should be gone after recycle");
+
+            append_record(
+                &data_dir,
+                &JournalRecord {
+                    item_id: new_item_id(),
+                    session_id: sid.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: "recycle_file".to_string(),
+                    original_path: p_str,
+                    size: bytes.len() as u64,
+                    mtime,
+                    plan_id: Some("plan_ws3_test".to_string()),
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            )
+            .expect("append journal record");
+        }
+
+        let summary = restore_items(&data_dir, Some(&sid), None).expect("restore session");
+        assert_eq!(summary.requested_count, 3);
+        assert_eq!(summary.restored_count, 3, "results: {:?}", summary.results);
+        assert_eq!(summary.failed_count, 0);
+
+        for (p, expected_bytes) in &files {
+            assert!(p.exists(), "restored file should exist: {}", p.display());
+            let actual = fs::read(p).expect("read restored file");
+            assert_eq!(&actual, expected_bytes, "restored bytes must be identical");
+        }
+
+        // Verify journal.jsonl is strictly append-only (3 recycle + 3 restore = 6 lines)
+        let all = read_all_records(&data_dir);
+        assert_eq!(all.len(), 6);
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn restore_never_overwrites_existing_destination() {
+        let work_dir = make_temp_dir("restore_conflict");
+        let data_dir = work_dir.join("atlas_data");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        let file_path = work_dir.join("notes.txt");
+        let original_bytes = b"ORIGINAL CONTENT TO RESTORE SAFELY".to_vec();
+        let replacement_bytes = b"NEW CONTENT THAT MUST NOT BE OVERWRITTEN".to_vec();
+        fs::write(&file_path, &original_bytes).expect("write original");
+
+        let p_str = file_path.to_string_lossy().to_string();
+        recycle_path_native(&p_str).expect("recycle original");
+        assert!(!file_path.exists());
+
+        let sid = new_session_id();
+        append_record(
+            &data_dir,
+            &JournalRecord {
+                item_id: "itm_conflict_1".to_string(),
+                session_id: sid.clone(),
+                timestamp: now_rfc3339(),
+                action_kind: "recycle_file".to_string(),
+                original_path: p_str,
+                size: original_bytes.len() as u64,
+                mtime: None,
+                plan_id: None,
+                result: "ok".to_string(),
+                error: None,
+                restored_path: None,
+                restored_item_id: None,
+            },
+        )
+        .expect("append journal");
+
+        // Create a conflicting file at the original path BEFORE restoring
+        fs::write(&file_path, &replacement_bytes).expect("write conflicting file");
+
+        let summary =
+            restore_items(&data_dir, None, Some(&["itm_conflict_1".to_string()])).expect("restore");
+        assert_eq!(summary.restored_count, 1, "results: {:?}", summary.results);
+        assert!(summary.results[0].renamed_on_conflict);
+
+        let restored_path = PathBuf::from(
+            summary.results[0]
+                .restored_path
+                .as_ref()
+                .expect("restored path reported"),
+        );
+        assert_eq!(restored_path, work_dir.join("notes (restored).txt"));
+        assert_eq!(
+            fs::read(&file_path).expect("read existing"),
+            replacement_bytes,
+            "existing file must NOT be overwritten"
+        );
+        assert_eq!(
+            fs::read(&restored_path).expect("read restored"),
+            original_bytes,
+            "restored file must contain original bytes"
+        );
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+}

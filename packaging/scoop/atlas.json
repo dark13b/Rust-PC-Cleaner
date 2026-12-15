@@ -1,0 +1,34 @@
+{
+    "version": "1.3.0",
+    "description": "Local-first Windows PC auditor, storage intelligence center, and fail-closed cleaner (single portable Rust exe with embedded dashboard, CLI, and read-only MCP).",
+    "homepage": "https://github.com/dark13b/Rust-PC-Cleaner",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-windows-x64.exe",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        [
+            "atlas-windows-x64.exe",
+            "atlas"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v$version/atlas-windows-x64.exe",
+                "hash": {
+                    "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v$version/SHA256SUMS.txt",
+                    "regex": "([a-fA-F0-9]{64})\\s+atlas-windows-x64\\.exe"
+                }
+            }
+        }
+    },
+    "notes": [
+        "ATLAS binds strictly to http://127.0.0.1:8742 with zero telemetry and fail-closed Recycle Bin safety.",
+        "Run 'atlas' to open the dashboard, 'atlas --help' for CLI subcommands, or 'atlas mcp' for the read-only stdio MCP server."
+    ]
+}

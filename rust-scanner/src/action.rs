@@ -1,153 +1,533 @@
+use crate::journal::{self, JournalRecord};
 use crate::paths::safe_read_json;
+use crate::safety::{
+    self, canonicalize_with_winapi, check_deletable, check_deletable_with_context,
+    check_path_syntactic, extract_volume_root, normalize_path_lower, SafetyContext,
+};
 use chrono::DateTime;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-    SHFILEOPSTRUCTW,
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{implement, Error as WinError, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{E_ABORT, RPC_E_CHANGED_MODE};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+    IShellItem, SHCreateItemFromParsingName, SHQueryRecycleBinW, FOFX_RECYCLEONDELETE,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHQUERYRBINFO,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_SAFE_THRESHOLD_BYTES: f64 = 1_125_899_906_842_624.0; // 1 PB upper bound to prevent overflow
-
-const PROTECTED_ROOTS: &[&str] = &[
-    "c:\\windows",
-    "c:\\program files",
-    "c:\\program files (x86)",
-    "c:\\programdata",
-    "c:\\recovery",
-    "c:\\system volume information",
-];
-
-const PROTECTED_PRO_EXTS: &[&str] = &[
-    ".dwg", ".dxf", ".rvt", ".rfa", ".rte", ".ifc", ".edb", ".f2k", ".db1", ".rtd", ".s2k",
-    ".e2k", ".nwd", ".skp", ".3dm", ".blend", ".uproject", ".psd", ".psb", ".ai", ".indd",
-    ".prproj", ".aep", ".drp", ".fig", ".max", ".c4d",
-];
+const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+pub const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub fn normalize_windows_path(p: &str) -> String {
-    let trimmed = p.trim();
-    let unified = trimmed.replace('/', "\\");
-    let stripped = unified
-        .strip_prefix("\\\\?\\")
-        .or_else(|| unified.strip_prefix("\\\\.\\"))
-        .unwrap_or(&unified);
-
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in stripped.split('\\') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                // Keep drive root (e.g. "C:") intact if already present
-                if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
-                    parts.pop();
-                }
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("\\").to_lowercase()
+    normalize_path_lower(p)
 }
 
 pub fn has_path_traversal(p: &str) -> bool {
-    p.replace('/', "\\").split('\\').any(|seg| seg == "..")
+    safety::has_path_traversal(p)
 }
 
 pub fn is_protected_path(p: &str) -> Option<&'static str> {
-    let trimmed = p.trim();
-    if trimmed.is_empty() {
-        return Some("Empty Path");
+    let reason = check_path_syntactic(p)?;
+    match reason.code {
+        "empty_path" => Some("Empty Path"),
+        "path_traversal" => Some("Path Traversal Blocked"),
+        "protected_pro_asset" => Some("Protected Engineering/Creative Source Asset"),
+        "protected_drive_root" => Some("Protected Drive Root"),
+        "protected_profile_root" => Some("Protected Profile Root"),
+        "protected_known_folder" => Some("Protected Known Folder"),
+        "protected_ai_agent_data" | "protected_ai_agent_memory" => Some("Protected AI-Agent Data"),
+        _ => Some("Protected Windows System Path"),
     }
-    let normalized = normalize_windows_path(trimmed);
-    for root in PROTECTED_ROOTS {
-        if normalized == *root || normalized.starts_with(&format!("{}\\", root)) {
-            return Some("Protected Windows System Path");
-        }
-    }
-    if has_path_traversal(trimmed) {
-        return Some("Path Traversal Blocked");
-    }
-    if let Some(ext) = Path::new(&normalized).extension() {
-        let e = format!(".{}", ext.to_string_lossy().to_lowercase());
-        if PROTECTED_PRO_EXTS.contains(&e.as_str()) {
-            return Some("Protected Engineering/Creative Source Asset");
-        }
-    }
-    None
 }
 
-pub fn recycle_path_native(path: &str) -> Result<(), String> {
-    // Double-null-terminated UTF-16 string required by SHFileOperationW
-    let mut wide: Vec<u16> = OsStr::new(path).encode_wide().collect();
-    wide.push(0);
-    wide.push(0);
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
 
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: std::ptr::null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: wide.as_ptr(),
-        pTo: std::ptr::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
-        fAnyOperationsAborted: 0,
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: std::ptr::null(),
+/// Queries free bytes available on a volume root (e.g. `"C:\\"`) via `GetDiskFreeSpaceExW`.
+pub fn query_volume_free_bytes(volume_root: &str) -> Option<u64> {
+    let wide = to_wide_null(OsStr::new(volume_root));
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_avail),
+            Some(&mut total),
+            Some(&mut total_free),
+        )
+        .ok()?;
+    }
+    Some(total_free)
+}
+
+fn query_recycle_bin_count(volume_root: &str) -> Option<i64> {
+    let wide = to_wide_null(OsStr::new(volume_root));
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
     };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc == 0 && op.fAnyOperationsAborted == 0 && !Path::new(path).exists() {
-        Ok(())
-    } else {
-        Err(format!("SHFileOperationW returned code {}", rc))
+    unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info).ok()? };
+    Some(info.i64NumItems)
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // COM is already initialized on this thread in another apartment model
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: {:?}", hr))
+        }
     }
 }
 
-/// Safely moves user-confirmed paths to the Windows Recycle Bin via native `SHFileOperationW`
-/// (`FOF_ALLOWUNDO`), blocking protected system paths, path traversals, and protected source assets.
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[implement(IFileOperationProgressSink)]
+struct SafeRecycleProgressSink {
+    aborted_permanent: Arc<AtomicBool>,
+    recycled_verified: Arc<AtomicBool>,
+}
+
+impl IFileOperationProgressSink_Impl for SafeRecycleProgressSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn FinishOperations(&self, _hrresult: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrrename: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrmove: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrcopy: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreDeleteItem(
+        &self,
+        dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        // Abort immediately if Windows Shell intends to permanently delete instead of recycling.
+        if (dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE) == 0 {
+            self.aborted_permanent.store(true, Ordering::SeqCst);
+            return Err(WinError::from(E_ABORT));
+        }
+        Ok(())
+    }
+
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        // When Windows recycles an item, `psinewlycreated` is populated with the Recycle Bin IShellItem.
+        if hrdelete.is_ok() && psinewlycreated.is_some() {
+            self.recycled_verified.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _psztemplatename: &PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: HRESULT,
+        _psinewitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Safely recycles a single path via COM `IFileOperation` with `FOFX_RECYCLEONDELETE`
+/// and an `IFileOperationProgressSink` that aborts if the item would be permanently deleted.
+/// Always enforces `safety::check_deletable` before invoking COM, and verifies after the
+/// operation that the item is gone AND confirmed in the Recycle Bin.
+pub fn recycle_path_native(path: &str) -> Result<(), String> {
+    let target = check_deletable(Path::new(path)).map_err(|r| format!("Blocked: {}", r.message))?;
+    recycle_canonical_target(&target)
+}
+
+fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Result<(), String> {
+    let before_rb_count = query_recycle_bin_count(&target.volume_root);
+    let _com = ComGuard::init()?;
+
+    let aborted_permanent = Arc::new(AtomicBool::new(false));
+    let recycled_verified = Arc::new(AtomicBool::new(false));
+
+    let sink: IFileOperationProgressSink = SafeRecycleProgressSink {
+        aborted_permanent: Arc::clone(&aborted_permanent),
+        recycled_verified: Arc::clone(&recycled_verified),
+    }
+    .into();
+
+    let wide = to_wide_null(target.canonical_path.as_os_str());
+    let result: Result<(), String> = unsafe {
+        let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|e| format!("Failed to create IFileOperation: {}", e))?;
+
+        // FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        // Deliberately NO FOF_ALLOWUNDO silent-nuke fallback.
+        let flags = FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        file_op
+            .SetOperationFlags(flags)
+            .map_err(|e| format!("IFileOperation::SetOperationFlags failed: {}", e))?;
+
+        let cookie = file_op
+            .Advise(&sink)
+            .map_err(|e| format!("IFileOperation::Advise failed: {}", e))?;
+
+        let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+            .map_err(|e| {
+                let _ = file_op.Unadvise(cookie);
+                format!("SHCreateItemFromParsingName failed: {}", e)
+            })?;
+
+        if let Err(e) = file_op.DeleteItem(&shell_item, None) {
+            let _ = file_op.Unadvise(cookie);
+            return Err(format!("IFileOperation::DeleteItem failed: {}", e));
+        }
+
+        let perf_res = file_op.PerformOperations();
+        let any_aborted = file_op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let _ = file_op.Unadvise(cookie);
+
+        if aborted_permanent.load(Ordering::SeqCst) {
+            return Err(
+                "Aborted: item would be permanently deleted instead of moved to Recycle Bin"
+                    .to_string(),
+            );
+        }
+        if let Err(e) = perf_res {
+            return Err(format!("IFileOperation::PerformOperations failed: {}", e));
+        }
+        if any_aborted {
+            return Err("IFileOperation was aborted before completion".to_string());
+        }
+        Ok(())
+    };
+
+    result?;
+
+    // Post-operation verification: item must be gone AND confirmed in the Recycle Bin.
+    if target.canonical_path.exists() {
+        return Err("Item still exists on disk after IFileOperation".to_string());
+    }
+
+    let in_bin_via_sink = recycled_verified.load(Ordering::SeqCst);
+    let in_bin_via_count = match (
+        before_rb_count,
+        query_recycle_bin_count(&target.volume_root),
+    ) {
+        (Some(before), Some(after)) => after > before,
+        _ => false,
+    };
+
+    if !in_bin_via_sink && !in_bin_via_count {
+        return Err(
+            "Recycle Bin verification failed: item removed but could not confirm presence in Recycle Bin"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+/// Server-side allowlist of known safe cache directories for `run_cache_clean`.
+pub fn allowlisted_cache_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if let Ok(canon) = canonicalize_with_winapi(&p) {
+            let norm = normalize_path_lower(&canon.to_string_lossy());
+            if !norm.is_empty() && !dirs.contains(&norm) {
+                dirs.push(norm);
+            }
+        }
+    };
+
+    for var in ["TEMP", "TMP"] {
+        if let Ok(v) = env::var(var) {
+            if !v.trim().is_empty() {
+                add(PathBuf::from(v));
+            }
+        }
+    }
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for sub in [
+            "Temp",
+            "npm-cache",
+            r"pip\Cache",
+            r"uv\cache",
+            r"Yarn\Cache",
+            r"pnpm\store",
+            r"Microsoft\Windows\INetCache",
+            "CrashDumps",
+        ] {
+            add(base.join(sub));
+        }
+    }
+    if let Ok(roaming) = env::var("APPDATA") {
+        add(PathBuf::from(roaming).join("npm-cache"));
+    }
+
+    dirs
+}
+
+/// Returns true ONLY if `path` is not a reparse point and its canonical path matches
+/// one of the server-allowlisted cache directories.
+pub fn is_allowlisted_cache_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || !sym_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon) = canonicalize_with_winapi(path) else {
+        return false;
+    };
+    let norm = normalize_path_lower(&canon.to_string_lossy());
+    allowlisted_cache_dirs()
+        .iter()
+        .any(|allowed| allowed == &norm)
+}
+
 pub fn recycle_paths(paths: &[String]) -> Value {
+    recycle_paths_with_journal(paths, None, None)
+}
+
+/// Safely moves user-confirmed paths to the Windows Recycle Bin via COM `IFileOperation`
+/// (`FOFX_RECYCLEONDELETE`), enforcing `safety::check_deletable_with_context` (including user
+/// exclusions from `settings.json`) on every item and running each item isolated so one failure
+/// never aborts the rest of the batch.
+pub fn recycle_paths_with_data_dir(paths: &[String], data_dir: Option<&Path>) -> Value {
+    recycle_paths_with_journal(paths, data_dir, None)
+}
+
+pub fn recycle_paths_with_journal(
+    paths: &[String],
+    data_dir: Option<&Path>,
+    plan_id: Option<&str>,
+) -> Value {
+    let session_id = journal::new_session_id();
     let mut results: Vec<Value> = Vec::with_capacity(paths.len());
-    let mut freed_bytes: u64 = 0;
+    let mut estimated_freed_bytes: u64 = 0;
     let mut moved_count: usize = 0;
     let mut failed_count: usize = 0;
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
+
+    // Snapshot free disk space per volume before execution
+    let mut volume_free_before: HashMap<String, u64> = HashMap::new();
+    for raw_p in paths {
+        let norm = normalize_path_lower(raw_p);
+        if let Some(vol) = extract_volume_root(&norm) {
+            volume_free_before
+                .entry(vol.clone())
+                .or_insert_with(|| query_volume_free_bytes(&vol).unwrap_or(0));
+        }
+    }
 
     for raw_p in paths {
         let p = raw_p.trim();
-        if let Some(reason) = is_protected_path(p) {
-            failed_count += 1;
-            results.push(json!({
-                "path": p,
-                "ok": false,
-                "error": format!("Blocked: {}", reason),
-            }));
-            continue;
-        }
-        let path_obj = Path::new(p);
-        if !path_obj.exists() {
-            failed_count += 1;
-            results.push(json!({
-                "path": p,
-                "ok": false,
-                "error": "Already deleted / does not exist",
-            }));
-            continue;
-        }
-        let sz = if path_obj.is_file() {
-            fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
+        let target = match check_deletable_with_context(Path::new(p), &safety_ctx) {
+            Ok(t) => t,
+            Err(reason) => {
+                failed_count += 1;
+                let err_msg = format!("Blocked: {}", reason.message);
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: "recycle_file".to_string(),
+                            original_path: p.to_string(),
+                            size: 0,
+                            mtime: None,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "blocked".to_string(),
+                            error: Some(err_msg.clone()),
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
+                results.push(json!({
+                    "path": p,
+                    "ok": false,
+                    "error": err_msg,
+                    "block_code": reason.code,
+                }));
+                continue;
+            }
         };
-        match recycle_path_native(p) {
+
+        let sz = target.size_bytes;
+        let kind = if target.is_dir {
+            "recycle_dir"
+        } else {
+            "recycle_file"
+        };
+        let canon_str = target.canonical_path.to_string_lossy().to_string();
+        match recycle_canonical_target(&target) {
             Ok(()) => {
                 moved_count += 1;
-                freed_bytes += sz;
+                estimated_freed_bytes = estimated_freed_bytes.saturating_add(sz);
                 let mb = ((sz as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: kind.to_string(),
+                            original_path: canon_str,
+                            size: sz,
+                            mtime: target.mtime_secs,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "ok".to_string(),
+                            error: None,
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
                 results.push(json!({
                     "path": p,
                     "ok": true,
@@ -156,6 +536,25 @@ pub fn recycle_paths(paths: &[String]) -> Value {
             }
             Err(e) => {
                 failed_count += 1;
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: kind.to_string(),
+                            original_path: canon_str,
+                            size: sz,
+                            mtime: target.mtime_secs,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "error".to_string(),
+                            error: Some(e.clone()),
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
                 results.push(json!({
                     "path": p,
                     "ok": false,
@@ -165,11 +564,24 @@ pub fn recycle_paths(paths: &[String]) -> Value {
         }
     }
 
-    let freed_mb = ((freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+    let mut measured_freed_bytes: u64 = 0;
+    for (vol, before) in &volume_free_before {
+        if let Some(after) = query_volume_free_bytes(vol) {
+            measured_freed_bytes =
+                measured_freed_bytes.saturating_add(after.saturating_sub(*before));
+        }
+    }
+
+    let freed_mb = ((estimated_freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+    let measured_freed_mb = ((measured_freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
     json!({
+        "session_id": session_id,
         "moved_count": moved_count,
         "failed_count": failed_count,
         "freed_mb": freed_mb,
+        "estimated_freed_bytes": estimated_freed_bytes,
+        "measured_freed_bytes": measured_freed_bytes,
+        "measured_freed_mb": measured_freed_mb,
         "results": results,
     })
 }
@@ -240,8 +652,12 @@ fn match_standalone_unit(token: &str) -> Option<SizeUnit> {
     let clean = token.trim_matches(|c: char| !c.is_alphanumeric());
     match clean {
         "kb" | "kib" | "كيلو" | "كيلوبايت" => Some(SizeUnit::Kb),
-        "mb" | "mib" | "ميجا" | "ميغا" | "ميجابايت" | "ميغابايت" => Some(SizeUnit::Mb),
-        "gb" | "gib" | "جيجا" | "غيغا" | "جيجابايت" | "غيغابايت" => Some(SizeUnit::Gb),
+        "mb" | "mib" | "ميجا" | "ميغا" | "ميجابايت" | "ميغابايت" => {
+            Some(SizeUnit::Mb)
+        }
+        "gb" | "gib" | "جيجا" | "غيغا" | "جيجابايت" | "غيغابايت" => {
+            Some(SizeUnit::Gb)
+        }
         "tb" | "tib" | "تيرا" | "تيرابايت" => Some(SizeUnit::Tb),
         _ => None,
     }
@@ -312,18 +728,19 @@ pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
     fn parse_age_multiplier(unit: &str) -> Option<u64> {
         let u = unit.trim_matches(|c: char| !c.is_alphanumeric());
         match u {
-            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage"
-            | "tagen" | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日"
-            | "일" => Some(1),
-            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع"
-            | "اسابيع" | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta"
-            | "週間" | "주" => Some(7),
-            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور"
-            | "monat" | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月"
-            | "개월" => Some(30),
-            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام"
-            | "أعوام" | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano"
-            | "anos" | "年" | "yıl" | "yil" | "년" => Some(365),
+            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage" | "tagen"
+            | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日" | "일" => Some(1),
+            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع" | "اسابيع"
+            | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta" | "週間" | "주" => {
+                Some(7)
+            }
+            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور" | "monat"
+            | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月" | "개월" => {
+                Some(30)
+            }
+            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام" | "أعوام"
+            | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano" | "anos" | "年"
+            | "yıl" | "yil" | "년" => Some(365),
             _ => None,
         }
     }
@@ -398,20 +815,20 @@ pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
 /// Returns normalized lowercase extensions with leading dot (e.g. `[".log", ".zip"]`).
 pub fn extract_extension_filters(prompt: &str) -> Vec<String> {
     let mut exts: Vec<String> = Vec::new();
-    for raw_tok in prompt.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')) {
+    for raw_tok in prompt.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
+    }) {
         let tok = raw_tok.trim();
-        let candidate = if let Some(rest) = tok.strip_prefix("*.") {
-            Some(rest)
-        } else if let Some(rest) = tok.strip_prefix('.') {
-            Some(rest)
-        } else {
-            None
-        };
+        let candidate = tok.strip_prefix("*.").or_else(|| tok.strip_prefix('.'));
         if let Some(raw_ext) = candidate {
             let ext_clean = raw_ext.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
             if !ext_clean.is_empty()
                 && ext_clean.len() <= 12
-                && ext_clean.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && ext_clean
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic())
+                    .unwrap_or(false)
                 && ext_clean.chars().all(|c| c.is_ascii_alphanumeric())
             {
                 let norm = format!(".{}", ext_clean.to_lowercase());
@@ -434,21 +851,69 @@ pub fn prompt_wants_mutation(prompt: &str) -> bool {
         &pl,
         &[
             // English
-            "delete", "clean", "remove", "recycle", "prune", "clear", "purge", "erase", "wipe",
+            "delete",
+            "clean",
+            "remove",
+            "recycle",
+            "prune",
+            "clear",
+            "purge",
+            "erase",
+            "wipe",
             // Arabic
-            "حذف", "احذف", "نظف", "تنظيف", "امسح", "مسح", "ازل", "إزالة", "ازالة", "تطهير",
+            "حذف",
+            "احذف",
+            "نظف",
+            "تنظيف",
+            "امسح",
+            "مسح",
+            "ازل",
+            "إزالة",
+            "ازالة",
+            "تطهير",
             // German
-            "löschen", "loeschen", "bereinigen", "entfernen", "aufräumen", "aufraeumen", "leeren",
+            "löschen",
+            "loeschen",
+            "bereinigen",
+            "entfernen",
+            "aufräumen",
+            "aufraeumen",
+            "leeren",
             // Spanish
-            "eliminar", "limpiar", "borrar", "quitar", "vaciar", "depurar",
+            "eliminar",
+            "limpiar",
+            "borrar",
+            "quitar",
+            "vaciar",
+            "depurar",
             // Chinese
-            "删除", "清理", "清除", "移除", "删掉", "清空",
+            "删除",
+            "清理",
+            "清除",
+            "移除",
+            "删掉",
+            "清空",
             // Turkish
-            "sil", "temizle", "kaldır", "kaldir", "temizlik", "boşalt",
+            "sil",
+            "temizle",
+            "kaldır",
+            "kaldir",
+            "temizlik",
+            "boşalt",
             // Japanese
-            "削除", "クリーン", "消去", "整理", "片付け", "掃除",
+            "削除",
+            "クリーン",
+            "消去",
+            "整理",
+            "片付け",
+            "掃除",
             // Korean
-            "삭제", "정리", "제거", "청소", "비우기", "지우기",
+            "삭제",
+            "정리",
+            "제거",
+            "청소",
+            "비우기",
+            "지우기",
         ],
     )
 }
@@ -458,8 +923,18 @@ pub fn prompt_mentions_duplicates(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "duplicate", "dup", "مكرر", "المكررة", "duplikat", "doppelt", "duplicado", "重复",
-            "yinelenen", "kopya", "重複", "중복",
+            "duplicate",
+            "dup",
+            "مكرر",
+            "المكررة",
+            "duplikat",
+            "doppelt",
+            "duplicado",
+            "重复",
+            "yinelenen",
+            "kopya",
+            "重複",
+            "중복",
         ],
     )
 }
@@ -469,8 +944,16 @@ pub fn prompt_mentions_cache(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "cache", "كاش", "ذاكرة مؤقتة", "zwischenspeicher", "caché", "缓存", "önbellek",
-            "onbellek", "キャッシュ", "캐시",
+            "cache",
+            "كاش",
+            "ذاكرة مؤقتة",
+            "zwischenspeicher",
+            "caché",
+            "缓存",
+            "önbellek",
+            "onbellek",
+            "キャッシュ",
+            "캐시",
         ],
     )
 }
@@ -480,8 +963,19 @@ pub fn prompt_mentions_temp(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "temp", "tmp", "dump", "مؤقت", "مؤقتة", "temporär", "temporario", "temporal", "临时",
-            "geçici", "gecici", "一時", "임시",
+            "temp",
+            "tmp",
+            "dump",
+            "مؤقت",
+            "مؤقتة",
+            "temporär",
+            "temporario",
+            "temporal",
+            "临时",
+            "geçici",
+            "gecici",
+            "一時",
+            "임시",
         ],
     )
 }
@@ -491,7 +985,13 @@ pub fn prompt_mentions_downloads(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "download", "تنزيل", "التنزيلات", "descarga", "下载", "indirilen", "ダウンロード",
+            "download",
+            "تنزيل",
+            "التنزيلات",
+            "descarga",
+            "下载",
+            "indirilen",
+            "ダウンロード",
             "다운로드",
         ],
     )
@@ -502,8 +1002,15 @@ pub fn prompt_mentions_worktrees(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "worktree", "شجرة عمل", "أشجار العمل", "arbeitsbaum", "árbol de trabajo", "工作树",
-            "çalışma ağacı", "ワークツリー", "워크트리",
+            "worktree",
+            "شجرة عمل",
+            "أشجار العمل",
+            "arbeitsbaum",
+            "árbol de trabajo",
+            "工作树",
+            "çalışma ağacı",
+            "ワークツリー",
+            "워크트리",
         ],
     )
 }
@@ -513,8 +1020,21 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "branch", "branches", "merged", "فرع", "فروع", "مدمج", "zweig", "zweige", "rama",
-            "ramas", "分支", "dal", "dallar", "ブランチ", "브랜치",
+            "branch",
+            "branches",
+            "merged",
+            "فرع",
+            "فروع",
+            "مدمج",
+            "zweig",
+            "zweige",
+            "rama",
+            "ramas",
+            "分支",
+            "dal",
+            "dallar",
+            "ブランチ",
+            "브랜치",
         ],
     )
 }
@@ -522,7 +1042,15 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
 fn prompt_mentions_video(pl: &str) -> bool {
     contains_any(
         pl,
-        &["video", "فيديو", "vídeo", "视频", "ビデオ", "동영상", "비디오"],
+        &[
+            "video",
+            "فيديو",
+            "vídeo",
+            "视频",
+            "ビデオ",
+            "동영상",
+            "비디오",
+        ],
     )
 }
 
@@ -530,8 +1058,19 @@ fn prompt_mentions_image(pl: &str) -> bool {
     contains_any(
         pl,
         &[
-            "image", "photo", "صور", "صورة", "bild", "imagen", "图片", "图像", "resim", "görsel",
-            "画像", "이미지", "사진",
+            "image",
+            "photo",
+            "صور",
+            "صورة",
+            "bild",
+            "imagen",
+            "图片",
+            "图像",
+            "resim",
+            "görsel",
+            "画像",
+            "이미지",
+            "사진",
         ],
     )
 }
@@ -540,8 +1079,18 @@ fn prompt_mentions_ai_models(pl: &str) -> bool {
     contains_any(
         pl,
         &[
-            "ai", "model", "hugging", "ollama", "نموذج", "نماذج", "ذكاء", "modell", "modelo",
-            "模型", "モデル", "모델",
+            "ai",
+            "model",
+            "hugging",
+            "ollama",
+            "نموذج",
+            "نماذج",
+            "ذكاء",
+            "modell",
+            "modelo",
+            "模型",
+            "モデル",
+            "모델",
         ],
     )
 }
@@ -571,7 +1120,9 @@ pub fn validate_safe_branch_delete(repo: &str, branch: &str) -> Result<(), &'sta
     }
     if br.contains("..")
         || br.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '\\' | '?' | '*' | '[')
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '\\' | '?' | '*' | '[')
         })
     {
         return Err("Invalid characters in branch name");
@@ -629,10 +1180,7 @@ pub fn list_safe_merged_branches(repo: &Path) -> Vec<String> {
 }
 
 fn file_age_days(mtime_iso: Option<&str>, path: &str) -> Option<u64> {
-    let now_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
+    let now_ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     if let Some(iso) = mtime_iso {
         if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
             let ts = dt.timestamp().max(0) as u64;
@@ -664,6 +1212,58 @@ fn load_json(data_dir: &Path, name: &str) -> Value {
     safe_read_json(&data_dir.join(name)).unwrap_or(Value::Null)
 }
 
+fn default_risk_tier() -> String {
+    "moderate".to_string()
+}
+
+fn default_item_category() -> String {
+    "General".to_string()
+}
+
+/// Classifies a filesystem path into WS5 risk tiers: `"safe" | "moderate" | "advanced"`.
+/// AI models, Downloads, old installers, and user-authored folders are always `"advanced"`.
+pub fn classify_path_risk(path: &str) -> &'static str {
+    let norm = normalize_path_lower(path);
+    // Advanced: AI models, Downloads, installers, user-authored libraries
+    if norm.contains("\\downloads\\")
+        || norm.contains("\\documents\\")
+        || norm.contains("\\desktop\\")
+        || norm.contains("\\pictures\\")
+        || norm.contains("\\videos\\")
+        || norm.contains("\\music\\")
+        || norm.contains("\\.ollama\\")
+        || norm.contains("\\huggingface\\")
+        || norm.contains("\\lm-studio\\")
+        || norm.contains("\\comfyui\\")
+        || norm.ends_with(".exe")
+        || norm.ends_with(".msi")
+        || norm.ends_with(".msix")
+        || norm.ends_with(".iso")
+        || norm.ends_with(".gguf")
+        || norm.ends_with(".safetensors")
+        || norm.ends_with(".ckpt")
+    {
+        return "advanced";
+    }
+    // Safe: transient temp/crash dumps and reproducible package caches
+    if norm.contains("\\temp\\")
+        || norm.contains("\\tmp\\")
+        || norm.contains("\\crashdumps\\")
+        || norm.contains("\\npm-cache\\")
+        || norm.contains("\\pip\\cache\\")
+        || norm.contains("\\uv\\cache\\")
+        || norm.contains("\\yarn\\cache\\")
+        || norm.contains("\\pnpm\\store\\")
+        || norm.contains("\\inetcache\\")
+        || norm.ends_with(".tmp")
+        || norm.ends_with(".dmp")
+        || norm.ends_with(".mdmp")
+    {
+        return "safe";
+    }
+    "moderate"
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PlannedItem {
     pub id: String,
@@ -672,12 +1272,262 @@ pub struct PlannedItem {
     pub target: String,
     pub size_mb: f64,
     pub reason: String,
+    #[serde(default = "default_risk_tier")]
+    pub risk: String, // "safe" | "moderate" | "advanced"
+    #[serde(default = "default_item_category")]
+    pub category: String,
+    #[serde(default)]
+    pub excluded_by_rule: bool,
     pub exists_live: bool,
     pub blocked_reason: Option<String>,
+    /// Server-side TOCTOU snapshot captured at plan creation time.
+    #[serde(default, skip_serializing)]
+    pub snapshot_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing)]
+    pub snapshot_mtime_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredPlan {
+    pub plan_id: String,
+    pub section: String,
+    pub prompt: String,
+    pub created_at: Instant,
+    pub items: Vec<PlannedItem>,
+}
+
+#[derive(Default)]
+pub struct PlanStore {
+    plans: HashMap<String, StoredPlan>,
+}
+
+impl PlanStore {
+    pub fn prune_expired(&mut self) {
+        self.plans.retain(|_, p| p.created_at.elapsed() <= PLAN_TTL);
+    }
+
+    pub fn insert(&mut self, plan: StoredPlan) {
+        self.prune_expired();
+        self.plans.insert(plan.plan_id.clone(), plan);
+    }
+
+    pub fn get_valid(&mut self, plan_id: &str) -> Option<StoredPlan> {
+        self.prune_expired();
+        self.plans.get(plan_id).cloned()
+    }
+}
+
+pub fn generate_plan_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable for plan_id generation");
+    let mut hex = String::with_capacity(37);
+    hex.push_str("plan_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+fn capture_live_snapshot(path: &str) -> (Option<u64>, Option<u64>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (None, None);
+    };
+    let size = if meta.is_dir() {
+        None
+    } else {
+        Some(meta.len())
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    (size, mtime)
+}
+
+/// Builds a server-side recycle plan for arbitrary user-inspected paths (e.g. File Intelligence,
+/// Forgotten Files, Inspector drawer). Every path is checked with `safety::check_deletable` and
+/// snapshotted for TOCTOU verification.
+pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
+    build_recycle_plan_for_paths_with_data_dir(paths, None)
+}
+
+pub fn build_recycle_plan_for_paths_with_data_dir(
+    paths: &[String],
+    data_dir: Option<&Path>,
+) -> (StoredPlan, Value) {
+    let plan_id = generate_plan_id();
+    let mut items: Vec<PlannedItem> = Vec::with_capacity(paths.len());
+    let mut excluded_by_rules_count = 0usize;
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
+
+    for (idx, raw) in paths.iter().take(100).enumerate() {
+        let p = raw.trim().to_string();
+        let path_obj = Path::new(&p);
+        let exists = path_obj.exists();
+        let is_dir = path_obj.is_dir();
+        let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+        let (size_mb, blocked, excluded_by_rule) =
+            match check_deletable_with_context(path_obj, &safety_ctx) {
+                Ok(target) => (
+                    ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
+                    None,
+                    false,
+                ),
+                Err(reason) => {
+                    let is_user_ex = reason.code == "user_excluded";
+                    if is_user_ex {
+                        excluded_by_rules_count += 1;
+                    }
+                    (
+                        snap_sz
+                            .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
+                            .unwrap_or(0.0),
+                        Some(reason.message),
+                        is_user_ex,
+                    )
+                }
+            };
+        let label = path_obj
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.clone());
+        let risk = classify_path_risk(&p).to_string();
+        items.push(PlannedItem {
+            id: format!("REC-{}", idx + 1),
+            kind: if is_dir {
+                "recycle_dir".to_string()
+            } else {
+                "recycle_file".to_string()
+            },
+            label,
+            target: p,
+            size_mb,
+            reason: "User-selected item for Recycle Bin".to_string(),
+            risk,
+            category: "Direct Selection".to_string(),
+            excluded_by_rule,
+            exists_live: exists,
+            blocked_reason: blocked,
+            snapshot_size_bytes: snap_sz,
+            snapshot_mtime_secs: snap_mtime,
+        });
+    }
+
+    let safe_count = items.iter().filter(|i| i.blocked_reason.is_none()).count();
+    let blocked_count = items.iter().filter(|i| i.blocked_reason.is_some()).count();
+    let stored = StoredPlan {
+        plan_id: plan_id.clone(),
+        section: "recycle".to_string(),
+        prompt: "direct_recycle".to_string(),
+        created_at: Instant::now(),
+        items: items.clone(),
+    };
+    let body = json!({
+        "plan_id": plan_id,
+        "expires_in_seconds": PLAN_TTL.as_secs(),
+        "executable_count": safe_count,
+        "blocked_protected_count": blocked_count,
+        "excluded_by_rules_count": excluded_by_rules_count,
+        "items": items,
+    });
+    (stored, body)
+}
+
+/// Validates a duplicate-group recycle request (`{group_hash, paths}`):
+/// 1. Looks up `group_hash` in `<data_dir>/duplicates.json`.
+/// 2. Ensures every requested path belongs to that verified duplicate group.
+/// 3. Verifies on disk that at least one verified copy in the group remains after deletion.
+pub fn validate_duplicate_group_recycle(
+    data_dir: &Path,
+    group_hash: &str,
+    requested_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let hash_clean = group_hash.trim();
+    if hash_clean.is_empty() {
+        return Err("Missing duplicate group_hash".to_string());
+    }
+    if requested_paths.is_empty() {
+        return Err("No paths provided for duplicate group".to_string());
+    }
+
+    let dups = load_json(data_dir, "duplicates.json");
+    let groups = dups["verified_groups"]
+        .as_array()
+        .ok_or_else(|| "No verified duplicate groups found in duplicates.json".to_string())?;
+
+    let group = groups
+        .iter()
+        .find(|g| g["hash_sha256"].as_str() == Some(hash_clean))
+        .ok_or_else(|| format!("Unknown duplicate group_hash: {}", hash_clean))?;
+
+    let group_files: Vec<String> = group["files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f["path"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if group_files.len() < 2 {
+        return Err("Duplicate group does not have multiple copies".to_string());
+    }
+
+    let group_norm_map: HashMap<String, String> = group_files
+        .iter()
+        .map(|p| (normalize_path_lower(p), p.clone()))
+        .collect();
+
+    let mut requested_norms: HashSet<String> = HashSet::new();
+    let mut verified_targets: Vec<String> = Vec::new();
+    for raw in requested_paths {
+        let norm = normalize_path_lower(raw);
+        let Some(canonical_member) = group_norm_map.get(&norm) else {
+            return Err(format!(
+                "Path '{}' does not belong to duplicate group '{}'",
+                raw, hash_clean
+            ));
+        };
+        if requested_norms.insert(norm) {
+            verified_targets.push(canonical_member.clone());
+        }
+    }
+
+    // Count how many copies in this group currently exist on disk and are NOT being deleted.
+    let remaining_existing = group_files
+        .iter()
+        .filter(|p| {
+            let norm = normalize_path_lower(p);
+            !requested_norms.contains(&norm) && Path::new(p).exists()
+        })
+        .count();
+
+    if remaining_existing == 0 {
+        return Err(
+            "Blocked: cannot delete the last remaining copy in a duplicate group (at least one verified copy must remain on disk)"
+                .to_string(),
+        );
+    }
+
+    Ok(verified_targets)
 }
 
 pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value {
+    build_section_plan_with_store(data_dir, section, prompt).1
+}
+
+pub fn build_section_plan_with_store(
+    data_dir: &Path,
+    section: &str,
+    prompt: &str,
+) -> (StoredPlan, Value) {
     let t0 = Instant::now();
+    let plan_id = generate_plan_id();
     let pl = prompt.to_lowercase();
     let min_mb = extract_mb_threshold(&pl).unwrap_or(0.0);
     let min_age_days = extract_age_days_threshold(&pl);
@@ -685,19 +1535,33 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
     let wants_delete = prompt_wants_mutation(&pl);
 
     let mut items: Vec<PlannedItem> = Vec::new();
-    let summary_msg: String;
     let mut live_checked = 0usize;
     let mut already_deleted = 0usize;
+    let mut excluded_by_rules_count = 0usize;
+    let settings = crate::settings::load_settings(data_dir);
+    let safety_ctx = SafetyContext {
+        settings_dir: Some(data_dir.to_path_buf()),
+        ..Default::default()
+    };
 
-    match section {
+    let summary_msg: String = match section {
         "duplicates" => {
             let dups = load_json(data_dir, "duplicates.json");
             let groups = dups["verified_groups"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            let ignored_set: HashSet<String> = settings
+                .ignored_duplicate_groups
+                .iter()
+                .map(|h| h.to_lowercase())
+                .collect();
             let candidates: Vec<(String, String, f64, String, Option<String>)> = groups
                 .iter()
+                .filter(|g| {
+                    let h = g["hash_sha256"].as_str().unwrap_or("").to_lowercase();
+                    !ignored_set.contains(&h)
+                })
                 .flat_map(|g| {
                     let fmb = g["file_size_mb"].as_f64().unwrap_or(0.0);
                     let cat = g["category"].as_str().unwrap_or("File").to_string();
@@ -751,7 +1615,18 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if prompt_mentions_image(&pl) && !cat.to_lowercase().contains("image") {
                     continue;
                 }
-                let blocked = is_protected_path(&p).map(|s| s.to_string());
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
+                let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
                 items.push(PlannedItem {
                     id: format!("DUP-{}", idx + 1),
                     kind: "recycle_file".to_string(),
@@ -759,17 +1634,22 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     target: p,
                     size_mb: (mb * 100.0).round() / 100.0,
                     reason: format!("Verified BLAKE3 redundant copy ({})", cat),
+                    risk: "safe".to_string(),
+                    category: "Duplicates".to_string(),
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
+                    snapshot_size_bytes: snap_sz,
+                    snapshot_mtime_secs: snap_mtime,
                 });
                 if items.len() >= 120 {
                     break;
                 }
             }
-            summary_msg = format!(
-                "Rust live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your prompt.",
+            format!(
+                "Smart filter live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your filter.",
                 live_checked, already_deleted, items.len()
-            );
+            )
         }
 
         "worktrees" => {
@@ -797,6 +1677,19 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if !is_safe_inactive {
                     continue;
                 }
+                let (blocked, excluded_by_rule) =
+                    match crate::settings::check_exclusions_list(&path, &settings.exclusions) {
+                        Err(r) => {
+                            excluded_by_rules_count += 1;
+                            (Some(r.message), true)
+                        }
+                        Ok(()) => (
+                            crate::project_guard::validate_worktree_removal(&repo, &path)
+                                .err()
+                                .map(|r| r.to_block_reason().message),
+                            false,
+                        ),
+                    };
                 items.push(PlannedItem {
                     id: format!("WT-{}", idx + 1),
                     kind: "git_worktree_remove".to_string(),
@@ -808,15 +1701,20 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     target: format!("{}||{}", repo, path),
                     size_mb: mb,
                     reason: format!("{} · Clean working tree (0 uncommitted changes)", st),
+                    risk: "moderate".to_string(),
+                    category: "Git Worktrees".to_string(),
+                    excluded_by_rule,
                     exists_live: exists,
-                    blocked_reason: None,
+                    blocked_reason: blocked,
+                    snapshot_size_bytes: None,
+                    snapshot_mtime_secs: None,
                 });
             }
-            summary_msg = format!(
-                "Rust inspected {} secondary worktrees. {} clean/inactive worktree(s) ready for safe removal (all dirty worktrees strictly protected).",
+            format!(
+                "Smart filter inspected {} secondary worktrees. {} clean/inactive worktree(s) ready for safe removal (all dirty worktrees strictly protected).",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         "storage" | "files" | "forgotten" => {
@@ -881,7 +1779,30 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 {
                     continue;
                 }
-                let blocked = is_protected_path(&p).map(|s| s.to_string());
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
+                let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+                let risk = classify_path_risk(&p).to_string();
+                let category = if pl_path.contains("\\downloads\\") {
+                    "Downloads & Installers"
+                } else if pl_path.contains("\\temp\\")
+                    || pl_path.ends_with(".tmp")
+                    || pl_path.ends_with(".dmp")
+                {
+                    "Temp & Caches"
+                } else {
+                    "Large Files"
+                }
+                .to_string();
                 items.push(PlannedItem {
                     id: format!("FIL-{}", idx + 1),
                     kind: "recycle_file".to_string(),
@@ -889,17 +1810,22 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     target: p,
                     size_mb: (mb * 100.0).round() / 100.0,
                     reason: format!("Live-verified active file ({:.1} MB)", mb),
+                    risk,
+                    category,
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
+                    snapshot_size_bytes: snap_sz,
+                    snapshot_mtime_secs: snap_mtime,
                 });
                 if items.len() >= 80 {
                     break;
                 }
             }
-            summary_msg = format!(
-                "Rust live-verified {} files ({} already deleted). Matched {} active file(s) for review/cleanup.",
+            format!(
+                "Smart filter live-verified {} files ({} already deleted). Matched {} active file(s) for review/cleanup.",
                 live_checked, already_deleted, items.len()
-            );
+            )
         }
 
         "ai_workspaces" | "cleanup" | "command" => {
@@ -918,9 +1844,29 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if !ex || mb < min_mb {
                     continue;
                 }
-                if repro.contains("AI Models") && !prompt_mentions_ai_models(&pl) {
+                let is_ai_model = repro.contains("AI Models");
+                if is_ai_model && !prompt_mentions_ai_models(&pl) {
                     continue;
                 }
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
+                let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+                let risk = if is_ai_model { "advanced" } else { "safe" }.to_string();
+                let category = if is_ai_model {
+                    "AI Model Caches"
+                } else {
+                    "Package Caches"
+                }
+                .to_string();
                 items.push(PlannedItem {
                     id: format!("CAC-{}", idx + 1),
                     kind: "recycle_dir".to_string(),
@@ -928,12 +1874,17 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     target: p,
                     size_mb: mb,
                     reason: format!("{} — safe to clear and auto-rebuilds on demand", repro),
+                    risk,
+                    category,
+                    excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: None,
+                    blocked_reason: blocked,
+                    snapshot_size_bytes: snap_sz,
+                    snapshot_mtime_secs: snap_mtime,
                 });
             }
             if let Ok(temp_dir) = env::var("TEMP") {
-                if Path::new(&temp_dir).exists() {
+                if Path::new(&temp_dir).exists() && is_allowlisted_cache_dir(Path::new(&temp_dir)) {
                     let mut t_bytes = 0u64;
                     let mut t_cnt = 0usize;
                     if let Ok(rd) = fs::read_dir(&temp_dir) {
@@ -954,17 +1905,22 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                             target: temp_dir,
                             size_mb: ((t_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
                             reason: "Transient temporary files safe to purge".to_string(),
+                            risk: "safe".to_string(),
+                            category: "Temp & Caches".to_string(),
+                            excluded_by_rule: false,
                             exists_live: true,
                             blocked_reason: None,
+                            snapshot_size_bytes: None,
+                            snapshot_mtime_secs: None,
                         });
                     }
                 }
             }
-            summary_msg = format!(
-                "Rust live-checked {} reproducible dev/system cache locations. {} actionable cleanup item(s) ready.",
+            format!(
+                "Smart filter live-checked {} reproducible dev/system cache locations. {} actionable cleanup item(s) ready.",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         "projects" => {
@@ -984,6 +1940,25 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if !ex || mb < min_mb {
                     continue;
                 }
+                let pg_cfg =
+                    crate::project_guard::ProjectGuardConfig::from_settings(Some(data_dir));
+                let pro_safety_ctx = SafetyContext {
+                    settings_dir: Some(data_dir.to_path_buf()),
+                    min_project_age_days_override: Some(pg_cfg.min_project_age_days),
+                    ..Default::default()
+                };
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &pro_safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
+                let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
                 items.push(PlannedItem {
                     id: format!("PRO-{}", idx + 1),
                     kind: "recycle_dir".to_string(),
@@ -995,17 +1970,22 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     target: p,
                     size_mb: mb,
                     reason: "Reproducible project cache (Intermediate / DerivedDataCache / Media Cache) — original source files untouched".to_string(),
+                    risk: "moderate".to_string(),
+                    category: "Project Caches".to_string(),
+                    excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: None,
+                    blocked_reason: blocked,
+                    snapshot_size_bytes: snap_sz,
+                    snapshot_mtime_secs: snap_mtime,
                 });
                 if items.len() >= 40 {
                     break;
                 }
             }
-            summary_msg = format!(
-                "Rust verified {} generated project cache folders. All {} engineering/creative source assets remain strictly PROTECTED.",
+            format!(
+                "Smart filter verified {} generated project cache folders. All {} engineering/creative source assets remain strictly PROTECTED.",
                 live_checked, protected_count
-            );
+            )
         }
 
         "git" | "branches" => {
@@ -1053,10 +2033,16 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                         label: format!("{} ({})", repo_name, br),
                         target: format!("{}||{}", repo_path, br),
                         size_mb: 0.0,
-                        reason: "Merged local branch on clean working tree — safe `git branch -d` only"
-                            .to_string(),
+                        reason:
+                            "Merged local branch on clean working tree — safe `git branch -d` only"
+                                .to_string(),
+                        risk: "moderate".to_string(),
+                        category: "Git Branches".to_string(),
+                        excluded_by_rule: false,
                         exists_live: path_obj.exists(),
                         blocked_reason: blocked,
+                        snapshot_size_bytes: None,
+                        snapshot_mtime_secs: None,
                     });
                     if items.len() >= 100 {
                         break;
@@ -1066,11 +2052,11 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     break;
                 }
             }
-            summary_msg = format!(
-                "Rust inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
+            format!(
+                "Smart filter inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         _ => {
@@ -1079,11 +2065,18 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
             for (idx, it) in all_items.iter().enumerate() {
                 let cat = it["category"].as_str().unwrap_or("").to_lowercase();
                 let title = it["title"].as_str().unwrap_or("").to_string();
-                let action = it["recommended_action"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let action = it["recommended_action"].as_str().unwrap_or("").to_string();
                 let gb = it["storage_impact_gb"].as_f64().unwrap_or(0.0);
+                let risk_str = it["risk_level"]
+                    .as_str()
+                    .unwrap_or("moderate")
+                    .to_lowercase();
+                let risk = match risk_str.as_str() {
+                    "safe" | "low-risk" | "low" => "safe",
+                    "advanced" | "archive" | "high" => "advanced",
+                    _ => "moderate",
+                }
+                .to_string();
                 let matches_sec = match section {
                     "git" => cat.contains("git"),
                     "hardware" => cat.contains("hardware"),
@@ -1103,19 +2096,24 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                             it["classification"].as_str().unwrap_or("Review"),
                             it["severity"].as_str().unwrap_or("Info")
                         ),
+                        risk,
+                        category: it["category"].as_str().unwrap_or("Advisory").to_string(),
+                        excluded_by_rule: false,
                         exists_live: true,
                         blocked_reason: None,
+                        snapshot_size_bytes: None,
+                        snapshot_mtime_secs: None,
                     });
                 }
             }
-            summary_msg = format!(
-                "Rust analyzed live '{}' section state for prompt '{}'. Generated {} targeted diagnostic/remediation recommendation(s).",
+            format!(
+                "Smart filter analyzed live '{}' section state for filter '{}'. Generated {} targeted diagnostic/remediation recommendation(s).",
                 section,
                 prompt.chars().take(60).collect::<String>(),
                 items.len()
-            );
+            )
         }
-    }
+    };
 
     let safe_items: Vec<&PlannedItem> = items
         .iter()
@@ -1124,8 +2122,18 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
     let total_mb: f64 = safe_items.iter().map(|i| i.size_mb).sum();
     let blocked_cnt = items.iter().filter(|i| i.blocked_reason.is_some()).count();
 
-    json!({
-        "engine": "ATLAS Native Rust Action Engine",
+    let stored = StoredPlan {
+        plan_id: plan_id.clone(),
+        section: section.to_string(),
+        prompt: prompt.to_string(),
+        created_at: Instant::now(),
+        items: items.clone(),
+    };
+
+    let response = json!({
+        "engine": "ATLAS Native Rust Smart Filter",
+        "plan_id": plan_id,
+        "expires_in_seconds": PLAN_TTL.as_secs(),
         "section": section,
         "prompt": prompt,
         "wants_mutation": wants_delete,
@@ -1139,70 +2147,283 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
         "already_deleted_skipped": already_deleted,
         "executable_count": safe_items.len(),
         "blocked_protected_count": blocked_cnt,
+        "excluded_by_rules_count": excluded_by_rules_count,
         "estimated_reclaim_mb": (total_mb * 100.0).round() / 100.0,
         "estimated_reclaim_gb": (total_mb / 1024.0 * 100.0).round() / 100.0,
         "summary": summary_msg,
         "items": items,
-    })
+    });
+
+    (stored, response)
 }
 
 pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
+    execute_plan_items_with_journal(items, None, None)
+}
+
+pub fn execute_plan_items_with_data_dir(items: Vec<PlannedItem>, data_dir: Option<&Path>) -> Value {
+    execute_plan_items_with_journal(items, data_dir, None)
+}
+
+pub fn execute_plan_items_with_journal(
+    items: Vec<PlannedItem>,
+    data_dir: Option<&Path>,
+    plan_id: Option<&str>,
+) -> Value {
     let t0 = Instant::now();
+    let session_id = journal::new_session_id();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut freed_mb = 0.0f64;
+    let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
 
+    let log_journal = |action_kind: &str,
+                       original_path: String,
+                       size: u64,
+                       mtime: Option<u64>,
+                       result: &str,
+                       error: Option<String>| {
+        if let Some(dir) = data_dir {
+            let _ = journal::append_record(
+                dir,
+                &JournalRecord {
+                    item_id: journal::new_item_id(),
+                    session_id: session_id.clone(),
+                    timestamp: journal::now_rfc3339(),
+                    action_kind: action_kind.to_string(),
+                    original_path,
+                    size,
+                    mtime,
+                    plan_id: plan_id.map(str::to_string),
+                    result: result.to_string(),
+                    error,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            );
+        }
+    };
+
+    // Snapshot disk free space per volume before execution
+    let mut volume_free_before: HashMap<String, u64> = HashMap::new();
+    for it in &items {
+        let path_part = it.target.split("||").next().unwrap_or(&it.target);
+        let norm = normalize_path_lower(path_part);
+        if let Some(vol) = extract_volume_root(&norm) {
+            volume_free_before
+                .entry(vol.clone())
+                .or_insert_with(|| query_volume_free_bytes(&vol).unwrap_or(0));
+        }
+    }
+
+    // WS12 item 2: Each item runs isolated; a failure on one item NEVER aborts the remaining items.
     for it in items {
         if it.kind == "info" {
-            continue;
-        }
-        if let Some(reason) = is_protected_path(&it.target) {
-            failed += 1;
-            logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason)}));
             continue;
         }
 
         match it.kind.as_str() {
             "recycle_file" | "recycle_dir" => {
-                if !Path::new(&it.target).exists() {
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Already deleted / not found"}));
+                let target_trimmed = it.target.trim();
+                if target_trimmed.is_empty() {
+                    failed += 1;
+                    let msg = "Blocked: Empty Path".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
-                match recycle_path_native(&it.target) {
+                if let Some(reason) = check_path_syntactic(target_trimmed) {
+                    failed += 1;
+                    let msg = format!("Blocked: {}", reason.message);
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
+                    continue;
+                }
+                let path_obj = Path::new(target_trimmed);
+                if !path_obj.exists() {
+                    failed += 1;
+                    let msg = "Already deleted / not found".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
+                    continue;
+                }
+
+                // Re-validate safety via safety::check_deletable_with_context (enforces user exclusions too)
+                let canonical = match check_deletable_with_context(path_obj, &safety_ctx) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        failed += 1;
+                        let msg = format!("Blocked: {}", reason.message);
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(
+                            json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                        );
+                        continue;
+                    }
+                };
+
+                let canon_str = canonical.canonical_path.to_string_lossy().to_string();
+
+                // TOCTOU re-validation: verify size & mtime haven't changed since planning
+                if let Some(expected_sz) = it.snapshot_size_bytes {
+                    if !canonical.is_dir && canonical.size_bytes != expected_sz {
+                        failed += 1;
+                        let msg =
+                            "Blocked: file size changed since plan was created (please re-plan)"
+                                .to_string();
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": msg
+                        }));
+                        continue;
+                    }
+                }
+                if let Some(expected_mtime) = it.snapshot_mtime_secs {
+                    if canonical.mtime_secs != Some(expected_mtime) {
+                        failed += 1;
+                        let msg =
+                            "Blocked: item was modified since plan was created (please re-plan)"
+                                .to_string();
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": msg
+                        }));
+                        continue;
+                    }
+                }
+
+                match recycle_canonical_target(&canonical) {
                     Ok(()) => {
                         succeeded += 1;
+                        estimated_freed_bytes =
+                            estimated_freed_bytes.saturating_add(canonical.size_bytes);
                         freed_mb += it.size_mb;
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "ok",
+                            None,
+                        );
                         logs.push(json!({"id": it.id, "target": it.target, "ok": true, "message": format!("Moved to Recycle Bin ({:.2} MB)", it.size_mb)}));
                     }
                     Err(e) => {
                         failed += 1;
-                        logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": e}));
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "error",
+                            Some(e.clone()),
+                        );
+                        logs.push(
+                            json!({"id": it.id, "target": it.target, "ok": false, "message": e}),
+                        );
                     }
                 }
             }
             "git_worktree_remove" => {
                 let parts: Vec<&str> = it.target.splitn(2, "||").collect();
-                if parts.len() == 2 {
-                    let (repo, wt_path) = (parts[0], parts[1]);
-                    let out = Command::new("git")
-                        .args(["-C", repo, "worktree", "remove", wt_path])
-                        .output();
-                    match out {
-                        Ok(o) if o.status.success() => {
-                            succeeded += 1;
-                            freed_mb += it.size_mb;
-                            logs.push(json!({"id": it.id, "target": wt_path, "ok": true, "message": "Removed clean Git worktree safely"}));
-                        }
-                        Ok(o) => {
-                            failed += 1;
-                            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                            logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": err}));
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": e.to_string()}));
-                        }
+                if parts.len() != 2 {
+                    failed += 1;
+                    let msg = "Invalid git_worktree_remove target format".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
+                    continue;
+                }
+                let (repo, wt_path) = (parts[0].trim(), parts[1].trim());
+                match crate::project_guard::remove_worktree_safely(repo, wt_path) {
+                    Ok(()) => {
+                        succeeded += 1;
+                        freed_mb += it.size_mb;
+                        log_journal(&it.kind, wt_path.to_string(), 0, None, "ok", None);
+                        logs.push(json!({"id": it.id, "target": wt_path, "ok": true, "message": "Removed clean Git worktree safely"}));
+                    }
+                    Err(reason) => {
+                        failed += 1;
+                        let br = reason.to_block_reason();
+                        let msg = format!("Blocked: {}", br.message);
+                        log_journal(
+                            &it.kind,
+                            wt_path.to_string(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(
+                            json!({"id": it.id, "target": wt_path, "ok": false, "message": msg}),
+                        );
                     }
                 }
             }
@@ -1210,25 +2431,72 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 let parts: Vec<&str> = it.target.splitn(2, "||").collect();
                 if parts.len() != 2 {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Invalid git_branch_delete target format (expected repo||branch)"}));
+                    let msg = "Invalid git_branch_delete target format (expected repo||branch)"
+                        .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let (repo, branch) = (parts[0].trim(), parts[1].trim());
                 if let Err(reason) = validate_safe_branch_delete(repo, branch) {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason)}));
+                    let msg = format!("Blocked: {}", reason);
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let repo_path = Path::new(repo);
                 if !repo_path.exists() {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Repository path not found"}));
+                    let msg = "Repository path not found".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let safe_merged = list_safe_merged_branches(repo_path);
                 if !safe_merged.iter().any(|b| b == branch) {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Blocked: working tree is dirty or branch is not safely merged into HEAD"}));
+                    let msg =
+                        "Blocked: working tree is dirty or branch is not safely merged into HEAD"
+                            .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 // Strictly execute `git branch -d -- <branch>` (NEVER `-D`)
@@ -1239,44 +2507,274 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 match out {
                     Ok(o) if o.status.success() => {
                         succeeded += 1;
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "ok",
+                            None,
+                        );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": true, "message": format!("Safely deleted merged local branch '{}' via `git branch -d`", branch)}));
                     }
                     Ok(o) => {
                         failed += 1;
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "error",
+                            Some(err.clone()),
+                        );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
                     Err(e) => {
                         failed += 1;
-                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": e.to_string()}));
+                        let err = e.to_string();
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "error",
+                            Some(err.clone()),
+                        );
+                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
                 }
             }
             "run_cache_clean" => {
+                let target_path = Path::new(it.target.trim());
+                if !is_allowlisted_cache_dir(target_path) {
+                    failed += 1;
+                    let msg =
+                        "Blocked: run_cache_clean target is not in the server cache allowlist"
+                            .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(json!({
+                        "id": it.id,
+                        "target": it.target,
+                        "ok": false,
+                        "message": msg
+                    }));
+                    continue;
+                }
                 let mut cleared = 0usize;
-                if let Ok(rd) = fs::read_dir(&it.target) {
+                let mut child_failed = 0usize;
+                let mut cleared_bytes = 0u64;
+                if let Ok(rd) = fs::read_dir(target_path) {
                     for entry in rd.flatten().take(300) {
                         let p = entry.path();
-                        if p.is_file() && recycle_path_native(&p.to_string_lossy()).is_ok() {
-                            cleared += 1;
+                        if let Ok(target) = check_deletable_with_context(&p, &safety_ctx) {
+                            if !target.is_dir {
+                                let canon_str = target.canonical_path.to_string_lossy().to_string();
+                                match recycle_canonical_target(&target) {
+                                    Ok(()) => {
+                                        cleared += 1;
+                                        cleared_bytes =
+                                            cleared_bytes.saturating_add(target.size_bytes);
+                                        log_journal(
+                                            "run_cache_clean_item",
+                                            canon_str,
+                                            target.size_bytes,
+                                            target.mtime_secs,
+                                            "ok",
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        child_failed += 1;
+                                        log_journal(
+                                            "run_cache_clean_item",
+                                            canon_str,
+                                            target.size_bytes,
+                                            target.mtime_secs,
+                                            "error",
+                                            Some(e),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 succeeded += 1;
-                freed_mb += it.size_mb;
-                logs.push(json!({"id": it.id, "target": it.target, "ok": true, "message": format!("Safely moved {} unlocked temp file(s) to Recycle Bin", cleared)}));
+                estimated_freed_bytes = estimated_freed_bytes.saturating_add(cleared_bytes);
+                let cleared_mb = ((cleared_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+                freed_mb += cleared_mb;
+                logs.push(json!({
+                    "id": it.id,
+                    "target": it.target,
+                    "ok": true,
+                    "message": format!("Safely moved {} unlocked temp file(s) to Recycle Bin ({} skipped/locked)", cleared, child_failed)
+                }));
             }
-            _ => {}
+            "package_cache_cmd" => {
+                match crate::cleaners::packages::execute_allowlisted_package_cmd(&it.target) {
+                    Ok(msg) => {
+                        succeeded += 1;
+                        let est_bytes = (it.size_mb * 1_048_576.0).max(0.0) as u64;
+                        estimated_freed_bytes = estimated_freed_bytes.saturating_add(est_bytes);
+                        freed_mb += it.size_mb;
+                        log_journal(&it.kind, it.target.clone(), est_bytes, None, "ok", None);
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": true,
+                            "message": msg
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "error",
+                            Some(e.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": e
+                        }));
+                    }
+                }
+            }
+            "dism_cleanup" => match crate::cleaners::windows::execute_dism_cleanup() {
+                Ok(msg) => {
+                    succeeded += 1;
+                    log_journal(&it.kind, it.target.clone(), 0, None, "ok", None);
+                    logs.push(json!({
+                        "id": it.id,
+                        "target": it.target,
+                        "ok": true,
+                        "message": msg
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(e.clone()),
+                    );
+                    logs.push(json!({
+                        "id": it.id,
+                        "target": it.target,
+                        "ok": false,
+                        "message": e
+                    }));
+                }
+            },
+            "compress_folder" => {
+                match crate::cleaners::compress::execute_compress(
+                    Path::new(it.target.trim()),
+                    data_dir,
+                    plan_id,
+                ) {
+                    Ok(res) if res.ok => {
+                        succeeded += 1;
+                        estimated_freed_bytes =
+                            estimated_freed_bytes.saturating_add(res.measured_saved_bytes);
+                        freed_mb += res.measured_saved_mb;
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": res.path,
+                            "ok": true,
+                            "measured_saved_bytes": res.measured_saved_bytes,
+                            "measured_saved_mb": res.measured_saved_mb,
+                            "message": res.message
+                        }));
+                    }
+                    Ok(res) => {
+                        failed += 1;
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": res.path,
+                            "ok": false,
+                            "message": res.message
+                        }));
+                    }
+                    Err(reason) => {
+                        failed += 1;
+                        let msg = format!("Blocked: {}", reason.message);
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": msg
+                        }));
+                    }
+                }
+            }
+            _ => {
+                failed += 1;
+                let msg = format!("Blocked: unsupported action kind '{}'", it.kind);
+                log_journal(
+                    &it.kind,
+                    it.target.clone(),
+                    0,
+                    None,
+                    "blocked",
+                    Some(msg.clone()),
+                );
+                logs.push(json!({
+                    "id": it.id,
+                    "target": it.target,
+                    "ok": false,
+                    "message": msg
+                }));
+            }
         }
     }
 
+    let mut measured_freed_bytes: u64 = 0;
+    for (vol, before) in &volume_free_before {
+        if let Some(after) = query_volume_free_bytes(vol) {
+            measured_freed_bytes =
+                measured_freed_bytes.saturating_add(after.saturating_sub(*before));
+        }
+    }
+
+    let measured_freed_mb = ((measured_freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+    let measured_freed_gb =
+        ((measured_freed_bytes as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
+
     json!({
-        "engine": "ATLAS Rust Native Executor (SHFileOperationW Recycle Bin)",
+        "session_id": session_id,
+        "engine": "ATLAS Rust Native Executor (COM IFileOperation Recycle Bin)",
         "elapsed_ms": t0.elapsed().as_millis(),
         "succeeded": succeeded,
         "failed": failed,
         "freed_mb": (freed_mb * 100.0).round() / 100.0,
         "freed_gb": (freed_mb / 1024.0 * 100.0).round() / 100.0,
+        "estimated_freed_bytes": estimated_freed_bytes,
+        "measured_freed_bytes": measured_freed_bytes,
+        "measured_freed_mb": measured_freed_mb,
+        "measured_freed_gb": measured_freed_gb,
         "logs": logs,
     })
 }
@@ -1331,13 +2829,23 @@ mod tests {
     #[test]
     fn blocks_protected_engineering_and_creative_extensions_case_insensitively() {
         let extensions = [
-            ".dwg", ".rvt", ".ifc", ".edb", ".blend", ".uproject", ".psd", ".ai", ".skp",
-            ".prproj", ".aep", ".drp",
+            ".dwg",
+            ".rvt",
+            ".ifc",
+            ".edb",
+            ".blend",
+            ".uproject",
+            ".psd",
+            ".ai",
+            ".skp",
+            ".prproj",
+            ".aep",
+            ".drp",
         ];
         for ext in extensions {
             let lower = format!(r"D:\Projects\asset{}", ext);
             let upper = format!(r"D:\Projects\ASSET{}", ext.to_uppercase());
-            let mixed = format!(r"D:\Projects\Asset.{}", &ext[1..].to_uppercase());
+            let mixed = format!(r"D:\Projects\Asset.{}", ext[1..].to_uppercase());
             assert_eq!(
                 is_protected_path(&lower),
                 Some("Protected Engineering/Creative Source Asset")
@@ -1364,7 +2872,10 @@ mod tests {
             Some(250.0)
         );
         assert_eq!(extract_mb_threshold("remove videos > 1.5gb"), Some(1536.0));
-        assert_eq!(extract_mb_threshold("prune caches above 2 GB,"), Some(2048.0));
+        assert_eq!(
+            extract_mb_threshold("prune caches above 2 GB,"),
+            Some(2048.0)
+        );
         assert_eq!(extract_mb_threshold("list all duplicates"), None);
 
         assert_eq!(
@@ -1422,8 +2933,13 @@ mod tests {
                 target: nonexistent.to_string(),
                 size_mb: 12.5,
                 reason: "Test non-existent target".to_string(),
+                risk: "safe".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
             },
             PlannedItem {
                 id: "TEST-PROTECTED".to_string(),
@@ -1432,8 +2948,13 @@ mod tests {
                 target: r"D:\Projects\drawing.DWG".to_string(),
                 size_mb: 5.0,
                 reason: "Test protected extension".to_string(),
+                risk: "advanced".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
             },
             PlannedItem {
                 id: "TEST-EMPTY".to_string(),
@@ -1442,22 +2963,36 @@ mod tests {
                 target: "".to_string(),
                 size_mb: 1.0,
                 reason: "Test empty target".to_string(),
+                risk: "moderate".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
             },
         ];
 
         let res = execute_plan_items(plan_items);
         assert_eq!(res["succeeded"].as_u64(), Some(0));
-        assert_eq!(res["failed"].as_u64(), Some(2));
+        assert_eq!(res["failed"].as_u64(), Some(3));
         let logs = res["logs"].as_array().expect("logs array");
         assert_eq!(logs.len(), 3);
         assert_eq!(logs[0]["ok"].as_bool(), Some(false));
-        assert!(logs[0]["message"].as_str().unwrap_or("").contains("not found"));
+        assert!(logs[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not found"));
         assert_eq!(logs[1]["ok"].as_bool(), Some(false));
-        assert!(logs[1]["message"].as_str().unwrap_or("").contains("Blocked"));
+        assert!(logs[1]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Blocked"));
         assert_eq!(logs[2]["ok"].as_bool(), Some(false));
-        assert!(logs[2]["message"].as_str().unwrap_or("").contains("Empty Path"));
+        assert!(logs[2]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Empty Path"));
     }
 
     #[test]
@@ -1510,7 +3045,10 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(extract_mb_threshold("نظف أكثر من 1024 كيلو"), Some(1.0));
-        assert_eq!(extract_mb_threshold("احذف أكبر من 250 ميجابايت"), Some(250.0));
+        assert_eq!(
+            extract_mb_threshold("احذف أكبر من 250 ميجابايت"),
+            Some(250.0)
+        );
         assert_eq!(
             extract_mb_threshold("نظف ملفات فوق 2 جيجابايت"),
             Some(2048.0)
@@ -1519,29 +3057,29 @@ mod tests {
             extract_mb_threshold("امسح أكبر من 1.5 تيرابايت"),
             Some(1.5 * 1024.0 * 1024.0)
         );
-        assert_eq!(
-            extract_mb_threshold("حذف 1تيرا"),
-            Some(1024.0 * 1024.0)
-        );
+        assert_eq!(extract_mb_threshold("حذف 1تيرا"), Some(1024.0 * 1024.0));
 
         // Overflow / invalid guards
         assert_eq!(extract_mb_threshold("delete > 999999999999 TB"), None);
         assert_eq!(extract_mb_threshold("delete > 1e308 GB"), None);
-        assert_eq!(extract_size_threshold_bytes("delete > 999999999999 TB"), None);
+        assert_eq!(
+            extract_size_threshold_bytes("delete > 999999999999 TB"),
+            None
+        );
     }
 
     #[test]
     fn recognizes_multilingual_action_and_target_synonyms() {
         // Mutation synonyms across 8 languages
         let mutation_prompts = [
-            "Clean old cache files",                      // English
+            "Clean old cache files",                       // English
             "احذف الملفات المكررة",                        // Arabic
             "Alte Duplikate löschen und Cache bereinigen", // German
             "Eliminar duplicados y limpiar caché",         // Spanish
-            "清理重复文件和临时缓存",                        // Chinese
+            "清理重复文件和临时缓存",                      // Chinese
             "Yinelenen dosyaları sil ve önbellek temizle", // Turkish
-            "重複ファイルを削除してキャッシュをクリーン",    // Japanese
-            "중복 파일 삭제 및 임시 캐시 정리",             // Korean
+            "重複ファイルを削除してキャッシュをクリーン",  // Japanese
+            "중복 파일 삭제 및 임시 캐시 정리",            // Korean
         ];
         for p in mutation_prompts {
             assert!(
@@ -1722,8 +3260,13 @@ mod tests {
                 target: format!("{}||main", repo),
                 size_mb: 0.0,
                 reason: "test".to_string(),
+                risk: "moderate".to_string(),
+                category: "Git Branches".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
             },
             PlannedItem {
                 id: "BR-FORCE".to_string(),
@@ -1732,11 +3275,262 @@ mod tests {
                 target: format!("{}||-D", repo),
                 size_mb: 0.0,
                 reason: "test".to_string(),
+                risk: "moderate".to_string(),
+                category: "Git Branches".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
             },
         ]);
         assert_eq!(res["succeeded"].as_u64(), Some(0));
         assert_eq!(res["failed"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn run_cache_clean_on_non_allowlisted_dir_is_blocked() {
+        let dir = env::temp_dir().join(format!(
+            "atlas_non_allowlisted_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.tmp");
+        fs::write(&victim, b"do not touch").unwrap();
+
+        let res = execute_plan_items(vec![PlannedItem {
+            id: "CAC-BAD".to_string(),
+            kind: "run_cache_clean".to_string(),
+            label: "Arbitrary folder".to_string(),
+            target: dir.to_string_lossy().to_string(),
+            size_mb: 0.01,
+            reason: "forged".to_string(),
+            risk: "safe".to_string(),
+            category: "Temp & Caches".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+        }]);
+
+        assert_eq!(res["succeeded"].as_u64(), Some(0));
+        assert_eq!(res["failed"].as_u64(), Some(1));
+        assert!(
+            victim.exists(),
+            "Non-allowlisted cache dir must not be touched"
+        );
+        let logs = res["logs"].as_array().unwrap();
+        assert!(logs[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("allowlist"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_group_validation_blocks_deleting_last_copy() {
+        let dir = env::temp_dir().join(format!("atlas_dup_keep_one_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let copy1 = dir.join("copy1.tmp");
+        let copy2 = dir.join("copy2.tmp");
+        fs::write(&copy1, b"identical bytes").unwrap();
+        fs::write(&copy2, b"identical bytes").unwrap();
+
+        atomic_write_json(
+            &dir.join("duplicates.json"),
+            &json!({
+                "verified_groups": [{
+                    "hash_sha256": "deadbeef12345678",
+                    "files": [
+                        { "name": "copy1.tmp", "path": copy1.to_string_lossy() },
+                        { "name": "copy2.tmp", "path": copy2.to_string_lossy() }
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+
+        // Deleting both copies -> rejected!
+        let err = validate_duplicate_group_recycle(
+            &dir,
+            "deadbeef12345678",
+            &[
+                copy1.to_string_lossy().to_string(),
+                copy2.to_string_lossy().to_string(),
+            ],
+        )
+        .expect_err("Deleting all copies of a duplicate group must be rejected");
+        assert!(err.contains("last remaining copy"));
+
+        // Deleting 1 of 2 copies -> allowed!
+        let ok = validate_duplicate_group_recycle(
+            &dir,
+            "deadbeef12345678",
+            &[copy2.to_string_lossy().to_string()],
+        )
+        .expect("Deleting one redundant copy while keeping one on disk should succeed");
+        assert_eq!(ok.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toctou_size_change_blocks_execution() {
+        let dir = env::temp_dir().join(format!("atlas_toctou_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f = dir.join("changing.tmp");
+        fs::write(&f, b"initial").unwrap();
+        let (stored, _) = build_recycle_plan_for_paths(&[f.to_string_lossy().to_string()]);
+        assert_eq!(stored.items.len(), 1);
+
+        // Mutate file after plan was created
+        fs::write(&f, b"initial plus extra bytes").unwrap();
+
+        let res = execute_plan_items(stored.items);
+        assert_eq!(res["succeeded"].as_u64(), Some(0));
+        assert_eq!(res["failed"].as_u64(), Some(1));
+        assert!(f.exists(), "Modified file must not be deleted");
+        assert!(res["logs"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("changed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_item_failure_does_not_abort_remaining_items_in_batch() {
+        let dir = env::temp_dir().join(format!("atlas_batch_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let good_file = dir.join("deletable.tmp");
+        fs::write(&good_file, b"safe to recycle").unwrap();
+        let (snap_sz, snap_mtime) = capture_live_snapshot(&good_file.to_string_lossy());
+
+        let items = vec![
+            // First item is guaranteed to fail (protected .rvt extension)
+            PlannedItem {
+                id: "ITEM-FAIL".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "model.rvt".to_string(),
+                target: dir.join("model.rvt").to_string_lossy().to_string(),
+                size_mb: 1.0,
+                reason: "fail first".to_string(),
+                risk: "advanced".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
+            },
+            // Second item is a valid temp file that should still be recycled via COM IFileOperation
+            PlannedItem {
+                id: "ITEM-OK".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "deletable.tmp".to_string(),
+                target: good_file.to_string_lossy().to_string(),
+                size_mb: 0.01,
+                reason: "ok second".to_string(),
+                risk: "safe".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: snap_sz,
+                snapshot_mtime_secs: snap_mtime,
+            },
+        ];
+
+        let res = execute_plan_items(items);
+        assert_eq!(res["failed"].as_u64(), Some(1));
+        assert_eq!(res["succeeded"].as_u64(), Some(1));
+        assert!(
+            !good_file.exists(),
+            "Second item must be recycled even though first item failed"
+        );
+        assert!(
+            res["measured_freed_bytes"].is_u64(),
+            "Response must include truthful measured_freed_bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\AppData\Local\Temp\a.tmp"),
+            "safe"
+        );
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\Downloads\setup.exe"),
+            "advanced"
+        );
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\.ollama\models\llama.gguf"),
+            "advanced"
+        );
+        assert_eq!(
+            classify_path_risk(r"D:\Workspace\Project\Intermediate\cache.bin"),
+            "moderate"
+        );
+
+        let data_dir = env::temp_dir().join(format!(
+            "atlas_action_exclusions_data_{}",
+            std::process::id()
+        ));
+        let work_dir = env::temp_dir().join(format!(
+            "atlas_action_exclusions_work_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let keep_file = work_dir.join("keep_me.bak");
+        let tmp_file = work_dir.join("clean_me.tmp");
+        fs::write(&keep_file, b"keep").unwrap();
+        fs::write(&tmp_file, b"clean").unwrap();
+
+        let settings = crate::settings::AtlasSettings {
+            exclusions: vec!["*.bak".to_string()],
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        let storage_json = json!({
+            "largest_files": [
+                { "name": "keep_me.bak", "path": keep_file.to_string_lossy(), "mb": 10.0 },
+                { "name": "clean_me.tmp", "path": tmp_file.to_string_lossy(), "mb": 5.0 },
+            ]
+        });
+        crate::paths::atomic_write_json(&data_dir.join("storage.json"), &storage_json).unwrap();
+
+        let (_stored, resp) = build_section_plan_with_store(&data_dir, "storage", "clean");
+        assert_eq!(resp["excluded_by_rules_count"].as_u64(), Some(1));
+        let items = resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let bak_item = items.iter().find(|i| i["label"] == "keep_me.bak").unwrap();
+        assert_eq!(bak_item["excluded_by_rule"], true);
+        assert!(bak_item["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Excluded by user rule"));
+        let tmp_item = items.iter().find(|i| i["label"] == "clean_me.tmp").unwrap();
+        assert_eq!(tmp_item["risk"], "safe");
+        assert!(tmp_item["blocked_reason"].is_null());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

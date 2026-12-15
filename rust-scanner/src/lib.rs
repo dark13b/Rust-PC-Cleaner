@@ -1,6 +1,16 @@
 pub mod action;
+pub mod cleaners;
+pub mod cli;
 pub mod collectors;
+pub mod index;
+pub mod journal;
+pub mod mft;
 pub mod paths;
+pub mod project_guard;
+pub mod safety;
 pub mod scanner;
 pub mod server;
+pub mod settings;
+pub mod snapshots;
+pub mod startup;
 pub mod sync;

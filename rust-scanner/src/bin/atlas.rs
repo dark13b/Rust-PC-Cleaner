@@ -40,6 +40,17 @@ async fn is_atlas_already_running(port: u16) -> bool {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
+    let cli_args = if args.len() > 1 { &args[1..] } else { &[] };
+    if atlas_scanner::cli::is_cli_invocation(cli_args) {
+        let code = atlas_scanner::cli::run_cli_from_args(cli_args);
+        std::process::exit(code);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+        let target = args.get(pos + 1).map(String::as_str).unwrap_or("C:\\");
+        let report = atlas_scanner::scanner::benchmark_drive(target);
+        println!("{}", report.format_report());
+        return;
+    }
     let no_browser = args.iter().any(|a| a == "--no-browser");
     let portable = args.iter().any(|a| a == "--portable");
 
@@ -84,10 +95,7 @@ async fn main() {
             }
         }
         Err(e) => {
-            eprintln!(
-                "Failed to bind {}:{}: {}",
-                DEFAULT_HOST, requested_port, e
-            );
+            eprintln!("Failed to bind {}:{}: {}", DEFAULT_HOST, requested_port, e);
             std::process::exit(1);
         }
     };
@@ -110,7 +118,10 @@ async fn main() {
     }
 
     println!("================================================================");
-    println!("  ATLAS — Personal Computer Intelligence Center (v{})", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  ATLAS — Personal Computer Intelligence Center (v{})",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("================================================================");
     println!("  Dashboard URL : {}", url);
     println!("  Data Dir      : {}", data_dir.display());

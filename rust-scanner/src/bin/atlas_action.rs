@@ -6,9 +6,7 @@ use std::fs;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!(
-            "Usage: atlas_action plan <section> <prompt> | atlas_action execute <json_file>"
-        );
+        eprintln!("Usage: atlas_action plan <section> <prompt> | atlas_action execute <json_file>");
         std::process::exit(1);
     }
     let data_dir = resolve_legacy_cli_data_dir();

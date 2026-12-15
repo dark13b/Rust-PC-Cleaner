@@ -1,0 +1,1288 @@
+use crate::paths::resolve_data_dir_path;
+use std::collections::HashSet;
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_SkyDrive, FOLDERID_Videos, SHGetKnownFolderPath, SHQueryRecycleBinW,
+    KF_FLAG_DONT_VERIFY, SHQUERYRBINFO,
+};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use winreg::RegKey;
+
+const DRIVE_FIXED: u32 = 3;
+pub const MAX_DIR_WALK_ENTRIES: usize = 200_000;
+pub const MAX_DIR_WALK_DURATION: Duration = Duration::from_secs(10);
+
+pub const PROTECTED_PRO_EXTS: &[&str] = &[
+    ".dwg",
+    ".dxf",
+    ".rvt",
+    ".rfa",
+    ".rte",
+    ".ifc",
+    ".edb",
+    ".f2k",
+    ".db1",
+    ".rtd",
+    ".s2k",
+    ".e2k",
+    ".nwd",
+    ".skp",
+    ".3dm",
+    ".blend",
+    ".uproject",
+    ".psd",
+    ".psb",
+    ".ai",
+    ".indd",
+    ".prproj",
+    ".aep",
+    ".drp",
+    ".fig",
+    ".max",
+    ".c4d",
+];
+
+const AI_AGENT_ROOT_DIRS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".continue",
+    ".ollama",
+];
+
+const AI_AGENT_ALLOWED_SUBDIRS: &[&str] = &["cache", "logs", "temp"];
+
+#[derive(Clone, Debug)]
+pub struct CanonicalTarget {
+    pub original_path: PathBuf,
+    pub canonical_path: PathBuf,
+    pub normalized_lower: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub mtime_secs: Option<u64>,
+    pub volume_root: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockReason {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl BlockReason {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for BlockReason {}
+
+pub type CustomSafetyCheck = Box<dyn Fn(&Path) -> Result<(), BlockReason> + Send + Sync>;
+
+/// Extensible context for `check_deletable_with_context`.
+/// Designed so WS4 (`project_guard.rs`) and WS5 (`settings.json` exclusions) can
+/// hook in cleanly during Phase B without restructuring `safety.rs`.
+pub struct SafetyContext {
+    pub data_dir: Option<PathBuf>,
+    /// Optional override directory for loading `settings.json` user exclusions without
+    /// altering the protected ATLAS `data_dir` root.
+    pub settings_dir: Option<PathBuf>,
+    pub user_home_override: Option<PathBuf>,
+    pub extra_exact_protected: Vec<PathBuf>,
+    pub extra_recursive_protected: Vec<PathBuf>,
+    pub max_walk_entries: usize,
+    pub max_walk_duration: Duration,
+    /// Optional override for WS4 build-artifact minimum project age in days (defaults to settings.json / 14).
+    pub min_project_age_days_override: Option<u64>,
+    /// Extension hook for WS4 (`project_guard.rs`) / WS5 (`settings.json` user exclusions).
+    pub custom_check: Option<CustomSafetyCheck>,
+}
+
+impl Default for SafetyContext {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            settings_dir: None,
+            user_home_override: None,
+            extra_exact_protected: Vec::new(),
+            extra_recursive_protected: Vec::new(),
+            max_walk_entries: MAX_DIR_WALK_ENTRIES,
+            max_walk_duration: MAX_DIR_WALK_DURATION,
+            min_project_age_days_override: None,
+            custom_check: None,
+        }
+    }
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Normalizes a Windows path string for case-insensitive comparison:
+/// - converts `/` to `\`
+/// - strips `\\?\` or `\\.\` prefix
+/// - collapses duplicate `\` and `.`
+/// - trims trailing `\`
+/// - lowercases
+pub fn normalize_path_lower(p: &str) -> String {
+    let trimmed = p.trim();
+    let unified = trimmed.replace('/', "\\");
+    let stripped = unified
+        .strip_prefix("\\\\?\\UNC\\")
+        .map(|rest| format!("\\\\{}", rest))
+        .unwrap_or_else(|| {
+            unified
+                .strip_prefix("\\\\?\\")
+                .or_else(|| unified.strip_prefix("\\\\.\\"))
+                .unwrap_or(&unified)
+                .to_string()
+        });
+
+    if stripped.starts_with("\\\\") {
+        // UNC path
+        let rest = stripped.trim_start_matches('\\');
+        let parts: Vec<&str> = rest
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        return format!("\\\\{}", parts.join("\\")).to_lowercase();
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split('\\') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("\\").to_lowercase()
+}
+
+pub fn has_path_traversal(p: &str) -> bool {
+    p.replace('/', "\\").split('\\').any(|seg| seg == "..")
+}
+
+/// Returns true if `norm` is a Windows drive root such as `"c:"` or `"d:"`.
+fn is_drive_root_norm(norm: &str) -> bool {
+    let bytes = norm.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Extracts `"C:\\"` style volume root from a normalized lowercase path (e.g. `"c:\\foo\\bar"` -> `Some("C:\\")`).
+pub fn extract_volume_root(norm: &str) -> Option<String> {
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        Some(format!("{}:\\", drive))
+    } else {
+        None
+    }
+}
+
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+    }
+}
+
+struct ProtectedRoots {
+    /// Paths blocked recursively (the path itself AND all descendants).
+    recursive: Vec<String>,
+    /// Paths blocked only as folders themselves (exact match; children allowed).
+    exact_folders: HashSet<String>,
+    /// User home path (normalized lowercase) for AI-agent data checks.
+    user_home: Option<String>,
+}
+
+fn collect_protected_roots(ctx: &SafetyContext) -> ProtectedRoots {
+    let mut recursive: Vec<String> = Vec::new();
+    let mut exact_folders: HashSet<String> = HashSet::new();
+
+    let mut add_recursive = |raw: &str| {
+        let n = normalize_path_lower(raw);
+        if !n.is_empty() && !recursive.contains(&n) {
+            recursive.push(n);
+        }
+    };
+    let mut add_exact = |raw: &str| {
+        let n = normalize_path_lower(raw);
+        if !n.is_empty() {
+            exact_folders.insert(n);
+        }
+    };
+
+    // Dynamic system roots from environment variables
+    for var in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Ok(val) = env::var(var) {
+            if !val.trim().is_empty() {
+                add_recursive(&val);
+            }
+        }
+    }
+    // Always include standard C:\ defaults as fallback even if an env var is unset
+    add_recursive(r"C:\Windows");
+    add_recursive(r"C:\Program Files");
+    add_recursive(r"C:\Program Files (x86)");
+    add_recursive(r"C:\ProgramData");
+
+    // ATLAS data dirs (never clean ATLAS's own state)
+    add_recursive(&resolve_data_dir_path(false).to_string_lossy());
+    add_recursive(&resolve_data_dir_path(true).to_string_lossy());
+    if let Some(ref dd) = ctx.data_dir {
+        add_recursive(&dd.to_string_lossy());
+    }
+    for extra in &ctx.extra_recursive_protected {
+        add_recursive(&extra.to_string_lossy());
+    }
+
+    // Profile root, AppData roots, Known Folders (protected as folders themselves)
+    let user_home_path = ctx.user_home_override.clone().or_else(|| {
+        env::var("USERPROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    let user_home_norm = user_home_path
+        .as_ref()
+        .map(|p| normalize_path_lower(&p.to_string_lossy()));
+
+    if let Some(ref home) = user_home_path {
+        add_exact(&home.to_string_lossy());
+        for sub in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "Videos",
+            "Music",
+            "OneDrive",
+        ] {
+            add_exact(&home.join(sub).to_string_lossy());
+        }
+    }
+
+    // Also query Windows Known Folders API dynamically (handles redirected Documents/Desktop/OneDrive)
+    if ctx.user_home_override.is_none() {
+        for fid in [
+            &FOLDERID_Desktop,
+            &FOLDERID_Documents,
+            &FOLDERID_Downloads,
+            &FOLDERID_Pictures,
+            &FOLDERID_Videos,
+            &FOLDERID_Music,
+            &FOLDERID_SkyDrive,
+        ] {
+            if let Some(kf) = known_folder_path(fid) {
+                add_exact(&kf.to_string_lossy());
+            }
+        }
+        for var in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "OneDrive",
+            "OneDriveConsumer",
+            "OneDriveCommercial",
+        ] {
+            if let Ok(val) = env::var(var) {
+                if !val.trim().is_empty() {
+                    add_exact(&val);
+                }
+            }
+        }
+    }
+
+    for extra in &ctx.extra_exact_protected {
+        add_exact(&extra.to_string_lossy());
+    }
+
+    ProtectedRoots {
+        recursive,
+        exact_folders,
+        user_home: user_home_norm,
+    }
+}
+
+/// Checks if a normalized lowercase path hits any drive-level system folder
+/// (`<drive>:\recovery`, `<drive>:\system volume information`, `<drive>:\$recycle.bin`).
+fn is_drive_system_dir(norm: &str) -> bool {
+    let parts: Vec<&str> = norm.split('\\').collect();
+    if parts.len() >= 2 && is_drive_root_norm(parts[0]) {
+        return matches!(
+            parts[1],
+            "recovery" | "system volume information" | "$recycle.bin"
+        );
+    }
+    false
+}
+
+/// Checks if a normalized lowercase path is `<drive>:\users`, `<drive>:\users\public`,
+/// or any `<drive>:\users\<profile>` root folder itself.
+fn is_users_or_profile_root_folder(norm: &str) -> bool {
+    let parts: Vec<&str> = norm.split('\\').collect();
+    if parts.len() >= 2 && is_drive_root_norm(parts[0]) && parts[1] == "users" {
+        // `<drive>:\users` (len 2) or `<drive>:\users\<name>` including Public (len 3)
+        return parts.len() == 2 || parts.len() == 3;
+    }
+    false
+}
+
+/// WS12 item 1: Protects AI-agent user data as never-cleanable:
+/// - `~/.claude/` (projects, memory, settings, skills)
+/// - `~/.codex/`
+/// - `~/.gemini/`
+/// - `~/.cursor/` user data
+/// - `~/.continue/`
+/// - `.aider*` history (anywhere)
+/// - `~/.ollama/` config (models stay cleanable as `advanced`)
+/// - any folder named `memory` under these roots
+///
+/// Only explicit `cache`, `logs`, `temp` subfolders under those roots may be cleanable (`moderate`).
+pub fn check_ai_agent_protection(norm: &str, user_home_norm: Option<&str>) -> Option<BlockReason> {
+    let parts: Vec<&str> = norm.split('\\').collect();
+
+    // Protect `.aider*` history files/dirs anywhere (home or project repos)
+    if parts.iter().any(|seg| seg.starts_with(".aider")) {
+        return Some(BlockReason::new(
+            "protected_ai_agent_data",
+            "Protected AI-agent history (.aider*) cannot be cleaned",
+        ));
+    }
+
+    let home = user_home_norm?;
+    let home_prefix = format!("{}\\", home);
+    let rel = norm.strip_prefix(&home_prefix)?;
+    let rel_parts: Vec<&str> = rel.split('\\').filter(|s| !s.is_empty()).collect();
+    let first = *rel_parts.first()?;
+
+    if !AI_AGENT_ROOT_DIRS.contains(&first) {
+        return None;
+    }
+
+    // The AI root folder itself (e.g. ~/.claude, ~/.ollama) is never cleanable
+    if rel_parts.len() == 1 {
+        return Some(BlockReason::new(
+            "protected_ai_agent_data",
+            format!("Protected AI-agent root '{}' cannot be cleaned", first),
+        ));
+    }
+
+    // Any folder named `memory` under these roots is strictly protected
+    if rel_parts[1..].contains(&"memory") {
+        return Some(BlockReason::new(
+            "protected_ai_agent_memory",
+            format!(
+                "Protected AI-agent memory folder under '{}' cannot be cleaned",
+                first
+            ),
+        ));
+    }
+
+    let sub = rel_parts[1];
+
+    // Special case: ~/.ollama/models stays cleanable as `advanced`
+    if first == ".ollama" && sub == "models" {
+        return None;
+    }
+
+    // Only explicit `cache`, `logs`, `temp` subfolders may be cleanable (`moderate`)
+    if AI_AGENT_ALLOWED_SUBDIRS.contains(&sub) {
+        return None;
+    }
+
+    Some(BlockReason::new(
+        "protected_ai_agent_data",
+        format!(
+            "Protected AI-agent data under '{}' cannot be cleaned (only explicit cache/logs/temp subfolders are cleanable)",
+            first
+        ),
+    ))
+}
+
+/// Parses a lowercase Revit backup filename matching `<model>.NNNN.(rvt|rfa)` (`\.\d{4}\.(rvt|rfa)$`).
+/// Returns `Some((model_stem, backup_number, ext))` only when a non-empty stem precedes `.NNNN`.
+/// Master files like `tower.rvt` or `family.rfa` return `None`.
+pub fn parse_revit_backup_filename(file_name_lower: &str) -> Option<(&str, u32, &str)> {
+    let (stem_with_num, ext) = if let Some(s) = file_name_lower.strip_suffix(".rvt") {
+        (s, "rvt")
+    } else {
+        let s = file_name_lower.strip_suffix(".rfa")?;
+        (s, "rfa")
+    };
+    let (model_stem, num_str) = stem_with_num.rsplit_once('.')?;
+    if model_stem.is_empty() || num_str.len() != 4 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = num_str.parse::<u32>().ok()?;
+    Some((model_stem, num, ext))
+}
+
+/// Returns true for Blender backup filenames `.blend1` .. `.blend32` (never master `.blend`).
+pub fn is_blender_backup_filename(file_name_lower: &str) -> bool {
+    let Some((stem, ext)) = file_name_lower.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let Some(num_str) = ext.strip_prefix("blend") else {
+        return false;
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(num_str.parse::<u8>(), Ok(n) if (1..=32).contains(&n) && num_str == n.to_string())
+}
+
+/// Returns true for AutoCAD backup/lock filenames `.bak`, `.sv$`, `.dwl`, `.dwl2` (never master `.dwg`).
+pub fn is_autocad_backup_filename(file_name_lower: &str) -> bool {
+    let Some((stem, ext)) = file_name_lower.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && matches!(ext, "bak" | "sv$" | "dwl" | "dwl2")
+}
+
+/// WS8 item 1: Returns true ONLY for the exact pro-app backup patterns exempted from
+/// `PROTECTED_PRO_EXTS`:
+/// - Revit backups `*.NNNN.rvt` / `*.NNNN.rfa`
+/// - Blender backups `.blend1` .. `.blend32`
+/// - AutoCAD backups/locks `.bak`, `.sv$`, `.dwl`, `.dwl2`
+///
+/// Master files (`.rvt`, `.rfa`, `.dwg`, `.blend`, `.psd`, etc.) remain strictly protected.
+pub fn is_exempt_pro_app_backup(norm_lower: &str) -> bool {
+    let fname = norm_lower.rsplit('\\').next().unwrap_or(norm_lower);
+    parse_revit_backup_filename(fname).is_some()
+        || is_blender_backup_filename(fname)
+        || is_autocad_backup_filename(fname)
+}
+
+fn check_protected_extension(norm: &str) -> Option<BlockReason> {
+    if is_exempt_pro_app_backup(norm) {
+        return None;
+    }
+    if let Some(ext) = Path::new(norm).extension() {
+        let e = format!(".{}", ext.to_string_lossy().to_lowercase());
+        if PROTECTED_PRO_EXTS.contains(&e.as_str()) {
+            return Some(BlockReason::new(
+                "protected_pro_asset",
+                "Protected Engineering/Creative Source Asset",
+            ));
+        }
+    }
+    None
+}
+
+fn check_static_rules(norm: &str, roots: &ProtectedRoots) -> Option<BlockReason> {
+    if norm.is_empty() {
+        return Some(BlockReason::new("empty_path", "Empty Path"));
+    }
+
+    if is_drive_root_norm(norm) {
+        return Some(BlockReason::new(
+            "protected_drive_root",
+            "Protected Drive Root cannot be deleted",
+        ));
+    }
+
+    if is_drive_system_dir(norm) {
+        return Some(BlockReason::new(
+            "protected_system_path",
+            "Protected Windows System Path",
+        ));
+    }
+
+    for r in &roots.recursive {
+        if norm == r || norm.starts_with(&format!("{}\\", r)) {
+            return Some(BlockReason::new(
+                "protected_system_path",
+                "Protected Windows System Path",
+            ));
+        }
+    }
+
+    if is_users_or_profile_root_folder(norm) {
+        return Some(BlockReason::new(
+            "protected_profile_root",
+            "Protected Users / Profile Root folder cannot be deleted",
+        ));
+    }
+
+    if roots.exact_folders.contains(norm) {
+        return Some(BlockReason::new(
+            "protected_known_folder",
+            "Protected System / Known Folder root cannot be deleted",
+        ));
+    }
+
+    if let Some(reason) = check_ai_agent_protection(norm, roots.user_home.as_deref()) {
+        return Some(reason);
+    }
+
+    if let Some(reason) = check_protected_extension(norm) {
+        return Some(reason);
+    }
+
+    None
+}
+
+/// Resolves a path to its canonical DOS path using `GetFinalPathNameByHandleW`.
+/// Resolves `..`, 8.3 short names, and ancestor junctions.
+pub fn canonicalize_with_winapi(path: &Path) -> Result<PathBuf, BlockReason> {
+    let wide = to_wide_null(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| {
+        BlockReason::new(
+            "canonicalize_open_failed",
+            format!("Cannot open path to canonicalize: {}", e),
+        )
+    })?;
+
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(BlockReason::new(
+            "canonicalize_open_failed",
+            "Cannot open path handle for canonicalization",
+        ));
+    }
+
+    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, &mut [], flags) };
+    if needed == 0 {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(BlockReason::new(
+            "canonicalize_failed",
+            "GetFinalPathNameByHandleW failed to determine canonical path length",
+        ));
+    }
+
+    let mut buf = vec![0u16; (needed as usize) + 1];
+    let written = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if written == 0 || (written as usize) >= buf.len() {
+        return Err(BlockReason::new(
+            "canonicalize_failed",
+            "GetFinalPathNameByHandleW failed to resolve canonical path",
+        ));
+    }
+
+    let raw = String::from_utf16_lossy(&buf[..written as usize]);
+    let cleaned = if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{}", rest)
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+
+    Ok(PathBuf::from(cleaned))
+}
+
+fn check_drive_is_fixed(volume_root: &str) -> Result<(), BlockReason> {
+    let wide = to_wide_null(OsStr::new(volume_root));
+    let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    if dtype != DRIVE_FIXED {
+        return Err(BlockReason::new(
+            "non_fixed_drive",
+            format!(
+                "Volume '{}' is not a fixed local drive (type={}) — item would be permanently deleted",
+                volume_root, dtype
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn get_volume_guid_name(volume_root: &str) -> Option<String> {
+    let wide = to_wide_null(OsStr::new(volume_root));
+    let mut buf = [0u16; 128];
+    let ok = unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut buf) };
+    if ok.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    // Extract "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" from "\\?\Volume{...}\"
+    let start = s.find('{')?;
+    let end = s.find('}')?;
+    if end > start {
+        Some(s[start..=end].to_string())
+    } else {
+        None
+    }
+}
+
+/// Checks Windows Recycle Bin availability and capacity for `volume_root`.
+/// Fails closed if the Recycle Bin is disabled or `item_size_bytes` exceeds the bin's max capacity.
+pub fn check_recycle_bin_capacity(
+    volume_root: &str,
+    item_size_bytes: u64,
+) -> Result<(), BlockReason> {
+    // 1. Check Group Policy NoRecycleFiles (HKCU / HKLM)
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let root = RegKey::predef(hive);
+        if let Ok(key) =
+            root.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer")
+        {
+            if let Ok(no_recycle) = key.get_value::<u32, _>("NoRecycleFiles") {
+                if no_recycle != 0 {
+                    return Err(BlockReason::new(
+                        "recycle_bin_disabled",
+                        "Recycle Bin is disabled by Windows policy — item would be permanently deleted",
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Query Recycle Bin via SHQueryRecycleBinW
+    let wide = to_wide_null(OsStr::new(volume_root));
+    let mut rb_info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let hr = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut rb_info) };
+    if hr.is_err() {
+        return Err(BlockReason::new(
+            "recycle_bin_unavailable",
+            format!(
+                "Recycle Bin unavailable on volume '{}' (SHQueryRecycleBinW failed) — item would be permanently deleted",
+                volume_root
+            ),
+        ));
+    }
+
+    // 3. Check per-volume BitBucket registry settings (NukeOnDelete & MaxCapacity)
+    if let Some(vol_guid) = get_volume_guid_name(volume_root) {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let subkey_path = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+            vol_guid
+        );
+        if let Ok(key) = hkcu.open_subkey(&subkey_path) {
+            if let Ok(nuke) = key.get_value::<u32, _>("NukeOnDelete") {
+                if nuke != 0 {
+                    return Err(BlockReason::new(
+                        "recycle_bin_disabled",
+                        format!(
+                            "Recycle Bin is disabled on volume '{}' (NukeOnDelete=1) — item would be permanently deleted",
+                            volume_root
+                        ),
+                    ));
+                }
+            }
+            if let Ok(max_mb) = key.get_value::<u32, _>("MaxCapacity") {
+                let max_bytes = (max_mb as u64).saturating_mul(1_048_576);
+                if max_bytes == 0 || item_size_bytes > max_bytes {
+                    return Err(BlockReason::new(
+                        "exceeds_recycle_bin_quota",
+                        format!(
+                            "Item size ({} bytes) exceeds Recycle Bin maximum capacity ({} MB) on '{}' — item would be permanently deleted",
+                            item_size_bytes, max_mb, volume_root
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Recursively walks a directory to ensure no protected files or protected paths are inside.
+/// Fail-closed: blocks if entry count exceeds `max_entries`, elapsed time exceeds `max_duration`,
+/// or a subdirectory cannot be read.
+fn verify_directory_tree_safe(
+    dir: &Path,
+    roots: &ProtectedRoots,
+    user_exclusions: &[String],
+    max_entries: usize,
+    max_duration: Duration,
+) -> Result<u64, BlockReason> {
+    let start = Instant::now();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut entries_seen: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    while let Some(cur) = stack.pop() {
+        if start.elapsed() > max_duration {
+            return Err(BlockReason::new(
+                "dir_walk_timeout",
+                format!(
+                    "Directory safety verification timed out after {}s (fail-closed)",
+                    max_duration.as_secs()
+                ),
+            ));
+        }
+
+        let rd = fs::read_dir(&cur).map_err(|e| {
+            BlockReason::new(
+                "dir_unreadable",
+                format!(
+                    "Cannot verify directory contents of '{}' (fail-closed): {}",
+                    cur.display(),
+                    e
+                ),
+            )
+        })?;
+
+        for entry_res in rd {
+            entries_seen += 1;
+            if entries_seen > max_entries {
+                return Err(BlockReason::new(
+                    "dir_walk_cap_exceeded",
+                    format!(
+                        "Directory exceeds safety inspection limit of {} entries (fail-closed)",
+                        max_entries
+                    ),
+                ));
+            }
+            if entries_seen.is_multiple_of(4096) && start.elapsed() > max_duration {
+                return Err(BlockReason::new(
+                    "dir_walk_timeout",
+                    format!(
+                        "Directory safety verification timed out after {}s (fail-closed)",
+                        max_duration.as_secs()
+                    ),
+                ));
+            }
+
+            let entry = entry_res.map_err(|e| {
+                BlockReason::new(
+                    "dir_entry_unreadable",
+                    format!("Cannot read directory entry (fail-closed): {}", e),
+                )
+            })?;
+            let child_path = entry.path();
+            let child_norm = normalize_path_lower(&child_path.to_string_lossy());
+
+            // Check protected rules on every descendant
+            if let Some(reason) = check_static_rules(&child_norm, roots) {
+                return Err(BlockReason::new(
+                    "protected_descendant",
+                    format!(
+                        "Directory contains protected item '{}': {}",
+                        child_path.display(),
+                        reason.message
+                    ),
+                ));
+            }
+            if let Err(reason) =
+                crate::settings::check_exclusions_list(&child_norm, user_exclusions)
+            {
+                return Err(BlockReason::new(
+                    "user_excluded",
+                    format!(
+                        "Directory contains user-excluded item '{}': {}",
+                        child_path.display(),
+                        reason.message
+                    ),
+                ));
+            }
+
+            let meta = fs::symlink_metadata(&child_path).map_err(|e| {
+                BlockReason::new(
+                    "dir_entry_metadata_failed",
+                    format!(
+                        "Cannot inspect '{}' (fail-closed): {}",
+                        child_path.display(),
+                        e
+                    ),
+                )
+            })?;
+
+            // Do not descend into reparse points inside a directory (fail closed on embedded junctions too)
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(BlockReason::new(
+                    "embedded_reparse_point",
+                    format!(
+                        "Directory contains a reparse point / junction '{}': blocked for safety",
+                        child_path.display()
+                    ),
+                ));
+            }
+
+            if meta.is_dir() {
+                stack.push(child_path);
+            } else {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    Ok(total_bytes)
+}
+
+/// Primary safety gate used by EVERY destructive path in ATLAS.
+/// Fails closed on any ambiguity, protected path, reparse point, non-fixed drive,
+/// oversized directory, or disabled/insufficient Recycle Bin.
+pub fn check_deletable(path: &Path) -> Result<CanonicalTarget, BlockReason> {
+    check_deletable_with_context(path, &SafetyContext::default())
+}
+
+/// Same as `check_deletable` with configurable `SafetyContext` (for WS4/WS5 hooks and testing).
+pub fn check_deletable_with_context(
+    path: &Path,
+    ctx: &SafetyContext,
+) -> Result<CanonicalTarget, BlockReason> {
+    let raw_str = path.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(BlockReason::new("empty_path", "Empty Path"));
+    }
+
+    let roots = collect_protected_roots(ctx);
+    let settings_dir = ctx
+        .settings_dir
+        .clone()
+        .or_else(|| ctx.data_dir.clone())
+        .unwrap_or_else(|| resolve_data_dir_path(false));
+    let user_exclusions = crate::settings::load_settings(&settings_dir).exclusions;
+
+    // 1. Pre-check syntactic path rules before touching the filesystem
+    //    (blocks drive roots like D:\ even if unmounted, and protected system paths with ..)
+    let pre_norm = normalize_path_lower(trimmed);
+    if let Some(reason) = check_static_rules(&pre_norm, &roots) {
+        return Err(reason);
+    }
+    if has_path_traversal(trimmed) {
+        return Err(BlockReason::new("path_traversal", "Path Traversal Blocked"));
+    }
+    crate::settings::check_exclusions_list(&pre_norm, &user_exclusions)?;
+
+    // 2. Reject reparse points (junctions, symlinks, mount points) BEFORE following them
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| {
+        BlockReason::new(
+            "not_found_or_inaccessible",
+            format!("Path does not exist or cannot be accessed: {}", e),
+        )
+    })?;
+    if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(BlockReason::new(
+            "reparse_point",
+            "Reparse point / junction / symlink is blocked for safety",
+        ));
+    }
+
+    // 3. Canonicalize with GetFinalPathNameByHandleW (resolves .., 8.3 short names, ancestor junctions)
+    let canonical_path = canonicalize_with_winapi(path)?;
+    let canonical_norm = normalize_path_lower(&canonical_path.to_string_lossy());
+
+    // 4. Re-check all protected roots, known folders, AI-agent rules, pro extensions, and user exclusions on canonical path
+    if let Some(reason) = check_static_rules(&canonical_norm, &roots) {
+        return Err(reason);
+    }
+    crate::settings::check_exclusions_list(&canonical_norm, &user_exclusions)?;
+
+    // 5. Drive type check: anything other than DRIVE_FIXED is blocked
+    let volume_root = extract_volume_root(&canonical_norm).ok_or_else(|| {
+        BlockReason::new(
+            "non_fixed_drive",
+            "UNC or non-local path is blocked — item would be permanently deleted",
+        )
+    })?;
+    check_drive_is_fixed(&volume_root)?;
+
+    // 6. Inspect size & if directory, walk recursively with fail-closed caps
+    let is_dir = sym_meta.is_dir();
+    let size_bytes = if is_dir {
+        verify_directory_tree_safe(
+            &canonical_path,
+            &roots,
+            &user_exclusions,
+            ctx.max_walk_entries,
+            ctx.max_walk_duration,
+        )?
+    } else {
+        sym_meta.len()
+    };
+
+    // 7. Recycle Bin check (policy, SHQueryRecycleBinW, and volume max capacity)
+    check_recycle_bin_capacity(&volume_root, size_bytes)?;
+
+    // 8. WS4 project- and git-aware guard (dirty/unpushed/untracked git trees & build-artifact age)
+    crate::project_guard::check_path_for_safety(
+        &canonical_path,
+        ctx.data_dir.as_deref(),
+        ctx.min_project_age_days_override,
+    )?;
+
+    // 9. Optional Phase B extension hook (WS5 settings exclusions / custom tests)
+    if let Some(ref hook) = ctx.custom_check {
+        hook(&canonical_path)?;
+    }
+
+    let mtime_secs = sym_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    Ok(CanonicalTarget {
+        original_path: path.to_path_buf(),
+        canonical_path,
+        normalized_lower: canonical_norm,
+        is_dir,
+        size_bytes,
+        mtime_secs,
+        volume_root,
+    })
+}
+
+/// Fast syntactic-only protection check (does NOT open files or check Recycle Bin).
+/// Useful for non-filesystem checks (e.g., validating a git repo path string) or quick pre-filtering.
+/// Every actual destructive operation MUST still call `check_deletable`.
+pub fn check_path_syntactic(path_str: &str) -> Option<BlockReason> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Some(BlockReason::new("empty_path", "Empty Path"));
+    }
+    let roots = collect_protected_roots(&SafetyContext::default());
+    let norm = normalize_path_lower(trimmed);
+    if let Some(reason) = check_static_rules(&norm, &roots) {
+        return Some(reason);
+    }
+    if has_path_traversal(trimmed) {
+        return Some(BlockReason::new("path_traversal", "Path Traversal Blocked"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("atlas_safety_test_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn blocks_drive_roots_profile_root_and_known_folders() {
+        for raw in [r"C:\", r"D:\", r"c:", r"C:\Users", r"C:\Users\Public"] {
+            let err = check_deletable(Path::new(raw))
+                .expect_err(&format!("Expected '{}' to be blocked", raw));
+            assert!(
+                matches!(
+                    err.code,
+                    "protected_drive_root" | "protected_profile_root" | "protected_known_folder"
+                ),
+                "Unexpected block code for '{}': {:?}",
+                raw,
+                err
+            );
+        }
+
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let err = check_deletable(Path::new(&profile))
+                .expect_err("Expected %USERPROFILE% to be blocked");
+            assert!(matches!(
+                err.code,
+                "protected_profile_root" | "protected_known_folder"
+            ));
+
+            let docs = PathBuf::from(&profile).join("Documents");
+            let err_docs = check_deletable(&docs)
+                .expect_err("Expected %USERPROFILE%\\Documents folder itself to be blocked");
+            assert_eq!(err_docs.code, "protected_known_folder");
+        }
+    }
+
+    #[test]
+    fn allows_file_inside_simulated_known_folder_while_blocking_folder_itself() {
+        let fake_home = make_temp_dir("known_folder");
+        let fake_docs = fake_home.join("Documents");
+        fs::create_dir_all(&fake_docs).unwrap();
+        let child_file = fake_docs.join("report.tmp");
+        fs::write(&child_file, b"hello").unwrap();
+
+        let ctx = SafetyContext {
+            user_home_override: Some(fake_home.clone()),
+            ..Default::default()
+        };
+
+        // Folder itself is blocked
+        let err = check_deletable_with_context(&fake_docs, &ctx)
+            .expect_err("Known folder Documents itself must be blocked");
+        assert_eq!(err.code, "protected_known_folder");
+
+        // File inside Documents is allowed
+        let ok = check_deletable_with_context(&child_file, &ctx)
+            .expect("Regular file inside Documents should be allowed");
+        assert!(!ok.is_dir);
+        assert_eq!(ok.size_bytes, 5);
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn blocks_folder_containing_rvt_file() {
+        let root = make_temp_dir("rvt_folder");
+        let nested = root.join("sub").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("tower.rvt"), b"revit model").unwrap();
+        fs::write(root.join("notes.tmp"), b"temp").unwrap();
+
+        let err = check_deletable(&root).expect_err("Folder containing .rvt must be blocked");
+        assert_eq!(err.code, "protected_descendant");
+        assert!(err.message.to_lowercase().contains(".rvt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocks_junction_reparse_point() {
+        let root = make_temp_dir("junction");
+        let target = root.join("real_target");
+        let link = root.join("my_junction");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.txt"), b"data").unwrap();
+
+        // Create NTFS directory junction via cmd /c mklink /J (works without admin!)
+        let status = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = check_deletable(&link).expect_err("Junction must be blocked");
+        assert_eq!(err.code, "reparse_point");
+
+        // Also deleting a parent containing a junction must be blocked
+        let err_parent = check_deletable(&root).expect_err("Parent of junction must be blocked");
+        assert_eq!(err_parent.code, "embedded_reparse_point");
+
+        // Clean up junction safely using rmdir (does not delete target)
+        let _ = Command::new("cmd")
+            .args(["/c", "rmdir", &link.to_string_lossy()])
+            .status();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protects_ai_agent_data_and_allows_explicit_cache_logs_temp() {
+        let fake_home = make_temp_dir("ai_agent");
+
+        // Create protected AI-agent paths
+        let protected_paths = [
+            fake_home
+                .join(".claude")
+                .join("projects")
+                .join("p1")
+                .join("memory")
+                .join("notes.md"),
+            fake_home.join(".claude").join("settings.json"),
+            fake_home
+                .join(".claude")
+                .join("skills")
+                .join("my-skill")
+                .join("SKILL.md"),
+            fake_home.join(".codex").join("config.toml"),
+            fake_home.join(".gemini").join("settings.json"),
+            fake_home.join(".cursor").join("User").join("settings.json"),
+            fake_home.join(".continue").join("config.json"),
+            fake_home.join(".aider.chat.history.md"),
+            fake_home.join("work").join(".aider.input.history"),
+            fake_home.join(".ollama").join("id_ed25519"),
+            fake_home
+                .join(".claude")
+                .join("cache")
+                .join("memory")
+                .join("sneaky.txt"),
+        ];
+
+        for p in &protected_paths {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, b"secret").unwrap();
+        }
+
+        // Create cleanable explicit cache/logs/temp and ollama models
+        let allowed_paths = [
+            fake_home.join(".claude").join("cache").join("tmp.bin"),
+            fake_home.join(".claude").join("logs").join("session.log"),
+            fake_home.join(".claude").join("temp").join("scratch.tmp"),
+            fake_home.join(".codex").join("logs").join("run.log"),
+            fake_home.join(".gemini").join("cache").join("index.tmp"),
+            fake_home.join(".cursor").join("logs").join("app.log"),
+            fake_home.join(".continue").join("cache").join("c.tmp"),
+            fake_home
+                .join(".ollama")
+                .join("models")
+                .join("blobs")
+                .join("sha256-123"),
+        ];
+
+        for p in &allowed_paths {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, b"cache").unwrap();
+        }
+
+        let ctx = SafetyContext {
+            user_home_override: Some(fake_home.clone()),
+            ..Default::default()
+        };
+
+        for p in &protected_paths {
+            let res = check_deletable_with_context(p, &ctx);
+            assert!(
+                res.is_err(),
+                "Expected AI-agent path to be BLOCKED: {}",
+                p.display()
+            );
+        }
+
+        // AI-agent root directories themselves must be blocked
+        for root_name in AI_AGENT_ROOT_DIRS {
+            let root_p = fake_home.join(root_name);
+            let res = check_deletable_with_context(&root_p, &ctx);
+            assert!(
+                res.is_err(),
+                "Expected AI-agent root to be BLOCKED: {}",
+                root_p.display()
+            );
+        }
+
+        for p in &allowed_paths {
+            let res = check_deletable_with_context(p, &ctx);
+            assert!(
+                res.is_ok(),
+                "Expected explicit cache/logs/temp/ollama-models path to be ALLOWED: {} (err: {:?})",
+                p.display(),
+                res.err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn dir_walk_fails_closed_when_entry_cap_exceeded() {
+        let root = make_temp_dir("walk_cap");
+        for i in 0..10 {
+            fs::write(root.join(format!("f{}.tmp", i)), b"x").unwrap();
+        }
+
+        let ctx = SafetyContext {
+            max_walk_entries: 5,
+            ..Default::default()
+        };
+
+        let err = check_deletable_with_context(&root, &ctx)
+            .expect_err("Must fail closed when walk cap exceeded");
+        assert_eq!(err.code, "dir_walk_cap_exceeded");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_exclusions_from_settings_are_enforced() {
+        let data_dir = make_temp_dir("exclusions_data");
+        let work_dir = make_temp_dir("exclusions_work");
+        let kept_file = work_dir.join("keep_me.bak");
+        let normal_file = work_dir.join("disposable.tmp");
+        let kept_sub = work_dir.join("protected_sub");
+        fs::create_dir_all(&kept_sub).unwrap();
+        let nested_file = kept_sub.join("notes.txt");
+
+        fs::write(&kept_file, b"important").unwrap();
+        fs::write(&normal_file, b"temp").unwrap();
+        fs::write(&nested_file, b"nested").unwrap();
+
+        let settings = crate::settings::AtlasSettings {
+            exclusions: vec!["*.bak".to_string(), kept_sub.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        let ctx = SafetyContext {
+            data_dir: Some(data_dir.clone()),
+            ..Default::default()
+        };
+
+        let err_glob = check_deletable_with_context(&kept_file, &ctx)
+            .expect_err("Glob-excluded file must be blocked");
+        assert_eq!(err_glob.code, "user_excluded");
+
+        let err_nested = check_deletable_with_context(&nested_file, &ctx)
+            .expect_err("Prefix-excluded file must be blocked");
+        assert_eq!(err_nested.code, "user_excluded");
+
+        let err_parent = check_deletable_with_context(&work_dir, &ctx)
+            .expect_err("Parent dir containing excluded file must be blocked");
+        assert_eq!(err_parent.code, "user_excluded");
+
+        assert!(
+            check_deletable_with_context(&normal_file, &ctx).is_ok(),
+            "Non-excluded temp file should be allowed"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+}

@@ -12,7 +12,10 @@ pub fn norm_win_path(path: &str) -> String {
     if p.is_empty() {
         return String::new();
     }
-    if let Some(rest) = p.strip_prefix("\\\\?\\").or_else(|| p.strip_prefix("\\\\.\\")) {
+    if let Some(rest) = p
+        .strip_prefix("\\\\?\\")
+        .or_else(|| p.strip_prefix("\\\\.\\"))
+    {
         p = rest.to_string();
     }
     let has_unc = p.starts_with("\\\\");
@@ -105,7 +108,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
             let mut removed_largest_count: u64 = 0;
             let mut removed_largest_bytes: u64 = 0;
 
-            if let Some(largest) = storage.get("largest_files").and_then(|v| v.as_array()).cloned() {
+            if let Some(largest) = storage
+                .get("largest_files")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 let mut kept = Vec::with_capacity(largest.len());
                 for entry in largest {
                     let ep = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -128,9 +135,13 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
             }
 
-            if let Some(buckets) = storage.get_mut("special_buckets").and_then(|v| v.as_array_mut()) {
+            if let Some(buckets) = storage
+                .get_mut("special_buckets")
+                .and_then(|v| v.as_array_mut())
+            {
                 for bucket in buckets.iter_mut() {
-                    let Some(examples) = bucket.get("examples").and_then(|v| v.as_array()).cloned() else {
+                    let Some(examples) = bucket.get("examples").and_then(|v| v.as_array()).cloned()
+                    else {
                         continue;
                     };
                     let mut kept_ex = Vec::with_capacity(examples.len());
@@ -206,7 +217,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
     let dups_path = data_dir.join("duplicates.json");
     if let Some(mut dups) = safe_read_json(&dups_path) {
         if dups.is_object() {
-            if let Some(groups) = dups.get("verified_groups").and_then(|v| v.as_array()).cloned() {
+            if let Some(groups) = dups
+                .get("verified_groups")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 prev_dup_recoverable_bytes = dups
                     .get("summary")
                     .and_then(|s| s.get("total_recoverable_bytes"))
@@ -214,7 +229,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .unwrap_or_else(|| {
                         groups
                             .iter()
-                            .map(|g| g.get("recoverable_bytes").and_then(|v| v.as_u64()).unwrap_or(0))
+                            .map(|g| {
+                                g.get("recoverable_bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            })
                             .sum()
                     });
 
@@ -229,7 +248,10 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                         .and_then(|v| v.as_u64())
                         .filter(|&b| b > 0)
                         .unwrap_or_else(|| {
-                            let mb = g.get("file_size_mb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let mb = g
+                                .get("file_size_mb")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
                             (mb * 1_048_576.0).round().max(0.0) as u64
                         });
 
@@ -256,13 +278,18 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                             continue;
                         }
                         let rec_bytes = fsize_bytes * ((kept_files.len() - 1) as u64);
-                        if !kept_files
-                            .iter()
-                            .any(|f| f.get("is_recommended_keep").and_then(|v| v.as_bool()).unwrap_or(false))
-                        {
+                        if !kept_files.iter().any(|f| {
+                            f.get("is_recommended_keep")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        }) {
                             if let Some(first) = kept_files.get_mut(0) {
                                 first["is_recommended_keep"] = json!(true);
-                                let keep_p = first.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let keep_p = first
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 g["recommended_keep"] = json!(keep_p);
                             }
                         }
@@ -281,7 +308,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
             }
 
-            if let Some(near) = dups.get("near_duplicates").and_then(|v| v.as_array()).cloned() {
+            if let Some(near) = dups
+                .get("near_duplicates")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 let mut new_near = Vec::with_capacity(near.len());
                 let mut near_changed = false;
                 for mut ng in near {
@@ -326,7 +357,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .unwrap_or_default();
                 new_dup_recoverable_bytes = vgroups
                     .iter()
-                    .map(|g| g.get("recoverable_bytes").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map(|g| {
+                        g.get("recoverable_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                    })
                     .sum();
                 let redundant_files: usize = vgroups
                     .iter()
@@ -347,11 +382,20 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
                 if let Some(d_sum) = dups.get_mut("summary").and_then(|v| v.as_object_mut()) {
                     d_sum.insert("verified_groups_count".to_string(), json!(vgroups.len()));
-                    d_sum.insert("verified_redundant_files".to_string(), json!(redundant_files));
-                    d_sum.insert("total_recoverable_bytes".to_string(), json!(new_dup_recoverable_bytes));
+                    d_sum.insert(
+                        "verified_redundant_files".to_string(),
+                        json!(redundant_files),
+                    );
+                    d_sum.insert(
+                        "total_recoverable_bytes".to_string(),
+                        json!(new_dup_recoverable_bytes),
+                    );
                     d_sum.insert(
                         "total_recoverable_gb".to_string(),
-                        json!(round_dp((new_dup_recoverable_bytes as f64) / 1_073_741_824.0, 3)),
+                        json!(round_dp(
+                            (new_dup_recoverable_bytes as f64) / 1_073_741_824.0,
+                            3
+                        )),
                     );
                     if let Some(nl) = near_len {
                         d_sum.insert("near_duplicate_groups_count".to_string(), json!(nl));
@@ -460,7 +504,10 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
             }
 
             if recoverable_delta_gb > 0.0 {
-                if let Some(v) = kpis.get("estimated_recoverable_gb").and_then(|v| v.as_f64()) {
+                if let Some(v) = kpis
+                    .get("estimated_recoverable_gb")
+                    .and_then(|v| v.as_f64())
+                {
                     kpis.insert(
                         "estimated_recoverable_gb".to_string(),
                         json!(round_dp((v - recoverable_delta_gb).max(0.0), 2)),
@@ -496,11 +543,8 @@ mod tests {
     use std::fs;
 
     fn make_temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "atlas_sync_test_{}_{}",
-            label,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("atlas_sync_test_{}_{}", label, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -590,19 +634,34 @@ mod tests {
         let dups = safe_read_json(&dir.join("duplicates.json")).unwrap();
         assert_eq!(dups["verified_groups"].as_array().unwrap().len(), 0);
         assert_eq!(dups["summary"]["verified_groups_count"].as_u64(), Some(0));
-        assert_eq!(dups["summary"]["verified_redundant_files"].as_u64(), Some(0));
+        assert_eq!(
+            dups["summary"]["verified_redundant_files"].as_u64(),
+            Some(0)
+        );
 
         let storage = safe_read_json(&dir.join("storage.json")).unwrap();
         assert_eq!(storage["largest_files"].as_array().unwrap().len(), 1);
-        assert_eq!(storage["summary"]["total_files_inspected"].as_u64(), Some(99));
+        assert_eq!(
+            storage["summary"]["total_files_inspected"].as_u64(),
+            Some(99)
+        );
 
         let forgotten = safe_read_json(&dir.join("forgotten_files.json")).unwrap();
-        assert_eq!(forgotten["large_forgotten_files"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            forgotten["large_forgotten_files"].as_array().unwrap().len(),
+            0
+        );
 
         let summary = safe_read_json(&dir.join("summary.json")).unwrap();
-        assert_eq!(summary["kpis"]["verified_duplicate_groups"].as_u64(), Some(0));
+        assert_eq!(
+            summary["kpis"]["verified_duplicate_groups"].as_u64(),
+            Some(0)
+        );
         assert_eq!(summary["kpis"]["files_inspected"].as_u64(), Some(99));
-        assert_eq!(summary["kpis"]["estimated_recoverable_gb"].as_f64(), Some(4.0));
+        assert_eq!(
+            summary["kpis"]["estimated_recoverable_gb"].as_f64(),
+            Some(4.0)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -616,6 +675,284 @@ mod tests {
 
         let res2 = sync_after_recycle(&[], &dir);
         assert_eq!(res2["removed_paths_count"].as_u64(), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_updates_special_buckets_kpis_and_leaves_no_tmp_files() {
+        let dir = make_temp_dir("buckets_atomic");
+        let gb: u64 = 1_073_741_824;
+        let file_a = r"D:\Downloads\BigArchive.zip";
+        let file_b = r"D:\Downloads\KeepMe.iso";
+
+        atomic_write_json(
+            &dir.join("storage.json"),
+            &json!({
+                "summary": {
+                    "total_files_inspected": 1000,
+                    "total_scanned_gb": 50.0,
+                    "total_used_gb": 200.0,
+                    "total_free_gb": 100.0
+                },
+                "largest_files": [
+                    {"path": file_a, "name": "BigArchive.zip", "bytes": 2 * gb, "mb": 2048.0, "gb": 2.0},
+                    {"path": file_b, "name": "KeepMe.iso", "bytes": gb, "mb": 1024.0, "gb": 1.0}
+                ],
+                "special_buckets": [
+                    {
+                        "bucket": "Downloads",
+                        "count": 10,
+                        "bytes": 5 * gb,
+                        "gb": 5.0,
+                        "examples": [{"path": file_a, "size_mb": 2048.0}]
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        atomic_write_json(
+            &dir.join("summary.json"),
+            &json!({
+                "kpis": {
+                    "files_inspected": 1000,
+                    "total_used_gb": 200.0,
+                    "total_free_gb": 100.0,
+                    "estimated_recoverable_gb": 10.0,
+                    "low_risk_recoverable_gb": 6.0,
+                    "verified_duplicate_files": 0,
+                    "verified_duplicate_groups": 0
+                }
+            }),
+        )
+        .unwrap();
+
+        let res = sync_after_recycle(&[file_a.to_string()], &dir);
+        assert_eq!(res["removed_paths_count"].as_u64(), Some(1));
+        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(2 * gb));
+
+        // Ensure no leftover .tmp files exist in data_dir
+        let tmp_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_files.is_empty());
+
+        let storage = safe_read_json(&dir.join("storage.json")).unwrap();
+        assert_eq!(storage["largest_files"].as_array().unwrap().len(), 1);
+        assert_eq!(storage["largest_files"][0]["path"].as_str(), Some(file_b));
+        assert_eq!(storage["summary"]["total_scanned_gb"].as_f64(), Some(48.0));
+        assert_eq!(storage["summary"]["total_used_gb"].as_f64(), Some(198.0));
+        assert_eq!(storage["summary"]["total_free_gb"].as_f64(), Some(102.0));
+        assert_eq!(storage["special_buckets"][0]["count"].as_u64(), Some(9));
+        assert_eq!(
+            storage["special_buckets"][0]["examples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let summary = safe_read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(summary["kpis"]["total_used_gb"].as_f64(), Some(198.0));
+        assert_eq!(summary["kpis"]["total_free_gb"].as_f64(), Some(102.0));
+        assert_eq!(
+            summary["kpis"]["estimated_recoverable_gb"].as_f64(),
+            Some(8.0)
+        );
+        assert_eq!(
+            summary["kpis"]["low_risk_recoverable_gb"].as_f64(),
+            Some(4.0)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_promotes_new_recommended_keep_and_prunes_near_duplicates() {
+        let dir = make_temp_dir("dup_retention");
+        let mb: u64 = 1_048_576;
+        let f_size_1 = 512 * mb;
+        let f_size_2 = 256 * mb;
+
+        atomic_write_json(
+            &dir.join("duplicates.json"),
+            &json!({
+                "summary": {
+                    "verified_groups_count": 2,
+                    "verified_redundant_files": 3,
+                    "total_recoverable_bytes": f_size_1 + 2 * f_size_2,
+                    "total_recoverable_gb": 1.0,
+                    "near_duplicate_groups_count": 1
+                },
+                "verified_groups": [
+                    {
+                        "hash_sha256": "aaa111",
+                        "file_size_bytes": f_size_1,
+                        "file_size_mb": 512.0,
+                        "copies": 2,
+                        "recoverable_bytes": f_size_1,
+                        "recoverable_mb": 512.0,
+                        "recommended_keep": r"D:\Media\clip.mp4",
+                        "files": [
+                            {"name": "clip.mp4", "path": r"D:\Media\clip.mp4", "is_recommended_keep": true},
+                            {"name": "clip_copy.mp4", "path": r"D:\Downloads\clip_copy.mp4", "is_recommended_keep": false}
+                        ]
+                    },
+                    {
+                        "hash_sha256": "bbb222",
+                        "file_size_bytes": f_size_2,
+                        "file_size_mb": 256.0,
+                        "copies": 3,
+                        "recoverable_bytes": 2 * f_size_2,
+                        "recoverable_mb": 512.0,
+                        "recommended_keep": r"D:\Docs\report.pdf",
+                        "files": [
+                            {"name": "report.pdf", "path": r"D:\Docs\report.pdf", "is_recommended_keep": true},
+                            {"name": "report_1.pdf", "path": r"D:\Downloads\report_1.pdf", "is_recommended_keep": false},
+                            {"name": "report_2.pdf", "path": r"D:\Temp\report_2.pdf", "is_recommended_keep": false}
+                        ]
+                    }
+                ],
+                "near_duplicates": [
+                    {
+                        "normalized_name": "draft.pdf",
+                        "count": 2,
+                        "total_mb": 40.0,
+                        "files": [
+                            {"path": r"D:\Docs\draft_v1.pdf", "size_mb": 20.0},
+                            {"path": r"D:\Docs\draft_v2.pdf", "size_mb": 20.0}
+                        ]
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let res = sync_after_recycle(
+            &[
+                r"D:\Downloads\clip_copy.mp4".to_string(),
+                r"D:\Docs\report.pdf".to_string(),
+                r"D:\Docs\draft_v1.pdf".to_string(),
+            ],
+            &dir,
+        );
+        assert_eq!(res["pruned_duplicate_groups"].as_u64(), Some(1));
+
+        let dups = safe_read_json(&dir.join("duplicates.json")).unwrap();
+        assert_eq!(dups["verified_groups"].as_array().unwrap().len(), 1);
+        let remaining = &dups["verified_groups"][0];
+        assert_eq!(remaining["hash_sha256"].as_str(), Some("bbb222"));
+        assert_eq!(remaining["copies"].as_u64(), Some(2));
+        assert_eq!(remaining["recoverable_bytes"].as_u64(), Some(f_size_2));
+        assert_eq!(
+            remaining["recommended_keep"].as_str(),
+            Some(r"D:\Downloads\report_1.pdf")
+        );
+        assert_eq!(
+            remaining["files"][0]["is_recommended_keep"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(dups["near_duplicates"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            dups["summary"]["near_duplicate_groups_count"].as_u64(),
+            Some(0)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_matches_extended_prefix_and_directory_without_sibling_collision() {
+        let dir = make_temp_dir("dir_prefix");
+        let gb: u64 = 1_073_741_824;
+        let mb: u64 = 1_048_576;
+
+        atomic_write_json(
+            &dir.join("storage.json"),
+            &json!({
+                "summary": {"total_files_inspected": 50, "total_scanned_gb": 10.0},
+                "largest_files": [
+                    {"path": r"C:\Users\Demo\Downloads\VIDEO.MP4", "bytes": gb, "mb": 1024.0},
+                    {"path": r"D:\Cache\BuildOut\nested\blob.bin", "bytes": 512 * mb, "mb": 512.0},
+                    {"path": r"D:\Cache\BuildOutOther\keep.bin", "bytes": 512 * mb, "mb": 512.0}
+                ]
+            }),
+        )
+        .unwrap();
+
+        atomic_write_json(
+            &dir.join("duplicates.json"),
+            &json!({
+                "summary": {
+                    "verified_groups_count": 1,
+                    "verified_redundant_files": 1,
+                    "total_recoverable_bytes": gb,
+                    "total_recoverable_gb": 1.0
+                },
+                "verified_groups": [{
+                    "file_size_bytes": gb,
+                    "copies": 2,
+                    "recoverable_bytes": gb,
+                    "files": [
+                        {"path": r"D:\Library\video.mp4", "is_recommended_keep": true},
+                        {"path": r"C:\Users\Demo\Downloads\VIDEO.MP4", "is_recommended_keep": false}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+
+        let res = sync_after_recycle(
+            &[
+                r"\\?\c:/users/demo/downloads/video.mp4".to_string(),
+                "d:/cache/buildout/".to_string(),
+            ],
+            &dir,
+        );
+        assert_eq!(res["removed_paths_count"].as_u64(), Some(2));
+        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(gb + 512 * mb));
+
+        let storage = safe_read_json(&dir.join("storage.json")).unwrap();
+        let remaining: Vec<&str> = storage["largest_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["path"].as_str())
+            .collect();
+        assert_eq!(remaining, vec![r"D:\Cache\BuildOutOther\keep.bin"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_tolerates_corrupt_storage_and_partial_duplicates_json() {
+        let dir = make_temp_dir("corrupt_partial");
+        fs::write(dir.join("storage.json"), "{corrupt json").unwrap();
+        atomic_write_json(
+            &dir.join("duplicates.json"),
+            &json!({
+                "verified_groups": [{
+                    "file_size_mb": 100.0,
+                    "files": [
+                        {"path": r"D:\A\x.bin", "is_recommended_keep": true},
+                        {"path": r"D:\B\x.bin", "is_recommended_keep": false}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+
+        let res = sync_after_recycle(&[r"d:\b\x.bin".to_string()], &dir);
+        assert_eq!(res["updated_files"], json!(["duplicates.json"]));
+        assert_eq!(res["pruned_duplicate_groups"].as_u64(), Some(1));
+
+        let dups = safe_read_json(&dir.join("duplicates.json")).unwrap();
+        assert_eq!(dups["verified_groups"].as_array().unwrap().len(), 0);
+        assert_eq!(dups["summary"]["verified_groups_count"].as_u64(), Some(0));
+        assert_eq!(dups["summary"]["total_recoverable_bytes"].as_u64(), Some(0));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

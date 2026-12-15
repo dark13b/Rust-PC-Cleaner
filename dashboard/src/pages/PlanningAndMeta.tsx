@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
-import { CheckSquare, Square, Download, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
-import { AtlasBundle, Lang, PageId, exportCSV, exportJSON, fmtGB, fmtTime } from '../types';
+import { Download, RefreshCw, ShieldCheck, Sparkles, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
+import {
+  AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
+  exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
+} from '../types';
 import { useI18n } from '../i18n';
-import { Badge, BentoCard, FreshnessBar, PathActions, severityTone } from '../components/UiPrimitives';
+import { Badge, BentoCard, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
 import { fireConfettiBurst } from '../components/DesignSpells';
 import { LanguageSelector } from '../components/LanguageSelector';
 
@@ -18,26 +21,59 @@ interface CommonProps {
   onSetLang: (l: Lang) => void;
   onTriggerRescan: (cat: string) => void;
   scanStatus: any;
+  settings?: AtlasSettings;
+  onSaveSettings?: (next: AtlasSettings) => Promise<void>;
+  onIgnoreDuplicate?: (hash: string) => Promise<void>;
+  onUnignoreDuplicate?: (hash: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 /* ==================== 15. CLEANUP PLANNER ==================== */
-export function CleanupPlannerPage({ bundle }: CommonProps) {
+export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
   const { t } = useI18n();
   const plan = bundle.cleanup_plan || {};
   const actions = plan.actions || [];
   const storageSum = bundle.storage?.summary || {};
+  const [simView, setSimView] = useState<'chart' | 'table'>('chart');
+
+  // WS5: Only `safe` items are preselected by default.
   const [selected, setSelected] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
     actions.forEach((a: any) => {
-      if (a.risk_tier === 'Low-Risk') init[a.id] = true;
+      if (normalizeRiskTier(a.risk || a.risk_tier) === 'safe') init[a.id] = true;
     });
     return init;
   });
-  const [riskFilter, setRiskFilter] = useState<string>('All');
+  const [riskFilter, setRiskFilter] = useState<'All' | RiskTier>('All');
   const [confFilter, setConfFilter] = useState<string>('All');
 
+  const categories: string[] = useMemo(() => {
+    const set = new Set<string>();
+    actions.forEach((a: any) => set.add(a.category || 'General'));
+    return Array.from(set);
+  }, [actions]);
+
+  const toggleCategory = (cat: string) => {
+    const inCat = actions.filter((a: any) => (a.category || 'General') === cat);
+    const allSel = inCat.length > 0 && inCat.every((a: any) => !!selected[a.id]);
+    const next = { ...selected };
+    inCat.forEach((a: any) => {
+      next[a.id] = !allSel;
+    });
+    setSelected(next);
+  };
+
+  const selectSafeOnly = () => {
+    const next: Record<string, boolean> = {};
+    actions.forEach((a: any) => {
+      if (normalizeRiskTier(a.risk || a.risk_tier) === 'safe') next[a.id] = true;
+    });
+    setSelected(next);
+  };
+
   const filtered = actions.filter((a: any) => {
-    if (riskFilter !== 'All' && a.risk_tier !== riskFilter) return false;
+    const tier = normalizeRiskTier(a.risk || a.risk_tier);
+    if (riskFilter !== 'All' && tier !== riskFilter) return false;
     if (confFilter !== 'All' && a.confidence !== confFilter) return false;
     return true;
   });
@@ -46,6 +82,10 @@ export function CleanupPlannerPage({ bundle }: CommonProps) {
     () => actions.reduce((acc: number, a: any) => (selected[a.id] ? acc + (a.recoverable_gb || 0) : acc), 0),
     [actions, selected]
   );
+
+  const safeGb = plan.totals?.safe_gb ?? plan.totals?.low_risk_gb ?? 0;
+  const moderateGb = plan.totals?.moderate_gb ?? plan.totals?.moderate_risk_gb ?? 0;
+  const advancedGb = plan.totals?.advanced_gb ?? plan.totals?.archive_gb ?? 0;
 
   const usedBefore = storageSum.total_used_gb || 0;
   const freeBefore = storageSum.total_free_gb || 0;
@@ -58,11 +98,11 @@ export function CleanupPlannerPage({ bundle }: CommonProps) {
     },
   ];
 
-  const riskOptions = [
+  const riskOptions: { id: 'All' | RiskTier; label: string }[] = [
     { id: 'All', label: t('common.all') },
-    { id: 'Low-Risk', label: t('cleanup.lowRisk') },
-    { id: 'Moderate-Risk', label: t('cleanup.moderate') },
-    { id: 'Archive', label: t('cleanup.archive') },
+    { id: 'safe', label: t('risk.safe') },
+    { id: 'moderate', label: t('risk.moderate') },
+    { id: 'advanced', label: t('risk.advanced') },
   ];
 
   return (
@@ -77,114 +117,204 @@ export function CleanupPlannerPage({ bundle }: CommonProps) {
           subtitle={t('cleanup.calcSub')}
         >
           <div className="text-4xl font-extrabold tracking-tight text-blue-600" dir="ltr">{fmtGB(selectedGB)}</div>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 text-xs text-slate-600">
             {t('cleanup.selectedFrom', { size: fmtGB(plan.totals?.total_recoverable_gb) })}
           </p>
+          <div className="mt-2">
+            <Badge tone={(settings?.exclusions?.length ?? 0) > 0 ? 'violet' : 'neutral'}>
+              {t('prompt.excludedByRules', { count: settings?.exclusions?.length ?? 0 })}
+            </Badge>
+          </div>
           <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs">
             <div className="rounded-xl bg-white border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-400">{t('cleanup.lowRisk')}</div>
-              <div className="font-bold text-blue-600" dir="ltr">{fmtGB(plan.totals?.low_risk_gb)}</div>
+              <div className="text-[10px] text-slate-500">{t('risk.safe')}</div>
+              <div className="font-bold text-blue-600" dir="ltr">{fmtGB(safeGb)}</div>
             </div>
             <div className="rounded-xl bg-white border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-400">{t('cleanup.moderate')}</div>
-              <div className="font-bold text-amber-600" dir="ltr">{fmtGB(plan.totals?.moderate_risk_gb)}</div>
+              <div className="text-[10px] text-slate-500">{t('risk.moderate')}</div>
+              <div className="font-bold text-amber-700" dir="ltr">{fmtGB(moderateGb)}</div>
             </div>
             <div className="rounded-xl bg-white border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-400">{t('cleanup.archive')}</div>
-              <div className="font-bold text-violet-600" dir="ltr">{fmtGB(plan.totals?.archive_gb)}</div>
+              <div className="text-[10px] text-slate-500">{t('risk.advanced')}</div>
+              <div className="font-bold text-rose-700" dir="ltr">{fmtGB(advancedGb)}</div>
             </div>
           </div>
           <div className="mt-4 flex flex-wrap gap-2">
             <button
+              type="button"
               onClick={() => {
                 fireConfettiBurst();
                 exportCSV(actions.filter((a: any) => selected[a.id]), 'atlas_approved_cleanup_queue.csv');
               }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" /> {t('cleanup.exportCsv')}
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.exportCsv')}
             </button>
             <button
+              type="button"
               onClick={() => fireConfettiBurst()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5" /> {t('cleanup.previewCelebration')}
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.previewCelebration')}
             </button>
           </div>
         </BentoCard>
 
-        <BentoCard className="lg:col-span-7" title={t('cleanup.simTitle')} subtitle={t('cleanup.simSub')}>
-          <div className="h-56" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={simData} layout="vertical" margin={{ left: 30, right: 20 }}>
-                <XAxis type="number" tick={{ fontSize: 11 }} />
-                <YAxis type="category" dataKey="state" width={120} tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v: any) => [`${v} GB`]} />
-                <Legend />
-                <Bar dataKey="UsedGB" stackId="a" fill="#7C3AED" name={t('cleanup.usedGb')} radius={[0, 0, 0, 0]} />
-                <Bar dataKey="FreeGB" stackId="a" fill="#3B82F6" name={t('cleanup.freeGb')} radius={[0, 8, 8, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+        <BentoCard
+          className="lg:col-span-7"
+          title={t('cleanup.simTitle')}
+          subtitle={t('cleanup.simSub')}
+          action={<ChartTableToggle mode={simView} onChange={setSimView} />}
+        >
+          {simView === 'chart' ? (
+            <div className="h-56" dir="ltr" role="img" aria-label={t('cleanup.simTitle')}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={simData} layout="vertical" margin={{ left: 30, right: 20 }}>
+                  <XAxis type="number" tick={{ fontSize: 11 }} />
+                  <YAxis type="category" dataKey="state" width={120} tick={{ fontSize: 11 }} />
+                  <Tooltip formatter={(v: any) => [`${v} GB`]} />
+                  <Legend />
+                  <Bar dataKey="UsedGB" stackId="a" fill="#7C3AED" name={t('cleanup.usedGb')} radius={[0, 0, 0, 0]} />
+                  <Bar dataKey="FreeGB" stackId="a" fill="#3B82F6" name={t('cleanup.freeGb')} radius={[0, 8, 8, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-start text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-600">
+                    <th className="py-2 pe-3">{t('common.status')}</th>
+                    <th className="py-2 pe-3">{t('cleanup.usedGb')}</th>
+                    <th className="py-2">{t('cleanup.freeGb')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {simData.map((row) => (
+                    <tr key={row.state}>
+                      <td className="py-2.5 pe-3 font-semibold text-slate-800">{row.state}</td>
+                      <td className="py-2.5 pe-3 font-mono" dir="ltr">{row.UsedGB} GB</td>
+                      <td className="py-2.5 font-mono text-blue-700" dir="ltr">{row.FreeGB} GB</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </BentoCard>
       </div>
 
-      {/* Filters + Action Cards */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs font-medium text-slate-500">{t('cleanup.riskLabel')}</span>
-        {riskOptions.map((r) => (
-          <button
-            key={r.id}
-            onClick={() => setRiskFilter(r.id)}
-            className={`rounded-xl px-3 py-1.5 text-xs font-medium cursor-pointer ${riskFilter === r.id ? 'bg-blue-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
-          >
-            {r.label}
-          </button>
-        ))}
-        <span className="ms-3 text-xs font-medium text-slate-500">{t('cleanup.confidenceLabel')}</span>
-        {['All', 'High', 'Medium'].map((c) => (
-          <button
-            key={c}
-            onClick={() => setConfFilter(c)}
-            className={`rounded-xl px-3 py-1.5 text-xs font-medium cursor-pointer ${confFilter === c ? 'bg-violet-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
-          >
-            {c === 'All' ? t('common.all') : c}
-          </button>
-        ))}
+      {/* Risk Filters + Category Toggles (WS12 #3) */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-slate-600">{t('cleanup.riskLabel')}</span>
+          {riskOptions.map((r) => (
+            <button
+              type="button"
+              key={r.id}
+              aria-pressed={riskFilter === r.id}
+              onClick={() => setRiskFilter(r.id)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-medium cursor-pointer ${riskFilter === r.id ? 'bg-blue-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
+            >
+              {r.label}
+            </button>
+          ))}
+          <span className="ms-3 text-xs font-medium text-slate-600">{t('cleanup.confidenceLabel')}</span>
+          {['All', 'High', 'Medium'].map((c) => (
+            <button
+              type="button"
+              key={c}
+              aria-pressed={confFilter === c}
+              onClick={() => setConfFilter(c)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-medium cursor-pointer ${confFilter === c ? 'bg-violet-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
+            >
+              {c === 'All' ? t('common.all') : c}
+            </button>
+          ))}
+        </div>
+
+        {categories.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-slate-600">{t('prompt.categoriesLabel')}</span>
+              {categories.map((cat) => {
+                const inCat = actions.filter((a: any) => (a.category || 'General') === cat);
+                const allSel = inCat.length > 0 && inCat.every((a: any) => !!selected[a.id]);
+                return (
+                  <button
+                    type="button"
+                    key={cat}
+                    aria-pressed={allSel}
+                    aria-label={t('a11y.toggleCategory', { category: cat })}
+                    onClick={() => toggleCategory(cat)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                      allSel
+                        ? 'border-blue-300 bg-blue-50 text-blue-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {cat} ({inCat.length})
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={selectSafeOnly}
+                className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+              >
+                {t('prompt.selectSafeOnly')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelected({})}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+              >
+                {t('prompt.deselectAll')}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="space-y-3">
         {filtered.map((a: any) => {
           const checked = !!selected[a.id];
+          const cbId = `cleanup-action-${a.id}`;
           return (
             <div
               key={a.id}
-              onClick={() => setSelected({ ...selected, [a.id]: !checked })}
-              className={`bento-card p-4 cursor-pointer transition ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
+              className={`bento-card p-4 transition ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
             >
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div className="mt-0.5 text-blue-600 shrink-0">
-                    {checked ? <CheckSquare className="h-5 w-5" /> : <Square className="h-5 w-5 text-slate-300" />}
-                  </div>
-                  <div>
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <input
+                    id={cbId}
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setSelected({ ...selected, [a.id]: e.target.checked })}
+                    aria-label={t('a11y.selectItem', { name: a.title })}
+                    className="mt-1 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
+                  />
+                  <label htmlFor={cbId} className="cursor-pointer min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-bold text-slate-900">{a.title}</span>
-                      <Badge tone={severityTone(a.risk_tier)}>{a.risk_tier}</Badge>
+                      <RiskBadge risk={a.risk || a.risk_tier} />
                       <Badge tone="neutral">{a.timeline}</Badge>
                       <Badge tone="violet">{t('cleanup.confidenceBadge', { level: a.confidence })}</Badge>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-600"><strong>{t('cleanup.whatChanges')}</strong> {a.what_changes}</p>
-                    <p className="mt-0.5 text-xs text-slate-500"><strong>{t('common.evidence')}</strong> {a.evidence}</p>
-                    <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-slate-500">
+                    <p className="mt-0.5 text-xs text-slate-600"><strong>{t('common.evidence')}</strong> {a.evidence}</p>
+                    <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-slate-600">
                       <span><strong>{t('cleanup.benefit')}</strong> {a.performance_benefit}</span>
                       <span><strong>{t('cleanup.reversibility')}</strong> {a.reversibility}</span>
                     </div>
-                  </div>
+                  </label>
                 </div>
                 <div className="text-end shrink-0">
                   <div className="text-lg font-extrabold text-blue-600" dir="ltr">{fmtGB(a.recoverable_gb)}</div>
-                  <div className="text-[10px] text-slate-400">{a.item_count}</div>
+                  <div className="text-[10px] text-slate-500">{a.item_count}</div>
                 </div>
               </div>
             </div>
@@ -314,11 +444,213 @@ export function AuditHistoryPage({ bundle, onTriggerRescan, scanStatus }: Common
 }
 
 /* ==================== 18. SETTINGS ==================== */
-export function SettingsPage({ bundle, favorites, onToggleFavorite }: CommonProps) {
+export function SettingsPage({
+  bundle,
+  favorites,
+  onToggleFavorite,
+  settings = DEFAULT_ATLAS_SETTINGS,
+  onSaveSettings,
+  onUnignoreDuplicate,
+}: CommonProps) {
   const { t } = useI18n();
+  const [newRule, setNewRule] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const commitSettings = async (next: AtlasSettings) => {
+    if (!onSaveSettings) return;
+    setSaving(true);
+    try {
+      await onSaveSettings(next);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addExclusion = async () => {
+    const trimmed = newRule.trim();
+    if (!trimmed) return;
+    if (settings.exclusions.some((r) => r.toLowerCase() === trimmed.toLowerCase())) {
+      setNewRule('');
+      return;
+    }
+    setNewRule('');
+    await commitSettings({
+      ...settings,
+      exclusions: [...settings.exclusions, trimmed],
+    });
+  };
+
+  const removeExclusion = async (rule: string) => {
+    await commitSettings({
+      ...settings,
+      exclusions: settings.exclusions.filter((r) => r !== rule),
+    });
+  };
 
   return (
     <div className="space-y-5">
+      {/* User Exclusions (WS5 + WS12 #3) */}
+      <BentoCard title={t('settings.exclusionsTitle')} subtitle={t('settings.exclusionsSub')}>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            aria-label={t('settings.exclusionsTitle')}
+            value={newRule}
+            onChange={(e) => setNewRule(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && addExclusion()}
+            placeholder={t('settings.exclusionPlaceholder')}
+            className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            dir="ltr"
+          />
+          <button
+            type="button"
+            disabled={saving || !newRule.trim()}
+            onClick={addExclusion}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.addExclusion')}
+          </button>
+        </div>
+
+        {settings.exclusions.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">{t('settings.exclusionsEmpty')}</p>
+        ) : (
+          <ul className="mt-3 space-y-1.5">
+            {settings.exclusions.map((rule) => (
+              <li
+                key={rule}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs"
+              >
+                <span className="font-mono text-slate-800 break-all" dir="ltr">{rule}</span>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => removeExclusion(rule)}
+                  aria-label={t('settings.removeExclusion', { rule })}
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </BentoCard>
+
+      {/* HiDPI Scaling & Accessibility (WS12 #6) + Project Age Guard */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <BentoCard title={t('settings.a11yTitle')} subtitle={t('settings.a11ySub')}>
+          <div className="space-y-4">
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <label htmlFor="atlas-font-scale" className="font-semibold text-slate-800">
+                  {t('settings.fontScaleLabel')}
+                </label>
+                <span className="font-mono font-bold text-blue-700" dir="ltr">{settings.font_scale}%</span>
+              </div>
+              <input
+                id="atlas-font-scale"
+                type="range"
+                min={90}
+                max={150}
+                step={5}
+                value={settings.font_scale}
+                onChange={(e) =>
+                  commitSettings({ ...settings, font_scale: Number(e.target.value) })
+                }
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {[90, 100, 115, 125, 140, 150].map((pct) => (
+                  <button
+                    type="button"
+                    key={pct}
+                    aria-pressed={settings.font_scale === pct}
+                    onClick={() => commitSettings({ ...settings, font_scale: pct })}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-mono font-semibold cursor-pointer ${
+                      settings.font_scale === pct
+                        ? 'border-blue-600 bg-blue-600 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {pct}%
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  checked={settings.reduced_motion}
+                  onChange={(e) =>
+                    commitSettings({ ...settings, reduced_motion: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
+                />
+                <span>
+                  <span className="font-semibold text-slate-800 block">{t('settings.reducedMotionLabel')}</span>
+                  <span className="text-[11px] text-slate-500">{t('settings.reducedMotionHint')}</span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </BentoCard>
+
+        <BentoCard title={t('settings.projectAgeTitle')} subtitle={t('settings.projectAgeSub')}>
+          <div className="flex items-center gap-3">
+            <label htmlFor="atlas-project-age" className="text-xs font-semibold text-slate-700">
+              {t('settings.projectAgeDays')}
+            </label>
+            <input
+              id="atlas-project-age"
+              type="number"
+              min={1}
+              max={365}
+              value={settings.min_project_age_days}
+              onChange={(e) => {
+                const v = Math.max(1, Math.min(365, Number(e.target.value) || 14));
+                commitSettings({ ...settings, min_project_age_days: v });
+              }}
+              className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
+              dir="ltr"
+            />
+          </div>
+        </BentoCard>
+      </div>
+
+      {/* Ignored Duplicate Groups (WS12 #5) */}
+      <BentoCard
+        title={t('settings.ignoredDupsTitle')}
+        subtitle={t('settings.ignoredDupsSub', { count: settings.ignored_duplicate_groups.length })}
+      >
+        {settings.ignored_duplicate_groups.length === 0 ? (
+          <p className="text-xs text-slate-500">{t('settings.ignoredDupsEmpty')}</p>
+        ) : (
+          <ul className="space-y-1.5">
+            {settings.ignored_duplicate_groups.map((hash) => (
+              <li
+                key={hash}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs"
+              >
+                <span className="flex items-center gap-2 font-mono text-slate-700 truncate" dir="ltr">
+                  <EyeOff className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                  {hash}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onUnignoreDuplicate?.(hash)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" /> {t('settings.unignoreBtn')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </BentoCard>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <BentoCard title={t('settings.langTitle')} subtitle={t('settings.langSub')} className="overflow-visible">
           <LanguageSelector variant="full" />
@@ -327,16 +659,18 @@ export function SettingsPage({ bundle, favorites, onToggleFavorite }: CommonProp
         <BentoCard title={t('settings.exportTitle')} subtitle={t('settings.exportSub')}>
           <div className="flex flex-wrap gap-2">
             <button
+              type="button"
               onClick={() => exportJSON(bundle, 'atlas_complete_audit_bundle.json')}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" /> {t('settings.exportJson')}
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.exportJson')}
             </button>
             <button
+              type="button"
               onClick={() => exportCSV(bundle.cleanup_plan?.actions || [], 'atlas_cleanup_plan.csv')}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" /> {t('settings.exportCsv')}
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.exportCsv')}
             </button>
           </div>
         </BentoCard>
@@ -359,8 +693,8 @@ export function SettingsPage({ bundle, favorites, onToggleFavorite }: CommonProp
 
       <BentoCard title={t('settings.privacyTitle')} subtitle={t('settings.privacySub')}>
         <div className="flex items-start gap-3 text-xs text-slate-600">
-          <ShieldCheck className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
-          <p>{t('settings.privacyBody', { host: '127.0.0.1:8742', db: 'data/atlas.db' })}</p>
+          <ShieldCheck className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+          <p>{t('settings.privacyBody', { host: '127.0.0.1:8742', db: 'data/settings.json' })}</p>
         </div>
       </BentoCard>
     </div>
