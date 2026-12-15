@@ -35,14 +35,51 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("data"))
 }
 
+fn normalize_windows_path(p: &str) -> String {
+    let trimmed = p.trim();
+    let unified = trimmed.replace('/', "\\");
+    let stripped = unified
+        .strip_prefix("\\\\?\\")
+        .or_else(|| unified.strip_prefix("\\\\.\\"))
+        .unwrap_or(&unified);
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split('\\') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                // Keep drive root (e.g. "C:") intact if already present
+                if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("\\").to_lowercase()
+}
+
+fn has_path_traversal(p: &str) -> bool {
+    p.replace('/', "\\")
+        .split('\\')
+        .any(|seg| seg == "..")
+}
+
 fn is_protected_path(p: &str) -> Option<&'static str> {
-    let pl = p.to_lowercase();
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return Some("Empty Path");
+    }
+    let normalized = normalize_windows_path(trimmed);
     for root in PROTECTED_ROOTS {
-        if pl == *root || pl.starts_with(&format!("{}\\", root)) {
+        if normalized == *root || normalized.starts_with(&format!("{}\\", root)) {
             return Some("Protected Windows System Path");
         }
     }
-    if let Some(ext) = Path::new(p).extension() {
+    if has_path_traversal(trimmed) {
+        return Some("Path Traversal Blocked");
+    }
+    if let Some(ext) = Path::new(&normalized).extension() {
         let e = format!(".{}", ext.to_string_lossy().to_lowercase());
         if PROTECTED_PRO_EXTS.contains(&e.as_str()) {
             return Some("Protected Engineering/Creative Source Asset");
@@ -75,31 +112,68 @@ fn recycle_path_native(path: &str) -> Result<(), String> {
     }
 }
 
-fn extract_mb_threshold(prompt_lower: &str) -> Option<f64> {
+fn extract_mb_threshold(prompt: &str) -> Option<f64> {
     // Matches numbers like "100mb", "100 mb", "1gb", "50 ميجا", "2 جيجا"
+    let prompt_lower = prompt.to_lowercase();
     let tokens: Vec<&str> = prompt_lower.split_whitespace().collect();
     for (i, tok) in tokens.iter().enumerate() {
         let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
         if clean.ends_with("gb") {
             if let Ok(v) = clean.trim_end_matches("gb").parse::<f64>() {
-                return Some(v * 1024.0);
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v * 1024.0);
+                }
             }
         } else if clean.ends_with("mb") {
             if let Ok(v) = clean.trim_end_matches("mb").parse::<f64>() {
-                return Some(v);
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v);
+                }
             }
-        } else if let Ok(v) = clean.parse::<f64>() {
-            if let Some(next) = tokens.get(i + 1) {
-                if next.starts_with("gb") || next.contains("جيجا") || next.contains("غيغا") {
+        } else if clean.ends_with("جيجا") || clean.ends_with("غيغا") {
+            let num_part = clean.trim_end_matches("جيجا").trim_end_matches("غيغا");
+            if let Ok(v) = num_part.parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
                     return Some(v * 1024.0);
                 }
-                if next.starts_with("mb") || next.contains("ميجا") || next.contains("ميغا") {
+            }
+        } else if clean.ends_with("ميجا") || clean.ends_with("ميغا") {
+            let num_part = clean.trim_end_matches("ميجا").trim_end_matches("ميغا");
+            if let Ok(v) = num_part.parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
                     return Some(v);
+                }
+            }
+        } else if let Ok(v) = clean.parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                if let Some(next) = tokens.get(i + 1) {
+                    if next.starts_with("gb") || next.contains("جيجا") || next.contains("غيغا") {
+                        return Some(v * 1024.0);
+                    }
+                    if next.starts_with("mb") || next.contains("ميجا") || next.contains("ميغا") {
+                        return Some(v);
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn prompt_wants_mutation(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    pl.contains("delete")
+        || pl.contains("clean")
+        || pl.contains("remove")
+        || pl.contains("recycle")
+        || pl.contains("prune")
+        || pl.contains("clear")
+        || pl.contains("حذف")
+        || pl.contains("احذف")
+        || pl.contains("نظف")
+        || pl.contains("تنظيف")
+        || pl.contains("امسح")
+        || pl.contains("ازل")
 }
 
 fn load_json(name: &str) -> Value {
@@ -126,18 +200,7 @@ fn build_section_plan(section: &str, prompt: &str) -> Value {
     let t0 = Instant::now();
     let pl = prompt.to_lowercase();
     let min_mb = extract_mb_threshold(&pl).unwrap_or(0.0);
-    let wants_delete = pl.contains("delete")
-        || pl.contains("clean")
-        || pl.contains("remove")
-        || pl.contains("recycle")
-        || pl.contains("prune")
-        || pl.contains("clear")
-        || pl.contains("حذف")
-        || pl.contains("احذف")
-        || pl.contains("نظف")
-        || pl.contains("تنظيف")
-        || pl.contains("امسح")
-        || pl.contains("ازل");
+    let wants_delete = prompt_wants_mutation(&pl);
 
     let mut items: Vec<PlannedItem> = Vec::new();
     let mut summary_msg = String::new();
@@ -606,5 +669,190 @@ fn main() {
             eprintln!("Unknown command");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_protected_windows_system_paths() {
+        let protected = [
+            r"C:\Windows\System32\ntdll.dll",
+            r"c:\windows\explorer.exe",
+            r"C:\WINDOWS",
+            r"C:\Program Files\Common Files\app.dll",
+            r"C:\Program Files (x86)\Legacy\tool.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\scan.dat",
+            r"C:\Recovery\WindowsRE\winre.wim",
+            r"C:\System Volume Information\tracking.log",
+            // Forward slashes and extended-length prefix
+            "C:/Windows/System32/cmd.exe",
+            r"\\?\C:\Program Files\App\bin.exe",
+        ];
+        for path in protected {
+            assert_eq!(
+                is_protected_path(path),
+                Some("Protected Windows System Path"),
+                "Expected system path to be blocked: {}",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn allows_safe_user_paths_with_similar_prefixes() {
+        let safe = [
+            r"C:\WindowsBackup\old.zip",
+            r"C:\ProgramDataArchive\notes.txt",
+            r"D:\Downloads\installer.exe",
+            r"C:\Users\Demo\Downloads\video.mp4",
+        ];
+        for path in safe {
+            assert_eq!(
+                is_protected_path(path),
+                None,
+                "Expected non-system path to be allowed: {}",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_protected_engineering_and_creative_extensions_case_insensitively() {
+        let extensions = [
+            ".dwg", ".rvt", ".ifc", ".edb", ".blend", ".uproject",
+            ".psd", ".ai", ".skp", ".prproj", ".aep", ".drp",
+        ];
+        for ext in extensions {
+            let lower = format!(r"D:\Projects\asset{}", ext);
+            let upper = format!(r"D:\Projects\ASSET{}", ext.to_uppercase());
+            let mixed = format!(r"D:\Projects\Asset.{}", &ext[1..].to_uppercase());
+            assert_eq!(
+                is_protected_path(&lower),
+                Some("Protected Engineering/Creative Source Asset"),
+                "Expected lowercase {} to be blocked",
+                lower
+            );
+            assert_eq!(
+                is_protected_path(&upper),
+                Some("Protected Engineering/Creative Source Asset"),
+                "Expected uppercase {} to be blocked",
+                upper
+            );
+            assert_eq!(
+                is_protected_path(&mixed),
+                Some("Protected Engineering/Creative Source Asset"),
+                "Expected mixed-case {} to be blocked",
+                mixed
+            );
+        }
+    }
+
+    #[test]
+    fn parses_english_and_arabic_prompts_and_thresholds() {
+        // English thresholds
+        assert_eq!(extract_mb_threshold("delete duplicates over 100mb"), Some(100.0));
+        assert_eq!(extract_mb_threshold("clean files larger than 250 MB"), Some(250.0));
+        assert_eq!(extract_mb_threshold("remove videos > 1.5gb"), Some(1536.0));
+        assert_eq!(extract_mb_threshold("prune caches above 2 GB,"), Some(2048.0));
+        assert_eq!(extract_mb_threshold("list all duplicates"), None);
+
+        // Arabic thresholds
+        assert_eq!(extract_mb_threshold("احذف الملفات المكررة أكبر من 50 ميجا"), Some(50.0));
+        assert_eq!(extract_mb_threshold("نظف الملفات أكثر من 2 جيجا"), Some(2048.0));
+        assert_eq!(extract_mb_threshold("حذف 500 ميغا"), Some(500.0));
+        assert_eq!(extract_mb_threshold("تنظيف 1.5 غيغا"), Some(1536.0));
+        assert_eq!(extract_mb_threshold("امسح الملفات فوق 75ميجا"), Some(75.0));
+
+        // Mutation intent detection (English & Arabic)
+        assert!(prompt_wants_mutation("Delete large duplicates"));
+        assert!(prompt_wants_mutation("Clean temp folder"));
+        assert!(prompt_wants_mutation("Recycle old installers"));
+        assert!(prompt_wants_mutation("Prune inactive worktrees"));
+        assert!(prompt_wants_mutation("احذف الملفات المكررة"));
+        assert!(prompt_wants_mutation("نظف الملفات المؤقتة"));
+        assert!(prompt_wants_mutation("امسح الكاش"));
+        assert!(prompt_wants_mutation("ازل النسخ الزائدة"));
+
+        // Read-only / inspection prompts
+        assert!(!prompt_wants_mutation("show largest files"));
+        assert!(!prompt_wants_mutation("عرض الملفات الكبيرة"));
+    }
+
+    #[test]
+    fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
+        // Empty & whitespace paths
+        assert_eq!(is_protected_path(""), Some("Empty Path"));
+        assert_eq!(is_protected_path("   \t\n  "), Some("Empty Path"));
+
+        // Path traversal into Windows system directory
+        assert_eq!(
+            is_protected_path(r"C:\Users\Demo\..\..\Windows\System32\cmd.exe"),
+            Some("Protected Windows System Path")
+        );
+        assert_eq!(
+            is_protected_path("C:/Temp/../Program Files/app.exe"),
+            Some("Protected Windows System Path")
+        );
+
+        // Path traversal in general
+        assert_eq!(
+            is_protected_path(r"..\..\secret.txt"),
+            Some("Path Traversal Blocked")
+        );
+        assert_eq!(
+            is_protected_path(r"D:\Workspace\..\other.zip"),
+            Some("Path Traversal Blocked")
+        );
+
+        // Non-existent files handled gracefully by execute_plan_items without failing/crashing
+        let nonexistent = r"Z:\__atlas_nonexistent_dir_9999__\missing_file.tmp";
+        let plan_items = vec![
+            PlannedItem {
+                id: "TEST-NONEXIST".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "missing_file.tmp".to_string(),
+                target: nonexistent.to_string(),
+                size_mb: 12.5,
+                reason: "Test non-existent target".to_string(),
+                exists_live: false,
+                blocked_reason: None,
+            },
+            PlannedItem {
+                id: "TEST-PROTECTED".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "drawing.dwg".to_string(),
+                target: r"D:\Projects\drawing.DWG".to_string(),
+                size_mb: 5.0,
+                reason: "Test protected extension".to_string(),
+                exists_live: false,
+                blocked_reason: None,
+            },
+            PlannedItem {
+                id: "TEST-EMPTY".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "empty".to_string(),
+                target: "".to_string(),
+                size_mb: 1.0,
+                reason: "Test empty target".to_string(),
+                exists_live: false,
+                blocked_reason: None,
+            },
+        ];
+
+        let res = execute_plan_items(plan_items);
+        assert_eq!(res["succeeded"].as_u64(), Some(0));
+        // Protected + empty are counted as failed; non-existent is skipped with ok=false log
+        assert_eq!(res["failed"].as_u64(), Some(2));
+        let logs = res["logs"].as_array().expect("logs array");
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0]["ok"].as_bool(), Some(false));
+        assert!(logs[0]["message"].as_str().unwrap_or("").contains("not found"));
+        assert_eq!(logs[1]["ok"].as_bool(), Some(false));
+        assert!(logs[1]["message"].as_str().unwrap_or("").contains("Blocked"));
+        assert_eq!(logs[2]["ok"].as_bool(), Some(false));
+        assert!(logs[2]["message"].as_str().unwrap_or("").contains("Empty Path"));
     }
 }

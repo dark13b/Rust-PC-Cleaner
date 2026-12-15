@@ -4,6 +4,7 @@ import mimetypes
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -47,7 +48,345 @@ scan_state = {
     "log_tail": [],
 }
 scan_lock = threading.Lock()
+_sync_lock = threading.Lock()
 _prev_io = {"t": time.time(), "disk": psutil.disk_io_counters(), "net": psutil.net_io_counters()}
+
+
+def _norm_win_path(path: str) -> str:
+    """Normalize a Windows path for case-insensitive, separator-agnostic matching."""
+    p = str(path or "").strip().replace("/", "\\")
+    if not p:
+        return ""
+    if p.startswith("\\\\?\\") or p.startswith("\\\\.\\"):
+        p = p[4:]
+    prefix = "\\\\" if p.startswith("\\\\") else ""
+    rest = p[2:] if prefix else p
+    while "\\\\" in rest:
+        rest = rest.replace("\\\\", "\\")
+    p = prefix + rest
+    if len(p) > 3 and p.endswith("\\"):
+        p = p.rstrip("\\")
+    return p.lower()
+
+
+def _is_recycled(path: str, recycled_set: set[str]) -> bool:
+    np = _norm_win_path(path)
+    if not np:
+        return False
+    if np in recycled_set:
+        return True
+    return any(np.startswith(r + "\\") for r in recycled_set)
+
+
+def _safe_read_json(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Atomically write JSON via same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def sync_after_recycle(recycled_paths: list[str], data_dir: Path | None = None) -> dict:
+    """Incrementally update storage.json, duplicates.json, forgotten_files.json, and summary.json
+    after files/directories are moved to the Recycle Bin so KPIs update live without a full rescan.
+    Handles missing or partial JSON files gracefully and writes atomically.
+    """
+    base = Path(data_dir) if data_dir is not None else DATA_DIR
+    recycled_set = {np for p in (recycled_paths or []) if (np := _norm_win_path(p))}
+    if not recycled_set:
+        return {
+            "updated_files": [],
+            "removed_paths_count": 0,
+            "pruned_duplicate_groups": 0,
+            "freed_bytes_synced": 0,
+        }
+
+    updated_files: list[str] = []
+    unique_removed_bytes: dict[str, int] = {}
+    pruned_groups = 0
+    dups_changed = False
+    new_dup_summary: dict | None = None
+    prev_dup_recoverable_bytes = 0
+    new_dup_recoverable_bytes = 0
+
+    with _sync_lock:
+        # 1. Update storage.json
+        storage_path = base / "storage.json"
+        storage = _safe_read_json(storage_path)
+        if storage is not None:
+            storage_changed = False
+            removed_largest_count = 0
+            removed_largest_bytes = 0
+
+            largest = storage.get("largest_files")
+            if isinstance(largest, list):
+                kept_largest = []
+                for entry in largest:
+                    if not isinstance(entry, dict):
+                        kept_largest.append(entry)
+                        continue
+                    ep = entry.get("path", "")
+                    if _is_recycled(ep, recycled_set):
+                        sz = int(entry.get("bytes") or round(float(entry.get("mb", 0) or 0) * (1024**2)))
+                        np = _norm_win_path(ep)
+                        unique_removed_bytes[np] = max(unique_removed_bytes.get(np, 0), sz)
+                        removed_largest_count += 1
+                        removed_largest_bytes += sz
+                        storage_changed = True
+                    else:
+                        kept_largest.append(entry)
+                if storage_changed:
+                    storage["largest_files"] = kept_largest
+
+            buckets = storage.get("special_buckets")
+            if isinstance(buckets, list):
+                for bucket in buckets:
+                    if not isinstance(bucket, dict):
+                        continue
+                    examples = bucket.get("examples")
+                    if not isinstance(examples, list):
+                        continue
+                    kept_ex = []
+                    b_rem_cnt = 0
+                    b_rem_bytes = 0
+                    for ex in examples:
+                        if isinstance(ex, dict) and _is_recycled(ex.get("path", ""), recycled_set):
+                            ex_bytes = int(ex.get("bytes") or round(float(ex.get("size_mb", 0) or 0) * (1024**2)))
+                            np = _norm_win_path(ex.get("path", ""))
+                            unique_removed_bytes[np] = max(unique_removed_bytes.get(np, 0), ex_bytes)
+                            b_rem_cnt += 1
+                            b_rem_bytes += ex_bytes
+                        else:
+                            kept_ex.append(ex)
+                    if b_rem_cnt > 0:
+                        bucket["examples"] = kept_ex
+                        if isinstance(bucket.get("count"), (int, float)):
+                            bucket["count"] = max(0, int(bucket["count"]) - b_rem_cnt)
+                        if isinstance(bucket.get("bytes"), (int, float)):
+                            new_b = max(0, int(bucket["bytes"]) - b_rem_bytes)
+                            bucket["bytes"] = new_b
+                            bucket["gb"] = round(new_b / (1024**3), 3)
+                        storage_changed = True
+
+            s_sum = storage.get("summary")
+            if storage_changed and isinstance(s_sum, dict) and (removed_largest_count > 0 or removed_largest_bytes > 0):
+                removed_gb = removed_largest_bytes / (1024**3)
+                if isinstance(s_sum.get("total_files_inspected"), (int, float)):
+                    s_sum["total_files_inspected"] = max(0, int(s_sum["total_files_inspected"]) - removed_largest_count)
+                if isinstance(s_sum.get("total_scanned_gb"), (int, float)):
+                    s_sum["total_scanned_gb"] = round(max(0.0, float(s_sum["total_scanned_gb"]) - removed_gb), 3)
+                if isinstance(s_sum.get("total_used_gb"), (int, float)):
+                    s_sum["total_used_gb"] = round(max(0.0, float(s_sum["total_used_gb"]) - removed_gb), 3)
+                if isinstance(s_sum.get("total_free_gb"), (int, float)):
+                    s_sum["total_free_gb"] = round(float(s_sum["total_free_gb"]) + removed_gb, 3)
+
+            if storage_changed:
+                _atomic_write_json(storage_path, storage)
+                updated_files.append("storage.json")
+
+        # 2. Update duplicates.json
+        dups_path = base / "duplicates.json"
+        dups = _safe_read_json(dups_path)
+        if dups is not None:
+            existing_sum = dups.get("summary") if isinstance(dups.get("summary"), dict) else {}
+            groups = dups.get("verified_groups")
+            if isinstance(groups, list):
+                if isinstance(existing_sum.get("total_recoverable_bytes"), (int, float)):
+                    prev_dup_recoverable_bytes = int(existing_sum["total_recoverable_bytes"])
+                else:
+                    prev_dup_recoverable_bytes = sum(
+                        int(g.get("recoverable_bytes", 0) or 0) for g in groups if isinstance(g, dict)
+                    )
+
+                new_groups = []
+                for g in groups:
+                    if not isinstance(g, dict):
+                        new_groups.append(g)
+                        continue
+                    files = g.get("files")
+                    if not isinstance(files, list):
+                        new_groups.append(g)
+                        continue
+
+                    fsize_bytes = int(
+                        g.get("file_size_bytes")
+                        or round(float(g.get("file_size_mb", 0) or 0) * (1024**2))
+                    )
+                    kept_files = []
+                    removed_in_group = 0
+                    for f in files:
+                        if isinstance(f, dict) and _is_recycled(f.get("path", ""), recycled_set):
+                            np = _norm_win_path(f.get("path", ""))
+                            unique_removed_bytes[np] = max(unique_removed_bytes.get(np, 0), fsize_bytes)
+                            removed_in_group += 1
+                        else:
+                            kept_files.append(f)
+
+                    if removed_in_group > 0:
+                        dups_changed = True
+                        if len(kept_files) < 2:
+                            pruned_groups += 1
+                            continue
+                        rec_bytes = fsize_bytes * (len(kept_files) - 1)
+                        g["files"] = kept_files
+                        g["copies"] = len(kept_files)
+                        g["recoverable_bytes"] = rec_bytes
+                        g["recoverable_mb"] = round(rec_bytes / (1024**2), 2)
+                        if not any(isinstance(f, dict) and f.get("is_recommended_keep") for f in kept_files):
+                            if isinstance(kept_files[0], dict):
+                                kept_files[0]["is_recommended_keep"] = True
+                                g["recommended_keep"] = kept_files[0].get("path", "")
+                        new_groups.append(g)
+                    else:
+                        new_groups.append(g)
+
+                if dups_changed:
+                    dups["verified_groups"] = new_groups
+
+            near = dups.get("near_duplicates")
+            if isinstance(near, list):
+                new_near = []
+                near_changed = False
+                for ng in near:
+                    if not isinstance(ng, dict) or not isinstance(ng.get("files"), list):
+                        new_near.append(ng)
+                        continue
+                    kept_nf = [
+                        f for f in ng["files"]
+                        if not (isinstance(f, dict) and _is_recycled(f.get("path", ""), recycled_set))
+                    ]
+                    if len(kept_nf) != len(ng["files"]):
+                        near_changed = True
+                        if len(kept_nf) < 2:
+                            continue
+                        ng["files"] = kept_nf
+                        ng["count"] = len(kept_nf)
+                        ng["total_mb"] = round(
+                            sum(float(f.get("size_mb", 0) or 0) for f in kept_nf if isinstance(f, dict)), 2
+                        )
+                    new_near.append(ng)
+                if near_changed:
+                    dups["near_duplicates"] = new_near
+                    dups_changed = True
+
+            if dups_changed:
+                vgroups = dups.get("verified_groups") if isinstance(dups.get("verified_groups"), list) else []
+                new_dup_recoverable_bytes = sum(
+                    int(g.get("recoverable_bytes", 0) or 0) for g in vgroups if isinstance(g, dict)
+                )
+                redundant_files = sum(
+                    max(0, len(g.get("files", [])) - 1) for g in vgroups if isinstance(g, dict) and isinstance(g.get("files"), list)
+                )
+                d_sum = dups.get("summary")
+                if not isinstance(d_sum, dict):
+                    d_sum = {}
+                    dups["summary"] = d_sum
+                d_sum["verified_groups_count"] = len(vgroups)
+                d_sum["verified_redundant_files"] = redundant_files
+                d_sum["total_recoverable_bytes"] = new_dup_recoverable_bytes
+                d_sum["total_recoverable_gb"] = round(new_dup_recoverable_bytes / (1024**3), 3)
+                if isinstance(dups.get("near_duplicates"), list):
+                    d_sum["near_duplicate_groups_count"] = len(dups["near_duplicates"])
+                new_dup_summary = dict(d_sum)
+
+                _atomic_write_json(dups_path, dups)
+                updated_files.append("duplicates.json")
+
+        # 3. Update forgotten_files.json if present
+        forgotten_path = base / "forgotten_files.json"
+        forgotten = _safe_read_json(forgotten_path)
+        if forgotten is not None and isinstance(forgotten.get("large_forgotten_files"), list):
+            kept_f = []
+            f_changed = False
+            for entry in forgotten["large_forgotten_files"]:
+                if isinstance(entry, dict) and _is_recycled(entry.get("path", ""), recycled_set):
+                    sz = int(entry.get("bytes") or round(float(entry.get("mb", 0) or 0) * (1024**2)))
+                    np = _norm_win_path(entry.get("path", ""))
+                    unique_removed_bytes[np] = max(unique_removed_bytes.get(np, 0), sz)
+                    f_changed = True
+                else:
+                    kept_f.append(entry)
+            if f_changed:
+                forgotten["large_forgotten_files"] = kept_f
+                _atomic_write_json(forgotten_path, forgotten)
+                updated_files.append("forgotten_files.json")
+
+        # 4. Update cached KPIs in summary.json if present
+        summary_path = base / "summary.json"
+        summary = _safe_read_json(summary_path)
+        if summary is not None and isinstance(summary.get("kpis"), dict):
+            kpis = summary["kpis"]
+            summary_changed = False
+            total_unique_removed_files = len(unique_removed_bytes)
+            total_unique_removed_bytes = sum(unique_removed_bytes.values())
+            total_unique_removed_gb = total_unique_removed_bytes / (1024**3)
+
+            if dups_changed and new_dup_summary is not None:
+                if "verified_duplicate_files" in kpis:
+                    kpis["verified_duplicate_files"] = new_dup_summary["verified_redundant_files"]
+                    summary_changed = True
+                if "verified_duplicate_groups" in kpis:
+                    kpis["verified_duplicate_groups"] = new_dup_summary["verified_groups_count"]
+                    summary_changed = True
+
+            dup_rec_delta_gb = (
+                max(0, prev_dup_recoverable_bytes - new_dup_recoverable_bytes) / (1024**3)
+                if dups_changed
+                else 0.0
+            )
+            recoverable_delta_gb = max(dup_rec_delta_gb, total_unique_removed_gb)
+
+            if total_unique_removed_files > 0:
+                if isinstance(kpis.get("files_inspected"), (int, float)):
+                    kpis["files_inspected"] = max(0, int(kpis["files_inspected"]) - total_unique_removed_files)
+                    summary_changed = True
+                if isinstance(kpis.get("total_used_gb"), (int, float)):
+                    kpis["total_used_gb"] = round(max(0.0, float(kpis["total_used_gb"]) - total_unique_removed_gb), 3)
+                    summary_changed = True
+                if isinstance(kpis.get("total_free_gb"), (int, float)):
+                    kpis["total_free_gb"] = round(float(kpis["total_free_gb"]) + total_unique_removed_gb, 3)
+                    summary_changed = True
+
+            if recoverable_delta_gb > 0:
+                if isinstance(kpis.get("estimated_recoverable_gb"), (int, float)):
+                    kpis["estimated_recoverable_gb"] = round(
+                        max(0.0, float(kpis["estimated_recoverable_gb"]) - recoverable_delta_gb), 2
+                    )
+                    summary_changed = True
+                if isinstance(kpis.get("low_risk_recoverable_gb"), (int, float)):
+                    kpis["low_risk_recoverable_gb"] = round(
+                        max(0.0, float(kpis["low_risk_recoverable_gb"]) - recoverable_delta_gb), 2
+                    )
+                    summary_changed = True
+
+            if summary_changed:
+                _atomic_write_json(summary_path, summary)
+                updated_files.append("summary.json")
+
+    return {
+        "updated_files": updated_files,
+        "removed_paths_count": len(unique_removed_bytes),
+        "pruned_duplicate_groups": pruned_groups,
+        "freed_bytes_synced": sum(unique_removed_bytes.values()),
+    }
 
 
 def get_live_telemetry():
@@ -330,7 +669,14 @@ class AtlasHandler(BaseHTTPRequestHandler):
             paths = payload.get("paths") or []
             if not paths:
                 return self._send_json({"error": "No paths provided"}, 400)
-            return self._send_json(send_to_recycle_bin(paths[:100]))
+            res = send_to_recycle_bin(paths[:100])
+            recycled_ok = [r["path"] for r in res.get("results", []) if r.get("ok") and r.get("path")]
+            if recycled_ok:
+                try:
+                    res["sync"] = sync_after_recycle(recycled_ok)
+                except Exception:
+                    pass
+            return self._send_json(res)
 
         if path == "/api/section-prompt/plan":
             section = str(payload.get("section") or "command").strip()
@@ -366,7 +712,18 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 tmp_file.unlink(missing_ok=True)
                 if r.returncode != 0:
                     return self._send_json({"error": r.stderr or "Rust executor failed"}, 500)
-                return self._send_json(json.loads(r.stdout))
+                exec_res = json.loads(r.stdout)
+                recycled_ok = [
+                    entry["target"]
+                    for entry in exec_res.get("logs", [])
+                    if isinstance(entry, dict) and entry.get("ok") and entry.get("target")
+                ]
+                if recycled_ok:
+                    try:
+                        exec_res["sync"] = sync_after_recycle(recycled_ok)
+                    except Exception:
+                        pass
+                return self._send_json(exec_res)
             except Exception as e:
                 return self._send_json({"error": str(e)}, 500)
 
