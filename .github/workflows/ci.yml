@@ -10,30 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    name: Rust Check & Test
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: rust-scanner
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust-scanner
-
-      - name: Cargo check
-        run: cargo check --all-targets
-
-      - name: Cargo test
-        run: cargo test --verbose
-
   dashboard:
     name: Dashboard Build
     runs-on: windows-latest
@@ -56,6 +32,44 @@ jobs:
 
       - name: Type-check and build
         run: npm run build
+
+      - name: Upload dashboard dist for Rust embed
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+          if-no-files-found: error
+
+  rust:
+    name: Rust Check & Test
+    needs: [dashboard]
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust-scanner
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download dashboard dist
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-scanner
+
+      - name: Cargo check
+        run: cargo check --all-targets
+
+      - name: Cargo test
+        run: cargo test --verbose
 
   python:
     name: Python Syntax & Tests
