@@ -207,10 +207,12 @@ export function InspectorDrawer({
 
 export function RecycleConfirmModal({
   paths,
+  groupHash,
   onCancel,
   onDone,
 }: {
   paths: string[] | null;
+  groupHash?: string | null;
   onCancel: () => void;
   onDone: (result: any) => void;
 }) {
@@ -223,10 +225,27 @@ export function RecycleConfirmModal({
   const execute = async () => {
     setBusy(true);
     try {
+      let body: Record<string, any>;
+      if (groupHash) {
+        body = { confirmed: true, group_hash: groupHash, paths };
+      } else {
+        const planResp = await apiFetch('/api/recycle/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths }),
+        });
+        const planData = await planResp.json();
+        if (!planResp.ok || !planData.plan_id) {
+          throw new Error(planData.error || t('prompt.execError'));
+        }
+        const itemIds = (planData.items || []).map((it: any) => it.id);
+        body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
+      }
+
       const r = await apiFetch('/api/recycle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, paths }),
+        body: JSON.stringify(body),
       });
       const data = await r.json();
       setResult(data);

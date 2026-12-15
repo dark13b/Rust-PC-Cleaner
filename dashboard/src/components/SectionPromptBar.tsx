@@ -70,13 +70,17 @@ export function SectionPromptBar({
   const selectedMB = selectedItems.reduce((acc: number, it: any) => acc + (it.size_mb || 0), 0);
 
   const executeConfirmed = async () => {
-    if (selectedItems.length === 0) return;
+    if (selectedItems.length === 0 || !plan?.plan_id) return;
     setExecuting(true);
     try {
       const r = await apiFetch('/api/section-prompt/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, items: selectedItems }),
+        body: JSON.stringify({
+          confirmed: true,
+          plan_id: plan.plan_id,
+          item_ids: selectedItems.map((it: any) => it.id),
+        }),
       });
       const data = await r.json();
       setExecResult(data);
