@@ -1,5 +1,7 @@
 pub mod action;
 pub mod collectors;
+pub mod index;
+pub mod mft;
 pub mod paths;
 pub mod safety;
 pub mod scanner;

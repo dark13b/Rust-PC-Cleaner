@@ -40,6 +40,12 @@ async fn is_atlas_already_running(port: u16) -> bool {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+        let target = args.get(pos + 1).map(String::as_str).unwrap_or("C:\\");
+        let report = atlas_scanner::scanner::benchmark_drive(target);
+        println!("{}", report.format_report());
+        return;
+    }
     let no_browser = args.iter().any(|a| a == "--no-browser");
     let portable = args.iter().any(|a| a == "--portable");
 

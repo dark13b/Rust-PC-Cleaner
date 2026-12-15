@@ -1,3 +1,5 @@
+use crate::index::{FolderSizeDelta, VolumeIndex};
+use crate::mft::{self, MftError, DEFAULT_MAX_USN_DELTAS};
 use crate::paths::atomic_write_json;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -21,12 +23,44 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
-const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
-const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
 const CLOUD_FLAGS: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// Returns `true` when Windows file attributes indicate a cloud-only placeholder
+/// (OneDrive / Dropbox / iCloud) that MUST NEVER be opened during scanning.
+#[inline]
+pub fn should_skip_cloud_placeholder(attrs: u32) -> bool {
+    (attrs & CLOUD_FLAGS) != 0
+}
+
+/// Inspects a file only if it is neither a cloud placeholder nor a reparse point.
+/// Guarantees `open_fn` is never invoked for `RECALL_ON_*` or `OFFLINE` placeholders.
+pub fn inspect_file_for_scan<F>(path: &Path, attrs: u32, mut open_fn: F) -> std::io::Result<bool>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    if should_skip_cloud_placeholder(attrs) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Ok(false);
+    }
+    open_fn(path)?;
+    Ok(true)
+}
+
+/// Formats the explicit multi-user inaccessible folder notice (WS12 #11).
+pub fn format_inaccessible_notice(count: usize) -> Option<String> {
+    if count == 0 {
+        None
+    } else {
+        Some(format!(
+            "{} folders inaccessible (other user profiles)",
+            count
+        ))
+    }
+}
 
 const DRIVE_FIXED: u32 = 3;
 const DAY_SECS: f64 = 86400.0;
@@ -363,6 +397,10 @@ pub struct ScanSummary {
     pub protected_pro_assets_count: u64,
     pub protected_pro_assets_gb: f64,
     pub recycle_bin_excluded_files: u64,
+    #[serde(default)]
+    pub inaccessible_folders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inaccessible_notice: Option<String>,
     pub elapsed_seconds: f64,
 }
 
@@ -412,6 +450,12 @@ impl ScanSummary {
             (
                 "Recycle Bin Excluded",
                 format!("{} files", self.recycle_bin_excluded_files),
+            ),
+            (
+                "Inaccessible Folders",
+                self.inaccessible_notice
+                    .clone()
+                    .unwrap_or_else(|| format!("{}", self.inaccessible_folders)),
             ),
             ("Elapsed Time", format!("{:.1} s", self.elapsed_seconds)),
             ("Data Directory", self.data_dir.clone()),
@@ -850,6 +894,270 @@ pub fn run_storage_scan_with_summary(
             }
         }
 
+        fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
+            let root_norm = vol_idx.drive_root.trim_end_matches('\\');
+            vol_idx.entries.par_iter().for_each(|(_, entry)| {
+                if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    ctx.reparse_skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let path = Path::new(&entry.path);
+                let plower = entry.path.to_lowercase();
+                let in_recycle = entry.in_recycle_bin || is_recycle_bin(&plower);
+
+                // Compute depth relative to drive root
+                let rel = entry
+                    .path
+                    .strip_prefix(root_norm)
+                    .unwrap_or(&entry.path)
+                    .trim_start_matches('\\');
+                let depth = if rel.is_empty() {
+                    0
+                } else {
+                    rel.split('\\').count()
+                };
+
+                if entry.is_dir {
+                    ctx.d_dirs.fetch_add(1, Ordering::Relaxed);
+                    ctx.total_dirs.fetch_add(1, Ordering::Relaxed);
+                    if depth > 0 && depth <= 5 && !in_recycle {
+                        if let Some(parent) = path.parent() {
+                            let parent_str = parent.to_string_lossy().to_string();
+                            ctx.folder_children
+                                .entry(parent_str)
+                                .or_insert_with(|| Mutex::new(HashSet::new()))
+                                .lock()
+                                .unwrap()
+                                .insert(entry.path.clone());
+                        }
+                    }
+                    return;
+                }
+
+                if should_skip_cloud_placeholder(entry.attributes) {
+                    ctx.cloud_skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                // Hardlink deduplication: NTFS FRN uniquely identifies the underlying file record.
+                if ctx
+                    .seen_hardlinks
+                    .insert((vol_idx.volume_serial, entry.frn), ())
+                    .is_some()
+                {
+                    ctx.hardlinks_deduplicated.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let alloc_sz = entry.allocated_size;
+                if in_recycle {
+                    ctx.recycle_bin_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+                    ctx.recycle_bin_files.fetch_add(1, Ordering::Relaxed);
+                    ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+                    ctx.d_files.fetch_add(1, Ordering::Relaxed);
+                    ctx.total_files.fetch_add(1, Ordering::Relaxed);
+                    ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+                    return;
+                }
+
+                ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+                ctx.d_files.fetch_add(1, Ordering::Relaxed);
+                ctx.total_files.fetch_add(1, Ordering::Relaxed);
+                ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+
+                // Roll up folder sizes to ancestors up to depth 5
+                if let Some(mut cur) = path.parent() {
+                    let mut d = depth.saturating_sub(1);
+                    loop {
+                        if d <= 5 {
+                            let key = cur.to_string_lossy().to_string();
+                            ctx.folder_bytes
+                                .entry(key.clone())
+                                .and_modify(|v| *v += alloc_sz)
+                                .or_insert(alloc_sz);
+                            ctx.folder_files
+                                .entry(key)
+                                .and_modify(|v| *v += 1)
+                                .or_insert(1);
+                        }
+                        match cur.parent() {
+                            Some(p) if p != cur => {
+                                cur = p;
+                                d = d.saturating_sub(1);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+
+                let ext = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                let cat = file_category(&ext);
+
+                ctx.cat_stats
+                    .entry(cat)
+                    .and_modify(|v| {
+                        v.0 += 1;
+                        v.1 += alloc_sz;
+                    })
+                    .or_insert((1, alloc_sz));
+
+                if !ext.is_empty() {
+                    ctx.ext_stats
+                        .entry(ext.clone())
+                        .and_modify(|v| {
+                            v.0 += 1;
+                            v.1 += alloc_sz;
+                        })
+                        .or_insert((1, alloc_sz));
+                }
+
+                if let Some(sb) = classify_special(&plower, &ext) {
+                    ctx.special_stats
+                        .entry(sb)
+                        .and_modify(|v| {
+                            v.0 += 1;
+                            v.1 += alloc_sz;
+                        })
+                        .or_insert((1, alloc_sz));
+                }
+
+                let mtime = entry.mtime;
+                let ctime = entry.ctime;
+                let is_sys = is_system_path(&plower);
+
+                if alloc_sz >= 50 * 1024 * 1024 {
+                    if let Ok(mut lf) = ctx.large_files.lock() {
+                        lf.push(FileEntryRec {
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                            size: alloc_sz,
+                            mtime,
+                            ctime,
+                            ext: ext.clone(),
+                            cat,
+                        });
+                    }
+                }
+
+                if !is_sys {
+                    if pro_tool_name(&ext).is_some() {
+                        let parent_dir = path
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let entry_m = ctx
+                            .pro_assets
+                            .entry(ext.clone())
+                            .or_insert_with(|| Mutex::new((0, 0, 0, HashSet::new(), Vec::new())));
+                        if let Ok(mut g) = entry_m.lock() {
+                            g.0 += 1;
+                            g.1 += alloc_sz;
+                            if mtime > g.2 {
+                                g.2 = mtime;
+                            }
+                            if g.3.len() < 100 {
+                                g.3.insert(parent_dir);
+                            }
+                            if g.4.len() < 15 {
+                                g.4.push(serde_json::json!({
+                                    "path": entry.path,
+                                    "size_mb": fmt_mb(alloc_sz),
+                                    "mtime": mtime,
+                                }));
+                            }
+                        };
+                    }
+
+                    if alloc_sz >= 256 * 1024
+                        && !plower.contains("\\node_modules\\")
+                        && !plower.contains("\\.git\\")
+                        && !plower.contains("\\appdata\\local\\temp\\")
+                    {
+                        ctx.dup_candidates
+                            .entry(alloc_sz)
+                            .or_insert_with(|| Mutex::new(Vec::new()))
+                            .lock()
+                            .unwrap()
+                            .push((entry.path.clone(), mtime, ctime));
+                    }
+
+                    let age_days = if ctx.now_unix > mtime {
+                        ((ctx.now_unix - mtime) as f64) / DAY_SECS
+                    } else {
+                        0.0
+                    };
+                    let ab = if age_days < 30.0 {
+                        "active_under_30d"
+                    } else if age_days < 90.0 {
+                        "30d_to_90d"
+                    } else if age_days < 180.0 {
+                        "90d_to_180d"
+                    } else if age_days < 365.0 {
+                        "180d_to_1y"
+                    } else if age_days < 730.0 {
+                        "1y_to_2y"
+                    } else if age_days < 1825.0 {
+                        "2y_to_5y"
+                    } else {
+                        "over_5y"
+                    };
+                    ctx.age_buckets
+                        .entry(ab)
+                        .and_modify(|v| {
+                            v.0 += 1;
+                            v.1 += alloc_sz;
+                        })
+                        .or_insert((1, alloc_sz));
+
+                    if age_days >= 180.0 && alloc_sz >= 25 * 1024 * 1024 {
+                        let is_prot = pro_tool_name(&ext).is_some();
+                        if let Ok(mut fg) = ctx.forgotten_files.lock() {
+                            fg.push((
+                                alloc_sz,
+                                age_days as u64,
+                                entry.path.clone(),
+                                ext.clone(),
+                                mtime,
+                                is_prot,
+                            ));
+                        }
+                    }
+
+                    if matches!(ext.as_str(), ".crdownload" | ".part" | ".opdownload") {
+                        ctx.incomplete_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.incomplete_stats
+                            .1
+                            .fetch_add(alloc_sz, Ordering::Relaxed);
+                    } else if matches!(ext.as_str(), ".dmp" | ".mdmp") {
+                        ctx.dump_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.dump_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    } else if ext == ".log" && alloc_sz >= 5 * 1024 * 1024 {
+                        ctx.large_log_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.large_log_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    } else if plower.contains("\\downloads\\")
+                        && matches!(ext.as_str(), ".exe" | ".msi" | ".msix")
+                        && age_days >= 30.0
+                    {
+                        ctx.installer_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.installer_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    } else if plower.contains("\\downloads\\")
+                        && matches!(ext.as_str(), ".zip" | ".rar" | ".7z" | ".iso")
+                        && age_days >= 90.0
+                        && alloc_sz >= 50 * 1024 * 1024
+                    {
+                        ctx.old_arch_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.old_arch_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    } else if plower.contains("\\appdata\\local\\temp\\") {
+                        ctx.temp_stats.0.fetch_add(1, Ordering::Relaxed);
+                        ctx.temp_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+
         struct WalkCtx<'a> {
             now_unix: u64,
             d_files: &'a AtomicU64,
@@ -926,7 +1234,22 @@ pub fn run_storage_scan_with_summary(
             empty_dirs_count: &empty_dirs_count,
         };
 
-        walk_dir(PathBuf::from(root), 0, None, &ctx);
+        let used_backend: &'static str = match try_scan_drive_mft_or_usn(root, data_dir, &on_log) {
+            Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
+                cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
+                reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
+                ingest_volume_index(&vol_idx, &ctx);
+                backend_label
+            }
+            Err(reason) => {
+                on_log(format!(
+                    "[RUST] {} using rayon walker fallback ({})",
+                    root, reason
+                ));
+                walk_dir(PathBuf::from(root), 0, None, &ctx);
+                "rayon_walk"
+            }
+        };
 
         let df = d_files.load(Ordering::Relaxed);
         let db = d_bytes.load(Ordering::Relaxed);
@@ -937,8 +1260,9 @@ pub fn run_storage_scan_with_summary(
             0.0
         };
         on_log(format!(
-            "[RUST] Scanned {}: {} files, {:.2} GB allocated ({} inaccessible dirs)",
+            "[RUST] Scanned {} [{}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
             root,
+            used_backend,
             df,
             fmt_gb(db),
             di
@@ -948,6 +1272,7 @@ pub fn run_storage_scan_with_summary(
             "drive": root.trim_end_matches('\\'),
             "mountpoint": root,
             "fstype": "NTFS",
+            "backend": used_backend,
             "total_bytes": d_total,
             "used_bytes": d_used,
             "free_bytes": d_free,
@@ -960,6 +1285,8 @@ pub fn run_storage_scan_with_summary(
             "files_count": df,
             "dirs_count": d_dirs.load(Ordering::Relaxed),
             "inaccessible_dirs_count": di,
+            "inaccessible_folders": di,
+            "inaccessible_notice": format_inaccessible_notice(di),
         }));
     }
 
@@ -1208,9 +1535,15 @@ pub fn run_storage_scan_with_summary(
     let total_used: u64 = drives.iter().map(|d| d.2).sum();
     let total_free: u64 = drives.iter().map(|d| d.3).sum();
 
+    let inacc_total = inaccessible_count.load(Ordering::Relaxed);
+    let inacc_notice = format_inaccessible_notice(inacc_total);
+    if let Some(ref notice) = inacc_notice {
+        on_log(format!("[RUST] Visibility notice: {}", notice));
+    }
+
     let storage_out = serde_json::json!({
         "generated_at": now_iso,
-        "scanner_engine": "ATLAS Rust Parallel Scanner v1.0 (rayon + BLAKE3 + Windows Allocated Size)",
+        "scanner_engine": "ATLAS Rust Scanner v1.2 (MFT+USN + rayon fallback + BLAKE3 + Windows Allocated Size)",
         "scan_duration_seconds": elapsed,
         "summary": {
             "drives_scanned": drives.len(),
@@ -1224,7 +1557,9 @@ pub fn run_storage_scan_with_summary(
             "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
             "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
             "recycle_bin_excluded_files": rb_f,
-            "inaccessible_dirs_count": inaccessible_count.load(Ordering::Relaxed),
+            "inaccessible_dirs_count": inacc_total,
+            "inaccessible_folders": inacc_total,
+            "inaccessible_notice": inacc_notice,
         },
         "drives": drive_summaries,
         "by_category": by_cat,
@@ -1248,9 +1583,13 @@ pub fn run_storage_scan_with_summary(
             "total_recoverable_bytes": total_dup_rec,
             "total_recoverable_gb": fmt_gb(total_dup_rec),
             "near_duplicate_groups_count": 0,
+            "duplicate_folder_groups_count": 0,
+            "similar_folder_pairs_count": 0,
         },
         "verified_groups": verified_dups.into_iter().take(250).collect::<Vec<_>>(),
         "near_duplicates": [],
+        "duplicate_folders": [],
+        "similar_folders": [],
     });
     atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
         .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
@@ -1392,6 +1731,8 @@ pub fn run_storage_scan_with_summary(
         protected_pro_assets_count: total_pro_files,
         protected_pro_assets_gb: fmt_gb(total_pro_bytes),
         recycle_bin_excluded_files: rb_f,
+        inaccessible_folders: inacc_total,
+        inaccessible_notice: inacc_notice,
         elapsed_seconds: elapsed,
     })
 }
@@ -1464,6 +1805,547 @@ pub fn scan_dir_hardlinks_and_duplicates(
     (dup_groups, hardlinks_deduplicated, unique_total_bytes)
 }
 
+/// Attempts an elevated local-NTFS MFT + USN incremental scan for `drive_root`.
+/// Falls back cleanly with `Err(MftError)` when non-elevated, non-NTFS, or journal is unavailable.
+#[allow(clippy::type_complexity)]
+pub fn try_scan_drive_mft_or_usn(
+    drive_root: &str,
+    data_dir: &Path,
+    on_log: &impl Fn(String),
+) -> Result<(VolumeIndex, &'static str, u64, u64, Vec<FolderSizeDelta>), MftError> {
+    if !mft::is_elevated() {
+        return Err(MftError::NotElevated);
+    }
+    let vol = mft::query_volume_info(drive_root)?;
+    if !vol.is_ntfs {
+        return Err(MftError::NotNtfs(vol.fs_name));
+    }
+    let journal = mft::query_usn_journal(drive_root)?;
+
+    // Try incremental USN delta update against persisted LZ4 index
+    if let Ok(Some(mut idx)) = VolumeIndex::load(data_dir, vol.volume_serial, journal.journal_id) {
+        match mft::read_usn_deltas(
+            drive_root,
+            journal.journal_id,
+            idx.last_usn,
+            DEFAULT_MAX_USN_DELTAS,
+        ) {
+            Ok((deltas, next_usn)) => {
+                let summary = idx.apply_deltas(&deltas, next_usn, mft::resolve_file_metadata);
+                if let Err(e) = idx.save(data_dir) {
+                    on_log(format!(
+                        "[RUST] Warning: failed to persist updated USN index for {}: {}",
+                        drive_root, e
+                    ));
+                }
+                on_log(format!(
+                    "[RUST] {} USN incremental update: {} deltas applied ({} created, {} updated, {} deleted)",
+                    drive_root,
+                    summary.applied_deltas,
+                    summary.created,
+                    summary.updated,
+                    summary.deleted
+                ));
+                return Ok((
+                    idx,
+                    "mft_usn_incremental",
+                    summary.skipped_cloud as u64,
+                    summary.skipped_reparse as u64,
+                    summary.folder_deltas,
+                ));
+            }
+            Err(MftError::JournalChanged) => {
+                on_log(format!(
+                    "[RUST] {} USN journal changed; falling back to full MFT scan",
+                    drive_root
+                ));
+            }
+            Err(MftError::DeltasTooLarge(n)) => {
+                on_log(format!(
+                    "[RUST] {} USN delta count ({}) too large; falling back to full MFT scan",
+                    drive_root, n
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Full MFT enumeration + persist LZ4 index
+    let scan = mft::enumerate_mft(drive_root)?;
+    let idx = VolumeIndex::from_mft_scan(&scan);
+    if let Err(e) = idx.save(data_dir) {
+        on_log(format!(
+            "[RUST] Warning: failed to persist MFT index for {}: {}",
+            drive_root, e
+        ));
+    }
+    on_log(format!(
+        "[RUST] {} full MFT scan: {} records indexed in {} ms",
+        drive_root,
+        idx.entries.len(),
+        scan.elapsed_ms
+    ));
+    Ok((
+        idx,
+        "mft_full",
+        scan.cloud_skipped,
+        scan.reparse_skipped,
+        Vec::new(),
+    ))
+}
+
+// ============================================================================
+// WS12 #4 — Duplicate & Similar Folders (Merkle Tree from child BLAKE3 hashes)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DuplicateFolderGroup {
+    pub merkle_hash: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub total_mb: f64,
+    pub recoverable_bytes: u64,
+    pub recoverable_mb: f64,
+    pub folders: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SimilarFolderPair {
+    pub folder_a: String,
+    pub folder_b: String,
+    pub shared_files: usize,
+    pub total_unique_files: usize,
+    pub similarity: f64,
+    pub shared_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FolderDuplicateReport {
+    pub duplicate_folders: Vec<DuplicateFolderGroup>,
+    pub similar_folders: Vec<SimilarFolderPair>,
+}
+
+struct DirMerkleNode {
+    path: String,
+    merkle_hash: String,
+    total_files: usize,
+    total_bytes: u64,
+    file_hashes: HashMap<String, u64>, // BLAKE3 hex -> size
+}
+
+fn compute_dir_merkle(
+    dir: &Path,
+    seen_hardlinks: &mut HashSet<(u32, u64)>,
+    out_nodes: &mut Vec<DirMerkleNode>,
+) -> Option<DirMerkleNode> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut direct_files: Vec<(String, String, u64)> = Vec::new();
+    let mut child_dirs: Vec<(String, DirMerkleNode)> = Vec::new();
+    let mut file_hashes: HashMap<String, u64> = HashMap::new();
+    let mut total_files: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            continue;
+        }
+        let path = entry.path();
+        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+
+        if meta.is_dir() {
+            if matches!(
+                name_lower.as_str(),
+                ".git" | "node_modules" | "$recycle.bin"
+            ) {
+                continue;
+            }
+            if let Some(child) = compute_dir_merkle(&path, seen_hardlinks, out_nodes) {
+                total_files += child.total_files;
+                total_bytes = total_bytes.saturating_add(child.total_bytes);
+                for (h, sz) in &child.file_hashes {
+                    file_hashes.entry(h.clone()).or_insert(*sz);
+                }
+                child_dirs.push((name_lower, child));
+            }
+        } else if meta.is_file() {
+            if should_skip_cloud_placeholder(attrs) {
+                continue;
+            }
+            if let Some((vs, fi, n_links)) = query_hardlink_identity(&path) {
+                if n_links > 1 && !seen_hardlinks.insert((vs, fi)) {
+                    continue;
+                }
+            }
+            let sz = meta.len();
+            if let Some(hash) = full_blake3(&path.to_string_lossy()) {
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(sz);
+                file_hashes.entry(hash.clone()).or_insert(sz);
+                direct_files.push((name_lower, hash, sz));
+            }
+        }
+    }
+
+    direct_files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    child_dirs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.merkle_hash.cmp(&b.1.merkle_hash)));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ATLAS_DIR_MERKLE_V1");
+    for (fname, fhash, fsz) in &direct_files {
+        hasher.update(b"F:");
+        hasher.update(fname.as_bytes());
+        hasher.update(b":");
+        hasher.update(fhash.as_bytes());
+        hasher.update(&fsz.to_le_bytes());
+    }
+    for (dname, child) in &child_dirs {
+        hasher.update(b"D:");
+        hasher.update(dname.as_bytes());
+        hasher.update(b":");
+        hasher.update(child.merkle_hash.as_bytes());
+    }
+    let merkle_hash = hasher.finalize().to_hex().to_string();
+
+    let node = DirMerkleNode {
+        path: dir.to_string_lossy().to_string(),
+        merkle_hash,
+        total_files,
+        total_bytes,
+        file_hashes,
+    };
+
+    for (_, child) in child_dirs {
+        out_nodes.push(child);
+    }
+
+    Some(node)
+}
+
+fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {
+    let al = a.to_lowercase();
+    let bl = b.to_lowercase();
+    let a_pref = if al.ends_with('\\') {
+        al.clone()
+    } else {
+        format!("{}\\", al)
+    };
+    let b_pref = if bl.ends_with('\\') {
+        bl.clone()
+    } else {
+        format!("{}\\", bl)
+    };
+    al == bl || bl.starts_with(&a_pref) || al.starts_with(&b_pref)
+}
+
+/// Builds a Merkle tree of every subdirectory under `root` from child file BLAKE3 hashes.
+/// Detects both exact duplicate directories (identical Merkle root) and similar directories
+/// (Jaccard overlap of descendant file hashes `>= similarity_threshold`).
+pub fn find_duplicate_and_similar_folders(
+    root: &Path,
+    similarity_threshold: f64,
+    min_files: usize,
+) -> FolderDuplicateReport {
+    let threshold = similarity_threshold.clamp(0.0, 1.0);
+    let min_f = min_files.max(1);
+    let mut seen_hardlinks: HashSet<(u32, u64)> = HashSet::new();
+    let mut nodes: Vec<DirMerkleNode> = Vec::new();
+    let _ = compute_dir_merkle(root, &mut seen_hardlinks, &mut nodes);
+
+    nodes.retain(|n| n.total_files >= min_f);
+
+    // 1. Exact duplicate folders grouped by Merkle hash
+    let mut by_merkle: HashMap<String, Vec<&DirMerkleNode>> = HashMap::new();
+    for node in &nodes {
+        by_merkle
+            .entry(node.merkle_hash.clone())
+            .or_default()
+            .push(node);
+    }
+
+    let mut exact_dup_paths: HashSet<String> = HashSet::new();
+    let mut duplicate_folders: Vec<DuplicateFolderGroup> = Vec::new();
+
+    for (merkle_hash, mut group) in by_merkle {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let folders: Vec<String> = group.iter().map(|n| n.path.clone()).collect();
+        for f in &folders {
+            exact_dup_paths.insert(f.to_lowercase());
+        }
+        let total_bytes = group[0].total_bytes;
+        let file_count = group[0].total_files;
+        let recoverable_bytes = total_bytes.saturating_mul((group.len() - 1) as u64);
+        duplicate_folders.push(DuplicateFolderGroup {
+            merkle_hash,
+            file_count,
+            total_bytes,
+            total_mb: fmt_mb(total_bytes),
+            recoverable_bytes,
+            recoverable_mb: fmt_mb(recoverable_bytes),
+            folders,
+        });
+    }
+
+    // Prune child duplicate groups whose parents are already reported as identical duplicates
+    let exact_roots: Vec<String> = duplicate_folders
+        .iter()
+        .flat_map(|g| g.folders.iter().map(|f| f.to_lowercase()))
+        .collect();
+    duplicate_folders.retain(|g| {
+        !g.folders.iter().all(|f| {
+            let fl = f.to_lowercase();
+            exact_roots
+                .iter()
+                .any(|parent| parent != &fl && fl.starts_with(&format!("{}\\", parent)))
+        })
+    });
+    duplicate_folders.sort_by_key(|a| std::cmp::Reverse(a.recoverable_bytes));
+
+    // 2. Similar folders (Jaccard similarity >= threshold, non-identical, non-ancestor/descendant)
+    let mut similar_folders: Vec<SimilarFolderPair> = Vec::new();
+    let candidate_nodes: Vec<&DirMerkleNode> = nodes
+        .iter()
+        .filter(|n| !n.file_hashes.is_empty())
+        .take(500)
+        .collect();
+
+    for i in 0..candidate_nodes.len() {
+        for j in (i + 1)..candidate_nodes.len() {
+            let a = candidate_nodes[i];
+            let b = candidate_nodes[j];
+            if a.merkle_hash == b.merkle_hash {
+                continue;
+            }
+            if is_ancestor_or_descendant(&a.path, &b.path) {
+                continue;
+            }
+            let mut shared_files = 0usize;
+            let mut shared_bytes = 0u64;
+            for (h, sz) in &a.file_hashes {
+                if b.file_hashes.contains_key(h) {
+                    shared_files += 1;
+                    shared_bytes = shared_bytes.saturating_add(*sz);
+                }
+            }
+            if shared_files == 0 {
+                continue;
+            }
+            let union_files = a.file_hashes.len() + b.file_hashes.len() - shared_files;
+            let similarity = (shared_files as f64) / (union_files as f64);
+            if similarity >= threshold {
+                similar_folders.push(SimilarFolderPair {
+                    folder_a: a.path.clone(),
+                    folder_b: b.path.clone(),
+                    shared_files,
+                    total_unique_files: union_files,
+                    similarity: (similarity * 1000.0).round() / 1000.0,
+                    shared_bytes,
+                });
+            }
+        }
+    }
+    similar_folders.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.shared_bytes.cmp(&a.shared_bytes))
+    });
+
+    FolderDuplicateReport {
+        duplicate_folders,
+        similar_folders,
+    }
+}
+
+// ============================================================================
+// WS6 #6 — Benchmark CLI (`atlas --bench <drive>`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchmarkBackendStats {
+    pub backend: String,
+    pub status: String,
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub elapsed_seconds: f64,
+    pub files_per_sec: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchmarkReport {
+    pub target: String,
+    pub elevated: bool,
+    pub rayon: BenchmarkBackendStats,
+    pub mft: BenchmarkBackendStats,
+}
+
+impl BenchmarkReport {
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        out.push_str("================================================================\n");
+        out.push_str(&format!(
+            "  ATLAS Scanner Benchmark — Target: {}\n",
+            self.target
+        ));
+        out.push_str(&format!(
+            "  Elevated: {}\n",
+            if self.elevated {
+                "yes (Administrator)"
+            } else {
+                "no (standard user)"
+            }
+        ));
+        out.push_str("================================================================\n");
+        out.push_str(&format!(
+            "  [rayon]  status={} | files={} | dirs={} | {:.3} s | {:.0} files/s\n",
+            self.rayon.status,
+            self.rayon.files,
+            self.rayon.dirs,
+            self.rayon.elapsed_seconds,
+            self.rayon.files_per_sec
+        ));
+        out.push_str(&format!(
+            "  [mft]    status={} | files={} | dirs={} | {:.3} s | {:.0} files/s\n",
+            self.mft.status,
+            self.mft.files,
+            self.mft.dirs,
+            self.mft.elapsed_seconds,
+            self.mft.files_per_sec
+        ));
+        out.push_str("================================================================");
+        out
+    }
+}
+
+fn bench_rayon_walk(root: &Path) -> BenchmarkBackendStats {
+    let t0 = Instant::now();
+    let files = AtomicU64::new(0);
+    let dirs = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+
+    fn walk(dir: PathBuf, depth: usize, files: &AtomicU64, dirs: &AtomicU64, bytes: &AtomicU64) {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                dirs.fetch_add(1, Ordering::Relaxed);
+                subdirs.push(entry.path());
+            } else if meta.is_file() {
+                if should_skip_cloud_placeholder(attrs) {
+                    continue;
+                }
+                files.fetch_add(1, Ordering::Relaxed);
+                bytes.fetch_add(meta.len(), Ordering::Relaxed);
+            }
+        }
+        if depth < 3 {
+            subdirs.into_par_iter().for_each(|sd| {
+                walk(sd, depth + 1, files, dirs, bytes);
+            });
+        } else {
+            for sd in subdirs {
+                walk(sd, depth + 1, files, dirs, bytes);
+            }
+        }
+    }
+
+    walk(root.to_path_buf(), 0, &files, &dirs, &bytes);
+    let elapsed = t0.elapsed().as_secs_f64().max(0.000_001);
+    let f = files.load(Ordering::Relaxed);
+    BenchmarkBackendStats {
+        backend: "rayon_walk".to_string(),
+        status: "ok".to_string(),
+        files: f,
+        dirs: dirs.load(Ordering::Relaxed),
+        bytes: bytes.load(Ordering::Relaxed),
+        elapsed_seconds: elapsed,
+        files_per_sec: (f as f64) / elapsed,
+    }
+}
+
+/// Benchmarks both the rayon parallel walker and the NTFS MFT reader on `target` (e.g. `"C:\\"`).
+/// Gracefully reports non-elevated or non-NTFS status for MFT instead of failing.
+pub fn benchmark_drive(target: &str) -> BenchmarkReport {
+    let elevated = mft::is_elevated();
+    let normalized_path = if target.len() == 2 && target.ends_with(':') {
+        format!("{}\\", target)
+    } else {
+        target.to_string()
+    };
+
+    let rayon_stats = bench_rayon_walk(Path::new(&normalized_path));
+
+    let mft_stats = if !elevated {
+        BenchmarkBackendStats {
+            backend: "mft_usn".to_string(),
+            status: "skipped (not elevated — run as Administrator for MFT)".to_string(),
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+            elapsed_seconds: 0.0,
+            files_per_sec: 0.0,
+        }
+    } else {
+        match mft::enumerate_mft(&normalized_path) {
+            Ok(res) => {
+                let elapsed = (res.elapsed_ms as f64 / 1000.0).max(0.000_001);
+                let mut f = 0u64;
+                let mut d = 0u64;
+                let mut b = 0u64;
+                for e in &res.entries {
+                    if e.is_dir {
+                        d += 1;
+                    } else {
+                        f += 1;
+                        b = b.saturating_add(e.allocated_size);
+                    }
+                }
+                BenchmarkBackendStats {
+                    backend: "mft_usn".to_string(),
+                    status: "ok".to_string(),
+                    files: f,
+                    dirs: d,
+                    bytes: b,
+                    elapsed_seconds: elapsed,
+                    files_per_sec: (f as f64) / elapsed,
+                }
+            }
+            Err(e) => BenchmarkBackendStats {
+                backend: "mft_usn".to_string(),
+                status: format!("skipped ({})", e),
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                elapsed_seconds: 0.0,
+                files_per_sec: 0.0,
+            },
+        }
+    };
+
+    BenchmarkReport {
+        target: normalized_path,
+        elevated,
+        rayon: rayon_stats,
+        mft: mft_stats,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +2369,8 @@ mod tests {
             protected_pro_assets_count: 312,
             protected_pro_assets_gb: 28.75,
             recycle_bin_excluded_files: 9,
+            inaccessible_folders: 3,
+            inaccessible_notice: format_inaccessible_notice(3),
             elapsed_seconds: 6.4,
         }
     }
@@ -1553,6 +2437,180 @@ mod tests {
         assert_eq!(dups2[0].len(), 2);
         assert_eq!(hl_dedup2, 2);
         assert_eq!(unique_bytes2, 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn winsxs_pnpm_style_hardlink_tree_totals_are_deduplicated() {
+        let root =
+            std::env::temp_dir().join(format!("atlas_winsxs_hl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("pnpm-store").join("v3");
+        let pkg_a = root.join("app_a").join("node_modules").join("lodash");
+        let pkg_b = root.join("app_b").join("node_modules").join("lodash");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+
+        let payload = vec![0x5Au8; 8192];
+        let canonical = store.join("index.js");
+        fs::write(&canonical, &payload).unwrap();
+        fs::hard_link(&canonical, pkg_a.join("index.js")).unwrap();
+        fs::hard_link(&canonical, pkg_b.join("index.js")).unwrap();
+
+        let (dups, hl_dedup, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+        assert!(dups.is_empty());
+        assert_eq!(hl_dedup, 2);
+        assert_eq!(unique_bytes, 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_and_similar_folders_merkle_detection() {
+        let root =
+            std::env::temp_dir().join(format!("atlas_merkle_dir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let dir_a = root.join("project_a");
+        let dir_b = root.join("project_b_exact_copy");
+        let dir_c = root.join("project_c_similar");
+        let dir_d = root.join("project_d_different");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_c).unwrap();
+        fs::create_dir_all(&dir_d).unwrap();
+
+        // Exact duplicates: dir_a and dir_b share all 4 files identically
+        for i in 0..4 {
+            let content = format!("shared-payload-file-{}", i);
+            fs::write(dir_a.join(format!("f{}.txt", i)), &content).unwrap();
+            fs::write(dir_b.join(format!("f{}.txt", i)), &content).unwrap();
+        }
+
+        // Similar folder: dir_c shares 3 of 4 files with dir_a (Jaccard = 3 / 5 = 0.60, or 3 of 4 = 0.75 with 3 files)
+        for i in 0..3 {
+            let content = format!("shared-payload-file-{}", i);
+            fs::write(dir_c.join(format!("f{}.txt", i)), &content).unwrap();
+        }
+        // dir_c has 3/4 = 0.75 Jaccard overlap with dir_a & dir_b
+
+        // Completely different folder
+        fs::write(dir_d.join("unique.txt"), "completely-unrelated").unwrap();
+
+        let report = find_duplicate_and_similar_folders(&root, 0.70, 2);
+        assert_eq!(
+            report.duplicate_folders.len(),
+            1,
+            "expected exactly 1 identical duplicate folder group: {:?}",
+            report.duplicate_folders
+        );
+        assert_eq!(report.duplicate_folders[0].folders.len(), 2);
+        assert_eq!(report.duplicate_folders[0].file_count, 4);
+
+        assert!(
+            !report.similar_folders.is_empty(),
+            "expected similar folder pairs >= 70% overlap"
+        );
+        assert!(report
+            .similar_folders
+            .iter()
+            .any(|p| p.similarity >= 0.70 && p.shared_files == 3));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cloud_placeholder_files_are_never_opened() {
+        let root = std::env::temp_dir().join(format!("atlas_cloud_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let placeholder = root.join("onedrive_stub.bin");
+        fs::write(&placeholder, b"stub-bytes").unwrap();
+
+        // 1. Assert RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS never invoke the file-open callback
+        let mut open_calls = 0usize;
+        for flag in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_OFFLINE,
+        ] {
+            let opened = inspect_file_for_scan(&placeholder, flag, |_| {
+                open_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!opened, "placeholder with flag {:#x} must be skipped", flag);
+        }
+        assert_eq!(
+            open_calls, 0,
+            "cloud placeholder files must NEVER be opened"
+        );
+
+        // Normal file IS opened
+        let opened_normal = inspect_file_for_scan(&placeholder, 0x20, |_| {
+            open_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(opened_normal);
+        assert_eq!(open_calls, 1);
+
+        // 2. Real Win32 FILE_ATTRIBUTE_OFFLINE on temp file is skipped by directory scanner
+        let wide = to_wide(placeholder.as_os_str());
+        let set_ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                wide.as_ptr(),
+                FILE_ATTRIBUTE_OFFLINE,
+            )
+        };
+        assert_ne!(set_ok, 0, "SetFileAttributesW(OFFLINE) should succeed");
+
+        let normal_file = root.join("local.bin");
+        fs::write(&normal_file, vec![1u8; 1024]).unwrap();
+
+        let (_dups, _hl, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+        assert_eq!(
+            unique_bytes, 1024,
+            "offline cloud placeholder must be excluded from scan totals"
+        );
+
+        let _ = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 0x20)
+        };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inaccessible_folders_notice_is_explicit() {
+        assert_eq!(format_inaccessible_notice(0), None);
+        assert_eq!(
+            format_inaccessible_notice(7),
+            Some("7 folders inaccessible (other user profiles)".to_string())
+        );
+        let table = sample_summary().format_summary_table();
+        assert!(table.contains("3 folders inaccessible (other user profiles)"));
+    }
+
+    #[test]
+    fn benchmark_drive_runs_on_temp_dir_without_requiring_elevation() {
+        let root = std::env::temp_dir().join(format!("atlas_bench_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("file_{}.txt", i)), b"hello").unwrap();
+        }
+
+        let report = benchmark_drive(&root.to_string_lossy());
+        assert_eq!(report.rayon.status, "ok");
+        assert_eq!(report.rayon.files, 5);
+        assert!(report.rayon.files_per_sec > 0.0);
+        let formatted = report.format_report();
+        assert!(formatted.contains("ATLAS Scanner Benchmark"));
+        assert!(formatted.contains("[rayon]"));
+        assert!(formatted.contains("[mft]"));
 
         let _ = fs::remove_dir_all(&root);
     }

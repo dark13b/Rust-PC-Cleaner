@@ -1,0 +1,644 @@
+use crate::mft::{
+    is_cloud_placeholder, is_recycle_bin_path, is_reparse_point, unix_now_secs, MftEntry,
+    MftScanResult, UsnDelta, NTFS_ROOT_FRN,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const INDEX_MAGIC: &[u8; 4] = b"ATLX";
+const INDEX_VERSION: u32 = 1;
+static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedEntry {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub attributes: u32,
+    pub allocated_size: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub in_recycle_bin: bool,
+}
+
+impl From<&MftEntry> for IndexedEntry {
+    fn from(e: &MftEntry) -> Self {
+        Self {
+            frn: e.frn,
+            parent_frn: e.parent_frn,
+            name: e.name.clone(),
+            path: e.path.clone(),
+            is_dir: e.is_dir,
+            attributes: e.attributes,
+            allocated_size: e.allocated_size,
+            mtime: e.mtime,
+            ctime: e.ctime,
+            in_recycle_bin: e.in_recycle_bin,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSizeDelta {
+    pub folder: String,
+    pub delta_bytes: i64,
+    pub new_total_bytes: u64,
+    pub files_delta: i64,
+    pub timestamp: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeltaApplySummary {
+    pub applied_deltas: usize,
+    pub created: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub skipped_cloud: usize,
+    pub skipped_reparse: usize,
+    pub folder_deltas: Vec<FolderSizeDelta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeIndex {
+    pub version: u32,
+    pub volume_serial: u32,
+    pub journal_id: u64,
+    pub last_usn: i64,
+    pub drive_root: String,
+    pub updated_at_unix: u64,
+    pub entries: HashMap<u64, IndexedEntry>,
+}
+
+impl VolumeIndex {
+    pub fn from_mft_scan(scan: &MftScanResult) -> Self {
+        let mut entries = HashMap::with_capacity(scan.entries.len());
+        for e in &scan.entries {
+            entries.insert(e.frn, IndexedEntry::from(e));
+        }
+        Self {
+            version: INDEX_VERSION,
+            volume_serial: scan.volume.volume_serial,
+            journal_id: scan.journal.journal_id,
+            last_usn: scan.journal.next_usn,
+            drive_root: scan.volume.root_path.clone(),
+            updated_at_unix: unix_now_secs(),
+            entries,
+        }
+    }
+
+    pub fn index_file_path(data_dir: &Path, volume_serial: u32, journal_id: u64) -> PathBuf {
+        data_dir.join("indexes").join(format!(
+            "vol_{:08x}_usn_{:016x}.idx.lz4",
+            volume_serial, journal_id
+        ))
+    }
+
+    /// Serializes the index into a compact little-endian binary format.
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + self.entries.len() * 64);
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&self.version.to_le_bytes());
+        buf.extend_from_slice(&self.volume_serial.to_le_bytes());
+        buf.extend_from_slice(&self.journal_id.to_le_bytes());
+        buf.extend_from_slice(&self.last_usn.to_le_bytes());
+        buf.extend_from_slice(&self.updated_at_unix.to_le_bytes());
+        write_str(&mut buf, &self.drive_root);
+
+        buf.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        for entry in self.entries.values() {
+            buf.extend_from_slice(&entry.frn.to_le_bytes());
+            buf.extend_from_slice(&entry.parent_frn.to_le_bytes());
+            let flags: u8 = (u8::from(entry.is_dir)) | (u8::from(entry.in_recycle_bin) << 1);
+            buf.push(flags);
+            buf.extend_from_slice(&entry.attributes.to_le_bytes());
+            buf.extend_from_slice(&entry.allocated_size.to_le_bytes());
+            buf.extend_from_slice(&entry.mtime.to_le_bytes());
+            buf.extend_from_slice(&entry.ctime.to_le_bytes());
+            write_str(&mut buf, &entry.name);
+            write_str(&mut buf, &entry.path);
+        }
+        buf
+    }
+
+    /// Deserializes from compact little-endian binary bytes.
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
+        let mut cur = Cursor::new(bytes);
+        let magic = cur.read_bytes(4)?;
+        if magic != INDEX_MAGIC {
+            return Err("invalid ATLAS index magic header".to_string());
+        }
+        let version = cur.read_u32()?;
+        if version != INDEX_VERSION {
+            return Err(format!("unsupported ATLAS index version {}", version));
+        }
+        let volume_serial = cur.read_u32()?;
+        let journal_id = cur.read_u64()?;
+        let last_usn = cur.read_i64()?;
+        let updated_at_unix = cur.read_u64()?;
+        let drive_root = cur.read_str()?;
+        let count = cur.read_u64()? as usize;
+
+        let mut entries = HashMap::with_capacity(count.min(1_000_000));
+        for _ in 0..count {
+            let frn = cur.read_u64()?;
+            let parent_frn = cur.read_u64()?;
+            let flags = cur.read_u8()?;
+            let is_dir = (flags & 1) != 0;
+            let in_recycle_bin = (flags & 2) != 0;
+            let attributes = cur.read_u32()?;
+            let allocated_size = cur.read_u64()?;
+            let mtime = cur.read_u64()?;
+            let ctime = cur.read_u64()?;
+            let name = cur.read_str()?;
+            let path = cur.read_str()?;
+            entries.insert(
+                frn,
+                IndexedEntry {
+                    frn,
+                    parent_frn,
+                    name,
+                    path,
+                    is_dir,
+                    attributes,
+                    allocated_size,
+                    mtime,
+                    ctime,
+                    in_recycle_bin,
+                },
+            );
+        }
+
+        Ok(Self {
+            version,
+            volume_serial,
+            journal_id,
+            last_usn,
+            drive_root,
+            updated_at_unix,
+            entries,
+        })
+    }
+
+    /// Persists the index atomically as LZ4-compressed binary in `<data_dir>/indexes/`.
+    pub fn save(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        let target = Self::index_file_path(data_dir, self.volume_serial, self.journal_id);
+        let parent = target
+            .parent()
+            .ok_or_else(|| "index path has no parent directory".to_string())?;
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create indexes dir: {}", e))?;
+
+        let raw = self.encode_binary();
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+
+        let seq = IDX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".vol_{:08x}_{}_{}.idx.tmp",
+            self.volume_serial,
+            std::process::id(),
+            seq
+        ));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&compressed)?;
+            f.flush()?;
+            let _ = f.sync_all();
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write temp index: {}", e));
+        }
+
+        if let Err(e) = fs::rename(&tmp, &target) {
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+                if let Err(e2) = fs::rename(&tmp, &target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to commit index file: {}", e2));
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed to rename index file: {}", e));
+            }
+        }
+
+        Ok(target)
+    }
+
+    /// Loads the LZ4-compressed binary index keyed by `(volume_serial, journal_id)`.
+    /// Returns `Ok(None)` if no index exists for that exact volume + journal ID.
+    pub fn load(
+        data_dir: &Path,
+        volume_serial: u32,
+        journal_id: u64,
+    ) -> Result<Option<Self>, String> {
+        let target = Self::index_file_path(data_dir, volume_serial, journal_id);
+        if !target.exists() {
+            return Ok(None);
+        }
+        let compressed =
+            fs::read(&target).map_err(|e| format!("failed to read index file: {}", e))?;
+        let raw = lz4_flex::decompress_size_prepended(&compressed)
+            .map_err(|e| format!("failed to decompress LZ4 index: {}", e))?;
+        let idx = Self::decode_binary(&raw)?;
+        if idx.volume_serial != volume_serial || idx.journal_id != journal_id {
+            return Ok(None);
+        }
+        Ok(Some(idx))
+    }
+
+    /// Resolves the full path for a record with `(parent_frn, name)` using existing directory entries.
+    fn resolve_path_for(&self, parent_frn: u64, name: &str) -> Option<String> {
+        let root_trimmed = self.drive_root.trim_end_matches('\\');
+        if parent_frn == NTFS_ROOT_FRN {
+            return Some(format!("{}\\{}", root_trimmed, name));
+        }
+        if let Some(parent) = self.entries.get(&parent_frn) {
+            let p = parent.path.trim_end_matches('\\');
+            return Some(format!("{}\\{}", p, name));
+        }
+        None
+    }
+
+    /// Applies incremental USN deltas to this index and computes per-folder size deltas.
+    pub fn apply_deltas(
+        &mut self,
+        deltas: &[UsnDelta],
+        new_usn: i64,
+        resolve_meta: impl Fn(&Path, u32) -> Option<(u64, u64, u64)>,
+    ) -> DeltaApplySummary {
+        let mut summary = DeltaApplySummary::default();
+        let mut folder_delta_map: HashMap<String, (i64, i64)> = HashMap::new();
+
+        for d in deltas {
+            summary.applied_deltas += 1;
+
+            if d.is_deleted {
+                if let Some(old) = self.entries.remove(&d.frn) {
+                    summary.deleted += 1;
+                    if !old.is_dir && !old.in_recycle_bin {
+                        if let Some(parent_path) = Path::new(&old.path).parent() {
+                            let key = parent_path.to_string_lossy().to_string();
+                            let acc = folder_delta_map.entry(key).or_insert((0, 0));
+                            acc.0 -= old.allocated_size as i64;
+                            acc.1 -= 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if is_reparse_point(d.attributes) {
+                summary.skipped_reparse += 1;
+                continue;
+            }
+            if !d.is_dir && is_cloud_placeholder(d.attributes) {
+                summary.skipped_cloud += 1;
+                continue;
+            }
+
+            let Some(new_path) = self.resolve_path_for(d.parent_frn, &d.name) else {
+                continue;
+            };
+            let in_recycle_bin = is_recycle_bin_path(&new_path.to_lowercase());
+
+            let (new_size, new_mtime, new_ctime) = if d.is_dir {
+                (0, 0, 0)
+            } else {
+                resolve_meta(Path::new(&new_path), d.attributes).unwrap_or((0, 0, 0))
+            };
+
+            let old_opt = self.entries.get(&d.frn).cloned();
+            match old_opt {
+                Some(old) => {
+                    summary.updated += 1;
+                    if !old.is_dir && !old.in_recycle_bin {
+                        if let Some(old_parent) = Path::new(&old.path).parent() {
+                            let key = old_parent.to_string_lossy().to_string();
+                            let acc = folder_delta_map.entry(key).or_insert((0, 0));
+                            acc.0 -= old.allocated_size as i64;
+                            acc.1 -= 1;
+                        }
+                    }
+                    if !d.is_dir && !in_recycle_bin {
+                        if let Some(new_parent) = Path::new(&new_path).parent() {
+                            let key = new_parent.to_string_lossy().to_string();
+                            let acc = folder_delta_map.entry(key).or_insert((0, 0));
+                            acc.0 += new_size as i64;
+                            acc.1 += 1;
+                        }
+                    }
+                }
+                None => {
+                    summary.created += 1;
+                    if !d.is_dir && !in_recycle_bin {
+                        if let Some(new_parent) = Path::new(&new_path).parent() {
+                            let key = new_parent.to_string_lossy().to_string();
+                            let acc = folder_delta_map.entry(key).or_insert((0, 0));
+                            acc.0 += new_size as i64;
+                            acc.1 += 1;
+                        }
+                    }
+                }
+            }
+
+            self.entries.insert(
+                d.frn,
+                IndexedEntry {
+                    frn: d.frn,
+                    parent_frn: d.parent_frn,
+                    name: d.name.clone(),
+                    path: new_path,
+                    is_dir: d.is_dir,
+                    attributes: d.attributes,
+                    allocated_size: new_size,
+                    mtime: new_mtime,
+                    ctime: new_ctime,
+                    in_recycle_bin,
+                },
+            );
+        }
+
+        if new_usn > self.last_usn {
+            self.last_usn = new_usn;
+        }
+        self.updated_at_unix = unix_now_secs();
+
+        // Compute updated folder totals for changed folders
+        if !folder_delta_map.is_empty() {
+            let mut folder_totals: HashMap<String, u64> = HashMap::new();
+            for e in self.entries.values() {
+                if !e.is_dir && !e.in_recycle_bin {
+                    if let Some(parent) = Path::new(&e.path).parent() {
+                        let key = parent.to_string_lossy().to_string();
+                        if folder_delta_map.contains_key(&key) {
+                            *folder_totals.entry(key).or_insert(0) += e.allocated_size;
+                        }
+                    }
+                }
+            }
+
+            let now_iso = Utc::now().to_rfc3339();
+            for (folder, (delta_bytes, files_delta)) in folder_delta_map {
+                if delta_bytes != 0 || files_delta != 0 {
+                    let new_total_bytes = folder_totals.get(&folder).copied().unwrap_or(0);
+                    summary.folder_deltas.push(FolderSizeDelta {
+                        folder,
+                        delta_bytes,
+                        new_total_bytes,
+                        files_delta,
+                        timestamp: now_iso.clone(),
+                    });
+                }
+            }
+            summary
+                .folder_deltas
+                .sort_by_key(|a| std::cmp::Reverse(a.delta_bytes.abs()));
+        }
+
+        summary
+    }
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    buf.extend_from_slice(b);
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        if self.pos + len > self.data.len() {
+            return Err("unexpected EOF while decoding ATLAS index".to_string());
+        }
+        let slice = &self.data[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_str(&mut self) -> Result<String, String> {
+        let len = self.read_u32()? as usize;
+        let b = self.read_bytes(len)?;
+        String::from_utf8(b.to_vec()).map_err(|e| format!("invalid UTF-8 in ATLAS index: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mft::{FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    fn synthetic_index() -> VolumeIndex {
+        let mut entries = HashMap::new();
+        entries.insert(
+            10,
+            IndexedEntry {
+                frn: 10,
+                parent_frn: NTFS_ROOT_FRN,
+                name: "Work".to_string(),
+                path: r"C:\Work".to_string(),
+                is_dir: true,
+                attributes: 0x10,
+                allocated_size: 0,
+                mtime: 1000,
+                ctime: 900,
+                in_recycle_bin: false,
+            },
+        );
+        entries.insert(
+            20,
+            IndexedEntry {
+                frn: 20,
+                parent_frn: 10,
+                name: "a.bin".to_string(),
+                path: r"C:\Work\a.bin".to_string(),
+                is_dir: false,
+                attributes: 0x20,
+                allocated_size: 4096,
+                mtime: 1001,
+                ctime: 901,
+                in_recycle_bin: false,
+            },
+        );
+        VolumeIndex {
+            version: INDEX_VERSION,
+            volume_serial: 0x1234_ABCD,
+            journal_id: 0x0000_0001_FEED_BEEF,
+            last_usn: 5000,
+            drive_root: "C:\\".to_string(),
+            updated_at_unix: 1_700_000_000,
+            entries,
+        }
+    }
+
+    #[test]
+    fn lz4_binary_index_save_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("atlas_idx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let idx = synthetic_index();
+        let saved_path = idx.save(&dir).expect("save index");
+        assert!(saved_path.exists());
+        assert!(saved_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("vol_1234abcd_usn_00000001feedbeef.idx.lz4"));
+
+        let loaded = VolumeIndex::load(&dir, 0x1234_ABCD, 0x0000_0001_FEED_BEEF)
+            .expect("load index")
+            .expect("index present");
+        assert_eq!(loaded, idx);
+
+        // Mismatched journal_id returns None (forces full rescan)
+        let missing = VolumeIndex::load(&dir, 0x1234_ABCD, 0x9999).expect("load missing");
+        assert!(missing.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_deltas_updates_entries_and_computes_folder_size_deltas() {
+        let mut idx = synthetic_index();
+
+        let deltas = vec![
+            // New file created in C:\Work
+            UsnDelta {
+                frn: 21,
+                parent_frn: 10,
+                name: "b.bin".to_string(),
+                reason: 0x100,
+                attributes: 0x20,
+                usn: 5100,
+                is_dir: false,
+                is_deleted: false,
+            },
+            // Existing file a.bin grows from 4096 -> 10000
+            UsnDelta {
+                frn: 20,
+                parent_frn: 10,
+                name: "a.bin".to_string(),
+                reason: 0x2,
+                attributes: 0x20,
+                usn: 5200,
+                is_dir: false,
+                is_deleted: false,
+            },
+            // Cloud placeholder must be skipped without calling resolver
+            UsnDelta {
+                frn: 22,
+                parent_frn: 10,
+                name: "cloud.bin".to_string(),
+                reason: 0x100,
+                attributes: FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                usn: 5250,
+                is_dir: false,
+                is_deleted: false,
+            },
+            // Reparse point must be skipped
+            UsnDelta {
+                frn: 23,
+                parent_frn: 10,
+                name: "link_dir".to_string(),
+                reason: 0x100,
+                attributes: FILE_ATTRIBUTE_REPARSE_POINT | 0x10,
+                usn: 5260,
+                is_dir: true,
+                is_deleted: false,
+            },
+        ];
+
+        let summary = idx.apply_deltas(&deltas, 5300, |p, attrs| {
+            assert!(
+                !is_cloud_placeholder(attrs),
+                "cloud placeholder must never be opened"
+            );
+            let s = p.to_string_lossy();
+            if s.ends_with("b.bin") {
+                Some((2048, 2000, 2000))
+            } else if s.ends_with("a.bin") {
+                Some((10000, 2001, 901))
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.skipped_cloud, 1);
+        assert_eq!(summary.skipped_reparse, 1);
+        assert_eq!(idx.last_usn, 5300);
+        assert!(idx.entries.contains_key(&21));
+        assert!(!idx.entries.contains_key(&22));
+        assert!(!idx.entries.contains_key(&23));
+        assert_eq!(idx.entries.get(&20).unwrap().allocated_size, 10000);
+        assert_eq!(idx.entries.get(&21).unwrap().allocated_size, 2048);
+
+        assert_eq!(summary.folder_deltas.len(), 1);
+        let fd = &summary.folder_deltas[0];
+        assert_eq!(fd.folder, r"C:\Work");
+        // a.bin (+5904) + b.bin (+2048) = +7952
+        assert_eq!(fd.delta_bytes, 7952);
+        assert_eq!(fd.new_total_bytes, 12048);
+        assert_eq!(fd.files_delta, 1);
+
+        // Now delete b.bin
+        let del = vec![UsnDelta {
+            frn: 21,
+            parent_frn: 10,
+            name: "b.bin".to_string(),
+            reason: 0x200,
+            attributes: 0x20,
+            usn: 5400,
+            is_dir: false,
+            is_deleted: true,
+        }];
+        let summary2 = idx.apply_deltas(&del, 5400, |_, _| None);
+        assert_eq!(summary2.deleted, 1);
+        assert!(!idx.entries.contains_key(&21));
+        assert_eq!(summary2.folder_deltas[0].delta_bytes, -2048);
+        assert_eq!(summary2.folder_deltas[0].new_total_bytes, 10000);
+        assert_eq!(summary2.folder_deltas[0].files_delta, -1);
+    }
+}

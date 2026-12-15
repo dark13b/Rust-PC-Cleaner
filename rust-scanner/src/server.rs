@@ -6,26 +6,34 @@ use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry, query_nvidia_smi_live,
 };
+use crate::index::FolderSizeDelta;
+use crate::mft;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderName, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use futures_core::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use sysinfo::{Networks, System};
+use tokio::sync::{broadcast, mpsc};
 
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const ATLAS_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-atlas-token");
@@ -81,6 +89,7 @@ pub struct AppState {
     pub session_token: String,
     pub scan_state: Mutex<ScanState>,
     pub plans: Mutex<PlanStore>,
+    pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -101,6 +110,7 @@ impl AppState {
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         let networks = Networks::new_with_refreshed_list();
+        let (storage_delta_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             host,
             port,
@@ -108,6 +118,7 @@ impl AppState {
             session_token: generate_session_token(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
+            storage_delta_tx,
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -213,6 +224,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/live-telemetry", get(api_live_telemetry))
+        .route("/api/storage/stream", get(api_storage_stream))
         .route("/api/bundle", get(api_bundle))
         .route("/api/data/{name}", get(api_data))
         .route("/api/rescan/status", get(api_rescan_status))
@@ -254,6 +266,57 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "host": state.host,
         "port": state.port,
     }))
+}
+
+struct MpscSseStream(mpsc::Receiver<Result<Event, Infallible>>);
+
+impl Stream for MpscSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// WS12 #9: Live treemap SSE stream (`/api/storage/stream`), protected by WS1
+/// token, Host, and Origin/Sec-Fetch-Site middleware.
+async fn api_storage_stream(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let mut delta_rx = state.storage_delta_tx.subscribe();
+    let usn_active = mft::is_elevated();
+
+    let init_payload = json!({
+        "usn_active": usn_active,
+        "stream": "storage_deltas",
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+    let _ = tx.try_send(Ok(Event::default()
+        .event("status")
+        .data(init_payload.to_string())));
+
+    tokio::spawn(async move {
+        loop {
+            match delta_rx.recv().await {
+                Ok(delta) => {
+                    if let Ok(payload) = serde_json::to_string(&delta) {
+                        if tx
+                            .send(Ok(Event::default().event("delta").data(payload)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Sse::new(MpscSseStream(rx)).keep_alive(KeepAlive::default())
 }
 
 async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1201,5 +1264,76 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn storage_stream_requires_token_and_valid_host() {
+        let (app, state) = test_app();
+
+        // Missing token -> 401
+        let req_no_token = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/storage/stream")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = app.clone().oneshot(req_no_token).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::UNAUTHORIZED);
+
+        // Bad Host -> 403
+        let req_bad_host = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/storage/stream")
+            .header(header::HOST, "evil.example:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = app.oneshot(req_bad_host).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn storage_stream_emits_sse_status_and_delta_events() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/storage/stream")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ctype.contains("text/event-stream"),
+            "expected text/event-stream, got {}",
+            ctype
+        );
+
+        // Broadcast a live folder delta and verify it arrives on the SSE stream
+        let _ = state.storage_delta_tx.send(FolderSizeDelta {
+            folder: r"C:\Work".to_string(),
+            delta_bytes: 4096,
+            new_total_bytes: 16384,
+            files_delta: 1,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+        });
+
+        let mut body = resp.into_body();
+        let frame1 = body.frame().await.unwrap().unwrap();
+        let text1 = String::from_utf8_lossy(frame1.data_ref().unwrap()).to_string();
+        assert!(text1.contains("event: status"), "got: {}", text1);
+        assert!(text1.contains("storage_deltas"), "got: {}", text1);
+
+        let frame2 = body.frame().await.unwrap().unwrap();
+        let text2 = String::from_utf8_lossy(frame2.data_ref().unwrap()).to_string();
+        assert!(text2.contains("event: delta"), "got: {}", text2);
+        assert!(text2.contains("4096"), "got: {}", text2);
     }
 }
