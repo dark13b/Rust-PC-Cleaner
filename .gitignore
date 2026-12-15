@@ -18,6 +18,8 @@ reports/
 snapshots/
 battery_report.xml
 _rust_exec_queue.json
+docs/CONVERSATION_CONTEXT.md
+docs/transcript.jsonl
 
 # ------------------------------------------------------------------------------
 # 2. SECRETS, CREDENTIALS, KEYS & CERTIFICATES (SECURITY RISK)
