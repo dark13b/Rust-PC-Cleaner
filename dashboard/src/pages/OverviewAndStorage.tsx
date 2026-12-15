@@ -3,12 +3,11 @@ import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Treemap,
 } from 'recharts';
 import {
-  HardDrive, ShieldAlert, Sparkles, GitBranch, FolderTree, ChevronRight,
-  ChevronDown, ArrowLeft, Layers, Files, CopyCheck, Clock, Download,
-  Trash2, CheckCircle2, RefreshCw, Eye, Search, ArrowUpDown,
+  Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
+  Trash2, CheckCircle2, RefreshCw, Eye,
 } from 'lucide-react';
 import { AtlasBundle, Lang, PageId, exportCSV, fmtGB, fmtTime } from '../types';
-import { UI_TEXT } from '../i18n';
+import { useI18n } from '../i18n';
 import {
   Badge, BentoCard, CHART_COLORS, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
 } from '../components/UiPrimitives';
@@ -31,10 +30,10 @@ export function CommandCenterPage({
   bundle,
   onNavigate,
   onInspectPath,
-  lang = 'en',
   onTriggerRescan,
   scanStatus,
 }: CommonProps) {
+  const { t, lang } = useI18n();
   const sum = bundle.summary || {};
   const hs = sum.health_scores || {};
   const k = sum.kpis || {};
@@ -43,7 +42,6 @@ export function CommandCenterPage({
   const items = bundle.classification?.items || [];
   const criticals = items.filter((i: any) => i.classification === 'Critical Issue');
   const isFirstRun = (bundle.storage?.summary?.total_files_inspected || 0) === 0;
-  const t = UI_TEXT[lang] || UI_TEXT.en;
   const isScanning = !!scanStatus?.running;
   const latestScanLog = scanStatus?.log_tail?.[scanStatus.log_tail.length - 1];
 
@@ -57,22 +55,28 @@ export function CommandCenterPage({
       dupGb > 0 || dupFiles > 0
         ? {
             step: '01',
-            title: dupGb > 0 ? `Reclaim ${fmtGB(dupGb)} Exact Duplicates` : `Review ${dupFiles.toLocaleString()} Duplicate Copies`,
-            desc: `Move ${dupFiles.toLocaleString()} verified BLAKE3 redundant copies across ${dupGroups.toLocaleString()} groups to Recycle Bin.`,
-            impact: `${fmtGB(dupGb)} · Low Risk`,
+            title:
+              dupGb > 0
+                ? t('command.step1TitleGb', { size: fmtGB(dupGb) })
+                : t('command.step1TitleFiles', { count: dupFiles.toLocaleString() }),
+            desc: t('command.step1Desc', {
+              files: dupFiles.toLocaleString(),
+              groups: dupGroups.toLocaleString(),
+            }),
+            impact: t('command.step1Impact', { size: fmtGB(dupGb) }),
             page: 'duplicates' as PageId,
             tone: 'blue' as const,
           }
         : {
             step: '01',
-            title: 'No Exact Duplicates Detected',
-            desc: 'Run a full scan or open Duplicate Finder to verify BLAKE3 file hashes.',
-            impact: '0.00 GB · Ready',
+            title: t('command.step1EmptyTitle'),
+            desc: t('command.step1EmptyDesc'),
+            impact: t('command.step1EmptyImpact'),
             page: 'duplicates' as PageId,
             tone: 'blue' as const,
           };
 
-    // Step 02: Caches & Temp (from cleanup_plan low-risk non-duplicate actions, fallback to dev_dependencies caches)
+    // Step 02: Caches & Temp
     const nonDupLowRiskActions = actions.filter(
       (a: any) =>
         a.risk_tier === 'Low-Risk' &&
@@ -89,20 +93,20 @@ export function CommandCenterPage({
       cacheGb > 0
         ? {
             step: '02',
-            title: `Clear Caches & Temp (${fmtGB(cacheGb)})`,
+            title: t('command.step2Title', { size: fmtGB(cacheGb) }),
             desc:
               nonDupLowRiskActions.length > 0
-                ? `Review ${nonDupLowRiskActions.length} low-risk cache & temp action(s) in Cleanup Planner.`
-                : 'Prune reproducible AppData, Shader, and package manager caches.',
-            impact: `${fmtGB(cacheGb)} · Low Risk`,
+                ? t('command.step2DescActions', { count: nonDupLowRiskActions.length })
+                : t('command.step2DescDefault'),
+            impact: t('command.step1Impact', { size: fmtGB(cacheGb) }),
             page: 'cleanup' as PageId,
             tone: 'violet' as const,
           }
         : {
             step: '02',
-            title: 'Caches & Temp Ready',
-            desc: 'No reproducible cache or temp cleanup actions queued yet.',
-            impact: '0.00 GB · Ready',
+            title: t('command.step2EmptyTitle'),
+            desc: t('command.step2EmptyDesc'),
+            impact: t('command.step1EmptyImpact'),
             page: 'cleanup' as PageId,
             tone: 'violet' as const,
           };
@@ -123,21 +127,24 @@ export function CommandCenterPage({
             step: '03',
             title:
               inactiveWt > 0
-                ? `Trim ${inactiveWt} Inactive Worktree${inactiveWt === 1 ? '' : 's'}`
-                : `Review ${secondaryWt} Secondary Worktree${secondaryWt === 1 ? '' : 's'}`,
+                ? t('command.step3TitleInactive', { count: inactiveWt })
+                : t('command.step3TitleSecondary', { count: secondaryWt }),
             desc:
               dirtyWt > 0
-                ? `Clean inactive Git worktrees while protecting ${dirtyWt} dirty one${dirtyWt === 1 ? '' : 's'}.`
-                : 'Inspect secondary Git worktrees for safe cleanup.',
-            impact: wtReclaimGb >= 0.01 ? `${fmtGB(wtReclaimGb)} · Clean Dev` : 'Clean Dev',
+                ? t('command.step3DescDirty', { count: dirtyWt })
+                : t('command.step3DescDefault'),
+            impact:
+              wtReclaimGb >= 0.01
+                ? t('command.step3ImpactGb', { size: fmtGB(wtReclaimGb) })
+                : t('command.step3ImpactDefault'),
             page: 'worktrees' as PageId,
             tone: 'amber' as const,
           }
         : {
             step: '03',
-            title: 'Git Worktrees Clean',
-            desc: 'No inactive secondary Git worktrees detected on this machine.',
-            impact: '0 Pending · Ready',
+            title: t('command.step3EmptyTitle'),
+            desc: t('command.step3EmptyDesc'),
+            impact: t('command.step3EmptyImpact'),
             page: 'worktrees' as PageId,
             tone: 'amber' as const,
           };
@@ -154,34 +161,39 @@ export function CommandCenterPage({
       hasBattHealth
         ? {
             step: '04',
-            title: 'Check Battery & Idle RAM',
-            desc: `Battery at ${battHealthNum.toFixed(1)}% health${ramPct ? `; avg RAM at ${ramPct}%` : ''}. Review sensors & SMART disks.`,
-            impact: battHealthNum < 60 ? `${battHealthNum.toFixed(0)}% Health · Check` : `${battHealthNum.toFixed(0)}% Health`,
+            title: t('command.step4BattTitle'),
+            desc: ramPct
+              ? t('command.step4BattDescRam', { health: battHealthNum.toFixed(1), ram: ramPct })
+              : t('command.step4BattDesc', { health: battHealthNum.toFixed(1) }),
+            impact:
+              battHealthNum < 60
+                ? t('command.step4BattImpactCheck', { health: battHealthNum.toFixed(0) })
+                : t('command.step4BattImpactOk', { health: battHealthNum.toFixed(0) }),
             page: 'hardware' as PageId,
             tone: battHealthNum < 60 ? ('coral' as const) : ('blue' as const),
           }
         : hwIssuesCount > 0
         ? {
             step: '04',
-            title: `Review ${hwIssuesCount} Hardware Alert${hwIssuesCount === 1 ? '' : 's'}`,
-            desc: 'Inspect physical disks, GPU telemetry, and hardware diagnostics.',
-            impact: `${hwIssuesCount} Alert${hwIssuesCount === 1 ? '' : 's'}`,
+            title: t('command.step4AlertsTitle', { count: hwIssuesCount }),
+            desc: t('command.step4AlertsDesc'),
+            impact: t('command.step4AlertsImpact', { count: hwIssuesCount }),
             page: 'hardware' as PageId,
             tone: 'coral' as const,
           }
         : {
             step: '04',
-            title: 'Check Hardware & Idle RAM',
+            title: t('command.step4DefaultTitle'),
             desc: ramPct
-              ? `Avg RAM at ${ramPct}%. Inspect CPU, GPU, SMART disks, and live telemetry.`
-              : 'Inspect CPU, GPU, SMART disks, and live hardware telemetry.',
-            impact: 'Hardware & Speed',
+              ? t('command.step4DefaultDescRam', { ram: ramPct })
+              : t('command.step4DefaultDesc'),
+            impact: t('command.step4DefaultImpact'),
             page: 'hardware' as PageId,
             tone: 'blue' as const,
           };
 
     return [step1, step2, step3, step4];
-  }, [bundle, actions]);
+  }, [bundle, actions, lang]);
 
   const riskChart = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -198,17 +210,17 @@ export function CommandCenterPage({
         note={[sum.machine_name || 'PC', sum.machine_model, sum.os_caption].filter(Boolean).join(' · ')}
       />
 
-      {/* First-Run Welcome CTA Banner (shown before first deep storage scan) */}
+      {/* First-Run Welcome CTA Banner */}
       {isFirstRun && (
         <div className="rounded-2xl border border-blue-200/90 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 p-5 sm:p-6 text-white shadow-md">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
             <div className="space-y-1.5 max-w-2xl">
               <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-0.5 text-[11px] font-semibold backdrop-blur-xs">
                 <Sparkles className="h-3.5 w-3.5" />
-                <span>{t.firstRunBadge}</span>
+                <span>{t('command.firstRunBadge')}</span>
               </div>
-              <h2 className="text-lg sm:text-xl font-extrabold tracking-tight">{t.firstRunTitle}</h2>
-              <p className="text-xs sm:text-sm text-blue-50/90 leading-relaxed">{t.firstRunSubtitle}</p>
+              <h2 className="text-lg sm:text-xl font-extrabold tracking-tight">{t('command.firstRunTitle')}</h2>
+              <p className="text-xs sm:text-sm text-blue-50/90 leading-relaxed">{t('command.firstRunSubtitle')}</p>
             </div>
             <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
               <button
@@ -217,11 +229,11 @@ export function CommandCenterPage({
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-xs sm:text-sm font-bold text-blue-700 shadow-sm hover:bg-blue-50 disabled:opacity-75 transition cursor-pointer"
               >
                 <RefreshCw className={`h-4 w-4 ${isScanning ? 'animate-spin' : ''}`} />
-                <span>{isScanning ? t.firstRunScanning : t.firstRunCta}</span>
+                <span>{isScanning ? t('command.firstRunScanning') : t('command.firstRunCta')}</span>
               </button>
               {isScanning && (
-                <div className="rounded-xl bg-white/15 px-3 py-1.5 text-[11px] font-mono text-blue-50 max-w-xs truncate">
-                  {latestScanLog || `Running ${scanStatus?.category || 'all'} scan...`}
+                <div className="rounded-xl bg-white/15 px-3 py-1.5 text-[11px] font-mono text-blue-50 max-w-xs truncate" dir="ltr">
+                  {latestScanLog || t('command.runningScanFallback', { category: scanStatus?.category || 'all' })}
                 </div>
               )}
             </div>
@@ -233,59 +245,62 @@ export function CommandCenterPage({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <BentoCard
           className="lg:col-span-5 bg-gradient-to-br from-white via-white to-blue-50/40"
-          title="Overall Computer Health"
-          subtitle="Weighted score across 6 verified audit domains"
-          action={<Badge tone="blue">Non-Destructive Audit</Badge>}
+          title={t('command.overallTitle')}
+          subtitle={t('command.overallSub')}
+          action={<Badge tone="blue">{t('common.readOnlyBadge')}</Badge>}
         >
           <div className="flex flex-col sm:flex-row items-center gap-6">
-            <ScoreRing score={hs.overall ?? 0} label="ATLAS Health Index" size={126} />
-            <div className="flex-1 space-y-2.5 text-xs">
+            <ScoreRing score={hs.overall ?? 0} label={t('command.healthIndex')} size={126} />
+            <div className="flex-1 space-y-2.5 text-xs w-full">
               <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">Recoverable Storage</span>
-                <span className="font-bold text-blue-600">{fmtGB(k.estimated_recoverable_gb)}</span>
+                <span className="text-slate-500">{t('command.recoverableStorage')}</span>
+                <span className="font-bold text-blue-600" dir="ltr">{fmtGB(k.estimated_recoverable_gb)}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">Critical Issues</span>
+                <span className="text-slate-500">{t('command.criticalIssues')}</span>
                 <span className="font-bold text-rose-600">{k.critical_issues_total ?? 0}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">Files Inspected</span>
+                <span className="text-slate-500">{t('command.filesInspected')}</span>
                 <span className="font-semibold text-slate-800">{(k.files_inspected || 0).toLocaleString()}</span>
               </div>
               <div className="flex justify-between py-1">
-                <span className="text-slate-500">Audit Coverage</span>
+                <span className="text-slate-500">{t('command.auditCoverage')}</span>
                 <span className="font-semibold text-slate-800">
-                  {k.drives_scanned || 0} drives · {sum.audit_coverage?.admin_elevated ? 'Admin' : 'Standard User'}
+                  {t('command.drivesCoverage', {
+                    count: k.drives_scanned || 0,
+                    privilege: sum.audit_coverage?.admin_elevated ? t('command.privilegeAdmin') : t('command.privilegeStandard'),
+                  })}
                 </span>
               </div>
             </div>
           </div>
           {hs.methodology && (
             <p className="mt-4 rounded-xl bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-500">
-              <strong className="text-slate-700">Calculation:</strong> {hs.methodology}
+              <strong className="text-slate-700">{t('command.calculation')}</strong> {hs.methodology}
             </p>
           )}
         </BentoCard>
 
-        <BentoCard className="lg:col-span-7" title="Domain Health Breakdown" subtitle="Click any domain metric to investigate">
+        <BentoCard className="lg:col-span-7" title={t('command.domainTitle')} subtitle={t('command.domainSub')}>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 py-1">
             <button onClick={() => onNavigate('storage')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.storage ?? 0} label="Storage Health" size={82} />
+              <ScoreRing score={hs.storage ?? 0} label={t('command.domainStorage')} size={82} />
             </button>
             <button onClick={() => onNavigate('hardware')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.hardware ?? 0} label="Hardware Health" size={82} />
+              <ScoreRing score={hs.hardware ?? 0} label={t('command.domainHardware')} size={82} />
             </button>
             <button onClick={() => onNavigate('os_health')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.os_software ?? 0} label="OS & Software" size={82} />
+              <ScoreRing score={hs.os_software ?? 0} label={t('command.domainOs')} size={82} />
             </button>
             <button onClick={() => onNavigate('security')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.security ?? 0} label="Security Posture" size={82} />
+              <ScoreRing score={hs.security ?? 0} label={t('command.domainSecurity')} size={82} />
             </button>
             <button onClick={() => onNavigate('performance')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.performance ?? 0} label="RAM & Performance" size={82} />
+              <ScoreRing score={hs.performance ?? 0} label={t('command.domainPerf')} size={82} />
             </button>
             <button onClick={() => onNavigate('git')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.dev_environment ?? 0} label="Dev Environment" size={82} />
+              <ScoreRing score={hs.dev_environment ?? 0} label={t('command.domainDev')} size={82} />
             </button>
           </div>
         </BentoCard>
@@ -294,20 +309,20 @@ export function CommandCenterPage({
       {/* KPI Bento Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
         {[
-          { label: 'Total Recoverable', value: fmtGB(k.estimated_recoverable_gb), sub: `Low-risk: ${fmtGB(k.low_risk_recoverable_gb)}`, color: 'text-blue-600', page: 'cleanup' as PageId },
-          { label: 'Verified Duplicates', value: (k.verified_duplicate_files || 0).toLocaleString(), sub: `${k.verified_duplicate_groups || 0} BLAKE3 groups`, color: 'text-violet-600', page: 'duplicates' as PageId },
-          { label: 'Git Repos / Stale', value: `${k.git_repos_total || 0} / ${k.stale_branches || 0}`, sub: `${k.inactive_worktrees || 0} inactive worktrees`, color: 'text-indigo-600', page: 'git' as PageId },
-          { label: 'Protected Pro Assets', value: (k.protected_pro_files || 0).toLocaleString(), sub: 'CAD, BIM, 3D, Creative', color: 'text-violet-700', page: 'projects' as PageId },
-          { label: 'Abandoned Candidates', value: (k.abandoned_projects || 0).toLocaleString(), sub: 'Inactive repos & scratch', color: 'text-amber-600', page: 'ai_workspaces' as PageId },
-          { label: 'RAM / CPU (3-sample)', value: `${k.avg_ram_percent || 0}% / ${k.avg_cpu_percent || 0}%`, sub: `${k.installed_apps || 0} installed apps`, color: 'text-rose-600', page: 'performance' as PageId },
+          { label: t('command.kpiRecoverable'), value: fmtGB(k.estimated_recoverable_gb), sub: t('command.kpiRecoverableSub', { size: fmtGB(k.low_risk_recoverable_gb) }), color: 'text-blue-600', page: 'cleanup' as PageId },
+          { label: t('command.kpiDuplicates'), value: (k.verified_duplicate_files || 0).toLocaleString(), sub: t('command.kpiDuplicatesSub', { count: k.verified_duplicate_groups || 0 }), color: 'text-violet-600', page: 'duplicates' as PageId },
+          { label: t('command.kpiGit'), value: `${k.git_repos_total || 0} / ${k.stale_branches || 0}`, sub: t('command.kpiGitSub', { count: k.inactive_worktrees || 0 }), color: 'text-indigo-600', page: 'git' as PageId },
+          { label: t('command.kpiProtected'), value: (k.protected_pro_files || 0).toLocaleString(), sub: t('command.kpiProtectedSub'), color: 'text-violet-700', page: 'projects' as PageId },
+          { label: t('command.kpiAbandoned'), value: (k.abandoned_projects || 0).toLocaleString(), sub: t('command.kpiAbandonedSub'), color: 'text-amber-600', page: 'ai_workspaces' as PageId },
+          { label: t('command.kpiRamCpu'), value: `${k.avg_ram_percent || 0}% / ${k.avg_cpu_percent || 0}%`, sub: t('command.kpiRamCpuSub', { count: k.installed_apps || 0 }), color: 'text-rose-600', page: 'performance' as PageId },
         ].map((tile) => (
           <button
             key={tile.label}
             onClick={() => onNavigate(tile.page)}
-            className="bento-card p-4 text-left hover:border-blue-200 cursor-pointer"
+            className="bento-card p-4 text-start hover:border-blue-200 cursor-pointer"
           >
             <div className="text-[11px] font-medium text-slate-500">{tile.label}</div>
-            <div className={`mt-1 text-2xl font-bold tracking-tight ${tile.color}`}>{tile.value}</div>
+            <div className={`mt-1 text-2xl font-bold tracking-tight ${tile.color}`} dir="ltr">{tile.value}</div>
             <div className="mt-1 text-[11px] text-slate-400 truncate">{tile.sub}</div>
           </button>
         ))}
@@ -315,9 +330,9 @@ export function CommandCenterPage({
 
       {/* Drives + Critical Issues + Classification Distribution */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <BentoCard className="lg:col-span-5" title="Local Drives Overview (3D Interactive)" subtitle="Hover for 3D tilt · Click any drive to explore">
+        <BentoCard className="lg:col-span-5" title={t('command.drivesTitle')} subtitle={t('command.drivesSub')}>
           {drives.length === 0 ? (
-            <p className="text-xs text-slate-500 py-6 text-center">No drives scanned yet. Start a full PC scan to map local storage.</p>
+            <p className="text-xs text-slate-500 py-6 text-center">{t('command.drivesEmpty')}</p>
           ) : (
             <div className="space-y-3">
               {drives.map((d: any) => (
@@ -329,13 +344,13 @@ export function CommandCenterPage({
 
         <BentoCard
           className="lg:col-span-4"
-          title="Priority Issues & Alerts"
-          subtitle={`${criticals.length} critical item(s) requiring attention`}
-          action={<Badge tone="coral">{criticals.length} Critical</Badge>}
+          title={t('command.issuesTitle')}
+          subtitle={t('command.issuesSub', { count: criticals.length })}
+          action={<Badge tone="coral">{t('command.issuesBadge', { count: criticals.length })}</Badge>}
         >
-          <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+          <div className="space-y-2.5 max-h-72 overflow-y-auto pe-1">
             {criticals.length === 0 ? (
-              <p className="text-xs text-slate-500">No critical issues detected in verified checks.</p>
+              <p className="text-xs text-slate-500">{t('command.issuesEmpty')}</p>
             ) : (
               criticals.map((c: any) => (
                 <div key={c.id} className="rounded-xl border border-rose-100 bg-rose-50/40 p-3">
@@ -350,8 +365,8 @@ export function CommandCenterPage({
           </div>
         </BentoCard>
 
-        <BentoCard className="lg:col-span-3" title="Classification Mix" subtitle="Actionable items by tier">
-          <div className="h-56">
+        <BentoCard className="lg:col-span-3" title={t('command.classMixTitle')} subtitle={t('command.classMixSub')}>
+          <div className="h-56" dir="ltr">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie data={riskChart} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72} paddingAngle={3}>
@@ -378,9 +393,9 @@ export function CommandCenterPage({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         <BentoCard
           className="xl:col-span-7"
-          title="Storage Gravity Universe (Interactive Physics Playground)"
-          subtitle="Drag, toss, shake, toggle Zero-G, or click any folder orb to inspect live"
-          action={<Badge tone="violet">Physics Canvas</Badge>}
+          title={t('command.gravityTitle')}
+          subtitle={t('command.gravitySub')}
+          action={<Badge tone="violet">{t('command.gravityBadge')}</Badge>}
         >
           <StorageGravityUniverse
             folders={(bundle.storage?.largest_dirs || []).slice(0, 14)}
@@ -390,29 +405,29 @@ export function CommandCenterPage({
 
         <BentoCard
           className="xl:col-span-5"
-          title="Orbital Drive Solar System"
-          subtitle="Live orbiting capacity map — click any planet to inspect that drive"
-          action={<Badge tone="blue">Interactive Map</Badge>}
+          title={t('command.orbitalTitle')}
+          subtitle={t('command.orbitalSub')}
+          action={<Badge tone="blue">{t('command.orbitalBadge')}</Badge>}
         >
           <OrbitalDriveSystem drives={drives} onSelectDrive={onInspectPath} />
         </BentoCard>
       </div>
 
-      {/* Guided Action Roadmap: Where to Start First */}
+      {/* Guided Action Roadmap */}
       <BentoCard
-        title="Guided Action Roadmap — Recommended Starting Sequence"
-        subtitle="Dynamically computed from your latest audit — prioritized by safety and immediate relief"
-        action={<Badge tone="blue">4-Step Plan</Badge>}
+        title={t('command.roadmapTitle')}
+        subtitle={t('command.roadmapSub')}
+        action={<Badge tone="blue">{t('command.roadmapBadge')}</Badge>}
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {roadmapSteps.map((item) => (
             <button
               key={item.step}
               onClick={() => onNavigate(item.page)}
-              className="rounded-2xl border border-slate-100 bg-slate-50/70 p-3.5 text-left hover:border-blue-300 hover:bg-blue-50/30 transition cursor-pointer group"
+              className="rounded-2xl border border-slate-100 bg-slate-50/70 p-3.5 text-start hover:border-blue-300 hover:bg-blue-50/30 transition cursor-pointer group"
             >
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="font-mono text-xs font-extrabold text-blue-600">STEP {item.step}</span>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <span className="font-mono text-xs font-extrabold text-blue-600">{t('command.stepLabel', { step: item.step })}</span>
                 <Badge tone={item.tone}>{item.impact}</Badge>
               </div>
               <div className="text-xs font-bold text-slate-900 group-hover:text-blue-700">{item.title}</div>
@@ -424,26 +439,26 @@ export function CommandCenterPage({
 
       {/* Top High-Priority Recommendations */}
       <BentoCard
-        title="Top Recovery Opportunities (Disjoint — No Double-Counting)"
-        subtitle="Preview only — select and plan inside Cleanup Planner"
+        title={t('command.recoveryTitle')}
+        subtitle={t('command.recoverySub')}
         action={
           <button
             onClick={() => onNavigate('cleanup')}
             className="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
           >
-            Open Cleanup Planner →
+            {t('command.openCleanupPlanner')}
           </button>
         }
       >
         {actions.length === 0 ? (
-          <p className="text-xs text-slate-500">No recovery opportunities queued yet. Run a full scan to analyze recoverable storage.</p>
+          <p className="text-xs text-slate-500">{t('command.recoveryEmpty')}</p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
             {actions.slice(0, 6).map((a: any) => (
               <div key={a.id} className="rounded-xl border border-slate-100 bg-slate-50/50 p-3.5">
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <Badge tone={severityTone(a.risk_tier)}>{a.risk_tier}</Badge>
-                  <span className="text-sm font-bold text-blue-600">{fmtGB(a.recoverable_gb)}</span>
+                  <span className="text-sm font-bold text-blue-600" dir="ltr">{fmtGB(a.recoverable_gb)}</span>
                 </div>
                 <div className="text-xs font-semibold text-slate-900">{a.title}</div>
                 <p className="mt-1 text-[11px] text-slate-500 line-clamp-2">{a.evidence}</p>
@@ -482,6 +497,7 @@ function TreemapTile(props: any) {
 
 /* ==================== 02. STORAGE EXPLORER ==================== */
 export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onInspectPath }: CommonProps) {
+  const { t } = useI18n();
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
   const [trail, setTrail] = useState<any[]>([]);
@@ -507,44 +523,49 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
     <div className="space-y-5">
       <FreshnessBar
         timestamp={st.generated_at}
-        note={`Hardlinks deduped: ${(st.summary?.hardlinks_deduplicated || 0).toLocaleString()} · Cloud-only skipped: ${(st.summary?.cloud_only_files_skipped || 0).toLocaleString()} · Reparse skipped: ${(st.summary?.reparse_points_skipped || 0).toLocaleString()}`}
+        note={t('storage.freshnessNote', {
+          hardlinks: (st.summary?.hardlinks_deduplicated || 0).toLocaleString(),
+          cloud: (st.summary?.cloud_only_files_skipped || 0).toLocaleString(),
+          reparse: (st.summary?.reparse_points_skipped || 0).toLocaleString(),
+        })}
       />
 
       {/* Interactive Treemap + Drill-down */}
       <BentoCard
-        title="Interactive Storage Map (Treemap)"
-        subtitle="Click any folder card below to drill down into subdirectories"
+        title={t('storage.treemapTitle')}
+        subtitle={t('storage.treemapSub')}
         action={
           trail.length > 0 ? (
             <button
               onClick={() => setTrail(trail.slice(0, -1))}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              <ArrowLeft className="h-3.5 w-3.5" /> Up one level
+              <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" /> {t('storage.upOneLevel')}
             </button>
           ) : (
-            <Badge tone="blue">All Local Drives</Badge>
+            <Badge tone="blue">{t('storage.allLocalDrives')}</Badge>
           )
         }
       >
         <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-slate-500">
           <button onClick={() => setTrail([])} className="font-medium text-blue-600 hover:underline cursor-pointer">
-            Computer
+            {t('storage.computer')}
           </button>
-          {trail.map((t, i) => (
-            <React.Fragment key={t.path}>
-              <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+          {trail.map((trItem, i) => (
+            <React.Fragment key={trItem.path}>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 rtl:rotate-180" />
               <button
                 onClick={() => setTrail(trail.slice(0, i + 1))}
                 className="font-medium text-slate-700 hover:text-blue-600 cursor-pointer"
+                dir="ltr"
               >
-                {t.name}
+                {trItem.name}
               </button>
             </React.Fragment>
           ))}
         </div>
 
-        <div className="h-72 w-full">
+        <div className="h-72 w-full" dir="ltr">
           <ResponsiveContainer width="100%" height="100%">
             <Treemap
               data={treemapData}
@@ -577,25 +598,25 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
                 n.children?.length ? 'cursor-pointer hover:border-blue-200 hover:bg-blue-50/30' : ''
               }`}
             >
-              <div className="min-w-0 pr-2">
+              <div className="min-w-0 pe-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
                   <FolderTree className="h-3.5 w-3.5 text-blue-500 shrink-0" />
-                  <span className="truncate">{n.name}</span>
-                  {n.children?.length > 0 && <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />}
+                  <span className="truncate" dir="ltr">{n.name}</span>
+                  {n.children?.length > 0 && <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0 rtl:rotate-180" />}
                 </div>
-                <div className="text-[11px] text-slate-400 truncate font-mono">{n.path}</div>
+                <div className="text-[11px] text-slate-400 truncate font-mono" dir="ltr">{n.path}</div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <div className="text-right">
-                  <div className="text-xs font-bold text-slate-900">{fmtGB(n.gb)}</div>
-                  <div className="text-[10px] text-slate-400">{(n.files || 0).toLocaleString()} files</div>
+                <div className="text-end">
+                  <div className="text-xs font-bold text-slate-900" dir="ltr">{fmtGB(n.gb)}</div>
+                  <div className="text-[10px] text-slate-400">{t('common.files', { count: (n.files || 0).toLocaleString() })}</div>
                 </div>
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     onInspectPath(n.path);
                   }}
-                  title="Live Inspect Folder"
+                  title={t('common.liveInspect')}
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
                 >
                   <Eye className="h-3.5 w-3.5" />
@@ -609,13 +630,13 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
 
       {/* Distribution by File Type + Special Buckets */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <BentoCard title="Storage by File Category (GB)" subtitle="Actual non-double-counted allocated file bytes">
-          <div className="h-72">
+        <BentoCard title={t('storage.byCategoryTitle')} subtitle={t('storage.byCategorySub')}>
+          <div className="h-72" dir="ltr">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={byCat} layout="vertical" margin={{ left: 20, right: 20 }}>
                 <XAxis type="number" tick={{ fontSize: 11 }} />
                 <YAxis type="category" dataKey="category" width={145} tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v: any) => [`${v} GB`, 'Size']} />
+                <Tooltip formatter={(v: any) => [`${v} GB`, t('common.size')]} />
                 <Bar dataKey="gb" radius={[0, 8, 8, 0]}>
                   {byCat.map((_: any, i: number) => (
                     <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
@@ -626,15 +647,15 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
           </div>
         </BentoCard>
 
-        <BentoCard title="Special Storage Buckets" subtitle="Disjoint buckets (Caches, Games, AI Models, Dev, Downloads)">
-          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+        <BentoCard title={t('storage.specialBucketsTitle')} subtitle={t('storage.specialBucketsSub')}>
+          <div className="space-y-2 max-h-72 overflow-y-auto pe-1">
             {(st.special_buckets || []).map((b: any) => (
               <div key={b.bucket} className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-xs">
                 <div>
                   <div className="font-semibold text-slate-800">{b.bucket}</div>
-                  <div className="text-[11px] text-slate-400">{(b.count || 0).toLocaleString()} files</div>
+                  <div className="text-[11px] text-slate-400">{t('common.files', { count: (b.count || 0).toLocaleString() })}</div>
                 </div>
-                <Badge tone={b.gb >= 20 ? 'coral' : b.gb >= 5 ? 'amber' : 'blue'}>{fmtGB(b.gb)}</Badge>
+                <Badge tone={b.gb >= 20 ? 'coral' : b.gb >= 5 ? 'amber' : 'blue'}><span dir="ltr">{fmtGB(b.gb)}</span></Badge>
               </div>
             ))}
           </div>
@@ -646,6 +667,7 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
 
 /* ==================== 03. FILE INTELLIGENCE ==================== */
 export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
+  const { t } = useI18n();
   const st = bundle.storage || {};
   const unnec = bundle.unnecessary_files || {};
   const [catFilter, setCatFilter] = useState('All');
@@ -688,29 +710,34 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
 
   return (
     <div className="space-y-5">
-      <FreshnessBar timestamp={st.generated_at} note={`${st.scanner_engine || 'Rust Parallel Scanner'} · Zero Recycle Bin / deleted files`} />
+      <FreshnessBar
+        timestamp={st.generated_at}
+        note={t('files.freshnessNote', { engine: st.scanner_engine || 'Rust Parallel Scanner' })}
+      />
 
       {/* Unnecessary Clutter Summary */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         {Object.entries(unnec.categories || {}).map(([k, v]: [string, any]) => (
           <BentoCard key={k} className="p-4">
             <div className="text-[11px] font-medium text-slate-500 capitalize">{k.replace(/_/g, ' ')}</div>
-            <div className="mt-1 text-xl font-bold text-slate-900">{v.gb !== undefined ? fmtGB(v.gb) : `${(v.count || 0).toLocaleString()}`}</div>
-            <div className="text-[11px] text-slate-400">{(v.count || 0).toLocaleString()} item(s)</div>
+            <div className="mt-1 text-xl font-bold text-slate-900" dir="ltr">
+              {v.gb !== undefined ? fmtGB(v.gb) : `${(v.count || 0).toLocaleString()}`}
+            </div>
+            <div className="text-[11px] text-slate-400">{t('common.items', { count: (v.count || 0).toLocaleString() })}</div>
           </BentoCard>
         ))}
       </div>
 
       {/* Largest Files Table */}
       <BentoCard
-        title="Largest Active Files Across All Drives"
-        subtitle="Click any row to open the Live Disk Inspector · Verify live existence anytime"
+        title={t('files.tableTitle')}
+        subtitle={t('files.tableSub')}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search filename or path..."
+              placeholder={t('files.searchPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-400"
             />
             <select
@@ -718,62 +745,64 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
               onChange={(e) => setCatFilter(e.target.value)}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
             >
-              {cats.map((c: any) => <option key={c} value={c}>{c}</option>)}
+              {cats.map((c: any) => (
+                <option key={c} value={c}>{c === 'All' ? t('common.all') : c}</option>
+              ))}
             </select>
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as any)}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
             >
-              <option value="size">Sort: Size</option>
-              <option value="mtime">Sort: Modified</option>
-              <option value="name">Sort: Name</option>
+              <option value="size">{t('files.sortSize')}</option>
+              <option value="mtime">{t('files.sortModified')}</option>
+              <option value="name">{t('files.sortName')}</option>
             </select>
             <button
               onClick={verifyLive}
               disabled={verifying}
               className="inline-flex items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} /> Verify Live
+              <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} /> {t('common.verifyLive')}
             </button>
             <button
               onClick={() => exportCSV(filtered, 'atlas_largest_files.csv')}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" /> CSV
+              <Download className="h-3.5 w-3.5" /> {t('common.csv')}
             </button>
           </div>
         }
       >
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-start text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
-                <th className="py-2 pr-3 font-medium">File</th>
-                <th className="py-2 pr-3 font-medium">Category</th>
-                <th className="py-2 pr-3 font-medium">Size</th>
-                <th className="py-2 pr-3 font-medium">Modified</th>
-                <th className="py-2 font-medium text-right">Actions</th>
+                <th className="py-2 pe-3 font-medium">{t('common.file')}</th>
+                <th className="py-2 pe-3 font-medium">{t('common.category')}</th>
+                <th className="py-2 pe-3 font-medium">{t('common.size')}</th>
+                <th className="py-2 pe-3 font-medium">{t('common.modified')}</th>
+                <th className="py-2 font-medium text-end">{t('common.actions')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.slice(0, 80).map((f: any) => (
                 <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
-                  <td className="py-2.5 pr-3 max-w-md">
+                  <td className="py-2.5 pe-3 max-w-md">
                     <div className="font-medium text-slate-900 truncate flex items-center gap-1.5">
                       {liveExists[f.path] === true && <CheckCircle2 className="h-3.5 w-3.5 text-blue-500 shrink-0" />}
-                      <span className="truncate">{f.name}</span>
+                      <span className="truncate" dir="ltr">{f.name}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-400 truncate">{f.path}</div>
+                    <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>
                   </td>
-                  <td className="py-2.5 pr-3"><Badge tone="violet">{f.category}</Badge></td>
-                  <td className="py-2.5 pr-3 font-mono font-semibold text-slate-900">{fmtGB(f.gb)}</td>
-                  <td className="py-2.5 pr-3 text-slate-500">{fmtTime(f.mtime)}</td>
-                  <td className="py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-2.5 pe-3"><Badge tone="violet">{f.category}</Badge></td>
+                  <td className="py-2.5 pe-3 font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(f.gb)}</td>
+                  <td className="py-2.5 pe-3 text-slate-500" dir="ltr">{fmtTime(f.mtime)}</td>
+                  <td className="py-2.5 text-end" onClick={(e) => e.stopPropagation()}>
                     <div className="inline-flex items-center gap-1">
                       <button
                         onClick={() => onRequestRecycle([f.path])}
-                        title="Move to Recycle Bin"
+                        title={t('common.moveToRecycleBin')}
                         className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -793,6 +822,7 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
 
 /* ==================== 04. DUPLICATE FINDER ==================== */
 export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
+  const { t } = useI18n();
   const dups = bundle.duplicates || {};
   const sum = dups.summary || {};
   const [tab, setTab] = useState<'verified' | 'near'>('verified');
@@ -824,41 +854,41 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
 
   return (
     <div className="space-y-5">
-      <FreshnessBar timestamp={dups.generated_at} note="Verified via Rust parallel BLAKE3 cryptographic hash · Select redundant copies to safely move to Recycle Bin" />
+      <FreshnessBar timestamp={dups.generated_at} note={t('duplicates.freshnessNote')} />
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">Verified Duplicate Groups</div>
+          <div className="text-[11px] text-slate-500">{t('duplicates.kpiGroups')}</div>
           <div className="mt-1 text-2xl font-bold text-blue-600">{sum.verified_groups_count || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">Redundant Copies</div>
+          <div className="text-[11px] text-slate-500">{t('duplicates.kpiCopies')}</div>
           <div className="mt-1 text-2xl font-bold text-violet-600">{sum.verified_redundant_files || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">Recoverable Storage</div>
-          <div className="mt-1 text-2xl font-bold text-rose-600">{fmtGB(sum.total_recoverable_gb)}</div>
+          <div className="text-[11px] text-slate-500">{t('duplicates.kpiRecoverable')}</div>
+          <div className="mt-1 text-2xl font-bold text-rose-600" dir="ltr">{fmtGB(sum.total_recoverable_gb)}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">Selected for Recycle Bin</div>
+          <div className="text-[11px] text-slate-500">{t('duplicates.kpiSelected')}</div>
           <div className="mt-1 text-2xl font-bold text-amber-600">{selectedList.length}</div>
         </BentoCard>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             onClick={() => setTab('verified')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer ${tab === 'verified' ? 'bg-blue-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
           >
-            Verified BLAKE3 Duplicates ({(dups.verified_groups || []).length})
+            {t('duplicates.verifiedTab', { count: (dups.verified_groups || []).length })}
           </button>
           <button
             onClick={verifyAllVisible}
             disabled={verifying}
             className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} /> Verify Live on Disk
+            <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} /> {t('common.verifyLiveDisk')}
           </button>
         </div>
 
@@ -867,7 +897,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
             onClick={() => onRequestRecycle(selectedList)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
           >
-            <Trash2 className="h-3.5 w-3.5" /> Move {selectedList.length} Selected to Recycle Bin
+            <Trash2 className="h-3.5 w-3.5" /> {t('duplicates.moveSelected', { count: selectedList.length })}
           </button>
         )}
       </div>
@@ -875,26 +905,28 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
       <div className="space-y-3">
         {(dups.verified_groups || []).slice(0, 80).map((g: any) => {
           const isOpen = !!expanded[g.hash_sha256];
+          const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
           return (
             <div key={g.hash_sha256} className="bento-card overflow-hidden">
               <button
                 onClick={() => setExpanded({ ...expanded, [g.hash_sha256]: !isOpen })}
-                className="w-full flex items-center justify-between gap-3 p-4 text-left hover:bg-slate-50/70 cursor-pointer"
+                className="w-full flex items-center justify-between gap-3 p-4 text-start hover:bg-slate-50/70 cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  {isOpen ? <ChevronDown className="h-4 w-4 text-slate-400" /> : <ChevronRight className="h-4 w-4 text-slate-400" />}
+                  {isOpen ? <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" /> : <ChevronRight className="h-4 w-4 text-slate-400 shrink-0 rtl:rotate-180" />}
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900 truncate">
-                      {g.files?.[0]?.name || 'Duplicate Group'} <span className="font-normal text-slate-400">({g.copies} identical copies)</span>
+                      <span dir="ltr">{g.files?.[0]?.name || t('duplicates.groupFallback')}</span>{' '}
+                      <span className="font-normal text-slate-400">{t('duplicates.identicalCopies', { count: g.copies })}</span>
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      BLAKE3: <span className="font-mono">{g.hash_sha256}…</span> · Retain reason: {g.reason}
+                      <span dir="ltr">BLAKE3: <span className="font-mono">{g.hash_sha256}…</span></span> · {t('duplicates.retainReason')} {g.reason}
                     </div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Badge tone="violet">{g.category}</Badge>
-                  <Badge tone="coral">Save {(g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`}</Badge>
+                  <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
                 </div>
               </button>
               {isOpen && (
@@ -912,23 +944,25 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
                               type="checkbox"
                               checked={!!selectedCopies[f.path]}
                               onChange={(e) => setSelectedCopies({ ...selectedCopies, [f.path]: e.target.checked })}
-                              className="h-4 w-4 rounded accent-rose-600 cursor-pointer"
+                              className="h-4 w-4 rounded accent-rose-600 cursor-pointer shrink-0"
                             />
                           )}
                           <div className="min-w-0 cursor-pointer" onClick={() => onInspectPath(f.path)}>
                             <div className="flex items-center gap-2">
                               <Badge tone={gone ? 'neutral' : f.is_recommended_keep ? 'blue' : 'amber'}>
-                                {gone ? 'Already Deleted' : f.is_recommended_keep ? 'Recommended Keep' : 'Redundant Copy'}
+                                {gone ? t('duplicates.alreadyDeleted') : f.is_recommended_keep ? t('duplicates.recommendedKeep') : t('duplicates.redundantCopy')}
                               </Badge>
-                              <span className="font-mono text-[11px] text-slate-700 truncate hover:text-blue-600">{f.path}</span>
+                              <span className="font-mono text-[11px] text-slate-700 truncate hover:text-blue-600" dir="ltr">{f.path}</span>
                             </div>
-                            <div className="mt-1 text-[10px] text-slate-400">Modified: {fmtTime(f.mtime)}</div>
+                            <div className="mt-1 text-[10px] text-slate-400">
+                              {t('common.modified')}: <span dir="ltr">{fmtTime(f.mtime)}</span>
+                            </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             onClick={() => onInspectPath(f.path)}
-                            title="Inspect Live"
+                            title={t('common.inspectLive')}
                             className="rounded-lg p-1.5 text-slate-400 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
                           >
                             <Eye className="h-3.5 w-3.5" />
@@ -950,6 +984,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
 
 /* ==================== 05. FORGOTTEN FILES ==================== */
 export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
+  const { t } = useI18n();
   const fg = bundle.forgotten_files || {};
   const buckets = fg.age_buckets || {};
   const chartData = Object.entries(buckets).map(([k, v]: [string, any]) => ({
@@ -960,15 +995,15 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
 
   return (
     <div className="space-y-5">
-      <FreshnessBar timestamp={fg.generated_at} note="Based on reliable NTFS LastWriteTime — Click any row to live-inspect on disk" />
+      <FreshnessBar timestamp={fg.generated_at} note={t('forgotten.freshnessNote')} />
 
-      <BentoCard title="File Age Distribution (Non-System Files)" subtitle="Storage volume (GB) by time since last modification">
-        <div className="h-64">
+      <BentoCard title={t('forgotten.ageTitle')} subtitle={t('forgotten.ageSub')}>
+        <div className="h-64" dir="ltr">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={chartData}>
               <XAxis dataKey="bucket" tick={{ fontSize: 11 }} />
               <YAxis tick={{ fontSize: 11 }} />
-              <Tooltip formatter={(v: any) => [`${v} GB`, 'Storage']} />
+              <Tooltip formatter={(v: any) => [`${v} GB`, t('common.storage')]} />
               <Bar dataKey="gb" radius={[8, 8, 0, 0]}>
                 {chartData.map((_, i) => (
                   <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
@@ -979,36 +1014,38 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
         </div>
       </BentoCard>
 
-      <BentoCard title="Large Inactive Files (>180 Days)" subtitle="Protected engineering/creative assets are clearly flagged · Click row to inspect live">
+      <BentoCard title={t('forgotten.inactiveTitle')} subtitle={t('forgotten.inactiveSub')}>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-start text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
-                <th className="py-2 pr-3">File</th>
-                <th className="py-2 pr-3">Age</th>
-                <th className="py-2 pr-3">Size</th>
-                <th className="py-2 pr-3">Classification</th>
-                <th className="py-2 text-right">Actions</th>
+                <th className="py-2 pe-3">{t('common.file')}</th>
+                <th className="py-2 pe-3">{t('common.age')}</th>
+                <th className="py-2 pe-3">{t('common.size')}</th>
+                <th className="py-2 pe-3">{t('forgotten.colClassification')}</th>
+                <th className="py-2 text-end">{t('common.actions')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {(fg.large_forgotten_files || []).slice(0, 80).map((f: any) => (
                 <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
-                  <td className="py-2.5 pr-3 max-w-md">
-                    <div className="font-medium text-slate-900 truncate">{f.name}</div>
-                    <div className="font-mono text-[10px] text-slate-400 truncate">{f.path}</div>
+                  <td className="py-2.5 pe-3 max-w-md">
+                    <div className="font-medium text-slate-900 truncate" dir="ltr">{f.name}</div>
+                    <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>
                   </td>
-                  <td className="py-2.5 pr-3 text-slate-600">{f.age_days} days</td>
-                  <td className="py-2.5 pr-3 font-mono font-semibold">{(f.mb ?? 0) >= 1024 ? fmtGB((f.mb ?? 0) / 1024) : `${f.mb ?? 0} MB`}</td>
-                  <td className="py-2.5 pr-3">
+                  <td className="py-2.5 pe-3 text-slate-600">{t('common.days', { days: f.age_days })}</td>
+                  <td className="py-2.5 pe-3 font-mono font-semibold" dir="ltr">
+                    {(f.mb ?? 0) >= 1024 ? fmtGB((f.mb ?? 0) / 1024) : `${f.mb ?? 0} MB`}
+                  </td>
+                  <td className="py-2.5 pe-3">
                     <Badge tone={severityTone(f.classification)}>{f.classification}</Badge>
                   </td>
-                  <td className="py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-2.5 text-end" onClick={(e) => e.stopPropagation()}>
                     <div className="inline-flex items-center gap-1">
                       {!String(f.classification).includes('Protected') && (
                         <button
                           onClick={() => onRequestRecycle([f.path])}
-                          title="Move to Recycle Bin"
+                          title={t('common.moveToRecycleBin')}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />

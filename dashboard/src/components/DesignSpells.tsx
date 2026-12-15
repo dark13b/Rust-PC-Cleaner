@@ -5,7 +5,9 @@ import {
   LayoutDashboard, HardDrive, Copy, FolderGit2, Gauge, Trash2, CheckCircle2,
 } from 'lucide-react';
 import { Lang, PageId, fmtGB } from '../types';
-import { NAV_LABELS } from '../i18n';
+import {
+  SUPPORTED_LANGUAGES, getNavGroupLabel, getNavLabel, useI18n,
+} from '../i18n';
 
 /* ==================== 1. TACTILE WEB AUDIO SYNTH ==================== */
 let audioCtx: AudioContext | null = null;
@@ -227,23 +229,24 @@ export function AtlasCompanionOrb({
   lowRiskRecoverableGb?: number;
   protectedProFiles?: number;
 }) {
+  const { t } = useI18n();
   const [eye, setEye] = useState({ x: 0, y: 0 });
   const [tipIdx, setTipIdx] = useState<number | null>(null);
   const orbRef = useRef<HTMLDivElement>(null);
 
   const companionTips = [
-    'Tip: Press Ctrl+K anytime to warp anywhere!',
+    t('spells.tipCtrlK'),
     filesInspected > 0
-      ? `Your Rust scanner checked ${filesInspected.toLocaleString()} files locally!`
-      : 'Run your first full PC scan to map local drives and duplicates!',
-    'Drag & throw your folders in the Gravity Universe!',
+      ? t('spells.tipScanned', { count: filesInspected.toLocaleString() })
+      : t('spells.tipFirstScan'),
+    t('spells.tipGravity'),
     lowRiskRecoverableGb > 0
-      ? `C: is at ${Math.round(cUsedPct)}% — ${fmtGB(lowRiskRecoverableGb)} of low-risk cleanup is waiting!`
-      : 'All cleanup actions stay preview-only until you explicitly approve.',
+      ? t('spells.tipRecoverable', { pct: Math.round(cUsedPct), size: fmtGB(lowRiskRecoverableGb) })
+      : t('spells.tipPreviewOnly'),
     protectedProFiles > 0
-      ? `${protectedProFiles.toLocaleString()} engineering/creative files are safely protected.`
-      : 'Engineering, CAD, BIM, and creative source files are automatically protected.',
-    'Try toggling Zero-G in the Storage Universe!',
+      ? t('spells.tipProtected', { count: protectedProFiles.toLocaleString() })
+      : t('spells.tipProtectedDefault'),
+    t('spells.tipZeroG'),
   ];
 
   useEffect(() => {
@@ -291,7 +294,7 @@ export function AtlasCompanionOrb({
             setTipIdx(next);
             if (next === 0) fireConfettiBurst();
           }}
-          title="Click ATLAS Companion for a surprise!"
+          title={t('spells.orbTooltip')}
           className={`relative h-10 w-10 shrink-0 rounded-2xl bg-gradient-to-br ${grad} shadow-md cursor-pointer flex items-center justify-center`}
         >
           <motion.div
@@ -314,10 +317,10 @@ export function AtlasCompanionOrb({
 
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-bold text-slate-800 flex items-center gap-1">
-            ATLAS Orb <Sparkles className="h-3 w-3 text-violet-500" />
+            {t('spells.orbName')} <Sparkles className="h-3 w-3 text-violet-500" />
           </div>
           <div className="text-[10px] text-slate-500 truncate">
-            {stressed ? 'C: needs breathing room!' : 'All systems calm & cozy'}
+            {stressed ? t('spells.orbStressed') : t('spells.orbCalm')}
           </div>
         </div>
       </div>
@@ -347,11 +350,14 @@ export function StorageGravityUniverse({
   folders: { name?: string; path: string; gb: number }[];
   onInspectPath: (p: string) => void;
 }) {
+  const { t, lang } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [zeroG, setZeroG] = useState(true);
   const [hovered, setHovered] = useState<Bubble | null>(null);
   const zeroGRef = useRef(zeroG);
   zeroGRef.current = zeroG;
+  const emptyTextRef = useRef(t('spells.gravityEmpty'));
+  emptyTextRef.current = t('spells.gravityEmpty');
 
   const bubblesRef = useRef<Bubble[]>([]);
   const dragRef = useRef<{ idx: number; ox: number; oy: number; lastX: number; lastY: number; moved: boolean } | null>(null);
@@ -394,8 +400,8 @@ export function StorageGravityUniverse({
         ctx.save();
         ctx.fillStyle = '#94A3B8';
         ctx.textAlign = 'center';
-        ctx.font = '500 12px Inter, sans-serif';
-        ctx.fillText('Run a full PC scan to populate the Storage Gravity Universe', W / 2, H / 2);
+        ctx.font = '500 12px Inter, Cairo, sans-serif';
+        ctx.fillText(emptyTextRef.current, W / 2, H / 2);
         ctx.restore();
         return;
       }
@@ -486,7 +492,7 @@ export function StorageGravityUniverse({
 
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [folders]);
+  }, [folders, lang]);
 
   const hitTest = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -506,11 +512,11 @@ export function StorageGravityUniverse({
           {hovered ? (
             <span>
               <strong className="text-slate-900">{hovered.name}</strong> ·{' '}
-              <span className="font-mono text-blue-600">{fmtGB(hovered.gb)}</span> ·{' '}
-              <span className="font-mono text-[10px] text-slate-400">{hovered.path}</span>
+              <span className="font-mono text-blue-600" dir="ltr">{fmtGB(hovered.gb)}</span> ·{' '}
+              <span className="font-mono text-[10px] text-slate-400" dir="ltr">{hovered.path}</span>
             </span>
           ) : (
-            'Drag, fling, and bounce your biggest folders — click any orb to inspect live!'
+            t('spells.gravityHint')
           )}
         </span>
         <div className="flex gap-1.5">
@@ -523,7 +529,7 @@ export function StorageGravityUniverse({
               zeroG ? 'bg-violet-50 text-violet-700 border border-violet-200' : 'bg-amber-50 text-amber-800 border border-amber-200'
             }`}
           >
-            <Orbit className="h-3.5 w-3.5" /> {zeroG ? 'Zero-G Float' : 'Earth Gravity'}
+            <Orbit className="h-3.5 w-3.5" /> {zeroG ? t('spells.zeroGFloat') : t('spells.earthGravity')}
           </button>
           <button
             onClick={() => {
@@ -535,13 +541,14 @@ export function StorageGravityUniverse({
             }}
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            <Zap className="h-3 w-3 text-amber-500" /> Shake!
+            <Zap className="h-3 w-3 text-amber-500" /> {t('spells.shake')}
           </button>
         </div>
       </div>
 
       <canvas
         ref={canvasRef}
+        dir="ltr"
         className="w-full h-[270px] rounded-2xl border border-[#ECEAE4] bg-gradient-to-b from-[#FDFCFA] to-[#F5F3EE] cursor-grab active:cursor-grabbing"
         onMouseDown={(e) => {
           const { idx, mx, my } = hitTest(e);
@@ -591,6 +598,7 @@ export function LiquidDriveCard({
   drive: any;
   onClick?: () => void;
 }) {
+  const { t } = useI18n();
   const pct = drive.used_percent || 0;
   const isCritical = pct >= 90;
   const isWarn = pct >= 75 && pct < 90;
@@ -617,8 +625,8 @@ export function LiquidDriveCard({
     >
       {/* Animated liquid wave fill bar */}
       <div className="flex items-center justify-between text-xs mb-2 relative z-10">
-        <span className="font-bold text-slate-900">{drive.drive} ({drive.fstype})</span>
-        <span className="font-mono text-slate-600">{fmtGB(drive.used_gb)} / {fmtGB(drive.total_gb)} ({pct}%)</span>
+        <span className="font-bold text-slate-900" dir="ltr">{drive.drive} ({drive.fstype})</span>
+        <span className="font-mono text-slate-600" dir="ltr">{fmtGB(drive.used_gb)} / {fmtGB(drive.total_gb)} ({pct}%)</span>
       </div>
       <div className="relative h-3 w-full rounded-full bg-slate-100 overflow-hidden z-10">
         <motion.div
@@ -636,8 +644,8 @@ export function LiquidDriveCard({
         </motion.div>
       </div>
       <div className="mt-1.5 flex justify-between text-[11px] text-slate-500 relative z-10">
-        <span>Free: <strong className={isCritical ? 'text-rose-600' : 'text-slate-700'}>{fmtGB(drive.free_gb)}</strong></span>
-        <span>{(drive.files_count || 0).toLocaleString()} files</span>
+        <span>{t('common.free')} <strong className={isCritical ? 'text-rose-600' : 'text-slate-700'} dir="ltr">{fmtGB(drive.free_gb)}</strong></span>
+        <span>{t('common.files', { count: (drive.files_count || 0).toLocaleString() })}</span>
       </div>
     </motion.div>
   );
@@ -649,7 +657,7 @@ export function CommandPalette({
   onClose,
   lang,
   onNavigate,
-  onToggleLang,
+  onSetLang,
   onRescan,
   onToggleSound,
   soundOn,
@@ -658,28 +666,44 @@ export function CommandPalette({
   onClose: () => void;
   lang: Lang;
   onNavigate: (p: PageId) => void;
-  onToggleLang: () => void;
+  onSetLang: (l: Lang) => void;
   onRescan: (cat: string) => void;
   onToggleSound: () => void;
   soundOn: boolean;
 }) {
+  const { t, dir } = useI18n();
   const [q, setQ] = useState('');
 
   useEffect(() => {
     if (!open) setQ('');
   }, [open]);
 
+  const pageIds: PageId[] = [
+    'command', 'storage', 'files', 'duplicates', 'forgotten', 'projects', 'git',
+    'worktrees', 'ai_workspaces', 'applications', 'hardware', 'os_health',
+    'performance', 'security', 'cleanup', 'tools', 'history', 'settings',
+  ];
+
   const actions = [
-    { id: 'act-confetti', label: 'Celebrate & Fire Confetti Burst', group: 'Magic', run: () => fireConfettiBurst() },
-    { id: 'act-sound', label: soundOn ? 'Mute Tactile Sound FX' : 'Enable Tactile Sound FX', group: 'Magic', run: onToggleSound },
-    { id: 'act-lang', label: lang === 'en' ? 'Switch to Arabic (العربية RTL)' : 'Switch to English (LTR)', group: 'Quick Action', run: onToggleLang },
-    { id: 'act-rescan', label: 'Run Rust Fast Storage Rescan', group: 'Quick Action', run: () => onRescan('storage') },
-    ...(Object.keys(NAV_LABELS) as PageId[]).map((pid) => ({
-      id: `nav-${pid}`,
-      label: `${NAV_LABELS[pid].en} — ${NAV_LABELS[pid].ar}`,
-      group: NAV_LABELS[pid].group,
-      run: () => onNavigate(pid),
+    { id: 'act-confetti', label: t('spells.paletteConfetti'), group: t('spells.paletteGroupMagic'), run: () => fireConfettiBurst() },
+    { id: 'act-sound', label: soundOn ? t('app.muteSound') : t('app.enableSound'), group: t('spells.paletteGroupMagic'), run: onToggleSound },
+    { id: 'act-rescan', label: t('spells.paletteRescan'), group: t('spells.paletteGroupQuick'), run: () => onRescan('storage') },
+    ...SUPPORTED_LANGUAGES.filter((l) => l.code !== lang).map((l) => ({
+      id: `lang-${l.code}`,
+      label: t('spells.paletteSwitchLang', { native: l.nativeName, english: l.englishName }),
+      group: t('spells.paletteGroupLang'),
+      run: () => onSetLang(l.code),
     })),
+    ...pageIds.map((pid) => {
+      const activeLabel = getNavLabel(lang, pid);
+      const enLabel = getNavLabel('en', pid);
+      return {
+        id: `nav-${pid}`,
+        label: lang === 'en' ? activeLabel : `${activeLabel} — ${enLabel}`,
+        group: getNavGroupLabel(lang, pid),
+        run: () => onNavigate(pid),
+      };
+    }),
   ];
 
   const filtered = actions.filter((a) => !q.trim() || a.label.toLowerCase().includes(q.toLowerCase()));
@@ -703,7 +727,7 @@ export function CommandPalette({
             className="relative z-10 w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
           >
             <div className="flex items-center gap-2.5 border-b border-slate-100 px-4 py-3">
-              <Search className="h-4 w-4 text-blue-500" />
+              <Search className="h-4 w-4 text-blue-500 shrink-0" />
               <input
                 autoFocus
                 value={q}
@@ -716,27 +740,27 @@ export function CommandPalette({
                     onClose();
                   }
                 }}
-                placeholder="Type a page or command... (Enter to jump)"
+                placeholder={t('spells.palettePlaceholder')}
                 className="flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
               />
               <kbd className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">ESC</kbd>
             </div>
             <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
-              {filtered.slice(0, 12).map((item) => (
+              {filtered.slice(0, 14).map((item) => (
                 <motion.button
                   key={item.id}
-                  whileHover={{ x: 4, backgroundColor: '#EFF6FF' }}
+                  whileHover={{ x: dir === 'rtl' ? -4 : 4, backgroundColor: '#EFF6FF' }}
                   transition={{ type: 'spring', stiffness: 450, damping: 28 }}
                   onClick={() => {
                     playSpellSound('pop');
                     item.run();
                     onClose();
                   }}
-                  className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-left text-xs text-slate-700 cursor-pointer"
+                  className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-start text-xs text-slate-700 cursor-pointer"
                 >
                   <span className="font-medium truncate">{item.label}</span>
                   <span className="flex items-center gap-1 text-[10px] text-slate-400 shrink-0">
-                    {item.group} <ArrowRight className="h-3 w-3" />
+                    {item.group} <ArrowRight className="h-3 w-3 rtl:rotate-180" />
                   </span>
                 </motion.button>
               ))}
@@ -781,7 +805,7 @@ export function ToastBanner({ message }: { message: string | null }) {
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -12, scale: 0.94 }}
           transition={{ type: 'spring', stiffness: 420, damping: 28 }}
-          className="fixed top-4 right-5 z-[60] flex items-center gap-2 rounded-2xl border border-blue-200/80 bg-white/95 backdrop-blur px-4 py-2.5 text-xs font-semibold text-slate-800 shadow-lg"
+          className="fixed top-4 end-5 z-[60] flex items-center gap-2 rounded-2xl border border-blue-200/80 bg-white/95 backdrop-blur px-4 py-2.5 text-xs font-semibold text-slate-800 shadow-lg"
         >
           <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" />
           <span>{message}</span>
@@ -860,19 +884,21 @@ export function FloatingMagicDock({
   onNavigate: (p: PageId) => void;
   onOpenPalette: () => void;
 }) {
+  const { lang, t } = useI18n();
   const mouseX = useMotionValue(Infinity);
   const items: { id: PageId | 'cmd'; label: string; icon: React.ComponentType<any> }[] = [
-    { id: 'command', label: 'Command Center', icon: LayoutDashboard },
-    { id: 'storage', label: 'Storage Explorer', icon: HardDrive },
-    { id: 'duplicates', label: 'Duplicate Finder', icon: Copy },
-    { id: 'worktrees', label: 'Worktree Manager', icon: FolderGit2 },
-    { id: 'performance', label: 'Live Performance', icon: Gauge },
-    { id: 'cleanup', label: 'Cleanup Planner', icon: Trash2 },
-    { id: 'cmd', label: 'Command Palette (Ctrl+K)', icon: Command },
+    { id: 'command', label: getNavLabel(lang, 'command'), icon: LayoutDashboard },
+    { id: 'storage', label: getNavLabel(lang, 'storage'), icon: HardDrive },
+    { id: 'duplicates', label: getNavLabel(lang, 'duplicates'), icon: Copy },
+    { id: 'worktrees', label: getNavLabel(lang, 'worktrees'), icon: FolderGit2 },
+    { id: 'performance', label: t('spells.dockLivePerf'), icon: Gauge },
+    { id: 'cleanup', label: getNavLabel(lang, 'cleanup'), icon: Trash2 },
+    { id: 'cmd', label: t('app.commandPalette'), icon: Command },
   ];
 
   return (
     <motion.div
+      dir="ltr"
       initial={{ opacity: 0, y: 24 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ delay: 0.25, type: 'spring', stiffness: 260, damping: 24 }}
@@ -902,11 +928,12 @@ export function OrbitalDriveSystem({
   drives: any[];
   onSelectDrive: (drivePath: string) => void;
 }) {
+  const { t } = useI18n();
   const [hovered, setHovered] = useState<any>(null);
 
   return (
     <div className="flex flex-col sm:flex-row items-center gap-6">
-      <div className="relative h-56 w-56 shrink-0 flex items-center justify-center">
+      <div className="relative h-56 w-56 shrink-0 flex items-center justify-center" dir="ltr">
         {/* Core Sun */}
         <motion.div
           animate={{ scale: [1, 1.07, 1] }}
@@ -914,7 +941,7 @@ export function OrbitalDriveSystem({
           className="h-14 w-14 rounded-full bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 flex flex-col items-center justify-center text-white shadow-lg z-10"
         >
           <span className="text-[10px] font-extrabold tracking-wider">ATLAS</span>
-          <span className="text-[9px] opacity-80">{drives.length} Drives</span>
+          <span className="text-[9px] opacity-80">{t('spells.orbitalDrives', { count: drives.length })}</span>
         </motion.div>
 
         {/* Orbiting Drive Planets */}
@@ -945,7 +972,7 @@ export function OrbitalDriveSystem({
                   }}
                   style={{ backgroundColor: color }}
                   className="pointer-events-auto absolute -top-3 left-1/2 -translate-x-1/2 h-6 w-6 rounded-full text-[10px] font-bold text-white shadow-md flex items-center justify-center cursor-pointer border-2 border-white"
-                  title={`${d.drive} — ${pct}% used`}
+                  title={t('spells.orbitalUsedTitle', { drive: d.drive, pct })}
                 >
                   {String(d.drive || '').replace(':', '')}
                 </motion.button>
@@ -957,7 +984,9 @@ export function OrbitalDriveSystem({
 
       <div className="flex-1 space-y-2 text-xs w-full">
         <div className="text-xs font-bold text-slate-800">
-          {hovered ? `Inspecting ${hovered.drive} (${hovered.used_percent}% full)` : 'Click any orbiting drive planet to inspect live'}
+          {hovered
+            ? t('spells.orbitalInspecting', { drive: hovered.drive, pct: hovered.used_percent })
+            : t('spells.orbitalHint')}
         </div>
         <div className="grid grid-cols-2 gap-2">
           {drives.map((d) => {
@@ -972,14 +1001,14 @@ export function OrbitalDriveSystem({
                   playSpellSound('pop');
                   onSelectDrive(d.mountpoint || `${d.drive}\\`);
                 }}
-                className={`rounded-xl border p-2.5 text-left transition hover:scale-[1.02] cursor-pointer ${tone}`}
+                className={`rounded-xl border p-2.5 text-start transition hover:scale-[1.02] cursor-pointer ${tone}`}
               >
                 <div className="flex justify-between font-bold text-slate-900">
-                  <span>{d.drive}</span>
+                  <span dir="ltr">{d.drive}</span>
                   <span className={pct >= 90 ? 'text-rose-600' : 'text-blue-600'}>{pct}%</span>
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">
-                  Free: <strong>{fmtGB(d.free_gb)}</strong>
+                  {t('common.free')} <strong dir="ltr">{fmtGB(d.free_gb)}</strong>
                 </div>
               </button>
             );

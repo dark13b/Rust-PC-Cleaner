@@ -4,7 +4,7 @@ import {
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
 } from 'lucide-react';
 import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
-import { Badge } from './UiPrimitives';
+import { useI18n } from '../i18n';
 
 export function InspectorDrawer({
   path,
@@ -17,6 +17,7 @@ export function InspectorDrawer({
   onInspectPath: (p: string) => void;
   onRequestRecycle: (paths: string[]) => void;
 }) {
+  const { t } = useI18n();
   const [info, setInfo] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -31,7 +32,7 @@ export function InspectorDrawer({
       });
       setInfo(await r.json());
     } catch {
-      setInfo({ path: target, exists: false, error: 'Failed to inspect path' });
+      setInfo({ path: target, exists: false, error: t('modal.inspectError') });
     } finally {
       setLoading(false);
     }
@@ -46,13 +47,13 @@ export function InspectorDrawer({
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/20 backdrop-blur-[1px]" onClick={onClose}>
       <div
-        className="w-full max-w-lg bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden"
+        className="w-full max-w-lg bg-white h-full shadow-2xl border-s border-slate-200 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-[#FAF9F6]">
-          <div className="min-w-0 pr-3">
-            <div className="text-xs font-semibold text-blue-600 uppercase tracking-wider">Live Disk Inspector</div>
-            <div className="text-sm font-bold text-slate-900 truncate">{info?.name || path}</div>
+          <div className="min-w-0 pe-3">
+            <div className="text-xs font-semibold text-blue-600 uppercase tracking-wider">{t('modal.inspectorTitle')}</div>
+            <div className="text-sm font-bold text-slate-900 truncate" dir="ltr">{info?.name || path}</div>
           </div>
           <button onClick={onClose} className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 cursor-pointer">
             <X className="h-5 w-5" />
@@ -62,7 +63,7 @@ export function InspectorDrawer({
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {loading ? (
             <div className="flex items-center gap-2 text-xs text-slate-500 py-8 justify-center">
-              <RefreshCw className="h-4 w-4 animate-spin text-blue-600" /> Verifying live status on disk...
+              <RefreshCw className="h-4 w-4 animate-spin text-blue-600" /> {t('modal.verifyingDisk')}
             </div>
           ) : info ? (
             <>
@@ -75,28 +76,28 @@ export function InspectorDrawer({
                 <div className="flex items-center gap-2 text-xs font-semibold">
                   {info.exists ? (
                     <>
-                      <CheckCircle2 className="h-4 w-4 text-blue-600" />
-                      <span className="text-blue-900">Verified Live on Disk</span>
+                      <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" />
+                      <span className="text-blue-900">{t('modal.verifiedLive')}</span>
                     </>
                   ) : (
                     <>
-                      <AlertTriangle className="h-4 w-4 text-rose-600" />
-                      <span className="text-rose-900">Not Found — Already Deleted or Moved</span>
+                      <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                      <span className="text-rose-900">{t('modal.notFound')}</span>
                     </>
                   )}
                 </div>
                 <button
                   onClick={() => load(path)}
-                  className="text-[11px] font-medium text-slate-600 hover:text-blue-600 flex items-center gap-1 cursor-pointer"
+                  className="text-[11px] font-medium text-slate-600 hover:text-blue-600 flex items-center gap-1 cursor-pointer shrink-0"
                 >
-                  <RefreshCw className="h-3 w-3" /> Re-check
+                  <RefreshCw className="h-3 w-3" /> {t('modal.recheck')}
                 </button>
               </div>
 
               {/* Path Box */}
               <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3">
-                <div className="text-[10px] font-semibold uppercase text-slate-400 mb-1">Full Path</div>
-                <div className="font-mono text-[11px] text-slate-800 break-all">{info.path}</div>
+                <div className="text-[10px] font-semibold uppercase text-slate-400 mb-1">{t('modal.fullPath')}</div>
+                <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">{info.path}</div>
               </div>
 
               {/* Quick Actions */}
@@ -111,27 +112,27 @@ export function InspectorDrawer({
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     {copied ? <Check className="h-3.5 w-3.5 text-blue-600" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copied ? 'Copied' : 'Copy Path'}
+                    {copied ? t('common.copied') : t('common.copyPath')}
                   </button>
                   <button
                     onClick={() => openLocalFolder(info.path)}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
                   >
-                    <FolderOpen className="h-3.5 w-3.5" /> Open in Explorer
+                    <FolderOpen className="h-3.5 w-3.5" /> {t('common.openFolderShort')}
                   </button>
                   {info.parent && (
                     <button
                       onClick={() => onInspectPath(info.parent)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
-                      <ArrowUp className="h-3.5 w-3.5" /> Parent Folder
+                      <ArrowUp className="h-3.5 w-3.5" /> {t('modal.parentFolder')}
                     </button>
                   )}
                   <button
                     onClick={() => onRequestRecycle([info.path])}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
                   >
-                    <Trash2 className="h-3.5 w-3.5" /> Move to Recycle Bin
+                    <Trash2 className="h-3.5 w-3.5" /> {t('common.moveToRecycleBin')}
                   </button>
                 </div>
               )}
@@ -140,22 +141,28 @@ export function InspectorDrawer({
               {info.exists && (
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                    <div className="text-[10px] text-slate-400">Type</div>
-                    <div className="font-semibold text-slate-900 mt-0.5">{info.is_dir ? 'Directory / Folder' : 'File'}</div>
-                  </div>
-                  <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                    <div className="text-[10px] text-slate-400">Direct Size</div>
-                    <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                      {info.is_dir ? `${info.children?.length || 0} direct items` : (info.size_mb ?? 0) >= 1024 ? fmtGB((info.size_mb ?? 0) / 1024) : `${info.size_mb ?? 0} MB`}
+                    <div className="text-[10px] text-slate-400">{t('modal.type')}</div>
+                    <div className="font-semibold text-slate-900 mt-0.5">
+                      {info.is_dir ? t('common.directoryFolder') : t('common.file')}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                    <div className="text-[10px] text-slate-400">Modified</div>
-                    <div className="font-medium text-slate-800 mt-0.5">{fmtTime(info.mtime)}</div>
+                    <div className="text-[10px] text-slate-400">{t('modal.directSize')}</div>
+                    <div className="font-mono font-semibold text-slate-900 mt-0.5" dir="ltr">
+                      {info.is_dir
+                        ? t('modal.directItems', { count: info.children?.length || 0 })
+                        : (info.size_mb ?? 0) >= 1024
+                        ? fmtGB((info.size_mb ?? 0) / 1024)
+                        : `${info.size_mb ?? 0} MB`}
+                    </div>
                   </div>
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                    <div className="text-[10px] text-slate-400">Created</div>
-                    <div className="font-medium text-slate-800 mt-0.5">{fmtTime(info.ctime)}</div>
+                    <div className="text-[10px] text-slate-400">{t('common.modified')}</div>
+                    <div className="font-medium text-slate-800 mt-0.5" dir="ltr">{fmtTime(info.mtime)}</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
+                    <div className="text-[10px] text-slate-400">{t('common.created')}</div>
+                    <div className="font-medium text-slate-800 mt-0.5" dir="ltr">{fmtTime(info.ctime)}</div>
                   </div>
                 </div>
               )}
@@ -163,13 +170,15 @@ export function InspectorDrawer({
               {/* Live Directory Browser inside Drawer */}
               {info.exists && info.is_dir && info.children?.length > 0 && (
                 <div>
-                  <div className="text-xs font-semibold text-slate-700 mb-2">Live Directory Contents ({info.children.length})</div>
+                  <div className="text-xs font-semibold text-slate-700 mb-2">
+                    {t('modal.liveDirContents', { count: info.children.length })}
+                  </div>
                   <div className="space-y-1.5">
                     {info.children.map((c: any) => (
                       <button
                         key={c.path}
                         onClick={() => onInspectPath(c.path)}
-                        className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-white px-3 py-2 text-left text-xs hover:border-blue-200 hover:bg-blue-50/30 transition cursor-pointer"
+                        className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-white px-3 py-2 text-start text-xs hover:border-blue-200 hover:bg-blue-50/30 transition cursor-pointer"
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           {c.is_dir ? (
@@ -177,10 +186,10 @@ export function InspectorDrawer({
                           ) : (
                             <File className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                           )}
-                          <span className="truncate font-medium text-slate-800">{c.name}</span>
+                          <span className="truncate font-medium text-slate-800" dir="ltr">{c.name}</span>
                         </div>
                         <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                          {c.is_dir ? 'Folder →' : `${((c.size_bytes || 0) / 1048576).toFixed(1)} MB`}
+                          {c.is_dir ? t('modal.folderArrow') : `${((c.size_bytes || 0) / 1048576).toFixed(1)} MB`}
                         </span>
                       </button>
                     ))}
@@ -204,6 +213,7 @@ export function RecycleConfirmModal({
   onCancel: () => void;
   onDone: (result: any) => void;
 }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
 
@@ -221,7 +231,7 @@ export function RecycleConfirmModal({
       setResult(data);
       onDone(data);
     } catch (e: any) {
-      setResult({ error: e.message || 'Failed' });
+      setResult({ error: e.message || t('prompt.execError') });
     } finally {
       setBusy(false);
     }
@@ -231,27 +241,27 @@ export function RecycleConfirmModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-[2px] p-4">
       <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
         <div className="flex items-start gap-3">
-          <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600">
+          <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600 shrink-0">
             <ShieldAlert className="h-5 w-5" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-slate-900">Confirm Safe Move to Recycle Bin</h3>
-            <p className="mt-1 text-xs text-slate-500">
-              Items will be moved to the Windows Recycle Bin (reversible). System directories are strictly blocked.
-            </p>
+            <h3 className="text-base font-bold text-slate-900">{t('modal.recycleTitle')}</h3>
+            <p className="mt-1 text-xs text-slate-500">{t('modal.recycleSubtitle')}</p>
           </div>
         </div>
 
         <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-1">
           {paths.map((p) => (
-            <div key={p} className="font-mono text-[11px] text-slate-700 break-all">• {p}</div>
+            <div key={p} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">• {p}</div>
           ))}
         </div>
 
         {result && (
           <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900">
-            Moved <strong>{result.moved_count || 0}</strong> item(s) to Recycle Bin (freed <strong>{result.freed_mb || 0} MB</strong>).
-            {result.failed_count > 0 && <span className="text-rose-700 ml-1">({result.failed_count} skipped/failed)</span>}
+            {t('modal.recycleMoved', { moved: result.moved_count || 0, freed: result.freed_mb || 0 })}
+            {result.failed_count > 0 && (
+              <span className="text-rose-700 ms-1">{t('modal.recycleFailed', { failed: result.failed_count })}</span>
+            )}
           </div>
         )}
 
@@ -260,7 +270,7 @@ export function RecycleConfirmModal({
             onClick={onCancel}
             className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            {result ? 'Close' : 'Cancel'}
+            {result ? t('common.close') : t('common.cancel')}
           </button>
           {!result && (
             <button
@@ -268,7 +278,8 @@ export function RecycleConfirmModal({
               onClick={execute}
               className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" /> {busy ? 'Moving...' : `Move ${paths.length} Item(s) to Recycle Bin`}
+              <Trash2 className="h-3.5 w-3.5" />{' '}
+              {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: paths.length })}
             </button>
           )}
         </div>

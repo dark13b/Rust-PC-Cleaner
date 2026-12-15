@@ -1,4 +1,4 @@
-export type Lang = 'en' | 'ar';
+export type { Lang } from './i18n';
 
 export type PageId =
   | 'command'
