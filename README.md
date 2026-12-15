@@ -64,7 +64,7 @@ No runtime dependencies required. Download and run a single portable executable:
 
 Manifests are maintained in [`packaging/`](packaging/README.md):
 
-- **WinGet**: manifests live under [`packaging/winget/manifests/d/dark13b/ATLAS/1.2.0/`](packaging/winget/manifests/d/dark13b/ATLAS/1.2.0/).
+- **WinGet**: manifests live under [`packaging/winget/manifests/d/dark13b/ATLAS/1.3.0/`](packaging/winget/manifests/d/dark13b/ATLAS/1.3.0/).
 - **Scoop**: manifest lives at [`packaging/scoop/atlas.json`](packaging/scoop/atlas.json).
 
 ### Option C: CLI & Read-Only MCP Server

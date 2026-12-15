@@ -1,11 +1,11 @@
 {
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "Local-first Windows PC auditor, storage intelligence center, and fail-closed cleaner (single portable Rust exe with embedded dashboard, CLI, and read-only MCP).",
     "homepage": "https://github.com/dark13b/Rust-PC-Cleaner",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.2.0/atlas-windows-x64.exe",
+            "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-windows-x64.exe",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000"
         }
     },

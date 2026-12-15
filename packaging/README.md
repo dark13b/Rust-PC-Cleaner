@@ -69,11 +69,11 @@ After publishing a GitHub Release:
 1. Copy the SHA-256 hash from the release's `SHA256SUMS.txt` into `dark13b.ATLAS.installer.yaml` (`InstallerSha256`, uppercase or lowercase 64-hex).
 2. Validate locally with WinGet:
    ```powershell
-   winget validate --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.2.0
+   winget validate --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.3.0
    ```
 3. Test local installation (requires Developer Mode or local manifest policy enabled):
    ```powershell
-   winget install --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.2.0
+   winget install --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.3.0
    ```
 4. Submit a pull request to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) with the three manifest files.
 
