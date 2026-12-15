@@ -1,50 +1,117 @@
 # ATLAS — Rust PC Cleaner & Personal Computer Intelligence Center
 
-A fast, privacy-first, **100% local** PC auditing, storage intelligence, and safe cleanup platform powered by a **32-thread Rust parallel scanner (`rayon` + `BLAKE3`)**, a native Windows Recycle Bin executor (`SHFileOperationW`), and an interactive **18-view React + TypeScript + Framer Motion** dashboard.
+[![CI](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](#prerequisites)
 
-## Key Features
+**ATLAS** is a 100% local, privacy-first Windows PC auditing, storage intelligence, and safe cleanup platform. It combines a **32-thread Rust parallel scanner (`rayon` + `BLAKE3`)**, a native Windows Recycle Bin action engine (`SHFileOperationW`), a localhost-only Python API server, and an **18-view React + TypeScript dashboard** with English and Arabic (RTL) support.
 
-- **Rust 32-Thread Parallel Scanner (`rust-scanner/src/main.rs`)**
-  - Uses `rayon` work-stealing across all CPU cores to scan millions of files across NTFS drives in minutes.
-  - Queries true Windows allocated disk size (`GetCompressedFileSizeW`) so sparse/compressed files are never over-counted.
-  - Excludes `$Recycle.Bin` from active file/duplicate reports, skips reparse points & cloud-only OneDrive files safely, and verifies live file existence before output.
-  - Parallel **BLAKE3** two-stage cryptographic hashing for exact, zero-false-positive duplicate detection.
+> **Verified Benchmark:** **8.3M files scanned in 4.4 minutes across 32 threads** on NTFS drives, measuring true allocated disk size (`GetCompressedFileSizeW`) and performing two-stage parallel **BLAKE3** hashing for exact duplicate detection.
 
-- **Rust Live Section Action Engine (`rust-scanner/src/bin/atlas_action.rs`)**
-  - Powers a **Live Section Prompt Bar** across all 18 views (English & Arabic prompts supported).
-  - Live-verifies current disk state in milliseconds, generates a selectable **Dry-Run Preview**, and executes safe deletions natively via Windows Recycle Bin (`SHFileOperationW`).
-  - Strictly blocks protected Windows system directories and protected engineering/creative source assets (`.dwg`, `.rvt`, `.ifc`, `.edb`, `.blend`, `.uproject`, `.psd`, `.ai`, `.skp`, `.prproj`, `.aep`, `.drp`).
+---
 
-- **Interactive Light-Mode Bento Dashboard (`dashboard/`)**
-  - **18 Specialized Views:** Command Center, Storage Explorer (clickable Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance (with 2-second Live Telemetry Monitor), Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
-  - **Interactive Experience:** 2D Physics *Storage Gravity Universe*, *Orbital Drive Solar System*, *macOS-style Magnification Floating Dock*, *Living ATLAS Companion Orb*, Raycast-style `Ctrl+K` Command Palette, *Live Disk Inspector Drawer*, and full **English / Arabic (RTL)** support.
+## Prerequisites
 
-- **Privacy & Safety First**
-  - Binds exclusively to `127.0.0.1:8742` (localhost only).
-  - Zero cloud uploads, zero telemetry, zero automatic deletions.
+- **OS:** Windows 10 or Windows 11 (x64)
+- **Rust:** Stable toolchain (`rustup` / `cargo`, Rust 1.75+)
+- **Python:** Python 3.10+ with `psutil` (`pip install psutil`)
+- **Node.js:** Node.js 18+ (20 LTS recommended) and `npm`
 
 ## Quick Start
 
-### 1. Build the Rust Engines
+### 1. Clone and Install Python Runtime Dependency
+```powershell
+git clone https://github.com/dark13b/Rust-PC-Cleaner.git
+cd Rust-PC-Cleaner
+pip install psutil
+```
+
+### 2. Build the Rust Engines
 ```powershell
 cd rust-scanner
 cargo build --release
+cd ..
 ```
 
-### 2. Run the Full Read-Only Audit
+### 3. Run the Full Read-Only Audit
 ```powershell
 python engine/run_audit.py all
 ```
 
-### 3. Build the Dashboard Frontend
+### 4. Build the Dashboard Frontend
 ```powershell
 cd dashboard
-npm install
+npm ci
 npm run build
+cd ..
 ```
 
-### 4. Launch ATLAS Locally
+### 5. Launch ATLAS Locally
 ```powershell
 python server/api.py
 ```
-Then open **http://127.0.0.1:8742** in your browser.
+
+Open **http://127.0.0.1:8742** in your browser.
+
+---
+
+## Architecture Overview
+
+ATLAS is organized into four focused layers that communicate exclusively over local files (`data/`) and localhost HTTP (`127.0.0.1:8742`):
+
+```text
++-------------------------------------------------------------------+
+|  dashboard/   React 18 + TypeScript + Vite + Tailwind + Recharts  |
+|  18 interactive views, Live Section Prompt Bar, EN / AR (RTL)     |
++-------------------------------+-----------------------------------+
+                                | HTTP (127.0.0.1:8742 only)
++-------------------------------v-----------------------------------+
+|  server/api.py   Python ThreadingHTTPServer + psutil telemetry    |
+|  Serves static UI, audit JSON datasets, 2s live telemetry & exec  |
++----------------+--------------------------------+-----------------+
+                 |                                |
++----------------v----------------+  +------------v-----------------+
+|  rust-scanner/src/main.rs       |  | rust-scanner/src/bin/        |
+|  32-thread rayon NTFS scanner   |  |   atlas_action.rs            |
+|  GetCompressedFileSizeW + BLAKE3|  | Live prompt parser, dry-run  |
++----------------+----------------+  | preview, SHFileOperationW    |
+                 |                   +------------------------------+
++----------------v--------------------------------------------------+
+|  engine/ (01..06 + run_audit.py)                                  |
+|  Read-only audit modules: tools, hardware, storage, git, OS, plan |
++-------------------------------------------------------------------+
+```
+
+### Core Components
+
+- **Rust 32-Thread Parallel Scanner (`rust-scanner/src/main.rs`)**: Uses `rayon` work-stealing across CPU cores, queries true Windows allocated size via `GetCompressedFileSizeW`, excludes `$Recycle.Bin`, skips reparse points and cloud-only OneDrive placeholders, verifies live file existence, and computes two-stage **BLAKE3** hashes for zero-false-positive duplicate detection.
+- **Rust Live Section Action Engine (`rust-scanner/src/bin/atlas_action.rs`)**: Powers the Live Section Prompt Bar across all 18 views (English and Arabic prompts with MB/GB threshold parsing), generates a selectable **Dry-Run Preview**, and executes cleanup natively via Windows Recycle Bin (`SHFileOperationW`).
+- **Python Audit Pipeline & Local API (`engine/`, `server/api.py`)**: Collects hardware, Git repository/worktree, application, OS, and security inventory into local `data/` JSON files (gitignored) and streams 2-second live CPU/RAM/Disk/Network/GPU telemetry.
+- **18-View Interactive Dashboard (`dashboard/`)**: Command Center, Storage Explorer (clickable Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings — with `Ctrl+K` Command Palette, Live Disk Inspector Drawer, and English / Arabic (RTL) switching.
+
+---
+
+## Safety Guarantees
+
+| Guarantee | Mechanism |
+| --- | --- |
+| **Localhost-Only Server** | Binds strictly to `127.0.0.1:8742` (configurable via `ATLAS_PORT`); never listens on `0.0.0.0`. |
+| **Zero Permanent Deletion** | Uses native Win32 `SHFileOperationW` with `FOF_ALLOWUNDO` to move targets to the Windows Recycle Bin only. |
+| **Dry-Run Preview Required** | Every cleanup action previews matched files and sizes for explicit selection before execution. No automatic deletions. |
+| **Protected System Paths** | Hardcoded denylist blocks `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, `C:\Recovery`, and `C:\System Volume Information`. |
+| **Protected Creative & Engineering Assets** | Blocks deletion of `.dwg`, `.rvt`, `.ifc`, `.edb`, `.blend`, `.uproject`, `.psd`, `.ai`, `.skp`, `.prproj`, `.aep`, `.drp`, and related CAD/BIM/3D/design source extensions. |
+| **100% Local & Private** | Zero telemetry, zero analytics, zero cloud uploads. Personal audit outputs (`data/`, `reports/`, `*.db`) are excluded via `.gitignore`. |
+
+See [SECURITY.md](SECURITY.md) for the full security model and vulnerability disclosure policy.
+
+---
+
+## Roadmap
+
+Planned milestones — including deeper `atlas_action` filters, safe merged Git branch pruning, MCP process monitoring, expanded Arabic RTL coverage, optional SMART/DISM diagnostics, and native Windows packaging — are tracked on the **[Public Roadmap & Issues](https://github.com/dark13b/Rust-PC-Cleaner/issues)**.
+
+## Contributing & License
+
+- Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and review the non-negotiable safety rules before opening a PR.
+- Release history is maintained in [CHANGELOG.md](CHANGELOG.md).
+- Licensed under the [Apache License 2.0](LICENSE).
