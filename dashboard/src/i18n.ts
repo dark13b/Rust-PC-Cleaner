@@ -435,7 +435,11 @@ export function getSectionPresets(lang: Lang, page: PageId): string[] {
   return (SECTION_PRESET_KEYS[page] || []).map((k) => translate(lang, k));
 }
 
-export const TRANSLATION_KEY_COUNT = Object.keys(en).length;
+export const TRANSLATION_KEY_COUNT =
+  Object.keys(en).length +
+  Object.keys(UNDO_STRINGS_EN).length +
+  Object.keys(DIFF_STRINGS_EN).length +
+  Object.keys(WS9_STRINGS_EN).length;
 
 /* ==================== REACT CONTEXT ==================== */
 interface I18nContextValue {

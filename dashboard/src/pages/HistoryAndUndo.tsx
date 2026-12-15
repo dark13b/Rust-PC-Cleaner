@@ -600,7 +600,7 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
                           >
                             <td className="py-2.5 ps-4 pe-3 max-w-md">
                               <div
-                                className="font-mono text-[11px] text-slate-800 break-all"
+                                className="font-mono text-[11px] text-slate-800 break-all rtl:text-right"
                                 dir="ltr"
                               >
                                 {item.original_path}
@@ -619,11 +619,11 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
                                 </div>
                               )}
                             </td>
-                            <td className="py-2.5 pe-3 font-mono text-[11px] text-slate-600" dir="ltr">
-                              {item.action_kind}
+                            <td className="py-2.5 pe-3 font-mono text-[11px] text-slate-600">
+                              <span dir="ltr">{item.action_kind}</span>
                             </td>
-                            <td className="py-2.5 pe-3 font-mono text-[11px] text-slate-600" dir="ltr">
-                              {formatBytes(item.size)}
+                            <td className="py-2.5 pe-3 font-mono text-[11px] text-slate-600">
+                              <span dir="ltr">{formatBytes(item.size)}</span>
                             </td>
                             <td className="py-2.5 pe-3">
                               <Badge tone={statusTone}>{statusLabel}</Badge>

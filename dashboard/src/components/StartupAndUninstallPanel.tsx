@@ -209,7 +209,7 @@ export function StartupManagerPanel({
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('ws9.startupRefresh')}
         </button>
       }
@@ -218,7 +218,7 @@ export function StartupManagerPanel({
       <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
-            <Clock className="h-3.5 w-3.5 text-blue-600 shrink-0" />
+            <Clock className="h-3.5 w-3.5 text-blue-600 shrink-0" aria-hidden="true" />
             {t('ws9.bootTitle')}
           </span>
           {bootDuration?.available ? (
@@ -264,7 +264,7 @@ export function StartupManagerPanel({
           className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900"
         >
           <span className="inline-flex items-center gap-1.5">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
             {t('ws9.startupUndoBanner', {
               name: lastToggle.name,
               state: lastToggle.enabled ? t('ws9.startupEnabled') : t('ws9.startupDisabled'),
@@ -276,7 +276,7 @@ export function StartupManagerPanel({
             disabled={undoing}
             className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 cursor-pointer disabled:opacity-50"
           >
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
             {undoing ? t('ws9.startupUndoing') : t('ws9.startupUndoBtn')}
           </button>
         </div>
@@ -288,7 +288,7 @@ export function StartupManagerPanel({
           role="alert"
           className="mb-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
         >
-          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
           <span>{errorMsg}</span>
         </div>
       )}
@@ -322,7 +322,7 @@ export function StartupManagerPanel({
                       {renderImpactBadge(entry)}
                     </div>
                     <div
-                      className="mt-1 font-mono text-[10px] text-slate-500 break-all"
+                      className="mt-1 font-mono text-[10px] text-slate-500 break-all rtl:text-right"
                       dir="ltr"
                     >
                       {entry.command}
@@ -624,7 +624,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
             aria-label={t('ws9.modalClose')}
             className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
@@ -635,7 +635,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
               role="alert"
               className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800"
             >
-              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
               <span>{errorMsg}</span>
             </div>
           )}
@@ -650,7 +650,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
           {launchInfo && (
             <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 text-blue-950 space-y-2">
               <div className="flex items-start gap-2">
-                <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" />
+                <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{t('ws9.uninstallLaunched', { name: launchInfo.display_name })}</span>
               </div>
               {launchInfo.stripped_silent_flags.length > 0 && (
@@ -667,7 +667,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                 disabled={scanning}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:opacity-50"
               >
-                <FolderSearch className="h-3.5 w-3.5" />
+                <FolderSearch className="h-3.5 w-3.5" aria-hidden="true" />
                 {scanning ? t('ws9.scanning') : t('ws9.scanLeftoversBtn')}
               </button>
             </div>
@@ -678,7 +678,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
               role="status"
               className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900"
             >
-              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
               <span>
                 {t('ws9.recycleDone', {
                   moved: recycleSummary.moved,
@@ -711,7 +711,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                         disabled={buildingPlan}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:opacity-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         {buildingPlan
                           ? t('ws9.buildingPlan')
                           : t('ws9.buildPlanBtn', { count: selectedPaths.size })}
@@ -733,7 +733,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                       </p>
                       <ul className="max-h-28 overflow-y-auto space-y-1 font-mono text-[10px] text-amber-950">
                         {plan.items.map((it) => (
-                          <li key={it.id} dir="ltr" className="truncate">
+                          <li key={it.id} dir="ltr" className="truncate rtl:text-right">
                             • {it.target}
                           </li>
                         ))}
@@ -745,7 +745,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                           disabled={recycling}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           {recycling ? t('ws9.recycling') : t('ws9.confirmRecycleBtn')}
                         </button>
                         <button
@@ -786,7 +786,11 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="neutral">{f.root_label}</Badge>
-                                <Badge tone="amber">{f.risk}</Badge>
+                                <Badge tone="amber">
+                                  {f.risk === 'safe' || f.risk === 'moderate' || f.risk === 'advanced'
+                                    ? t(`risk.${f.risk}`)
+                                    : f.risk}
+                                </Badge>
                                 <span className="font-mono text-[11px] font-semibold text-slate-700" dir="ltr">
                                   {fmtBytes(f.size_bytes)}
                                 </span>
@@ -795,14 +799,14 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                 )}
                               </div>
                               <div
-                                className="mt-1 font-mono text-[11px] text-slate-800 break-all"
+                                className="mt-1 font-mono text-[11px] text-slate-800 break-all rtl:text-right"
                                 dir="ltr"
                               >
                                 {f.path}
                               </div>
                               {f.block_reason && (
                                 <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-rose-700">
-                                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                                   {f.block_reason}
                                 </div>
                               )}
@@ -856,7 +860,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                   disabled={exportingKey === keyId}
                                   className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:opacity-50"
                                 >
-                                  <Download className="h-3 w-3" />
+                                  <Download className="h-3 w-3" aria-hidden="true" />
                                   {exportingKey === keyId
                                     ? t('ws9.regExporting')
                                     : t('ws9.regExportBtn')}
@@ -868,7 +872,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                   }
                                   className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer"
                                 >
-                                  <Trash2 className="h-3 w-3" />
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
                                   {t('ws9.regRemoveOptIn')}
                                 </button>
                               </div>
@@ -876,7 +880,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                           </div>
 
                           <div
-                            className="font-mono text-[10px] text-slate-600 break-all"
+                            className="font-mono text-[10px] text-slate-600 break-all rtl:text-right"
                             dir="ltr"
                           >
                             {rk.full_path}
@@ -901,7 +905,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                 }
                                 className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"
                               >
-                                <Download className="h-3 w-3" />
+                                <Download className="h-3 w-3" aria-hidden="true" />
                                 {t('ws9.regDownloadBtn')}
                               </button>
                             </div>

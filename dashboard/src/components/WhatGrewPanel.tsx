@@ -178,8 +178,10 @@ export function WhatGrewPanel({
               </div>
               <div className="flex items-center gap-2">
                 <Badge tone={data.total_delta_bytes > 0 ? 'coral' : 'blue'}>
-                  <span dir="ltr">
-                    {t('diff.netDelta', { delta: formatDeltaBytes(data.total_delta_bytes) })}
+                  <span>
+                    {t('diff.netDelta', {
+                      delta: `\u2066${formatDeltaBytes(data.total_delta_bytes)}\u2069`,
+                    })}
                   </span>
                 </Badge>
               </div>
@@ -227,7 +229,7 @@ export function WhatGrewPanel({
                           <div
                             dir="ltr"
                             title={row.path}
-                            className="mt-0.5 text-[11px] font-mono text-slate-500 truncate text-start"
+                            className="mt-0.5 text-[11px] font-mono text-slate-500 truncate rtl:text-right"
                           >
                             {row.path}
                           </div>
@@ -237,18 +239,20 @@ export function WhatGrewPanel({
                             {formatDeltaBytes(row.delta_bytes)}
                           </span>
                           {row.percent_change !== null && (
-                            <div dir="ltr" className="text-[10px] text-slate-500">
-                              +{row.percent_change}%
+                            <div className="text-[10px] text-slate-500">
+                              <span dir="ltr">+{row.percent_change}%</span>
                             </div>
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-end whitespace-nowrap">
-                          <div dir="ltr" className="font-mono font-semibold text-slate-800">
-                            {fmtGB(row.current_gb)}
+                          <div className="font-mono font-semibold text-slate-800">
+                            <span dir="ltr">{fmtGB(row.current_gb)}</span>
                           </div>
                           {!row.is_new && (
                             <div className="text-[10px] text-slate-500">
-                              {t('diff.previousSize', { size: fmtGB(row.previous_gb) })}
+                              {t('diff.previousSize', {
+                                size: `\u2066${fmtGB(row.previous_gb)}\u2069`,
+                              })}
                             </div>
                           )}
                         </td>
