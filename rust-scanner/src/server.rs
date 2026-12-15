@@ -1,4 +1,7 @@
-use crate::action::{build_section_plan, execute_plan_items, recycle_paths, PlannedItem};
+use crate::action::{
+    build_recycle_plan_for_paths, build_section_plan_with_store, execute_plan_items, recycle_paths,
+    validate_duplicate_group_recycle, PlanStore,
+};
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry, query_nvidia_smi_live,
@@ -14,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use rust_embed::RustEmbed;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,6 +80,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub session_token: String,
     pub scan_state: Mutex<ScanState>,
+    pub plans: Mutex<PlanStore>,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -103,6 +107,7 @@ impl AppState {
             data_dir,
             session_token: generate_session_token(),
             scan_state: Mutex::new(ScanState::default()),
+            plans: Mutex::new(PlanStore::default()),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -214,6 +219,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/rescan/{category}", post(api_rescan_trigger))
         .route("/api/inspect-path", post(api_inspect_path))
         .route("/api/verify-paths", post(api_verify_paths))
+        .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))
         .route(
@@ -567,53 +573,213 @@ async fn api_verify_paths(Json(payload): Json<Value>) -> Json<Value> {
     Json(json!({"exists": exists_map}))
 }
 
-async fn api_recycle(
+#[derive(Deserialize)]
+struct RecyclePlanRequest {
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ExecutePlanRequest {
+    confirmed: Option<bool>,
+    plan_id: String,
+    item_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RecycleRequest {
+    confirmed: Option<bool>,
+    plan_id: Option<String>,
+    item_ids: Option<Vec<String>>,
+    group_hash: Option<String>,
+    paths: Option<Vec<String>>,
+}
+
+async fn api_recycle_plan(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<Value>,
+    Json(req): Json<RecyclePlanRequest>,
 ) -> (StatusCode, Json<Value>) {
-    if payload["confirmed"].as_bool() != Some(true) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Explicit user confirmation required"})),
-        );
-    }
-    let paths: Vec<String> = payload["paths"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .take(100)
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if paths.is_empty() {
+    if req.paths.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "No paths provided"})),
         );
     }
+    let paths = req.paths;
+    let Ok((stored, body)) =
+        tokio::task::spawn_blocking(move || build_recycle_plan_for_paths(&paths)).await
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to build recycle plan"})),
+        );
+    };
 
-    let data_dir = state.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut out = recycle_paths(&paths);
-        let recycled_ok: Vec<String> = out["results"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter(|r| r["ok"].as_bool() == Some(true))
-                    .filter_map(|r| r["path"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !recycled_ok.is_empty() {
-            out["sync"] = sync_after_recycle(&recycled_ok, &data_dir);
+    state
+        .plans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(stored);
+
+    (StatusCode::OK, Json(body))
+}
+
+fn resolve_plan_items_from_store(
+    state: &Arc<AppState>,
+    plan_id: &str,
+    item_ids: &[String],
+) -> Result<Vec<crate::action::PlannedItem>, (StatusCode, Json<Value>)> {
+    if plan_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing plan_id"})),
+        ));
+    }
+    if item_ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No item_ids selected"})),
+        ));
+    }
+
+    let stored = {
+        let mut store = state.plans.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_valid(plan_id.trim())
+    };
+    let Some(plan) = stored else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({"error": "Plan not found or expired (plans expire after 15 minutes); please re-plan"}),
+            ),
+        ));
+    };
+
+    let mut selected = Vec::with_capacity(item_ids.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw_id in item_ids {
+        let id = raw_id.trim();
+        if !seen.insert(id.to_string()) {
+            continue;
         }
-        out
-    })
-    .await
-    .unwrap_or_else(|_| json!({"error": "Recycle execution failed"}));
+        let Some(found) = plan.items.iter().find(|it| it.id == id) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"error": format!("Unknown or forged item_id '{}' for plan '{}'", id, plan.plan_id)}),
+                ),
+            ));
+        };
+        selected.push(found.clone());
+    }
 
-    (StatusCode::OK, Json(res))
+    if selected.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No valid items selected"})),
+        ));
+    }
+    Ok(selected)
+}
+
+async fn api_recycle(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RecycleRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+
+    // Mode 1: Server-side plan execution `{confirmed: true, plan_id, item_ids}`
+    if let Some(plan_id) = req.plan_id {
+        let item_ids = req.item_ids.unwrap_or_default();
+        let items = match resolve_plan_items_from_store(&state, &plan_id, &item_ids) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let data_dir = state.data_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut exec_res = execute_plan_items(items);
+            let recycled_ok: Vec<String> = exec_res["logs"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|e| e["ok"].as_bool() == Some(true))
+                        .filter_map(|e| e["target"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !recycled_ok.is_empty() {
+                exec_res["sync"] = sync_after_recycle(&recycled_ok, &data_dir);
+            }
+            // Also provide recycle-modal compatible summary fields
+            let moved_count = exec_res["succeeded"].as_u64().unwrap_or(0);
+            let failed_count = exec_res["failed"].as_u64().unwrap_or(0);
+            exec_res["moved_count"] = json!(moved_count);
+            exec_res["failed_count"] = json!(failed_count);
+            exec_res
+        })
+        .await
+        .unwrap_or_else(|_| json!({"error": "Recycle execution failed"}));
+
+        return (StatusCode::OK, Json(res));
+    }
+
+    // Mode 2: Duplicate group recycle `{confirmed: true, group_hash, paths}`
+    // Enforces server-side that at least one verified copy in the group remains on disk.
+    if let Some(group_hash) = req.group_hash {
+        let req_paths = req.paths.unwrap_or_default();
+        let data_dir = state.data_dir.clone();
+        let validation = tokio::task::spawn_blocking(move || {
+            validate_duplicate_group_recycle(&data_dir, &group_hash, &req_paths)
+        })
+        .await;
+
+        let verified_paths = match validation {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+            }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "Duplicate group validation failed"})),
+                );
+            }
+        };
+
+        let data_dir = state.data_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut out = recycle_paths(&verified_paths);
+            let recycled_ok: Vec<String> = out["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|r| r["ok"].as_bool() == Some(true))
+                        .filter_map(|r| r["path"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !recycled_ok.is_empty() {
+                out["sync"] = sync_after_recycle(&recycled_ok, &data_dir);
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|_| json!({"error": "Recycle execution failed"}));
+
+        return (StatusCode::OK, Json(res));
+    }
+
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "Direct path recycling is disabled. Provide {plan_id, item_ids} from a server plan or {group_hash, paths} for verified duplicates."
+        })),
+    )
 }
 
 async fn api_section_prompt_plan(
@@ -628,37 +794,39 @@ async fn api_section_prompt_plan(
     let prompt = payload["prompt"].as_str().unwrap_or("").trim().to_string();
     let data_dir = state.data_dir.clone();
 
-    let res = tokio::task::spawn_blocking(move || build_section_plan(&data_dir, &section, &prompt))
-        .await
-        .unwrap_or_else(|_| json!({"error": "Planner failed"}));
-    Json(res)
+    let res = tokio::task::spawn_blocking(move || {
+        build_section_plan_with_store(&data_dir, &section, &prompt)
+    })
+    .await;
+
+    match res {
+        Ok((stored, body)) => {
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+            Json(body)
+        }
+        Err(_) => Json(json!({"error": "Planner failed"})),
+    }
 }
 
 async fn api_section_prompt_execute(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<Value>,
+    Json(req): Json<ExecutePlanRequest>,
 ) -> (StatusCode, Json<Value>) {
-    if payload["confirmed"].as_bool() != Some(true) {
+    if req.confirmed != Some(true) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Explicit user confirmation required"})),
         );
     }
-    let items: Vec<PlannedItem> = match serde_json::from_value(payload["items"].clone()) {
+
+    let items = match resolve_plan_items_from_store(&state, &req.plan_id, &req.item_ids) {
         Ok(v) => v,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Invalid or missing items"})),
-            )
-        }
+        Err(resp) => return resp,
     };
-    if items.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "No items selected"})),
-        );
-    }
 
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -927,5 +1095,111 @@ mod tests {
             html.contains(&expected_meta),
             "index.html should contain injected atlas-token meta tag"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_with_forged_item_id_is_rejected() {
+        let (app, state) = test_app();
+
+        // Create a real server-side plan first
+        let plan_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/section-prompt/plan")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"section":"projects","prompt":"clean"}"#))
+            .unwrap();
+        let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
+        assert_eq!(plan_resp.status(), StatusCode::OK);
+        let plan_bytes = plan_resp.into_body().collect().await.unwrap().to_bytes();
+        let plan_json: Value = serde_json::from_slice(&plan_bytes).unwrap();
+        let plan_id = plan_json["plan_id"].as_str().expect("plan_id returned");
+
+        // Attempt execute with a forged item_id
+        let exec_body = json!({
+            "confirmed": true,
+            "plan_id": plan_id,
+            "item_ids": ["FORGED-999"]
+        });
+        let exec_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/section-prompt/execute")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(exec_body.to_string()))
+            .unwrap();
+        let exec_resp = app.oneshot(exec_req).await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::BAD_REQUEST);
+        let err_bytes = exec_resp.into_body().collect().await.unwrap().to_bytes();
+        let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
+        assert!(err_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("forged item_id"));
+    }
+
+    #[tokio::test]
+    async fn recycle_rejects_deleting_last_copy_of_duplicate_group() {
+        let (app, state) = test_app();
+        let dup_dir = state.data_dir.join("dup_srv_test");
+        let _ = fs::remove_dir_all(&dup_dir);
+        fs::create_dir_all(&dup_dir).unwrap();
+
+        let c1 = dup_dir.join("a.tmp");
+        let c2 = dup_dir.join("b.tmp");
+        fs::write(&c1, b"same").unwrap();
+        fs::write(&c2, b"same").unwrap();
+
+        crate::paths::atomic_write_json(
+            &state.data_dir.join("duplicates.json"),
+            &json!({
+                "verified_groups": [{
+                    "hash_sha256": "cafebabe00112233",
+                    "files": [
+                        { "name": "a.tmp", "path": c1.to_string_lossy() },
+                        { "name": "b.tmp", "path": c2.to_string_lossy() }
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+
+        let body = json!({
+            "confirmed": true,
+            "group_hash": "cafebabe00112233",
+            "paths": [c1.to_string_lossy(), c2.to_string_lossy()]
+        });
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/recycle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(c1.exists() && c2.exists());
+
+        let _ = fs::remove_dir_all(&dup_dir);
+    }
+
+    #[tokio::test]
+    async fn recycle_rejects_raw_paths_without_plan_id_or_group_hash() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/recycle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"confirmed":true,"paths":["C:\\tmp\\x"]}"#))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }
