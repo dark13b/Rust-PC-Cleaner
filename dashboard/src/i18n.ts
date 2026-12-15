@@ -97,7 +97,76 @@ const UNDO_STRINGS_AR: Record<keyof typeof UNDO_STRINGS_EN, string> = {
   'undo.planLabel': 'الخطة',
 };
 
+const DIFF_STRINGS_EN = {
+  'diff.title': 'What Grew?',
+  'diff.subtitle': 'Top 20 folders by size growth compared against previous storage snapshots.',
+  'diff.toggleAria': 'Select snapshot comparison baseline',
+  'diff.baselineLastScan': 'Since last scan',
+  'diff.baselineLastWeek': 'Since last week',
+  'diff.refresh': 'Refresh',
+  'diff.refreshAria': 'Refresh folder growth comparison',
+  'diff.loading': 'Loading snapshot comparison...',
+  'diff.loadError': 'Could not load snapshot growth diff.',
+  'diff.retry': 'Retry',
+  'diff.notEnoughTitle': 'Waiting for a second storage scan',
+  'diff.notEnoughDesc': 'ATLAS saves a compact snapshot after each storage scan (keeping the last 12). Run another storage scan to see which folders grew.',
+  'diff.snapshotsSaved': '{count} snapshot(s) saved',
+  'diff.runScanBtn': 'Run storage scan',
+  'diff.scanning': 'Scanning...',
+  'diff.noGrowthTitle': 'No folder growth detected',
+  'diff.noGrowthDesc': 'No folders increased in size between the selected baseline and the latest storage scan.',
+  'diff.baselineMeta': 'Baseline: {time}',
+  'diff.netDelta': 'Net change: {delta}',
+  'diff.tableCaption': 'Top 20 folders by positive size growth',
+  'diff.colFolder': 'Folder',
+  'diff.colGrowth': 'Growth',
+  'diff.colCurrentSize': 'Current Size',
+  'diff.colActions': 'Actions',
+  'diff.newBadge': 'New',
+  'diff.previousSize': 'was {size}',
+  'diff.inspectBtn': 'Inspect',
+  'diff.inspectAria': 'Inspect folder {name}',
+  'diff.cleanBtn': 'Clean',
+  'diff.cleanAria': 'Plan safe cleanup for folder {name}',
+  'diff.fallbackWeekNote': 'No snapshot is 7 days old yet; comparing against the oldest available snapshot.',
+} as const;
+
+const DIFF_STRINGS_AR: Record<keyof typeof DIFF_STRINGS_EN, string> = {
+  'diff.title': 'ما الذي نما؟',
+  'diff.subtitle': 'أكبر 20 مجلدًا من حيث زيادة الحجم مقارنةً بلقطات التخزين السابقة.',
+  'diff.toggleAria': 'اختر نقطة الأساس لمقارنة اللقطات',
+  'diff.baselineLastScan': 'منذ آخر فحص',
+  'diff.baselineLastWeek': 'منذ الأسبوع الماضي',
+  'diff.refresh': 'تحديث',
+  'diff.refreshAria': 'تحديث مقارنة نمو المجلدات',
+  'diff.loading': 'جارٍ تحميل مقارنة اللقطات...',
+  'diff.loadError': 'تعذّر تحميل مقارنة نمو المجلدات.',
+  'diff.retry': 'إعادة المحاولة',
+  'diff.notEnoughTitle': 'بانتظار فحص تخزين ثانٍ',
+  'diff.notEnoughDesc': 'يحفظ ATLAS لقطة مضغوطة بعد كل فحص تخزين (يحتفظ بآخر 12 لقطة). شغّل فحص تخزين آخر لمعرفة المجلدات التي ازداد حجمها.',
+  'diff.snapshotsSaved': 'تم حفظ {count} لقطة',
+  'diff.runScanBtn': 'تشغيل فحص التخزين',
+  'diff.scanning': 'جارٍ الفحص...',
+  'diff.noGrowthTitle': 'لم يتم رصد نمو في المجلدات',
+  'diff.noGrowthDesc': 'لم يزد حجم أي مجلد بين نقطة الأساس المختارة وآخر فحص للتخزين.',
+  'diff.baselineMeta': 'الأساس: {time}',
+  'diff.netDelta': 'صافي التغيّر: {delta}',
+  'diff.tableCaption': 'أكبر 20 مجلدًا حسب الزيادة الموجبة في الحجم',
+  'diff.colFolder': 'المجلد',
+  'diff.colGrowth': 'النمو',
+  'diff.colCurrentSize': 'الحجم الحالي',
+  'diff.colActions': 'الإجراءات',
+  'diff.newBadge': 'جديد',
+  'diff.previousSize': 'كان {size}',
+  'diff.inspectBtn': 'فحص',
+  'diff.inspectAria': 'فحص المجلد {name}',
+  'diff.cleanBtn': 'تنظيف',
+  'diff.cleanAria': 'تخطيط تنظيف آمن للمجلد {name}',
+  'diff.fallbackWeekNote': 'لا توجد لقطة بعمر 7 أيام بعد؛ تتم المقارنة مع أقدم لقطة متاحة.',
+};
+
 export type UndoTranslationKey = keyof typeof UNDO_STRINGS_EN;
+export type DiffTranslationKey = keyof typeof DIFF_STRINGS_EN;
 
 const WS9_STRINGS_EN = {
   'ws9.bootTitle': 'Last Windows Boot Duration',
@@ -224,7 +293,11 @@ const WS9_STRINGS_AR: Record<keyof typeof WS9_STRINGS_EN, string> = {
 };
 
 export type Ws9TranslationKey = keyof typeof WS9_STRINGS_EN;
-export type TranslationKey = BaseTranslationKey | UndoTranslationKey | Ws9TranslationKey;
+export type TranslationKey =
+  | BaseTranslationKey
+  | UndoTranslationKey
+  | Ws9TranslationKey
+  | DiffTranslationKey;
 
 export type Lang = 'en' | 'ar' | 'de' | 'es' | 'zh' | 'tr' | 'ja' | 'ko';
 export type { TranslationDict };
@@ -290,6 +363,9 @@ export function translate(
   } else if (key in WS9_STRINGS_EN) {
     const wKey = key as Ws9TranslationKey;
     text = lang === 'ar' ? WS9_STRINGS_AR[wKey] : WS9_STRINGS_EN[wKey];
+  } else if (key in DIFF_STRINGS_EN) {
+    const dKey = key as DiffTranslationKey;
+    text = lang === 'ar' ? DIFF_STRINGS_AR[dKey] : DIFF_STRINGS_EN[dKey];
   } else {
     const bKey = key as BaseTranslationKey;
     const dict = TRANSLATIONS[lang] || en;

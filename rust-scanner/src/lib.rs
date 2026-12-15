@@ -9,5 +9,6 @@ pub mod safety;
 pub mod scanner;
 pub mod server;
 pub mod settings;
+pub mod snapshots;
 pub mod startup;
 pub mod sync;

@@ -13,6 +13,7 @@ import {
   Badge, BentoCard, CHART_COLORS, ChartTableToggle, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
 } from '../components/UiPrimitives';
 import { LiquidDriveCard, OrbitalDriveSystem, StorageGravityUniverse } from '../components/DesignSpells';
+import { WhatGrewPanel } from '../components/WhatGrewPanel';
 
 interface CommonProps {
   bundle: AtlasBundle;
@@ -34,6 +35,7 @@ export function CommandCenterPage({
   bundle,
   onNavigate,
   onInspectPath,
+  onRequestRecycle,
   onTriggerRescan,
   scanStatus,
 }: CommonProps) {
@@ -445,6 +447,15 @@ export function CommandCenterPage({
           <OrbitalDriveSystem drives={drives} onSelectDrive={onInspectPath} />
         </BentoCard>
       </div>
+
+      {/* What Grew? Snapshot Diff Panel (WS10) */}
+      <WhatGrewPanel
+        onInspectPath={onInspectPath}
+        onRequestRecycle={onRequestRecycle}
+        onTriggerRescan={onTriggerRescan}
+        isScanning={isScanning}
+        scanTimestamp={bundle.storage?.generated_at}
+      />
 
       {/* Guided Action Roadmap */}
       <BentoCard

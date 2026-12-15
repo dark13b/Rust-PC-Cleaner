@@ -1573,6 +1573,28 @@ pub fn run_storage_scan_with_summary(
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;
 
+    // WS10: Save compact folder-size snapshot (top 3 levels + >500 MB) atomically, keeping last 12.
+    let snapshot_entries = folder_bytes.iter().map(|e| {
+        let p = e.key().clone();
+        let b = *e.value();
+        let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+        (p, b, f)
+    });
+    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
+        Ok((snap, pruned)) => {
+            on_log(format!(
+                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
+                snap.id, snap.folder_count, pruned
+            ));
+        }
+        Err(e) => {
+            on_log(format!(
+                "[RUST] Warning: failed to save storage snapshot: {}",
+                e
+            ));
+        }
+    }
+
     let verified_dup_groups_count = verified_dups.len();
     let dups_out = serde_json::json!({
         "generated_at": now_iso,

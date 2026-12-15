@@ -25,6 +25,39 @@ export type PageId =
 
 export type RiskTier = 'safe' | 'moderate' | 'advanced';
 
+export type SnapshotDiffBaseline = 'last_scan' | 'last_week';
+
+export interface FolderGrowthEntry {
+  path: string;
+  name: string;
+  previous_bytes: number;
+  current_bytes: number;
+  delta_bytes: number;
+  delta_mb: number;
+  delta_gb: number;
+  current_gb: number;
+  previous_gb: number;
+  percent_change: number | null;
+  files: number;
+  depth: number;
+  is_new: boolean;
+}
+
+export interface SnapshotDiffResponse {
+  baseline: SnapshotDiffBaseline;
+  available: boolean;
+  snapshot_count: number;
+  baseline_snapshot_id: string | null;
+  baseline_timestamp: string | null;
+  current_snapshot_id: string | null;
+  current_timestamp: string | null;
+  total_delta_bytes: number;
+  total_delta_gb: number;
+  total_positive_delta_bytes: number;
+  entries: FolderGrowthEntry[];
+  note: string | null;
+}
+
 export interface AtlasSettings {
   exclusions: string[];
   min_project_age_days: number;

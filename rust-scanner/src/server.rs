@@ -244,6 +244,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/history", get(api_history))
         .route("/api/restore", post(api_restore))
+        .route("/api/snapshots/diff", get(api_snapshots_diff))
         .route("/api/open-folder", post(api_open_folder))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/duplicates/ignore", post(api_duplicates_ignore))
@@ -1019,6 +1020,31 @@ async fn api_section_prompt_execute(
 #[derive(Deserialize)]
 struct HistoryQuery {
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotsDiffQuery {
+    baseline: Option<String>,
+}
+
+async fn api_snapshots_diff(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SnapshotsDiffQuery>,
+) -> (StatusCode, Json<Value>) {
+    let baseline = match crate::snapshots::DiffBaseline::parse(query.baseline.as_deref()) {
+        Ok(b) => b,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        crate::snapshots::compute_snapshot_diff(&data_dir, baseline)
+    })
+    .await
+    .map(|d| serde_json::to_value(d).unwrap_or_else(|_| json!({"error": "Serialization failed"})))
+    .unwrap_or_else(|_| json!({"error": "Failed to compute snapshot diff"}));
+    (StatusCode::OK, Json(resp))
 }
 
 #[derive(Deserialize)]
@@ -1979,5 +2005,69 @@ mod tests {
             .unwrap();
         let bad_subkey_resp = app.oneshot(bad_subkey_req).await.unwrap();
         assert_eq!(bad_subkey_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn snapshots_diff_endpoint_requires_token_and_returns_growth() {
+        let (app, state) = test_app();
+
+        // Missing token -> 401
+        let unauth_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/snapshots/diff?baseline=last_scan")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid baseline -> 400
+        let bad_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/snapshots/diff?baseline=invalid")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Write two temp snapshots into state.data_dir/snapshots/
+        let now = Utc::now();
+        let mb = 1024 * 1024u64;
+        crate::snapshots::save_snapshot_from_entries(
+            &state.data_dir,
+            vec![
+                (r"C:\".to_string(), 1000 * mb, 100),
+                (r"C:\Users\Test\Downloads".to_string(), 200 * mb, 20),
+            ],
+            now - chrono::Duration::days(7),
+        )
+        .unwrap();
+        crate::snapshots::save_snapshot_from_entries(
+            &state.data_dir,
+            vec![
+                (r"C:\".to_string(), 1600 * mb, 130),
+                (r"C:\Users\Test\Downloads".to_string(), 800 * mb, 50),
+            ],
+            now,
+        )
+        .unwrap();
+
+        let ok_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/snapshots/diff?baseline=last_week")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let ok_resp = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_json["available"], true);
+        assert_eq!(ok_json["baseline"], "last_week");
+        assert_eq!(ok_json["entries"][0]["path"], r"C:\Users\Test\Downloads");
+        assert_eq!(ok_json["entries"][0]["delta_bytes"], 600 * mb);
     }
 }
