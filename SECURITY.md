@@ -2,47 +2,77 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| ------- | --------- |
-| 1.0.x   | Yes       |
+| Version | Supported          |
+| ------- | ------------------ |
+| 1.2.x   | Yes                |
+| 1.1.x   | Security fixes only|
+| 1.0.x   | No                 |
 
-## Security & Safety Model
+---
 
-ATLAS operates directly on local Windows filesystems. To minimize blast radius and prevent accidental data loss, the following invariants are enforced across the Rust engine (`rust-scanner/`) and local API server (`server/api.py`):
+## Localhost Threat Model & Mitigations
 
-### 1. Localhost-Only Network Binding
-- The HTTP server binds exclusively to `127.0.0.1` (default port `8742`, configurable via `ATLAS_PORT`).
-- It never binds to `0.0.0.0` or exposes endpoints to the LAN or public internet.
+ATLAS runs a local HTTP server (`127.0.0.1:<port>`, default `8742`) that serves the embedded React dashboard and executes local filesystem operations. Even though it binds only to loopback, a browser running on the same machine can be coerced by malicious websites into making requests to `127.0.0.1`. ATLAS explicitly models and mitigates the following threats:
 
-### 2. Native Windows Recycle Bin Only (Zero Permanent Deletion)
-- File and directory cleanup executes exclusively through the native Win32 Shell API (`SHFileOperationW`) with `FOF_ALLOWUNDO` enabled.
-- ATLAS never performs permanent unrecoverable deletes (`std::fs::remove_file`, `std::fs::remove_dir_all`, `Remove-Item -Force`, or `rm -rf`) on user targets.
-- Every cleanup action requires an explicit **Dry-Run Preview** and user selection before execution; no automatic or background deletions occur.
+### 1. Drive-By Websites, CSRF & Cross-Site Requests
+- **Threat**: A malicious website opened in another browser tab sends `fetch()` or form `POST` requests to `http://127.0.0.1:8742/api/recycle`, `/api/inspect-path`, or `/api/open-folder`.
+- **Mitigations (`rust-scanner/src/server.rs`)**:
+  - **Zero CORS**: `CorsLayer` is completely absent; no `Access-Control-Allow-Origin` header is ever emitted.
+  - **Per-Launch Session Token (`X-Atlas-Token`)**: On startup, ATLAS generates 32 random bytes from the OS CSPRNG (`getrandom`), hex-encodes them, and injects `<meta name="atlas-token" content="...">` into served `index.html`. Every `/api/*` route except `/api/health` requires a matching `X-Atlas-Token` header verified in constant time (`subtle::ConstantTimeEq`).
+  - **Origin & Fetch-Metadata Enforcement**: Every non-`GET` request whose `Origin` header is present must match `http://127.0.0.1:<port>` or `http://localhost:<port>`; otherwise it is rejected with `403 Forbidden`. Any request with `Sec-Fetch-Site: cross-site` is rejected with `403 Forbidden`.
 
-### 3. Strict Path & Extension Denylist
-Both `rust-scanner/src/bin/atlas_action.rs` and `server/api.py` reject operations targeting protected system paths and creative/engineering source files:
+### 2. DNS Rebinding
+- **Threat**: An attacker-controlled domain (`evil.example`) resolves first to an attacker IP, then rebinds to `127.0.0.1`, attempting to read `/api/bundle` or execute actions under `Host: evil.example:8742`.
+- **Mitigation**: Middleware rejects (`403 Forbidden`) every request whose `Host` header is not strictly `127.0.0.1:<port>` or `localhost:<port>`.
 
-- **Protected Windows System Directories** (case-insensitive prefix match):
-  - `C:\Windows`
-  - `C:\Program Files`
-  - `C:\Program Files (x86)`
-  - `C:\ProgramData`
-  - `C:\Recovery`
-  - `C:\System Volume Information`
-- **Protected Engineering & Creative Source Extensions** (case-insensitive):
-  - Core protected set: `.dwg`, `.rvt`, `.ifc`, `.edb`, `.blend`, `.uproject`, `.psd`, `.ai`, `.skp`, `.prproj`, `.aep`, `.drp`
-  - Additional CAD/BIM/3D/design source assets: `.dxf`, `.rfa`, `.rte`, `.f2k`, `.db1`, `.rtd`, `.s2k`, `.e2k`, `.nwd`, `.3dm`, `.psb`, `.indd`, `.fig`, `.max`, `.c4d`
+### 3. Oversized Request Payloads
+- **Threat**: Memory exhaustion via huge JSON bodies posted to local endpoints.
+- **Mitigation**: `DefaultBodyLimit::max(1024 * 1024)` enforces a strict **1 MiB** body size cap across the router.
 
-### 4. Privacy Boundaries
-- **100% local execution**: scanning, BLAKE3 hashing, classification, and dashboard rendering all run locally on your machine.
-- **Zero telemetry and zero cloud uploads**: ATLAS makes no outbound network requests to external servers.
-- **Local-only audit artifacts**: scan outputs (`data/`, `reports/`, `*.db`, `*.sqlite`, `snapshots/`) are excluded from Git via `.gitignore`.
+### 4. Forged Client Payloads & TOCTOU Races
+- **Threat**: A compromised client submits arbitrary paths, forged sizes, or stale targets that changed between preview and execution (e.g., replaced with a symlink/junction or modified into a sensitive file).
+- **Mitigations (`rust-scanner/src/action.rs`, `rust-scanner/src/safety.rs`)**:
+  - **Server-Side Plans**: Preview endpoints store plans in `AppState::plans` (`PlanStore`) with a **15-minute TTL** and return `plan_id` + `item_ids`. Execution endpoints accept only `{plan_id, item_ids}` and never trust client-supplied paths, kinds, or sizes.
+  - **Execution-Time Re-Validation**: Immediately before acting on each item, the server re-checks that the path still exists, its size and `mtime` match the planned snapshot, and `safety::check_deletable` still passes.
+  - **Allowlisted Cache Targets**: Cache cleanup runs only against a server-side allowlist of known cache directories.
+  - **Duplicate Keep-One-Copy Invariant**: `/api/recycle` for duplicate groups enforces server-side that at least one verified copy remains on disk.
+
+### 5. Silent Permanent-Delete Footguns & Path Traversal
+- **Threat**: Legacy `SHFileOperationW` with `FOF_ALLOWUNDO | FOF_NOCONFIRMATION` silently permanently deletes files when an item exceeds the Recycle Bin quota, resides on a removable/network drive, or when the Recycle Bin is disabled. Directory junctions or `..` segments could escape into protected directories.
+- **Mitigations (`rust-scanner/src/safety.rs`, `rust-scanner/src/action.rs`)**:
+  - **COM `IFileOperation` + Progress Sink**: Replaced `SHFileOperationW` with COM `IFileOperation` using `FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT` and a custom `IFileOperationProgressSink` that aborts if Windows attempts a permanent delete. Post-operation verification confirms the item is gone from its original path and present in the Recycle Bin.
+  - **Preflight Checks (`check_deletable`)**:
+    - Canonicalizes paths via `GetFinalPathNameByHandleW` (resolves `..`, 8.3 short names, and mount paths) and rejects reparse points/junctions.
+    - Blocks any volume where `GetDriveTypeW != DRIVE_FIXED`.
+    - Queries `SHQueryRecycleBinW` and blocks when the Recycle Bin is disabled or the item's size exceeds the volume's bin quota.
+    - Dynamically builds protected roots from `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, every drive root, `\Users`, `\Users\Public`, every user profile root, known folder roots (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`, `OneDrive` — protecting the roots while allowing children), `%LOCALAPPDATA%` / `%APPDATA%` roots, and the ATLAS data directory.
+    - Protects CAD/BIM/creative master extensions (`.dwg`, `.dxf`, `.rvt`, `.rfa`, `.rte`, `.ifc`, `.edb`, `.blend`, `.uproject`, `.psd`, `.psb`, `.ai`, `.indd`, `.prproj`, `.aep`, `.drp`, `.fig`, `.skp`, `.3dm`, `.max`, `.c4d`, etc.) both on direct targets and via a bounded recursive directory walk (200,000 entries / 10 seconds, **fail-closed** if exceeded). Only explicit pro-app backup patterns (e.g., `*.NNNN.rvt`, AutoCAD `.bak`/`.sv$`/`.dwl`/`.dwl2` with newer sibling `.dwg`, Blender `.blend1`–`.blend32`) are exempted.
+    - Protects AI-agent user data (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`, `.aider*`, `~/.ollama/` config, and `memory` subdirectories), allowing only explicit `cache`, `logs`, or `temp` subdirectories as `moderate`.
+    - Enforces `project_guard.rs` (blocks dirty/unpushed Git worktrees, untracked non-ignored files, and active project build caches younger than the configured inactivity threshold) and user-defined exclusions in `<data_dir>/settings.json`.
+
+### 6. Command & Argument Injection
+- **Threat**: Crafted folder names starting with `-` passed to `git worktree remove` or silent uninstall flags hiding destructive uninstallers.
+- **Mitigations**:
+  - Worktree removal validates `wt_path` as an exact absolute path reported by `git worktree list --porcelain` for that repository and runs `git worktree remove` **without** `--force`.
+  - Application uninstall strips silent flags (`/S`, `/SILENT`, `/VERYSILENT`, `/qn`, `/quiet`, etc.) so the native uninstaller UI is always visible to the user.
+
+### 7. AI Agent / MCP Safety Boundary
+- **Threat**: An autonomous AI agent invokes cleanup tools without human review.
+- **Mitigations (`rust-scanner/src/cli.rs`)**:
+  - `atlas mcp` exposes **only 5 read-only tools** (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`). There is no execute, delete, or restore tool over MCP.
+  - `atlas clean --plan <id> --items <ids>` is **dry-run by default**; `--apply` is required to move items to the Recycle Bin.
+
+### 8. Privacy & Distribution Integrity
+- **Zero Telemetry**: ATLAS makes no outbound network requests and collects no analytics. Local audit datasets (`data/`, `reports/`, `snapshots/`, `journal.jsonl`) stay on disk and are gitignored.
+- **Release Verification**: GitHub Releases publish `SHA256SUMS.txt` alongside `atlas-windows-x64.exe`. See [`packaging/README.md`](packaging/README.md) for Authenticode code-signing and checksum verification steps.
+
+---
 
 ## Reporting a Vulnerability
 
-If you discover a security issue — such as a path denylist bypass, localhost CSRF/binding issue, command injection, or unintended deletion behavior — please **do not** open a public GitHub issue.
+If you discover a security issue — such as a path denylist bypass, localhost CSRF/DNS-rebinding bypass, token leak, command injection, or unintended permanent deletion — please **do not** open a public GitHub issue.
 
-Instead, report it privately using one of the following channels:
+Report it privately through one of these channels:
 
 1. **GitHub Security Advisories (Preferred):**
    Submit a private report at [https://github.com/dark13b/Rust-PC-Cleaner/security/advisories/new](https://github.com/dark13b/Rust-PC-Cleaner/security/advisories/new).
@@ -52,6 +82,6 @@ Instead, report it privately using one of the following channels:
 Please include:
 - A clear description of the vulnerability and its potential impact.
 - Reproduction steps or a minimal proof of concept.
-- The affected file(s), commit hash, and Windows / Rust / Python version.
+- Affected file(s), commit hash, and Windows / Rust version.
 
 We aim to acknowledge reports within **48 hours** and coordinate a fix and disclosure timeline with the reporter.
