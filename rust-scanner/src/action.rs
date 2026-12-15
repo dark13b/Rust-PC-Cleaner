@@ -29,9 +29,33 @@ const PROTECTED_ROOTS: &[&str] = &[
 ];
 
 const PROTECTED_PRO_EXTS: &[&str] = &[
-    ".dwg", ".dxf", ".rvt", ".rfa", ".rte", ".ifc", ".edb", ".f2k", ".db1", ".rtd", ".s2k",
-    ".e2k", ".nwd", ".skp", ".3dm", ".blend", ".uproject", ".psd", ".psb", ".ai", ".indd",
-    ".prproj", ".aep", ".drp", ".fig", ".max", ".c4d",
+    ".dwg",
+    ".dxf",
+    ".rvt",
+    ".rfa",
+    ".rte",
+    ".ifc",
+    ".edb",
+    ".f2k",
+    ".db1",
+    ".rtd",
+    ".s2k",
+    ".e2k",
+    ".nwd",
+    ".skp",
+    ".3dm",
+    ".blend",
+    ".uproject",
+    ".psd",
+    ".psb",
+    ".ai",
+    ".indd",
+    ".prproj",
+    ".aep",
+    ".drp",
+    ".fig",
+    ".max",
+    ".c4d",
 ];
 
 pub fn normalize_windows_path(p: &str) -> String {
@@ -240,8 +264,12 @@ fn match_standalone_unit(token: &str) -> Option<SizeUnit> {
     let clean = token.trim_matches(|c: char| !c.is_alphanumeric());
     match clean {
         "kb" | "kib" | "كيلو" | "كيلوبايت" => Some(SizeUnit::Kb),
-        "mb" | "mib" | "ميجا" | "ميغا" | "ميجابايت" | "ميغابايت" => Some(SizeUnit::Mb),
-        "gb" | "gib" | "جيجا" | "غيغا" | "جيجابايت" | "غيغابايت" => Some(SizeUnit::Gb),
+        "mb" | "mib" | "ميجا" | "ميغا" | "ميجابايت" | "ميغابايت" => {
+            Some(SizeUnit::Mb)
+        }
+        "gb" | "gib" | "جيجا" | "غيغا" | "جيجابايت" | "غيغابايت" => {
+            Some(SizeUnit::Gb)
+        }
         "tb" | "tib" | "تيرا" | "تيرابايت" => Some(SizeUnit::Tb),
         _ => None,
     }
@@ -312,18 +340,19 @@ pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
     fn parse_age_multiplier(unit: &str) -> Option<u64> {
         let u = unit.trim_matches(|c: char| !c.is_alphanumeric());
         match u {
-            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage"
-            | "tagen" | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日"
-            | "일" => Some(1),
-            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع"
-            | "اسابيع" | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta"
-            | "週間" | "주" => Some(7),
-            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور"
-            | "monat" | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月"
-            | "개월" => Some(30),
-            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام"
-            | "أعوام" | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano"
-            | "anos" | "年" | "yıl" | "yil" | "년" => Some(365),
+            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage" | "tagen"
+            | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日" | "일" => Some(1),
+            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع" | "اسابيع"
+            | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta" | "週間" | "주" => {
+                Some(7)
+            }
+            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور" | "monat"
+            | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月" | "개월" => {
+                Some(30)
+            }
+            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام" | "أعوام"
+            | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano" | "anos" | "年"
+            | "yıl" | "yil" | "년" => Some(365),
             _ => None,
         }
     }
@@ -398,20 +427,20 @@ pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
 /// Returns normalized lowercase extensions with leading dot (e.g. `[".log", ".zip"]`).
 pub fn extract_extension_filters(prompt: &str) -> Vec<String> {
     let mut exts: Vec<String> = Vec::new();
-    for raw_tok in prompt.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')) {
+    for raw_tok in prompt.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
+    }) {
         let tok = raw_tok.trim();
-        let candidate = if let Some(rest) = tok.strip_prefix("*.") {
-            Some(rest)
-        } else if let Some(rest) = tok.strip_prefix('.') {
-            Some(rest)
-        } else {
-            None
-        };
+        let candidate = tok.strip_prefix("*.").or_else(|| tok.strip_prefix('.'));
         if let Some(raw_ext) = candidate {
             let ext_clean = raw_ext.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
             if !ext_clean.is_empty()
                 && ext_clean.len() <= 12
-                && ext_clean.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && ext_clean
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic())
+                    .unwrap_or(false)
                 && ext_clean.chars().all(|c| c.is_ascii_alphanumeric())
             {
                 let norm = format!(".{}", ext_clean.to_lowercase());
@@ -434,21 +463,69 @@ pub fn prompt_wants_mutation(prompt: &str) -> bool {
         &pl,
         &[
             // English
-            "delete", "clean", "remove", "recycle", "prune", "clear", "purge", "erase", "wipe",
+            "delete",
+            "clean",
+            "remove",
+            "recycle",
+            "prune",
+            "clear",
+            "purge",
+            "erase",
+            "wipe",
             // Arabic
-            "حذف", "احذف", "نظف", "تنظيف", "امسح", "مسح", "ازل", "إزالة", "ازالة", "تطهير",
+            "حذف",
+            "احذف",
+            "نظف",
+            "تنظيف",
+            "امسح",
+            "مسح",
+            "ازل",
+            "إزالة",
+            "ازالة",
+            "تطهير",
             // German
-            "löschen", "loeschen", "bereinigen", "entfernen", "aufräumen", "aufraeumen", "leeren",
+            "löschen",
+            "loeschen",
+            "bereinigen",
+            "entfernen",
+            "aufräumen",
+            "aufraeumen",
+            "leeren",
             // Spanish
-            "eliminar", "limpiar", "borrar", "quitar", "vaciar", "depurar",
+            "eliminar",
+            "limpiar",
+            "borrar",
+            "quitar",
+            "vaciar",
+            "depurar",
             // Chinese
-            "删除", "清理", "清除", "移除", "删掉", "清空",
+            "删除",
+            "清理",
+            "清除",
+            "移除",
+            "删掉",
+            "清空",
             // Turkish
-            "sil", "temizle", "kaldır", "kaldir", "temizlik", "boşalt",
+            "sil",
+            "temizle",
+            "kaldır",
+            "kaldir",
+            "temizlik",
+            "boşalt",
             // Japanese
-            "削除", "クリーン", "消去", "整理", "片付け", "掃除",
+            "削除",
+            "クリーン",
+            "消去",
+            "整理",
+            "片付け",
+            "掃除",
             // Korean
-            "삭제", "정리", "제거", "청소", "비우기", "지우기",
+            "삭제",
+            "정리",
+            "제거",
+            "청소",
+            "비우기",
+            "지우기",
         ],
     )
 }
@@ -458,8 +535,18 @@ pub fn prompt_mentions_duplicates(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "duplicate", "dup", "مكرر", "المكررة", "duplikat", "doppelt", "duplicado", "重复",
-            "yinelenen", "kopya", "重複", "중복",
+            "duplicate",
+            "dup",
+            "مكرر",
+            "المكررة",
+            "duplikat",
+            "doppelt",
+            "duplicado",
+            "重复",
+            "yinelenen",
+            "kopya",
+            "重複",
+            "중복",
         ],
     )
 }
@@ -469,8 +556,16 @@ pub fn prompt_mentions_cache(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "cache", "كاش", "ذاكرة مؤقتة", "zwischenspeicher", "caché", "缓存", "önbellek",
-            "onbellek", "キャッシュ", "캐시",
+            "cache",
+            "كاش",
+            "ذاكرة مؤقتة",
+            "zwischenspeicher",
+            "caché",
+            "缓存",
+            "önbellek",
+            "onbellek",
+            "キャッシュ",
+            "캐시",
         ],
     )
 }
@@ -480,8 +575,19 @@ pub fn prompt_mentions_temp(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "temp", "tmp", "dump", "مؤقت", "مؤقتة", "temporär", "temporario", "temporal", "临时",
-            "geçici", "gecici", "一時", "임시",
+            "temp",
+            "tmp",
+            "dump",
+            "مؤقت",
+            "مؤقتة",
+            "temporär",
+            "temporario",
+            "temporal",
+            "临时",
+            "geçici",
+            "gecici",
+            "一時",
+            "임시",
         ],
     )
 }
@@ -491,7 +597,13 @@ pub fn prompt_mentions_downloads(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "download", "تنزيل", "التنزيلات", "descarga", "下载", "indirilen", "ダウンロード",
+            "download",
+            "تنزيل",
+            "التنزيلات",
+            "descarga",
+            "下载",
+            "indirilen",
+            "ダウンロード",
             "다운로드",
         ],
     )
@@ -502,8 +614,15 @@ pub fn prompt_mentions_worktrees(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "worktree", "شجرة عمل", "أشجار العمل", "arbeitsbaum", "árbol de trabajo", "工作树",
-            "çalışma ağacı", "ワークツリー", "워크트리",
+            "worktree",
+            "شجرة عمل",
+            "أشجار العمل",
+            "arbeitsbaum",
+            "árbol de trabajo",
+            "工作树",
+            "çalışma ağacı",
+            "ワークツリー",
+            "워크트리",
         ],
     )
 }
@@ -513,8 +632,21 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
     contains_any(
         &pl,
         &[
-            "branch", "branches", "merged", "فرع", "فروع", "مدمج", "zweig", "zweige", "rama",
-            "ramas", "分支", "dal", "dallar", "ブランチ", "브랜치",
+            "branch",
+            "branches",
+            "merged",
+            "فرع",
+            "فروع",
+            "مدمج",
+            "zweig",
+            "zweige",
+            "rama",
+            "ramas",
+            "分支",
+            "dal",
+            "dallar",
+            "ブランチ",
+            "브랜치",
         ],
     )
 }
@@ -522,7 +654,15 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
 fn prompt_mentions_video(pl: &str) -> bool {
     contains_any(
         pl,
-        &["video", "فيديو", "vídeo", "视频", "ビデオ", "동영상", "비디오"],
+        &[
+            "video",
+            "فيديو",
+            "vídeo",
+            "视频",
+            "ビデオ",
+            "동영상",
+            "비디오",
+        ],
     )
 }
 
@@ -530,8 +670,19 @@ fn prompt_mentions_image(pl: &str) -> bool {
     contains_any(
         pl,
         &[
-            "image", "photo", "صور", "صورة", "bild", "imagen", "图片", "图像", "resim", "görsel",
-            "画像", "이미지", "사진",
+            "image",
+            "photo",
+            "صور",
+            "صورة",
+            "bild",
+            "imagen",
+            "图片",
+            "图像",
+            "resim",
+            "görsel",
+            "画像",
+            "이미지",
+            "사진",
         ],
     )
 }
@@ -540,8 +691,18 @@ fn prompt_mentions_ai_models(pl: &str) -> bool {
     contains_any(
         pl,
         &[
-            "ai", "model", "hugging", "ollama", "نموذج", "نماذج", "ذكاء", "modell", "modelo",
-            "模型", "モデル", "모델",
+            "ai",
+            "model",
+            "hugging",
+            "ollama",
+            "نموذج",
+            "نماذج",
+            "ذكاء",
+            "modell",
+            "modelo",
+            "模型",
+            "モデル",
+            "모델",
         ],
     )
 }
@@ -571,7 +732,9 @@ pub fn validate_safe_branch_delete(repo: &str, branch: &str) -> Result<(), &'sta
     }
     if br.contains("..")
         || br.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '\\' | '?' | '*' | '[')
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '\\' | '?' | '*' | '[')
         })
     {
         return Err("Invalid characters in branch name");
@@ -629,10 +792,7 @@ pub fn list_safe_merged_branches(repo: &Path) -> Vec<String> {
 }
 
 fn file_age_days(mtime_iso: Option<&str>, path: &str) -> Option<u64> {
-    let now_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
+    let now_ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     if let Some(iso) = mtime_iso {
         if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
             let ts = dt.timestamp().max(0) as u64;
@@ -685,11 +845,10 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
     let wants_delete = prompt_wants_mutation(&pl);
 
     let mut items: Vec<PlannedItem> = Vec::new();
-    let summary_msg: String;
     let mut live_checked = 0usize;
     let mut already_deleted = 0usize;
 
-    match section {
+    let summary_msg: String = match section {
         "duplicates" => {
             let dups = load_json(data_dir, "duplicates.json");
             let groups = dups["verified_groups"]
@@ -766,10 +925,10 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     break;
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your prompt.",
                 live_checked, already_deleted, items.len()
-            );
+            )
         }
 
         "worktrees" => {
@@ -812,11 +971,11 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     blocked_reason: None,
                 });
             }
-            summary_msg = format!(
+            format!(
                 "Rust inspected {} secondary worktrees. {} clean/inactive worktree(s) ready for safe removal (all dirty worktrees strictly protected).",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         "storage" | "files" | "forgotten" => {
@@ -896,10 +1055,10 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     break;
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust live-verified {} files ({} already deleted). Matched {} active file(s) for review/cleanup.",
                 live_checked, already_deleted, items.len()
-            );
+            )
         }
 
         "ai_workspaces" | "cleanup" | "command" => {
@@ -960,11 +1119,11 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     }
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust live-checked {} reproducible dev/system cache locations. {} actionable cleanup item(s) ready.",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         "projects" => {
@@ -1002,10 +1161,10 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     break;
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust verified {} generated project cache folders. All {} engineering/creative source assets remain strictly PROTECTED.",
                 live_checked, protected_count
-            );
+            )
         }
 
         "git" | "branches" => {
@@ -1053,8 +1212,9 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                         label: format!("{} ({})", repo_name, br),
                         target: format!("{}||{}", repo_path, br),
                         size_mb: 0.0,
-                        reason: "Merged local branch on clean working tree — safe `git branch -d` only"
-                            .to_string(),
+                        reason:
+                            "Merged local branch on clean working tree — safe `git branch -d` only"
+                                .to_string(),
                         exists_live: path_obj.exists(),
                         blocked_reason: blocked,
                     });
@@ -1066,11 +1226,11 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     break;
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
                 live_checked,
                 items.len()
-            );
+            )
         }
 
         _ => {
@@ -1079,10 +1239,7 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
             for (idx, it) in all_items.iter().enumerate() {
                 let cat = it["category"].as_str().unwrap_or("").to_lowercase();
                 let title = it["title"].as_str().unwrap_or("").to_string();
-                let action = it["recommended_action"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let action = it["recommended_action"].as_str().unwrap_or("").to_string();
                 let gb = it["storage_impact_gb"].as_f64().unwrap_or(0.0);
                 let matches_sec = match section {
                     "git" => cat.contains("git"),
@@ -1108,14 +1265,14 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                     });
                 }
             }
-            summary_msg = format!(
+            format!(
                 "Rust analyzed live '{}' section state for prompt '{}'. Generated {} targeted diagnostic/remediation recommendation(s).",
                 section,
                 prompt.chars().take(60).collect::<String>(),
                 items.len()
-            );
+            )
         }
-    }
+    };
 
     let safe_items: Vec<&PlannedItem> = items
         .iter()
@@ -1177,7 +1334,9 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                     }
                     Err(e) => {
                         failed += 1;
-                        logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": e}));
+                        logs.push(
+                            json!({"id": it.id, "target": it.target, "ok": false, "message": e}),
+                        );
                     }
                 }
             }
@@ -1331,13 +1490,23 @@ mod tests {
     #[test]
     fn blocks_protected_engineering_and_creative_extensions_case_insensitively() {
         let extensions = [
-            ".dwg", ".rvt", ".ifc", ".edb", ".blend", ".uproject", ".psd", ".ai", ".skp",
-            ".prproj", ".aep", ".drp",
+            ".dwg",
+            ".rvt",
+            ".ifc",
+            ".edb",
+            ".blend",
+            ".uproject",
+            ".psd",
+            ".ai",
+            ".skp",
+            ".prproj",
+            ".aep",
+            ".drp",
         ];
         for ext in extensions {
             let lower = format!(r"D:\Projects\asset{}", ext);
             let upper = format!(r"D:\Projects\ASSET{}", ext.to_uppercase());
-            let mixed = format!(r"D:\Projects\Asset.{}", &ext[1..].to_uppercase());
+            let mixed = format!(r"D:\Projects\Asset.{}", ext[1..].to_uppercase());
             assert_eq!(
                 is_protected_path(&lower),
                 Some("Protected Engineering/Creative Source Asset")
@@ -1364,7 +1533,10 @@ mod tests {
             Some(250.0)
         );
         assert_eq!(extract_mb_threshold("remove videos > 1.5gb"), Some(1536.0));
-        assert_eq!(extract_mb_threshold("prune caches above 2 GB,"), Some(2048.0));
+        assert_eq!(
+            extract_mb_threshold("prune caches above 2 GB,"),
+            Some(2048.0)
+        );
         assert_eq!(extract_mb_threshold("list all duplicates"), None);
 
         assert_eq!(
@@ -1453,11 +1625,20 @@ mod tests {
         let logs = res["logs"].as_array().expect("logs array");
         assert_eq!(logs.len(), 3);
         assert_eq!(logs[0]["ok"].as_bool(), Some(false));
-        assert!(logs[0]["message"].as_str().unwrap_or("").contains("not found"));
+        assert!(logs[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not found"));
         assert_eq!(logs[1]["ok"].as_bool(), Some(false));
-        assert!(logs[1]["message"].as_str().unwrap_or("").contains("Blocked"));
+        assert!(logs[1]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Blocked"));
         assert_eq!(logs[2]["ok"].as_bool(), Some(false));
-        assert!(logs[2]["message"].as_str().unwrap_or("").contains("Empty Path"));
+        assert!(logs[2]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Empty Path"));
     }
 
     #[test]
@@ -1510,7 +1691,10 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(extract_mb_threshold("نظف أكثر من 1024 كيلو"), Some(1.0));
-        assert_eq!(extract_mb_threshold("احذف أكبر من 250 ميجابايت"), Some(250.0));
+        assert_eq!(
+            extract_mb_threshold("احذف أكبر من 250 ميجابايت"),
+            Some(250.0)
+        );
         assert_eq!(
             extract_mb_threshold("نظف ملفات فوق 2 جيجابايت"),
             Some(2048.0)
@@ -1519,29 +1703,29 @@ mod tests {
             extract_mb_threshold("امسح أكبر من 1.5 تيرابايت"),
             Some(1.5 * 1024.0 * 1024.0)
         );
-        assert_eq!(
-            extract_mb_threshold("حذف 1تيرا"),
-            Some(1024.0 * 1024.0)
-        );
+        assert_eq!(extract_mb_threshold("حذف 1تيرا"), Some(1024.0 * 1024.0));
 
         // Overflow / invalid guards
         assert_eq!(extract_mb_threshold("delete > 999999999999 TB"), None);
         assert_eq!(extract_mb_threshold("delete > 1e308 GB"), None);
-        assert_eq!(extract_size_threshold_bytes("delete > 999999999999 TB"), None);
+        assert_eq!(
+            extract_size_threshold_bytes("delete > 999999999999 TB"),
+            None
+        );
     }
 
     #[test]
     fn recognizes_multilingual_action_and_target_synonyms() {
         // Mutation synonyms across 8 languages
         let mutation_prompts = [
-            "Clean old cache files",                      // English
+            "Clean old cache files",                       // English
             "احذف الملفات المكررة",                        // Arabic
             "Alte Duplikate löschen und Cache bereinigen", // German
             "Eliminar duplicados y limpiar caché",         // Spanish
-            "清理重复文件和临时缓存",                        // Chinese
+            "清理重复文件和临时缓存",                      // Chinese
             "Yinelenen dosyaları sil ve önbellek temizle", // Turkish
-            "重複ファイルを削除してキャッシュをクリーン",    // Japanese
-            "중복 파일 삭제 및 임시 캐시 정리",             // Korean
+            "重複ファイルを削除してキャッシュをクリーン",  // Japanese
+            "중복 파일 삭제 및 임시 캐시 정리",            // Korean
         ];
         for p in mutation_prompts {
             assert!(

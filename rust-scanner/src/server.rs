@@ -162,10 +162,10 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             0.0
         };
 
-        let (net_rx, net_tx): (u64, u64) = tel
-            .networks
-            .iter()
-            .fold((0u64, 0u64), |(rx, tx), (_, d)| (rx + d.received(), tx + d.transmitted()));
+        let (net_rx, net_tx): (u64, u64) =
+            tel.networks.iter().fold((0u64, 0u64), |(rx, tx), (_, d)| {
+                (rx + d.received(), tx + d.transmitted())
+            });
 
         let recv_mb_s = round_dp((net_rx as f64) / 1_048_576.0 / dt, 3).max(0.0);
         let sent_mb_s = round_dp((net_tx as f64) / 1_048_576.0 / dt, 3).max(0.0);
@@ -271,10 +271,7 @@ async fn api_rescan_trigger(
         st.started_at = Some(unix_now_f64());
         st.finished_at = None;
         st.last_exit_code = None;
-        st.log_tail = vec![format!(
-            "Starting native Rust read-only rescan: {}...",
-            cat
-        )];
+        st.log_tail = vec![format!("Starting native Rust read-only rescan: {}...", cat)];
     }
 
     let bg_state = Arc::clone(&state);
@@ -297,7 +294,7 @@ async fn api_rescan_trigger(
             "tools" => collect_tools_registry(&data_dir, &push_log),
             "system" => collect_system_full(&data_dir, &push_log)
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "storage" => run_storage_scan(&data_dir, &push_log)
+            "storage" => run_storage_scan(&data_dir, push_log)
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "git" => collect_git_and_dev(&data_dir, &push_log)
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
@@ -306,7 +303,7 @@ async fn api_rescan_trigger(
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
             "all" => collect_tools_registry(&data_dir, &push_log)
                 .and_then(|_| collect_system_full(&data_dir, &push_log))
-                .and_then(|_| run_storage_scan(&data_dir, &push_log))
+                .and_then(|_| run_storage_scan(&data_dir, push_log))
                 .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
                 .and_then(|_| collect_software_and_security(&data_dir, &push_log))
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),

@@ -12,7 +12,10 @@ pub fn norm_win_path(path: &str) -> String {
     if p.is_empty() {
         return String::new();
     }
-    if let Some(rest) = p.strip_prefix("\\\\?\\").or_else(|| p.strip_prefix("\\\\.\\")) {
+    if let Some(rest) = p
+        .strip_prefix("\\\\?\\")
+        .or_else(|| p.strip_prefix("\\\\.\\"))
+    {
         p = rest.to_string();
     }
     let has_unc = p.starts_with("\\\\");
@@ -105,7 +108,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
             let mut removed_largest_count: u64 = 0;
             let mut removed_largest_bytes: u64 = 0;
 
-            if let Some(largest) = storage.get("largest_files").and_then(|v| v.as_array()).cloned() {
+            if let Some(largest) = storage
+                .get("largest_files")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 let mut kept = Vec::with_capacity(largest.len());
                 for entry in largest {
                     let ep = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -128,9 +135,13 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
             }
 
-            if let Some(buckets) = storage.get_mut("special_buckets").and_then(|v| v.as_array_mut()) {
+            if let Some(buckets) = storage
+                .get_mut("special_buckets")
+                .and_then(|v| v.as_array_mut())
+            {
                 for bucket in buckets.iter_mut() {
-                    let Some(examples) = bucket.get("examples").and_then(|v| v.as_array()).cloned() else {
+                    let Some(examples) = bucket.get("examples").and_then(|v| v.as_array()).cloned()
+                    else {
                         continue;
                     };
                     let mut kept_ex = Vec::with_capacity(examples.len());
@@ -206,7 +217,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
     let dups_path = data_dir.join("duplicates.json");
     if let Some(mut dups) = safe_read_json(&dups_path) {
         if dups.is_object() {
-            if let Some(groups) = dups.get("verified_groups").and_then(|v| v.as_array()).cloned() {
+            if let Some(groups) = dups
+                .get("verified_groups")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 prev_dup_recoverable_bytes = dups
                     .get("summary")
                     .and_then(|s| s.get("total_recoverable_bytes"))
@@ -214,7 +229,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .unwrap_or_else(|| {
                         groups
                             .iter()
-                            .map(|g| g.get("recoverable_bytes").and_then(|v| v.as_u64()).unwrap_or(0))
+                            .map(|g| {
+                                g.get("recoverable_bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            })
                             .sum()
                     });
 
@@ -229,7 +248,10 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                         .and_then(|v| v.as_u64())
                         .filter(|&b| b > 0)
                         .unwrap_or_else(|| {
-                            let mb = g.get("file_size_mb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let mb = g
+                                .get("file_size_mb")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
                             (mb * 1_048_576.0).round().max(0.0) as u64
                         });
 
@@ -256,13 +278,18 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                             continue;
                         }
                         let rec_bytes = fsize_bytes * ((kept_files.len() - 1) as u64);
-                        if !kept_files
-                            .iter()
-                            .any(|f| f.get("is_recommended_keep").and_then(|v| v.as_bool()).unwrap_or(false))
-                        {
+                        if !kept_files.iter().any(|f| {
+                            f.get("is_recommended_keep")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        }) {
                             if let Some(first) = kept_files.get_mut(0) {
                                 first["is_recommended_keep"] = json!(true);
-                                let keep_p = first.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let keep_p = first
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 g["recommended_keep"] = json!(keep_p);
                             }
                         }
@@ -281,7 +308,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
             }
 
-            if let Some(near) = dups.get("near_duplicates").and_then(|v| v.as_array()).cloned() {
+            if let Some(near) = dups
+                .get("near_duplicates")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
                 let mut new_near = Vec::with_capacity(near.len());
                 let mut near_changed = false;
                 for mut ng in near {
@@ -326,7 +357,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .unwrap_or_default();
                 new_dup_recoverable_bytes = vgroups
                     .iter()
-                    .map(|g| g.get("recoverable_bytes").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map(|g| {
+                        g.get("recoverable_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                    })
                     .sum();
                 let redundant_files: usize = vgroups
                     .iter()
@@ -347,11 +382,20 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
                 if let Some(d_sum) = dups.get_mut("summary").and_then(|v| v.as_object_mut()) {
                     d_sum.insert("verified_groups_count".to_string(), json!(vgroups.len()));
-                    d_sum.insert("verified_redundant_files".to_string(), json!(redundant_files));
-                    d_sum.insert("total_recoverable_bytes".to_string(), json!(new_dup_recoverable_bytes));
+                    d_sum.insert(
+                        "verified_redundant_files".to_string(),
+                        json!(redundant_files),
+                    );
+                    d_sum.insert(
+                        "total_recoverable_bytes".to_string(),
+                        json!(new_dup_recoverable_bytes),
+                    );
                     d_sum.insert(
                         "total_recoverable_gb".to_string(),
-                        json!(round_dp((new_dup_recoverable_bytes as f64) / 1_073_741_824.0, 3)),
+                        json!(round_dp(
+                            (new_dup_recoverable_bytes as f64) / 1_073_741_824.0,
+                            3
+                        )),
                     );
                     if let Some(nl) = near_len {
                         d_sum.insert("near_duplicate_groups_count".to_string(), json!(nl));
@@ -460,7 +504,10 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
             }
 
             if recoverable_delta_gb > 0.0 {
-                if let Some(v) = kpis.get("estimated_recoverable_gb").and_then(|v| v.as_f64()) {
+                if let Some(v) = kpis
+                    .get("estimated_recoverable_gb")
+                    .and_then(|v| v.as_f64())
+                {
                     kpis.insert(
                         "estimated_recoverable_gb".to_string(),
                         json!(round_dp((v - recoverable_delta_gb).max(0.0), 2)),
@@ -496,11 +543,8 @@ mod tests {
     use std::fs;
 
     fn make_temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "atlas_sync_test_{}_{}",
-            label,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("atlas_sync_test_{}_{}", label, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -590,19 +634,34 @@ mod tests {
         let dups = safe_read_json(&dir.join("duplicates.json")).unwrap();
         assert_eq!(dups["verified_groups"].as_array().unwrap().len(), 0);
         assert_eq!(dups["summary"]["verified_groups_count"].as_u64(), Some(0));
-        assert_eq!(dups["summary"]["verified_redundant_files"].as_u64(), Some(0));
+        assert_eq!(
+            dups["summary"]["verified_redundant_files"].as_u64(),
+            Some(0)
+        );
 
         let storage = safe_read_json(&dir.join("storage.json")).unwrap();
         assert_eq!(storage["largest_files"].as_array().unwrap().len(), 1);
-        assert_eq!(storage["summary"]["total_files_inspected"].as_u64(), Some(99));
+        assert_eq!(
+            storage["summary"]["total_files_inspected"].as_u64(),
+            Some(99)
+        );
 
         let forgotten = safe_read_json(&dir.join("forgotten_files.json")).unwrap();
-        assert_eq!(forgotten["large_forgotten_files"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            forgotten["large_forgotten_files"].as_array().unwrap().len(),
+            0
+        );
 
         let summary = safe_read_json(&dir.join("summary.json")).unwrap();
-        assert_eq!(summary["kpis"]["verified_duplicate_groups"].as_u64(), Some(0));
+        assert_eq!(
+            summary["kpis"]["verified_duplicate_groups"].as_u64(),
+            Some(0)
+        );
         assert_eq!(summary["kpis"]["files_inspected"].as_u64(), Some(99));
-        assert_eq!(summary["kpis"]["estimated_recoverable_gb"].as_f64(), Some(4.0));
+        assert_eq!(
+            summary["kpis"]["estimated_recoverable_gb"].as_f64(),
+            Some(4.0)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -93,9 +93,7 @@ fn classify_mcp_agent_signature(proc_name: &str, cmdline: &str) -> Option<String
         .split_whitespace()
         .find(|t| {
             let tl = t.to_lowercase();
-            tl.contains("mcp")
-                || tl.contains("modelcontextprotocol")
-                || tl.contains("claude-code")
+            tl.contains("mcp") || tl.contains("modelcontextprotocol") || tl.contains("claude-code")
         })
         .map(|t| {
             let clean = t.trim_matches(|c| c == '"' || c == '\'');
@@ -156,15 +154,27 @@ fn detect_docker_and_wsl_vhdx(local_app_data: &Path) -> (Vec<Value>, Vec<Value>)
     let docker_candidates = [
         (
             "Docker Desktop (docker_data.vhdx)",
-            local_app_data.join("Docker").join("wsl").join("disk").join("docker_data.vhdx"),
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("disk")
+                .join("docker_data.vhdx"),
         ),
         (
             "Docker Desktop Data (ext4.vhdx)",
-            local_app_data.join("Docker").join("wsl").join("data").join("ext4.vhdx"),
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("data")
+                .join("ext4.vhdx"),
         ),
         (
             "Docker Desktop Main (ext4.vhdx)",
-            local_app_data.join("Docker").join("wsl").join("main").join("ext4.vhdx"),
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("main")
+                .join("ext4.vhdx"),
         ),
     ];
     for (label, p) in docker_candidates {
@@ -340,7 +350,15 @@ pub fn collect_tools_registry(data_dir: &Path, on_log: &impl Fn(String)) -> Resu
         }),
     ];
 
-    let optional_clis: &[(&str, &str, &[&str], &str, &str, &[&str])] = &[
+    type OptionalCliSpec<'a> = (
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+    );
+    let optional_clis: &[OptionalCliSpec<'_>] = &[
         (
             "nvidia-smi",
             "nvidia-smi",
@@ -384,8 +402,11 @@ pub fn collect_tools_registry(data_dir: &Path, on_log: &impl Fn(String)) -> Resu
     ];
 
     for (name, bin, args, source, reason, tasks) in optional_clis {
-        let ver = run_cmd_quiet(bin, args)
-            .and_then(|s| s.lines().next().map(|l| l.chars().take(120).collect::<String>()));
+        let ver = run_cmd_quiet(bin, args).and_then(|s| {
+            s.lines()
+                .next()
+                .map(|l| l.chars().take(120).collect::<String>())
+        });
         let installed = ver.is_some();
         registry.push(json!({
             "name": name,
@@ -582,8 +603,10 @@ fn collect_system_impl(
         }
     }
     let hw_limitations = vec![
-        "CPU ACPI thermal zone temperature requires Administrator privileges on Windows".to_string(),
-        "Detailed raw NVMe SMART temperature/wear counters require Administrator privileges".to_string(),
+        "CPU ACPI thermal zone temperature requires Administrator privileges on Windows"
+            .to_string(),
+        "Detailed raw NVMe SMART temperature/wear counters require Administrator privileges"
+            .to_string(),
     ];
     let hw_health = json!({
         "generated_at": now,
@@ -634,9 +657,10 @@ fn collect_system_impl(
             0.0
         };
 
-        let (net_rx, net_tx): (u64, u64) = networks
-            .iter()
-            .fold((0u64, 0u64), |(rx, tx), (_, d)| (rx + d.received(), tx + d.transmitted()));
+        let (net_rx, net_tx): (u64, u64) =
+            networks.iter().fold((0u64, 0u64), |(rx, tx), (_, d)| {
+                (rx + d.received(), tx + d.transmitted())
+            });
 
         snapshots.push(json!({
             "sample": i + 1,
@@ -792,17 +816,26 @@ fn collect_system_impl(
         .collect();
 
     let avg_cpu = round_dp(
-        snapshots.iter().map(|s| s["cpu_percent"].as_f64().unwrap_or(0.0)).sum::<f64>()
+        snapshots
+            .iter()
+            .map(|s| s["cpu_percent"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
             / (snapshots.len() as f64),
         1,
     );
     let avg_ram = round_dp(
-        snapshots.iter().map(|s| s["ram_percent"].as_f64().unwrap_or(0.0)).sum::<f64>()
+        snapshots
+            .iter()
+            .map(|s| s["ram_percent"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
             / (snapshots.len() as f64),
         1,
     );
     let avg_swap = round_dp(
-        snapshots.iter().map(|s| s["swap_percent"].as_f64().unwrap_or(0.0)).sum::<f64>()
+        snapshots
+            .iter()
+            .map(|s| s["swap_percent"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
             / (snapshots.len() as f64),
         1,
     );
@@ -989,7 +1022,10 @@ fn dir_size_bytes_capped(path: &Path, max_files: usize) -> u64 {
 
 fn run_git_in(repo: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args).creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("-C")
+        .arg(repo)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW);
     let out = cmd.output().ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -1195,7 +1231,8 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
                     }
                     let is_primary = idx == 0;
                     let exists = Path::new(&wt_path).exists();
-                    let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) = (total_mb, uncommitted, untracked);
+                    let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) =
+                        (total_mb, uncommitted, untracked);
                     let mut status = "Active";
                     let mut rec = "Retain (Primary worktree)";
                     let mut is_merged = false;
@@ -1219,7 +1256,8 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
                                     }
                                 }
                             }
-                            is_merged = !wt_branch.is_empty() && merged_set.contains(wt_branch.as_str());
+                            is_merged =
+                                !wt_branch.is_empty() && merged_set.contains(wt_branch.as_str());
                             if wt_dirty > 0 || wt_untracked > 0 {
                                 status = "Dirty (Uncommitted Work)";
                                 rec = "PROTECT — Contains uncommitted/untracked changes; inspect before touching";
@@ -1309,7 +1347,10 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
             }));
         }
     } else {
-        on_log("[RUST] git.exe not found in PATH — skipping Git repository inspection gracefully.".to_string());
+        on_log(
+            "[RUST] git.exe not found in PATH — skipping Git repository inspection gracefully."
+                .to_string(),
+        );
     }
 
     repos.sort_by(|a, b| {
@@ -1327,7 +1368,11 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         .collect();
 
     let total_repo_gb = round_dp(
-        repos.iter().map(|r| r["total_mb"].as_f64().unwrap_or(0.0)).sum::<f64>() / 1024.0,
+        repos
+            .iter()
+            .map(|r| r["total_mb"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+            / 1024.0,
         3,
     );
     let dirty_repos = repos
@@ -1343,7 +1388,11 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         .sum();
     let total_safe_prunable_merged: u64 = repos
         .iter()
-        .map(|r| r["safe_prunable_merged_branches_count"].as_u64().unwrap_or(0))
+        .map(|r| {
+            r["safe_prunable_merged_branches_count"]
+                .as_u64()
+                .unwrap_or(0)
+        })
         .sum();
     let total_stashes: u64 = repos
         .iter()
@@ -1351,7 +1400,12 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         .sum();
     let inactive_repos = repos
         .iter()
-        .filter(|r| r["activity_status"].as_str().unwrap_or("").contains("Inactive"))
+        .filter(|r| {
+            r["activity_status"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Inactive")
+        })
         .count();
 
     let git_out = json!({
@@ -1420,17 +1474,49 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
     // AI workspaces
     let home = PathBuf::from(env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string()));
     let ai_targets = [
-        ("Antigravity Scratch Projects", home.join(".gemini").join("antigravity").join("scratch"), "Scratch / Prototypes"),
-        ("Antigravity Brain & Artifacts", home.join(".gemini").join("antigravity").join("brain"), "AI Sessions & Artifacts"),
-        ("Gemini Config & Skills", home.join(".gemini"), "Gemini / Antigravity Root"),
-        ("Shared Agent Skills", home.join(".agents"), "AI Agent Skills"),
+        (
+            "Antigravity Scratch Projects",
+            home.join(".gemini").join("antigravity").join("scratch"),
+            "Scratch / Prototypes",
+        ),
+        (
+            "Antigravity Brain & Artifacts",
+            home.join(".gemini").join("antigravity").join("brain"),
+            "AI Sessions & Artifacts",
+        ),
+        (
+            "Gemini Config & Skills",
+            home.join(".gemini"),
+            "Gemini / Antigravity Root",
+        ),
+        (
+            "Shared Agent Skills",
+            home.join(".agents"),
+            "AI Agent Skills",
+        ),
         ("Claude Code Home", home.join(".claude"), "Claude Code"),
         ("Codex Home", home.join(".codex"), "OpenAI Codex"),
         ("Cursor Config", home.join(".cursor"), "Cursor IDE"),
-        ("VS Code Extensions & Config", home.join(".vscode"), "VS Code"),
-        ("VS Code AppData Cache", home.join("AppData").join("Roaming").join("Code"), "VS Code AppData"),
-        ("Cursor AppData", home.join("AppData").join("Roaming").join("Cursor"), "Cursor AppData"),
-        ("Antigravity AppData", home.join("AppData").join("Roaming").join("Antigravity"), "Antigravity AppData"),
+        (
+            "VS Code Extensions & Config",
+            home.join(".vscode"),
+            "VS Code",
+        ),
+        (
+            "VS Code AppData Cache",
+            home.join("AppData").join("Roaming").join("Code"),
+            "VS Code AppData",
+        ),
+        (
+            "Cursor AppData",
+            home.join("AppData").join("Roaming").join("Cursor"),
+            "Cursor AppData",
+        ),
+        (
+            "Antigravity AppData",
+            home.join("AppData").join("Roaming").join("Antigravity"),
+            "Antigravity AppData",
+        ),
     ];
     let mut workspaces: Vec<Value> = Vec::new();
     let mut total_ai_bytes = 0u64;
@@ -1510,19 +1596,77 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
 
     // Dev package & AI model caches
     let cache_specs = [
-        ("npm cache", home.join("AppData").join("Local").join("npm-cache"), "Reproducible"),
-        ("pnpm store", home.join("AppData").join("Local").join("pnpm").join("store"), "Reproducible"),
-        ("Yarn cache", home.join("AppData").join("Local").join("Yarn").join("Cache"), "Reproducible"),
-        ("pip cache", home.join("AppData").join("Local").join("pip").join("cache"), "Reproducible"),
-        ("uv cache", home.join("AppData").join("Local").join("uv").join("cache"), "Reproducible"),
-        ("Bun cache", home.join(".bun").join("install").join("cache"), "Reproducible"),
-        ("Cargo registry cache", home.join(".cargo").join("registry"), "Reproducible"),
-        ("NuGet packages cache", home.join(".nuget").join("packages"), "Reproducible"),
-        ("Gradle cache", home.join(".gradle").join("caches"), "Reproducible"),
-        ("HuggingFace Hub cache", home.join(".cache").join("huggingface"), "Reproducible (Large AI Models)"),
-        ("Ollama models", home.join(".ollama").join("models"), "Reproducible (Large AI Models)"),
-        ("PyTorch cache", home.join(".cache").join("torch"), "Reproducible"),
-        ("Playwright browsers", home.join("AppData").join("Local").join("ms-playwright"), "Reproducible"),
+        (
+            "npm cache",
+            home.join("AppData").join("Local").join("npm-cache"),
+            "Reproducible",
+        ),
+        (
+            "pnpm store",
+            home.join("AppData")
+                .join("Local")
+                .join("pnpm")
+                .join("store"),
+            "Reproducible",
+        ),
+        (
+            "Yarn cache",
+            home.join("AppData")
+                .join("Local")
+                .join("Yarn")
+                .join("Cache"),
+            "Reproducible",
+        ),
+        (
+            "pip cache",
+            home.join("AppData").join("Local").join("pip").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "uv cache",
+            home.join("AppData").join("Local").join("uv").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "Bun cache",
+            home.join(".bun").join("install").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "Cargo registry cache",
+            home.join(".cargo").join("registry"),
+            "Reproducible",
+        ),
+        (
+            "NuGet packages cache",
+            home.join(".nuget").join("packages"),
+            "Reproducible",
+        ),
+        (
+            "Gradle cache",
+            home.join(".gradle").join("caches"),
+            "Reproducible",
+        ),
+        (
+            "HuggingFace Hub cache",
+            home.join(".cache").join("huggingface"),
+            "Reproducible (Large AI Models)",
+        ),
+        (
+            "Ollama models",
+            home.join(".ollama").join("models"),
+            "Reproducible (Large AI Models)",
+        ),
+        (
+            "PyTorch cache",
+            home.join(".cache").join("torch"),
+            "Reproducible",
+        ),
+        (
+            "Playwright browsers",
+            home.join("AppData").join("Local").join("ms-playwright"),
+            "Reproducible",
+        ),
     ];
     let mut caches: Vec<Value> = Vec::new();
     let mut total_cache_bytes = 0u64;
@@ -1610,9 +1754,18 @@ pub fn collect_software_and_security(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut apps: Vec<Value> = Vec::new();
     let uninstall_roots: &[(winreg::HKEY, &str)] = &[
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
     ];
 
     for (hkey, sub) in uninstall_roots {
@@ -1687,11 +1840,31 @@ pub fn collect_software_and_security(
 
     // Overlapping categories
     let groups_check: &[(&str, &[&str])] = &[
-        ("Web Browsers", &["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc"]),
-        ("Code Editors / IDEs", &["visual studio code", "cursor", "antigravity", "pycharm", "intellij", "sublime", "notepad++", "windsurf"]),
+        (
+            "Web Browsers",
+            &[
+                "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc",
+            ],
+        ),
+        (
+            "Code Editors / IDEs",
+            &[
+                "visual studio code",
+                "cursor",
+                "antigravity",
+                "pycharm",
+                "intellij",
+                "sublime",
+                "notepad++",
+                "windsurf",
+            ],
+        ),
         ("Python Installations", &["python 3."]),
         ("Node / JS Runtimes", &["node.js", "bun", "deno"]),
-        ("Archive Utilities", &["7-zip", "winrar", "peazip", "bandizip"]),
+        (
+            "Archive Utilities",
+            &["7-zip", "winrar", "peazip", "bandizip"],
+        ),
         ("Media Players", &["vlc", "potplayer", "mpv", "mpc-hc"]),
     ];
     let mut overlaps: Vec<Value> = Vec::new();
@@ -1793,9 +1966,8 @@ pub fn collect_software_and_security(
 
     // 3. Security Posture (native registry checks for Defender/Firewall + credential path presence)
     let mut sec_issues: Vec<Value> = Vec::new();
-    let mut sec_limitations: Vec<String> = vec![
-        "Secure Boot and BitLocker status require Administrator privileges".to_string(),
-    ];
+    let mut sec_limitations: Vec<String> =
+        vec!["Secure Boot and BitLocker status require Administrator privileges".to_string()];
 
     // Check Windows Defender Real-Time Protection via Registry (best-effort)
     let realtime_enabled: Option<bool> = if let Ok(def_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -1817,9 +1989,18 @@ pub fn collect_software_and_security(
 
     // Check Windows Firewall profiles via Registry
     let fw_profiles_spec = [
-        ("Domain", r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile"),
-        ("Private", r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile"),
-        ("Public", r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile"),
+        (
+            "Domain",
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile",
+        ),
+        (
+            "Private",
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+        ),
+        (
+            "Public",
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+        ),
     ];
     let mut fw_profiles: Vec<Value> = Vec::new();
     for (pname, sub) in fw_profiles_spec {
@@ -2044,7 +2225,11 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
 
     for (src_arr, cat_name, dep_label) in [
         (hw["issues"].as_array(), "Hardware", "Hardware"),
-        (os_h["issues"].as_array(), "Operating System", "Windows OS / Drivers"),
+        (
+            os_h["issues"].as_array(),
+            "Operating System",
+            "Windows OS / Drivers",
+        ),
         (sec["issues"].as_array(), "Security", "System Security"),
     ] {
         if let Some(arr) = src_arr {
@@ -2052,7 +2237,11 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
                 let sev = iss["severity"].as_str().unwrap_or("Medium");
                 let is_crit = sev == "Critical" || sev == "High";
                 push_item(
-                    if is_crit { "Critical Issue" } else { "Review Required" },
+                    if is_crit {
+                        "Critical Issue"
+                    } else {
+                        "Review Required"
+                    },
                     iss["title"].as_str().unwrap_or("Issue").to_string(),
                     cat_name,
                     sev,
@@ -2064,7 +2253,11 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
                     iss["evidence"].as_str().unwrap_or("").to_string(),
                     dep_label,
                     "Reversible",
-                    if is_crit { "Immediate Actions" } else { "This Week" },
+                    if is_crit {
+                        "Immediate Actions"
+                    } else {
+                        "This Week"
+                    },
                 );
             }
         }
@@ -2090,10 +2283,13 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             pro_gb,
             "None",
             "Critical if deleted",
-            "Protect and maintain off-machine backups; never auto-delete regardless of age.".to_string(),
+            "Protect and maintain off-machine backups; never auto-delete regardless of age."
+                .to_string(),
             format!(
                 "{} recognized asset formats across local drives",
-                projects["summary"]["total_asset_types"].as_u64().unwrap_or(0)
+                projects["summary"]["total_asset_types"]
+                    .as_u64()
+                    .unwrap_or(0)
             ),
             "Original source designs & engineering models",
             "Irreversible if deleted",
@@ -2221,12 +2417,18 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
     if let Some(caches) = dev_deps["package_and_model_caches"].as_array() {
         let pkg_gb: f64 = caches
             .iter()
-            .filter(|c| !c["reproducibility"].as_str().unwrap_or("").contains("AI Models"))
+            .filter(|c| {
+                !c["reproducibility"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AI Models")
+            })
             .map(|c| c["size_gb"].as_f64().unwrap_or(0.0))
             .sum();
         if pkg_gb > 0.05 {
             add_cleanup(
-                "Prune Reproducible Package Manager Caches (npm/pnpm/pip/uv/cargo/bun/nuget)".to_string(),
+                "Prune Reproducible Package Manager Caches (npm/pnpm/pip/uv/cargo/bun/nuget)"
+                    .to_string(),
                 "Dev Environment Cleanup",
                 "Low-Risk",
                 "Quick Wins",
@@ -2243,7 +2445,12 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         }
         let ai_gb: f64 = caches
             .iter()
-            .filter(|c| c["reproducibility"].as_str().unwrap_or("").contains("AI Models"))
+            .filter(|c| {
+                c["reproducibility"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AI Models")
+            })
             .map(|c| c["size_gb"].as_f64().unwrap_or(0.0))
             .sum();
         if ai_gb > 0.1 {
@@ -2265,8 +2472,12 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         }
     }
 
-    let dup_gb = dups["summary"]["total_recoverable_gb"].as_f64().unwrap_or(0.0);
-    let dup_cnt = dups["summary"]["verified_redundant_files"].as_u64().unwrap_or(0);
+    let dup_gb = dups["summary"]["total_recoverable_gb"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let dup_cnt = dups["summary"]["verified_redundant_files"]
+        .as_u64()
+        .unwrap_or(0);
     if dup_gb > 0.05 {
         add_cleanup(
             "Remove Verified Exact Duplicate Files (BLAKE3 Confirmed)".to_string(),
@@ -2311,9 +2522,13 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         );
     }
 
-    let arch_gb = unnec["old_archives_downloads"]["gb"].as_f64().unwrap_or(0.0);
+    let arch_gb = unnec["old_archives_downloads"]["gb"]
+        .as_f64()
+        .unwrap_or(0.0);
     if arch_gb > 0.1 {
-        let cnt = unnec["old_archives_downloads"]["count"].as_u64().unwrap_or(0);
+        let cnt = unnec["old_archives_downloads"]["count"]
+            .as_u64()
+            .unwrap_or(0);
         add_cleanup(
             "Archive or Remove Old Compressed Archives (>90d) in Downloads".to_string(),
             "Archiving",
@@ -2331,7 +2546,9 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         );
     }
 
-    let pcache_gb = projects["summary"]["project_cache_gb"].as_f64().unwrap_or(0.0);
+    let pcache_gb = projects["summary"]["project_cache_gb"]
+        .as_f64()
+        .unwrap_or(0.0);
     if pcache_gb > 0.2 {
         let cnt = projects["summary"]["project_cache_dirs_count"]
             .as_u64()
@@ -2365,7 +2582,9 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
                         !w["is_primary"].as_bool().unwrap_or(true)
                             && matches!(
                                 w["status"].as_str().unwrap_or(""),
-                                "Completed (Merged)" | "Inactive / Abandoned" | "Missing / Orphaned"
+                                "Completed (Merged)"
+                                    | "Inactive / Abandoned"
+                                    | "Missing / Orphaned"
                             )
                     })
                     .map(|w| w["size_mb"].as_f64().unwrap_or(0.0))
@@ -2437,8 +2656,12 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
     let avg_ram = perf["averages"]["ram_percent"].as_f64().unwrap_or(50.0);
     let perf_score = (100.0 - (avg_ram - 65.0).max(0.0) * 1.4).clamp(30.0, 100.0) as i64;
 
-    let dirty_repos = git_repos["summary"]["dirty_repositories"].as_i64().unwrap_or(0);
-    let stale_branches = git_repos["summary"]["total_stale_branches"].as_i64().unwrap_or(0);
+    let dirty_repos = git_repos["summary"]["dirty_repositories"]
+        .as_i64()
+        .unwrap_or(0);
+    let stale_branches = git_repos["summary"]["total_stale_branches"]
+        .as_i64()
+        .unwrap_or(0);
     let dev_penalties = (dirty_repos * 2 + stale_branches + (wt_inactive as i64) * 3).min(40);
     let dev_score = (100 - dev_penalties).max(40);
 
@@ -2477,8 +2700,10 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
                 .count() as u64
         })
         .unwrap_or(0);
-    let abandoned_total =
-        git_repos["summary"]["inactive_repos_count"].as_u64().unwrap_or(0) + abandoned_scratch;
+    let abandoned_total = git_repos["summary"]["inactive_repos_count"]
+        .as_u64()
+        .unwrap_or(0)
+        + abandoned_scratch;
 
     let machine_name = sys_inv["hostname"]
         .as_str()
@@ -2578,7 +2803,10 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         "health_scores": health_scores,
         "kpis": kpis,
     });
-    let _ = atomic_write_json(&snap_dir.join(format!("snapshot_{}.json", snap_id)), &snap_payload);
+    let _ = atomic_write_json(
+        &snap_dir.join(format!("snapshot_{}.json", snap_id)),
+        &snap_payload,
+    );
 
     let mut snap_files: Vec<PathBuf> = fs::read_dir(&snap_dir)
         .into_iter()
@@ -2628,16 +2856,13 @@ mod tests {
             ),
             Some("node.exe:index.js".to_string())
         );
-        assert!(classify_mcp_agent_signature(
-            "uvx.exe",
-            "uvx mcp-server-sqlite --db-path data.db"
-        )
-        .is_some());
-        assert!(classify_mcp_agent_signature(
-            "python.exe",
-            "python -m fastmcp run server.py"
-        )
-        .is_some());
+        assert!(
+            classify_mcp_agent_signature("uvx.exe", "uvx mcp-server-sqlite --db-path data.db")
+                .is_some()
+        );
+        assert!(
+            classify_mcp_agent_signature("python.exe", "python -m fastmcp run server.py").is_some()
+        );
         assert!(classify_mcp_agent_signature(
             "npx.exe",
             "npx -y @modelcontextprotocol/server-github"
@@ -2670,7 +2895,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("atlas_vhdx_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        let docker_disk = dir.join("Docker").join("wsl").join("disk").join("docker_data.vhdx");
+        let docker_disk = dir
+            .join("Docker")
+            .join("wsl")
+            .join("disk")
+            .join("docker_data.vhdx");
         let wsl_disk = dir
             .join("Packages")
             .join("CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc")
@@ -2682,14 +2911,12 @@ mod tests {
         fs::write(&wsl_disk, vec![0u8; 8192]).unwrap();
 
         let (docker_list, wsl_list) = detect_docker_and_wsl_vhdx(&dir);
-        assert!(docker_list
-            .iter()
-            .any(|v| v["path"].as_str() == Some(docker_disk.to_string_lossy().as_ref())
-                && v["size_bytes"].as_u64() == Some(4096)));
-        assert!(wsl_list
-            .iter()
-            .any(|v| v["path"].as_str() == Some(wsl_disk.to_string_lossy().as_ref())
-                && v["size_bytes"].as_u64() == Some(8192)));
+        assert!(docker_list.iter().any(|v| v["path"].as_str()
+            == Some(docker_disk.to_string_lossy().as_ref())
+            && v["size_bytes"].as_u64() == Some(4096)));
+        assert!(wsl_list.iter().any(|v| v["path"].as_str()
+            == Some(wsl_disk.to_string_lossy().as_ref())
+            && v["size_bytes"].as_u64() == Some(8192)));
 
         let _ = fs::remove_dir_all(&dir);
     }

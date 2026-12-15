@@ -84,10 +84,7 @@ async fn main() {
             }
         }
         Err(e) => {
-            eprintln!(
-                "Failed to bind {}:{}: {}",
-                DEFAULT_HOST, requested_port, e
-            );
+            eprintln!("Failed to bind {}:{}: {}", DEFAULT_HOST, requested_port, e);
             std::process::exit(1);
         }
     };
@@ -110,7 +107,10 @@ async fn main() {
     }
 
     println!("================================================================");
-    println!("  ATLAS — Personal Computer Intelligence Center (v{})", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  ATLAS — Personal Computer Intelligence Center (v{})",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("================================================================");
     println!("  Dashboard URL : {}", url);
     println!("  Data Dir      : {}", data_dir.display());

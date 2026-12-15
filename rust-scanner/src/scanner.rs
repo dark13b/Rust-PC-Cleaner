@@ -14,12 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-    INVALID_FILE_SIZE,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, INVALID_FILE_SIZE,
 };
 
-const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
@@ -68,12 +65,7 @@ pub fn get_fixed_drives() -> Vec<(String, u64, u64, u64)> {
                 let mut total: u64 = 0;
                 let mut total_free: u64 = 0;
                 let ok = unsafe {
-                    GetDiskFreeSpaceExW(
-                        wide.as_ptr(),
-                        &mut free_avail,
-                        &mut total,
-                        &mut total_free,
-                    )
+                    GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
                 };
                 if ok != 0 && total > 0 {
                     let used = total.saturating_sub(total_free);
@@ -116,7 +108,9 @@ fn file_category(ext: &str) -> &'static str {
         | ".glb" | ".gltf" | ".usd" | ".usdz" | ".spp" => "3D, Game & Creative Source",
         ".safetensors" | ".gguf" | ".ggml" | ".ckpt" | ".pt" | ".pth" | ".onnx" | ".h5"
         | ".mlmodel" => "AI Models & Weights",
-        ".mp4" | ".mkv" | ".mov" | ".avi" | ".webm" | ".wmv" | ".flv" | ".m4v" | ".m2ts" => "Videos",
+        ".mp4" | ".mkv" | ".mov" | ".avi" | ".webm" | ".wmv" | ".flv" | ".m4v" | ".m2ts" => {
+            "Videos"
+        }
         ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp" | ".bmp" | ".tiff" | ".tif" | ".svg"
         | ".ico" | ".heic" | ".raw" | ".cr2" | ".nef" | ".dng" | ".exr" | ".hdr" => "Images",
         ".mp3" | ".wav" | ".flac" | ".aac" | ".ogg" | ".m4a" | ".wma" | ".opus" => "Audio",
@@ -130,8 +124,8 @@ fn file_category(ext: &str) -> &'static str {
         | ".yaml" | ".yml" | ".toml" | ".xml" | ".sql" | ".sh" | ".ps1" | ".ipynb" => {
             "Code & Config"
         }
-        ".log" | ".dmp" | ".mdmp" | ".tmp" | ".temp" | ".bak" | ".old" | ".etl"
-        | ".crdownload" | ".part" => "Logs, Dumps & Temp",
+        ".log" | ".dmp" | ".mdmp" | ".tmp" | ".temp" | ".bak" | ".old" | ".etl" | ".crdownload"
+        | ".part" => "Logs, Dumps & Temp",
         ".pak" | ".ucas" | ".utoc" | ".vpk" | ".bsa" | ".ba2" | ".rpf" => "Game & Engine Data",
         _ => "Other",
     }
@@ -299,6 +293,7 @@ struct FileEntryRec {
     name: String,
     size: u64,
     mtime: u64,
+    #[allow(dead_code)]
     ctime: u64,
     ext: String,
     cat: &'static str,
@@ -351,7 +346,10 @@ impl ScanSummary {
                 "Total Files / Dirs",
                 format!("{} files ({} dirs)", self.total_files, self.total_dirs),
             ),
-            ("Total Size Scanned", format!("{:.3} GB", self.total_size_gb)),
+            (
+                "Total Size Scanned",
+                format!("{:.3} GB", self.total_size_gb),
+            ),
             (
                 "Drive Capacity (Used / Free)",
                 format!(
@@ -439,12 +437,17 @@ pub fn run_storage_scan_with_summary(
     let folder_children: DashMap<String, Mutex<HashSet<String>>> = DashMap::new();
 
     // Active (non-deleted, non-system) collections
+    type DupCandidateEntry = (String, u64, u64);
+    type DupCandidatesMap = DashMap<u64, Mutex<Vec<DupCandidateEntry>>>;
+    type ForgottenFileEntry = (u64, u64, String, String, u64, bool);
+    type ProAssetBucket = (u64, u64, u64, HashSet<String>, Vec<serde_json::Value>);
+    type ProAssetsMap = DashMap<String, Mutex<ProAssetBucket>>;
+
     let large_files: Mutex<Vec<FileEntryRec>> = Mutex::new(Vec::new());
-    let dup_candidates: DashMap<u64, Mutex<Vec<(String, u64, u64)>>> = DashMap::new();
+    let dup_candidates: DupCandidatesMap = DashMap::new();
     let age_buckets: DashMap<&'static str, (u64, u64)> = DashMap::new();
-    let forgotten_files: Mutex<Vec<(u64, u64, String, String, u64, bool)>> = Mutex::new(Vec::new());
-    let pro_assets: DashMap<String, Mutex<(u64, u64, u64, HashSet<String>, Vec<serde_json::Value>)>> =
-        DashMap::new();
+    let forgotten_files: Mutex<Vec<ForgottenFileEntry>> = Mutex::new(Vec::new());
+    let pro_assets: ProAssetsMap = DashMap::new();
     let pro_caches: DashMap<String, (String, u64)> = DashMap::new();
 
     // Unnecessary buckets (excluding $Recycle.Bin)
@@ -465,12 +468,7 @@ pub fn run_storage_scan_with_summary(
         let d_inacc = AtomicUsize::new(0);
 
         // Parallel recursive walker per drive using rayon::scope
-        fn walk_dir(
-            dir: PathBuf,
-            depth: usize,
-            active_pro_cache: Option<String>,
-            ctx: &WalkCtx,
-        ) {
+        fn walk_dir(dir: PathBuf, depth: usize, active_pro_cache: Option<String>, ctx: &WalkCtx) {
             let entries = match fs::read_dir(&dir) {
                 Ok(rd) => rd,
                 Err(_) => {
@@ -549,7 +547,10 @@ pub fn run_storage_scan_with_summary(
                     }
 
                     let logical_sz = meta.len();
-                    let alloc_sz = if (attrs & 0x800) != 0 || (attrs & 0x200) != 0 || logical_sz >= 5 * 1024 * 1024 {
+                    let alloc_sz = if (attrs & 0x800) != 0
+                        || (attrs & 0x200) != 0
+                        || logical_sz >= 5 * 1024 * 1024
+                    {
                         allocated_file_size(&path, logical_sz)
                     } else {
                         logical_sz
@@ -725,7 +726,9 @@ pub fn run_storage_scan_with_summary(
                         // Unnecessary clutter stats
                         if matches!(ext.as_str(), ".crdownload" | ".part" | ".opdownload") {
                             ctx.incomplete_stats.0.fetch_add(1, Ordering::Relaxed);
-                            ctx.incomplete_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                            ctx.incomplete_stats
+                                .1
+                                .fetch_add(alloc_sz, Ordering::Relaxed);
                         } else if matches!(ext.as_str(), ".dmp" | ".mdmp") {
                             ctx.dump_stats.0.fetch_add(1, Ordering::Relaxed);
                             ctx.dump_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
@@ -817,10 +820,10 @@ pub fn run_storage_scan_with_summary(
             folder_files: &'a DashMap<String, u64>,
             folder_children: &'a DashMap<String, Mutex<HashSet<String>>>,
             large_files: &'a Mutex<Vec<FileEntryRec>>,
-            dup_candidates: &'a DashMap<u64, Mutex<Vec<(String, u64, u64)>>>,
+            dup_candidates: &'a DupCandidatesMap,
             age_buckets: &'a DashMap<&'static str, (u64, u64)>,
-            forgotten_files: &'a Mutex<Vec<(u64, u64, String, String, u64, bool)>>,
-            pro_assets: &'a DashMap<String, Mutex<(u64, u64, u64, HashSet<String>, Vec<serde_json::Value>)>>,
+            forgotten_files: &'a Mutex<Vec<ForgottenFileEntry>>,
+            pro_assets: &'a ProAssetsMap,
             pro_caches: &'a DashMap<String, (String, u64)>,
             temp_stats: &'a (AtomicU64, AtomicU64),
             dump_stats: &'a (AtomicU64, AtomicU64),
@@ -913,7 +916,7 @@ pub fn run_storage_scan_with_summary(
 
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
-    let mut size_groups: Vec<(u64, Vec<(String, u64, u64)>)> = dup_candidates
+    let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
         .into_iter()
         .filter_map(|(sz, m)| {
             let v = m.into_inner().ok()?;
@@ -924,9 +927,7 @@ pub fn run_storage_scan_with_summary(
             }
         })
         .collect();
-    size_groups.sort_by(|a, b| {
-        (b.0 * (b.1.len() as u64 - 1)).cmp(&(a.0 * (a.1.len() as u64 - 1)))
-    });
+    size_groups.sort_by_key(|a| std::cmp::Reverse(a.0 * (a.1.len() as u64 - 1)));
 
     // Verify top 3,000 size groups in parallel with BLAKE3 (5x deeper than Python, 20x faster!)
     let dup_groups_raw: Vec<serde_json::Value> = size_groups
@@ -1072,15 +1073,13 @@ pub fn run_storage_scan_with_summary(
 
     let hierarchy: Vec<TreeNode> = drives
         .iter()
-        .map(|(root, _, _, _)| {
-            build_tree(root, 0, &folder_bytes, &folder_files, &folder_children)
-        })
+        .map(|(root, _, _, _)| build_tree(root, 0, &folder_bytes, &folder_files, &folder_children))
         .collect();
 
     // Top 200 largest ACTIVE files (verified to exist on disk!)
     let mut lf_vec = large_files.into_inner().unwrap();
     lf_vec.retain(|f| Path::new(&f.path).exists());
-    lf_vec.sort_by(|a, b| b.size.cmp(&a.size));
+    lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
     lf_vec.truncate(200);
     let largest_files_json: Vec<serde_json::Value> = lf_vec
         .into_iter()
@@ -1102,7 +1101,9 @@ pub fn run_storage_scan_with_summary(
     // Top 100 largest dirs
     let mut top_dirs: Vec<serde_json::Value> = folder_bytes
         .iter()
-        .filter(|e| *e.value() >= 200 * 1024 * 1024 && e.key().len() > 3 && Path::new(e.key()).exists())
+        .filter(|e| {
+            *e.value() >= 200 * 1024 * 1024 && e.key().len() > 3 && Path::new(e.key()).exists()
+        })
         .map(|e| {
             let p = e.key().clone();
             let b = *e.value();
@@ -1189,7 +1190,7 @@ pub fn run_storage_scan_with_summary(
     // Forgotten files (verified existing)
     let mut fg_vec = forgotten_files.into_inner().unwrap();
     fg_vec.retain(|f| Path::new(&f.2).exists());
-    fg_vec.sort_by(|a, b| b.0.cmp(&a.0));
+    fg_vec.sort_by_key(|a| std::cmp::Reverse(a.0));
     fg_vec.truncate(150);
     let mut ab_map = serde_json::Map::new();
     for k in [
@@ -1256,7 +1257,10 @@ pub fn run_storage_scan_with_summary(
         .map(|(p, (k, b))| serde_json::json!({"path": p, "kind": k, "bytes": b, "size_mb": fmt_mb(b)}))
         .collect();
     pc_list.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
-    let pc_total_bytes: u64 = pc_list.iter().map(|x| x["bytes"].as_u64().unwrap_or(0)).sum();
+    let pc_total_bytes: u64 = pc_list
+        .iter()
+        .map(|x| x["bytes"].as_u64().unwrap_or(0))
+        .sum();
 
     let projects_out = serde_json::json!({
         "generated_at": now_iso,
