@@ -3,15 +3,16 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
-  Wrench, History, Settings, Search, RefreshCw, Globe, Menu, X, Compass,
+  Wrench, History, Settings, Search, RefreshCw, Menu, X, Compass,
   Command, Volume2, VolumeX,
 } from 'lucide-react';
 import {
   AmbientAurora, AtlasCompanionOrb, CommandPalette, FloatingMagicDock,
   MagneticButton, ToastBanner, fireConfettiBurst, playSpellSound, setSoundEnabled,
 } from './components/DesignSpells';
-import { AtlasBundle, Lang, PageId } from './types';
-import { NAV_LABELS, UI_TEXT } from './i18n';
+import { LanguageSelector } from './components/LanguageSelector';
+import { AtlasBundle, PageId } from './types';
+import { I18nProvider, getNavLabel, useI18n } from './i18n';
 import {
   CommandCenterPage, StorageExplorerPage, FileIntelligencePage, DuplicateFinderPage, ForgottenFilesPage,
 } from './pages/OverviewAndStorage';
@@ -48,12 +49,12 @@ const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
   { id: 'settings', icon: Settings },
 ];
 
-export default function App() {
+function AtlasShell() {
+  const { lang, setLang, t } = useI18n();
   const [bundle, setBundle] = useState<AtlasBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState<PageId>('command');
-  const [lang, setLang] = useState<Lang>('en');
   const [search, setSearch] = useState('');
   const [mobileNav, setMobileNav] = useState(false);
   const [scanStatus, setScanStatus] = useState<any>({ running: false });
@@ -85,8 +86,9 @@ export default function App() {
     setSoundOn(next);
     setSoundEnabled(next);
     if (next) playSpellSound('pop');
-    showToast(next ? 'Tactile Sound FX Enabled' : 'Tactile Sound FX Muted');
+    showToast(next ? t('app.soundEnabledToast') : t('app.soundMutedToast'));
   };
+
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('atlas_favorites') || '[]');
@@ -103,7 +105,7 @@ export default function App() {
       setBundle(data);
       setError(null);
     } catch (e: any) {
-      setError(e.message || 'Failed to load ATLAS audit bundle');
+      setError(e.message || t('app.loadError'));
     } finally {
       setLoading(false);
     }
@@ -112,10 +114,6 @@ export default function App() {
   useEffect(() => {
     loadBundle();
   }, []);
-
-  useEffect(() => {
-    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
-  }, [lang]);
 
   useEffect(() => {
     if (!scanStatus.running) return;
@@ -158,17 +156,17 @@ export default function App() {
     const hits: { type: string; title: string; sub: string; target: PageId }[] = [];
     (bundle.storage?.largest_files || []).forEach((f: any) => {
       if (f.name?.toLowerCase().includes(q) || f.path?.toLowerCase().includes(q)) {
-        hits.push({ type: 'File', title: f.name, sub: f.path, target: 'files' });
+        hits.push({ type: t('app.searchTypeFile'), title: f.name, sub: f.path, target: 'files' });
       }
     });
     (bundle.git_repos?.repositories || []).forEach((r: any) => {
       if (r.name?.toLowerCase().includes(q) || r.path?.toLowerCase().includes(q)) {
-        hits.push({ type: 'Git Repo', title: r.name, sub: r.path, target: 'git' });
+        hits.push({ type: t('app.searchTypeGitRepo'), title: r.name, sub: r.path, target: 'git' });
       }
     });
     (bundle.applications?.applications || []).forEach((a: any) => {
       if (a.name?.toLowerCase().includes(q)) {
-        hits.push({ type: 'App', title: a.name, sub: a.publisher, target: 'applications' });
+        hits.push({ type: t('app.searchTypeApp'), title: a.name, sub: a.publisher, target: 'applications' });
       }
     });
     (bundle.classification?.items || []).forEach((i: any) => {
@@ -177,9 +175,7 @@ export default function App() {
       }
     });
     return hits.slice(0, 14);
-  }, [search, bundle]);
-
-  const t = UI_TEXT[lang];
+  }, [search, bundle, lang]);
 
   const renderPage = () => {
     if (!bundle) return null;
@@ -223,18 +219,18 @@ export default function App() {
       <ToastBanner message={toast} />
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 border-r border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
-          mobileNav ? 'translate-x-0' : '-translate-x-full'
+        className={`fixed inset-y-0 start-0 z-40 w-64 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
+          mobileNav ? 'translate-x-0' : 'ltr:-translate-x-full rtl:translate-x-full'
         }`}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-[#F1EFEA]">
           <div className="flex items-center gap-2.5">
-            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm">
+            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm shrink-0">
               <Compass className="h-5 w-5" />
             </div>
             <div>
               <div className="text-sm font-extrabold tracking-tight text-slate-900">ATLAS</div>
-              <div className="text-[10px] font-medium text-slate-400">PC Intelligence Center</div>
+              <div className="text-[10px] font-medium text-slate-400">{t('app.brandSub')}</div>
             </div>
           </div>
           <button onClick={() => setMobileNav(false)} className="lg:hidden p-1 text-slate-400">
@@ -265,7 +261,7 @@ export default function App() {
                   />
                 )}
                 <Icon className={`relative z-10 h-4 w-4 shrink-0 ${active ? 'text-blue-600' : 'text-slate-400'}`} />
-                <span className="relative z-10 truncate">{NAV_LABELS[id][lang]}</span>
+                <span className="relative z-10 truncate">{getNavLabel(lang, id)}</span>
               </button>
             );
           })}
@@ -279,9 +275,9 @@ export default function App() {
           protectedProFiles={bundle?.summary?.kpis?.protected_pro_files ?? bundle?.projects?.summary?.total_protected_files ?? 0}
         />
 
-        <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between">
-          <span>127.0.0.1 · Local Only</span>
-          <span className="font-semibold text-blue-600">Rust + Read-Only</span>
+        <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between gap-2">
+          <span className="truncate">{t('app.localOnly')}</span>
+          <span className="font-semibold text-blue-600 shrink-0">{t('app.rustReadOnly')}</span>
         </div>
       </aside>
 
@@ -296,22 +292,22 @@ export default function App() {
               </button>
               <div className="min-w-0">
                 <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 truncate">
-                  {NAV_LABELS[page][lang]}
+                  {getNavLabel(lang, page)}
                 </h1>
               </div>
             </div>
 
             {/* Global Search */}
             <div className="relative flex-1 max-w-md hidden md:block">
-              <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="h-4 w-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder={t.searchPlaceholder}
-                className="w-full rounded-xl border border-[#E5E2DC] bg-white pl-9 pr-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                placeholder={t('app.searchPlaceholder')}
+                className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
               />
               {searchResults.length > 0 && (
-                <div className="absolute left-0 right-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
                   {searchResults.map((h, i) => (
                     <button
                       key={i}
@@ -319,13 +315,13 @@ export default function App() {
                         setPage(h.target);
                         setSearch('');
                       }}
-                      className="w-full text-left rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
+                      className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-900 truncate">{h.title}</span>
                         <span className="text-[10px] font-medium text-blue-600 shrink-0">{h.type}</span>
                       </div>
-                      <div className="text-[10px] font-mono text-slate-400 truncate">{h.sub}</div>
+                      <div className="text-[10px] font-mono text-slate-400 truncate" dir="ltr">{h.sub}</div>
                     </button>
                   ))}
                 </div>
@@ -336,45 +332,37 @@ export default function App() {
             <div className="flex items-center gap-2 shrink-0">
               <MagneticButton
                 onClick={() => setPaletteOpen(true)}
-                title="Command Palette (Ctrl+K)"
+                title={t('app.commandPalette')}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
               >
                 <Command className="h-3.5 w-3.5 text-blue-500" />
-                <span className="hidden sm:inline font-mono text-[11px]">Ctrl+K</span>
+                <span className="hidden sm:inline font-mono text-[11px]" dir="ltr">Ctrl+K</span>
               </MagneticButton>
               <button
                 onClick={toggleSound}
-                title={soundOn ? 'Mute Tactile Sound FX' : 'Enable Tactile Sound FX'}
+                title={soundOn ? t('app.muteSound') : t('app.enableSound')}
                 className="inline-flex items-center justify-center rounded-xl border border-[#E5E2DC] bg-white p-2 text-slate-600 hover:bg-slate-50 cursor-pointer"
               >
                 {soundOn ? <Volume2 className="h-3.5 w-3.5 text-violet-600" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
               </button>
-              <button
-                onClick={() => {
-                  playSpellSound('click');
-                  setLang(lang === 'en' ? 'ar' : 'en');
-                }}
-                className="inline-flex items-center gap-1 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                title="Switch Language"
-              >
-                <Globe className="h-3.5 w-3.5 text-violet-600" />
-                {lang === 'en' ? 'AR' : 'EN'}
-              </button>
+              <LanguageSelector variant="compact" />
               <MagneticButton
                 disabled={scanStatus.running}
                 onClick={() => triggerRescan('all')}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shadow-sm"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">{scanStatus.running ? t.scanning : t.refreshAudit}</span>
+                <span className="hidden sm:inline">{scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}</span>
               </MagneticButton>
             </div>
           </div>
 
           {scanStatus.running && (
-            <div className="mt-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 flex items-center justify-between">
-              <span>Running read-only rescan ({scanStatus.category})...</span>
-              <span className="font-mono text-[11px] truncate max-w-md">{scanStatus.log_tail?.[scanStatus.log_tail.length - 1]}</span>
+            <div className="mt-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 flex items-center justify-between gap-2">
+              <span>{t('app.runningRescan', { category: scanStatus.category })}</span>
+              <span className="font-mono text-[11px] truncate max-w-md" dir="ltr">
+                {scanStatus.log_tail?.[scanStatus.log_tail.length - 1]}
+              </span>
             </div>
           )}
         </header>
@@ -382,12 +370,12 @@ export default function App() {
         {/* Page Body */}
         <main className="flex-1 p-4 sm:p-6 pb-24 max-w-[1480px] w-full mx-auto">
           {loading ? (
-            <div className="bento-card p-10 text-center text-sm text-slate-500">Loading ATLAS Intelligence Center...</div>
+            <div className="bento-card p-10 text-center text-sm text-slate-500">{t('app.loading')}</div>
           ) : error ? (
             <div className="bento-card p-8 text-center">
               <p className="text-sm font-semibold text-rose-600">{error}</p>
               <button onClick={loadBundle} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
-                Retry
+                {t('app.retry')}
               </button>
             </div>
           ) : (
@@ -425,7 +413,7 @@ export default function App() {
         onClose={() => setPaletteOpen(false)}
         lang={lang}
         onNavigate={setPage}
-        onToggleLang={() => setLang(lang === 'en' ? 'ar' : 'en')}
+        onSetLang={setLang}
         onRescan={triggerRescan}
         onToggleSound={toggleSound}
         soundOn={soundOn}
@@ -450,5 +438,13 @@ export default function App() {
         }}
       />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <I18nProvider>
+      <AtlasShell />
+    </I18nProvider>
   );
 }

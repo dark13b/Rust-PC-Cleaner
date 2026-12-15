@@ -5,95 +5,23 @@ import {
   AlertTriangle, CheckCircle2, X, Loader2, Terminal,
 } from 'lucide-react';
 import { Lang, PageId, fmtGB } from '../types';
+import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge } from './UiPrimitives';
 import { fireConfettiBurst, playSpellSound } from './DesignSpells';
 
-const SECTION_PRESETS: Record<PageId, { en: string[]; ar: string[] }> = {
-  command: {
-    en: ['Inspect reproducible dev caches & temp', 'Clear caches > 500MB safely'],
-    ar: ['فحص كاشات التطوير والملفات المؤقتة', 'تنظيف الكاشات الأكبر من 500 ميجا'],
-  },
-  storage: {
-    en: ['Verify largest files live on disk', 'Find active files > 500MB in Downloads'],
-    ar: ['تحقق من أكبر الملفات الموجودة فعلياً', 'فحص الملفات الأكبر من 500 ميجا بالتنزيلات'],
-  },
-  files: {
-    en: ['Verify live files & filter > 200MB', 'Find temp & crash dump files'],
-    ar: ['فحص الملفات الأكبر من 200 ميجا', 'البحث عن ملفات المؤقت وCrash Dumps'],
-  },
-  duplicates: {
-    en: ['Verify live duplicates > 100MB', 'Clean redundant video duplicates > 50MB', 'Verify all redundant copies live'],
-    ar: ['احذف المكررات الأكبر من 100 ميجا', 'فحص مكررات الفيديو الأكبر من 50 ميجا', 'تحقق من كل المكررات الحية'],
-  },
-  forgotten: {
-    en: ['Verify old files > 200MB live', 'Find forgotten files in Downloads'],
-    ar: ['فحص الملفات القديمة الأكبر من 200 ميجا', 'البحث عن الملفات المنسية بالتنزيلات'],
-  },
-  projects: {
-    en: ['Inspect reproducible project caches (protecting sources)', 'Clean project caches > 200MB'],
-    ar: ['فحص كاشات المشاريع القابلة للتنظيف (مع حماية الأصول)', 'تنظيف كاشات المشاريع الأكبر من 200 ميجا'],
-  },
-  git: {
-    en: ['Analyze live Git issues & dirty repos', 'Review stale branches & clones'],
-    ar: ['تحليل مشاكل مستودعات Git الحية', 'مراجعة الفروع القديمة والنسخ المكررة'],
-  },
-  worktrees: {
-    en: ['Find all clean/merged inactive worktrees for safe removal', 'Verify worktrees live'],
-    ar: ['حذف الـ Worktrees المدمجة والنظيفة بأمان (حماية غير المحفوظة)', 'فحص حالة Worktrees الحية'],
-  },
-  ai_workspaces: {
-    en: ['Clean reproducible package caches (Bun/npm/Cargo/uv)', 'Inspect AI model caches > 500MB'],
-    ar: ['تنظيف كاشات مدراء الحزم القابلة للاستعادة', 'فحص كاشات نماذج الذكاء الاصطناعي'],
-  },
-  applications: {
-    en: ['Review heavy & overlapping applications', 'Analyze startup impact'],
-    ar: ['مراجعة التطبيقات الثقيلة والمتكررة', 'تحليل تأثير تطبيقات بدء التشغيل'],
-  },
-  hardware: {
-    en: ['Diagnose battery & hardware alerts', 'Review storage health status'],
-    ar: ['تشخيص تنبيهات البطارية والعتاد', 'مراجعة صحة الأقراص'],
-  },
-  os_health: {
-    en: ['Analyze confirmed Windows OS errors', 'Review shutdown & disk events'],
-    ar: ['تحليل أخطاء نظام ويندوز المؤكدة', 'مراجعة أحداث الإغلاق والأقراص'],
-  },
-  performance: {
-    en: ['Diagnose RAM bottlenecks & background load', 'Review memory pressure'],
-    ar: ['تشخيص ضغط الرام والعمليات الخلفية', 'مراجعة الأداء الحالي'],
-  },
-  security: {
-    en: ['Review security findings & expired certificates', 'Inspect listening ports'],
-    ar: ['مراجعة تنبيهات الأمان والشهادات المنتهية', 'فحص المنافذ المفتوحة'],
-  },
-  cleanup: {
-    en: ['Prepare safe low-risk cache & temp cleanup', 'Inspect all reproducible caches > 100MB'],
-    ar: ['تجهيز تنظيف آمن للكاشات والملفات المؤقتة', 'فحص كل الكاشات الأكبر من 100 ميجا'],
-  },
-  tools: {
-    en: ['Review verified audit tools & Rust engines', 'Check audit coverage'],
-    ar: ['مراجعة أدوات التدقيق ومحركات Rust', 'فحص تغطية التدقيق'],
-  },
-  history: {
-    en: ['Compare current audit status', 'Inspect active alerts'],
-    ar: ['مقارنة حالة التدقيق الحالية', 'فحص التنبيهات النشطة'],
-  },
-  settings: {
-    en: ['Check system cleanup summary', 'Verify live caches'],
-    ar: ['فحص ملخص التنظيف للنظام', 'التحقق من الكاشات الحية'],
-  },
-};
-
 export function SectionPromptBar({
   section,
-  lang,
+  lang: propLang,
   onExecuted,
   onToast,
 }: {
   section: PageId;
-  lang: Lang;
+  lang?: Lang;
   onExecuted: () => void;
   onToast: (msg: string) => void;
 }) {
+  const { lang: ctxLang, t } = useI18n();
+  const lang = propLang ?? ctxLang;
   const [prompt, setPrompt] = useState('');
   const [planning, setPlanning] = useState(false);
   const [executing, setExecuting] = useState(false);
@@ -108,8 +36,10 @@ export function SectionPromptBar({
     setPrompt('');
   }, [section]);
 
+  const presets = getSectionPresets(lang, section);
+
   const runPlan = async (customPrompt?: string) => {
-    const q = (customPrompt ?? prompt).trim() || (SECTION_PRESETS[section]?.[lang]?.[0] || 'Inspect section live');
+    const q = (customPrompt ?? prompt).trim() || (presets[0] || 'Inspect section live');
     if (customPrompt) setPrompt(customPrompt);
     playSpellSound('pop');
     setPlanning(true);
@@ -127,9 +57,9 @@ export function SectionPromptBar({
         if (!it.blocked_reason && it.kind !== 'info') initSel[it.id] = true;
       });
       setSelectedIds(initSel);
-      onToast(`Rust analyzed '${section}' in ${data.elapsed_ms ?? 0}ms`);
+      onToast(t('prompt.analyzedToast', { section: getNavLabel(lang, section), ms: data.elapsed_ms ?? 0 }));
     } catch (e: any) {
-      setPlan({ error: e.message || 'Failed to run Rust section analyzer' });
+      setPlan({ error: e.message || t('prompt.analyzeError') });
     } finally {
       setPlanning(false);
     }
@@ -151,17 +81,19 @@ export function SectionPromptBar({
       setExecResult(data);
       if (data.succeeded > 0) {
         fireConfettiBurst();
-        onToast(`Rust executed ${data.succeeded} action(s) · Freed ${data.freed_mb} MB`);
+        onToast(t('prompt.executedToast', { count: data.succeeded, mb: data.freed_mb ?? 0 }));
         onExecuted();
       }
     } catch (e: any) {
-      setExecResult({ error: e.message || 'Execution failed' });
+      setExecResult({ error: e.message || t('prompt.execError') });
     } finally {
       setExecuting(false);
     }
   };
 
-  const presets = SECTION_PRESETS[section]?.[lang] || [];
+  const freedDisplay =
+    (execResult?.freed_mb ?? 0) >= 1024 ? fmtGB(execResult.freed_gb) : `${execResult?.freed_mb ?? 0} MB`;
+  const selectedDisplay = selectedMB >= 1024 ? fmtGB(selectedMB / 1024) : `${selectedMB.toFixed(1)} MB`;
 
   return (
     <div className="mb-5 rounded-2xl border border-blue-200/80 bg-gradient-to-r from-white via-blue-50/30 to-violet-50/30 p-3.5 shadow-xs">
@@ -172,12 +104,10 @@ export function SectionPromptBar({
           </div>
           <div className="leading-tight">
             <div className="text-[11px] font-extrabold text-slate-900 flex items-center gap-1">
-              {lang === 'ar' ? 'برومت Rust الذكي لهذا القسم' : 'Rust Live Section Prompt'}
+              {t('prompt.title')}
               <Sparkles className="h-3 w-3 text-violet-500" />
             </div>
-            <div className="text-[10px] text-slate-500">
-              {lang === 'ar' ? 'يقرأ الواقع الحي ويجهّز معاينة آمنة قبل أي حذف' : 'Reads live disk state · Safe dry-run preview before action'}
-            </div>
+            <div className="text-[10px] text-slate-500">{t('prompt.subtitle')}</div>
           </div>
         </div>
 
@@ -186,11 +116,7 @@ export function SectionPromptBar({
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && runPlan()}
-            placeholder={
-              lang === 'ar'
-                ? 'اكتب أمرك لهذا القسم (مثلاً: احذف المكررات الأكبر من 100 ميجا، نظف الكاشات...)'
-                : 'Type an instruction for this section (e.g. clean duplicates > 100MB, remove merged worktrees...)'
-            }
+            placeholder={t('prompt.placeholder')}
             className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
           />
           <button
@@ -199,16 +125,14 @@ export function SectionPromptBar({
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shrink-0 shadow-xs"
           >
             {planning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-            {lang === 'ar' ? 'تحليل Rust' : 'Analyze (Rust)'}
+            {t('prompt.analyze')}
           </button>
         </div>
       </div>
 
       {/* Quick Section-Specific Preset Chips */}
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-        <span className="text-[10px] font-semibold text-slate-400 mr-1">
-          {lang === 'ar' ? 'أوامر جاهزة:' : 'Quick prompts:'}
-        </span>
+        <span className="text-[10px] font-semibold text-slate-400 me-1">{t('prompt.quickPrompts')}</span>
         {presets.map((p) => (
           <button
             key={p}
@@ -232,11 +156,11 @@ export function SectionPromptBar({
             <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
                 <div className="flex items-center gap-2 text-xs">
-                  <Terminal className="h-4 w-4 text-blue-600" />
+                  <Terminal className="h-4 w-4 text-blue-600 shrink-0" />
                   <span className="font-bold text-slate-900">{plan.summary || plan.error}</span>
                   {plan.elapsed_ms !== undefined && <Badge tone="violet">Rust {plan.elapsed_ms}ms</Badge>}
                   {plan.already_deleted_skipped > 0 && (
-                    <Badge tone="amber">{plan.already_deleted_skipped} already deleted skipped</Badge>
+                    <Badge tone="amber">{t('prompt.alreadyDeletedSkipped', { count: plan.already_deleted_skipped })}</Badge>
                   )}
                 </div>
                 <button
@@ -250,19 +174,22 @@ export function SectionPromptBar({
               {execResult && (
                 <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <CheckCircle2 className="h-4 w-4 text-blue-600" />
+                    <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" />
                     <span>
-                      <strong>Rust Native Execution Complete:</strong> {execResult.succeeded || 0} succeeded,{' '}
-                      {execResult.failed || 0} skipped/failed · Reclaimed{' '}
-                      <strong>{(execResult.freed_mb ?? 0) >= 1024 ? fmtGB(execResult.freed_gb) : `${execResult.freed_mb ?? 0} MB`}</strong>{' '}
-                      in {execResult.elapsed_ms}ms (via Windows Recycle Bin).
+                      <strong>{t('prompt.execCompletePrefix')}</strong>{' '}
+                      {t('prompt.execCompleteBody', {
+                        succeeded: execResult.succeeded || 0,
+                        failed: execResult.failed || 0,
+                        freed: freedDisplay,
+                        ms: execResult.elapsed_ms ?? 0,
+                      })}
                     </span>
                   </div>
                 </div>
               )}
 
               {(plan.items || []).length > 0 && (
-                <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                <div className="max-h-60 overflow-y-auto space-y-1.5 pe-1">
                   {plan.items.slice(0, 50).map((it: any) => {
                     const isInfo = it.kind === 'info';
                     const blocked = !!it.blocked_reason;
@@ -290,7 +217,7 @@ export function SectionPromptBar({
                           {blocked && <ShieldCheck className="h-4 w-4 text-violet-600 shrink-0" />}
                           <div className="min-w-0">
                             <div className="font-semibold text-slate-900 truncate">{it.label}</div>
-                            <div className="font-mono text-[10px] text-slate-400 truncate">{it.target}</div>
+                            <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{it.target}</div>
                             <div className="text-[10px] text-slate-500">{blocked ? it.blocked_reason : it.reason}</div>
                           </div>
                         </div>
@@ -300,7 +227,7 @@ export function SectionPromptBar({
                               {it.size_mb >= 1024 ? fmtGB(it.size_mb / 1024) : `${it.size_mb} MB`}
                             </Badge>
                           )}
-                          {blocked && <Badge tone="violet">Protected</Badge>}
+                          {blocked && <Badge tone="violet">{t('common.protected')}</Badge>}
                         </div>
                       </div>
                     );
@@ -311,14 +238,8 @@ export function SectionPromptBar({
               {selectedItems.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
                   <div className="text-xs text-slate-600 flex items-center gap-1.5">
-                    <AlertTriangle className="h-4 w-4 text-amber-500" />
-                    <span>
-                      <strong>{selectedItems.length}</strong> safe item(s) selected (est.{' '}
-                      <strong className="text-blue-600">
-                        {selectedMB >= 1024 ? fmtGB(selectedMB / 1024) : `${selectedMB.toFixed(1)} MB`}
-                      </strong>
-                      ) · Moves to Windows Recycle Bin (reversible).
-                    </span>
+                    <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+                    <span>{t('prompt.selectedSummary', { count: selectedItems.length, size: selectedDisplay })}</span>
                   </div>
                   <button
                     disabled={executing}
@@ -326,9 +247,7 @@ export function SectionPromptBar({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer shadow-xs"
                   >
                     {executing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                    {lang === 'ar'
-                      ? `تنفيذ آمن بـ Rust (${selectedItems.length} عنصر)`
-                      : `Confirm & Execute with Rust (${selectedItems.length})`}
+                    {t('prompt.confirmExecute', { count: selectedItems.length })}
                   </button>
                 </div>
               )}

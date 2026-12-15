@@ -1,63 +1,186 @@
-import { Lang, PageId } from './types';
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import type { PageId } from './types';
+import { en, type TranslationDict, type TranslationKey } from './locales/en';
+import { ar } from './locales/ar';
+import { de } from './locales/de';
+import { es } from './locales/es';
+import { zh } from './locales/zh';
+import { tr } from './locales/tr';
+import { ja } from './locales/ja';
+import { ko } from './locales/ko';
 
-export const NAV_LABELS: Record<PageId, { en: string; ar: string; group: string }> = {
-  command: { en: 'Command Center', ar: 'مركز القيادة', group: 'Overview' },
-  storage: { en: 'Storage Explorer', ar: 'مستكشف التخزين', group: 'Storage & Files' },
-  files: { en: 'File Intelligence', ar: 'ذكاء الملفات', group: 'Storage & Files' },
-  duplicates: { en: 'Duplicate Finder', ar: 'المكررات المؤكدة', group: 'Storage & Files' },
-  forgotten: { en: 'Forgotten Files', ar: 'الملفات المنسية', group: 'Storage & Files' },
-  projects: { en: 'Project Observatory', ar: 'مرصد المشاريع', group: 'Engineering & Dev' },
-  git: { en: 'Git Repositories', ar: 'مستودعات Git', group: 'Engineering & Dev' },
-  worktrees: { en: 'Worktree Manager', ar: 'إدارة Worktrees', group: 'Engineering & Dev' },
-  ai_workspaces: { en: 'Scratch & AI Workspaces', ar: 'مساحات الذكاء الاصطناعي', group: 'Engineering & Dev' },
-  applications: { en: 'Applications', ar: 'التطبيقات المثبتة', group: 'System & Health' },
-  hardware: { en: 'Hardware Health', ar: 'صحة العتاد', group: 'System & Health' },
-  os_health: { en: 'System Health', ar: 'صحة النظام', group: 'System & Health' },
-  performance: { en: 'RAM & Performance', ar: 'الذاكرة والأداء', group: 'System & Health' },
-  security: { en: 'Security & Privacy', ar: 'الأمان والخصوصية', group: 'System & Health' },
-  cleanup: { en: 'Cleanup Planner', ar: 'مخطط التنظيف', group: 'Action & Audit' },
-  tools: { en: 'Skills & Tools', ar: 'الأدوات والمهارات', group: 'Action & Audit' },
-  history: { en: 'Audit History', ar: 'سجل التدقيق', group: 'Action & Audit' },
-  settings: { en: 'Settings', ar: 'الإعدادات', group: 'Action & Audit' },
+export type Lang = 'en' | 'ar' | 'de' | 'es' | 'zh' | 'tr' | 'ja' | 'ko';
+export type { TranslationKey, TranslationDict };
+
+export interface LanguageMeta {
+  code: Lang;
+  nativeName: string;
+  englishName: string;
+  dir: 'ltr' | 'rtl';
+}
+
+export const SUPPORTED_LANGUAGES: readonly LanguageMeta[] = [
+  { code: 'en', nativeName: 'English', englishName: 'English', dir: 'ltr' },
+  { code: 'ar', nativeName: 'العربية', englishName: 'Arabic', dir: 'rtl' },
+  { code: 'de', nativeName: 'Deutsch', englishName: 'German', dir: 'ltr' },
+  { code: 'es', nativeName: 'Español', englishName: 'Spanish', dir: 'ltr' },
+  { code: 'zh', nativeName: '中文', englishName: 'Simplified Chinese', dir: 'ltr' },
+  { code: 'tr', nativeName: 'Türkçe', englishName: 'Turkish', dir: 'ltr' },
+  { code: 'ja', nativeName: '日本語', englishName: 'Japanese', dir: 'ltr' },
+  { code: 'ko', nativeName: '한국어', englishName: 'Korean', dir: 'ltr' },
+] as const;
+
+export const LANG_STORAGE_KEY = 'atlas_lang';
+
+export const TRANSLATIONS: Record<Lang, TranslationDict> = {
+  en,
+  ar,
+  de,
+  es,
+  zh,
+  tr,
+  ja,
+  ko,
 };
 
-export const UI_TEXT: Record<Lang, Record<string, string>> = {
-  en: {
-    brandSub: 'Personal Computer Intelligence Center',
-    searchPlaceholder: 'Search files, repos, apps, issues, paths...',
-    refreshAudit: 'Refresh Audit',
-    scanning: 'Scanning...',
-    snapshotNote: 'Snapshot data (non-live) · Measured:',
-    readOnlyBadge: 'Non-Destructive Read-Only Audit',
-    recoverable: 'Estimated Recoverable',
-    overallHealth: 'Overall Health',
-    copyPath: 'Copy path',
-    openFolder: 'Open in Explorer',
-    noData: 'No data collected for this section yet.',
-    approvalNotice: 'Approval Queue Only — No files are modified or deleted automatically.',
-    firstRunTitle: 'Welcome to ATLAS — Run Your First Deep Scan',
-    firstRunSubtitle: 'Your local Rust-powered PC Intelligence Center is ready. Start a read-only deep scan to inspect all local drives, BLAKE3 duplicates, Git worktrees, caches, and system health.',
-    firstRunCta: 'Start Full PC Scan',
-    firstRunScanning: 'Scanning Your PC...',
-    firstRunBadge: 'First-Run Setup · 100% Local & Read-Only',
-  },
-  ar: {
-    brandSub: 'مركز ذكاء الحاسوب الشخصي',
-    searchPlaceholder: 'ابحث في الملفات، المستودعات، التطبيقات، المشاكل...',
-    refreshAudit: 'تحديث التدقيق',
-    scanning: 'جارٍ الفحص...',
-    snapshotNote: 'بيانات لقطة تدقيق (ليست بثاً حياً) · وقت القياس:',
-    readOnlyBadge: 'تدقيق قراءة فقط غير مُتلف',
-    recoverable: 'المساحة القابلة للاسترداد',
-    overallHealth: 'الصحة العامة',
-    copyPath: 'نسخ المسار',
-    openFolder: 'فتح المجلد',
-    noData: 'لا توجد بيانات متاحة لهذا القسم حالياً.',
-    approvalNotice: 'قائمة موافقات فقط — لا يتم حذف أو تعديل أي ملف تلقائياً.',
-    firstRunTitle: 'مرحباً بك في ATLAS — شغّل أول فحص شامل لجهازك',
-    firstRunSubtitle: 'مركز ذكاء الحاسوب المحلي المدعوم بـ Rust جاهز للعمل. ابدأ فحصاً شاملاً للقراءة فقط لتحليل الأقراص، المكررات المؤكدة بـ BLAKE3، مساحات Git، الكاشات، وصحة النظام.',
-    firstRunCta: 'بدء الفحص الشامل للجهاز',
-    firstRunScanning: 'جارٍ فحص جهازك الآن...',
-    firstRunBadge: 'الإعداد الأولي · محلي 100% وقراءة فقط',
-  },
+export function isValidLang(value: string | null | undefined): value is Lang {
+  return !!value && SUPPORTED_LANGUAGES.some((l) => l.code === value);
+}
+
+export function getLanguageMeta(lang: Lang): LanguageMeta {
+  return SUPPORTED_LANGUAGES.find((l) => l.code === lang) || SUPPORTED_LANGUAGES[0];
+}
+
+export function getInitialLang(): Lang {
+  try {
+    const saved = localStorage.getItem(LANG_STORAGE_KEY);
+    if (isValidLang(saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'en';
+}
+
+export function translate(
+  lang: Lang,
+  key: TranslationKey,
+  params?: Record<string, string | number>
+): string {
+  const dict = TRANSLATIONS[lang] || en;
+  let text = dict[key] ?? en[key] ?? key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), () => String(v));
+    }
+  }
+  return text;
+}
+
+export const PAGE_GROUPS: Record<PageId, TranslationKey> = {
+  command: 'navGroup.overview',
+  storage: 'navGroup.storage',
+  files: 'navGroup.storage',
+  duplicates: 'navGroup.storage',
+  forgotten: 'navGroup.storage',
+  projects: 'navGroup.dev',
+  git: 'navGroup.dev',
+  worktrees: 'navGroup.dev',
+  ai_workspaces: 'navGroup.dev',
+  applications: 'navGroup.system',
+  hardware: 'navGroup.system',
+  os_health: 'navGroup.system',
+  performance: 'navGroup.system',
+  security: 'navGroup.system',
+  cleanup: 'navGroup.action',
+  tools: 'navGroup.action',
+  history: 'navGroup.action',
+  settings: 'navGroup.action',
 };
+
+export function getNavLabel(lang: Lang, page: PageId): string {
+  return translate(lang, `nav.${page}` as TranslationKey);
+}
+
+export function getNavGroupLabel(lang: Lang, page: PageId): string {
+  return translate(lang, PAGE_GROUPS[page]);
+}
+
+const SECTION_PRESET_KEYS: Record<PageId, TranslationKey[]> = {
+  command: ['preset.command.0', 'preset.command.1'],
+  storage: ['preset.storage.0', 'preset.storage.1'],
+  files: ['preset.files.0', 'preset.files.1'],
+  duplicates: ['preset.duplicates.0', 'preset.duplicates.1', 'preset.duplicates.2'],
+  forgotten: ['preset.forgotten.0', 'preset.forgotten.1'],
+  projects: ['preset.projects.0', 'preset.projects.1'],
+  git: ['preset.git.0', 'preset.git.1'],
+  worktrees: ['preset.worktrees.0', 'preset.worktrees.1'],
+  ai_workspaces: ['preset.ai_workspaces.0', 'preset.ai_workspaces.1'],
+  applications: ['preset.applications.0', 'preset.applications.1'],
+  hardware: ['preset.hardware.0', 'preset.hardware.1'],
+  os_health: ['preset.os_health.0', 'preset.os_health.1'],
+  performance: ['preset.performance.0', 'preset.performance.1'],
+  security: ['preset.security.0', 'preset.security.1'],
+  cleanup: ['preset.cleanup.0', 'preset.cleanup.1'],
+  tools: ['preset.tools.0', 'preset.tools.1'],
+  history: ['preset.history.0', 'preset.history.1'],
+  settings: ['preset.settings.0', 'preset.settings.1'],
+};
+
+export function getSectionPresets(lang: Lang, page: PageId): string[] {
+  return (SECTION_PRESET_KEYS[page] || []).map((k) => translate(lang, k));
+}
+
+export const TRANSLATION_KEY_COUNT = Object.keys(en).length;
+
+/* ==================== REACT CONTEXT ==================== */
+interface I18nContextValue {
+  lang: Lang;
+  dir: 'ltr' | 'rtl';
+  meta: LanguageMeta;
+  setLang: (next: Lang) => void;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+}
+
+const I18nContext = createContext<I18nContextValue>({
+  lang: 'en',
+  dir: 'ltr',
+  meta: SUPPORTED_LANGUAGES[0],
+  setLang: () => {},
+  t: (key, params) => translate('en', key, params),
+});
+
+export function I18nProvider({ children }: { children: React.ReactNode }) {
+  const [lang, setLangState] = useState<Lang>(getInitialLang);
+  const meta = getLanguageMeta(lang);
+
+  const setLang = (next: Lang) => {
+    setLangState(next);
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    document.documentElement.dir = meta.dir;
+    document.documentElement.lang = meta.code;
+  }, [meta.dir, meta.code]);
+
+  const value = useMemo<I18nContextValue>(
+    () => ({
+      lang,
+      dir: meta.dir,
+      meta,
+      setLang,
+      t: (key, params) => translate(lang, key, params),
+    }),
+    [lang, meta]
+  );
+
+  return React.createElement(I18nContext.Provider, { value }, children);
+}
+
+export function useI18n(): I18nContextValue {
+  return useContext(I18nContext);
+}
