@@ -1,6 +1,6 @@
 use crate::action::{
-    build_recycle_plan_for_paths, build_section_plan_with_store, execute_plan_items, recycle_paths,
-    validate_duplicate_group_recycle, PlanStore,
+    build_recycle_plan_for_paths, build_section_plan_with_store, execute_plan_items_with_journal,
+    recycle_paths_with_journal, validate_duplicate_group_recycle, PlanStore,
 };
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
@@ -11,7 +11,7 @@ use crate::mft;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderName, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -238,6 +238,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/section-prompt/execute",
             post(api_section_prompt_execute),
         )
+        .route("/api/history", get(api_history))
+        .route("/api/restore", post(api_restore))
         .route("/api/open-folder", post(api_open_folder))
         .fallback(serve_embedded_spa)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -765,7 +767,8 @@ async fn api_recycle(
 
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut exec_res = execute_plan_items(items);
+            let mut exec_res =
+                execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id));
             let recycled_ok: Vec<String> = exec_res["logs"]
                 .as_array()
                 .map(|arr| {
@@ -816,7 +819,7 @@ async fn api_recycle(
 
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut out = recycle_paths(&verified_paths);
+            let mut out = recycle_paths_with_journal(&verified_paths, Some(&data_dir), None);
             let recycled_ok: Vec<String> = out["results"]
                 .as_array()
                 .map(|arr| {
@@ -892,8 +895,9 @@ async fn api_section_prompt_execute(
     };
 
     let data_dir = state.data_dir.clone();
+    let plan_id = req.plan_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut exec_res = execute_plan_items(items);
+        let mut exec_res = execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id));
         let recycled_ok: Vec<String> = exec_res["logs"]
             .as_array()
             .map(|arr| {
@@ -912,6 +916,70 @@ async fn api_section_prompt_execute(
     .unwrap_or_else(|_| json!({"error": "Executor failed"}));
 
     (StatusCode::OK, Json(res))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RestoreRequest {
+    session_id: Option<String>,
+    item_ids: Option<Vec<String>>,
+}
+
+async fn api_history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HistoryQuery>,
+) -> Json<Value> {
+    let data_dir = state.data_dir.clone();
+    let limit = query.limit;
+    let resp = tokio::task::spawn_blocking(move || crate::journal::read_history(&data_dir, limit))
+        .await
+        .map(|h| {
+            serde_json::to_value(h).unwrap_or_else(|_| json!({"error": "Serialization failed"}))
+        })
+        .unwrap_or_else(|_| json!({"error": "Failed to read history"}));
+    Json(resp)
+}
+
+async fn api_restore(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestoreRequest>,
+) -> (StatusCode, Json<Value>) {
+    let has_session = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_items = req.item_ids.as_ref().is_some_and(|v| !v.is_empty());
+    if !has_session && !has_items {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Provide session_id or item_ids to restore"})),
+        );
+    }
+
+    let data_dir = state.data_dir.clone();
+    let session_id = req.session_id;
+    let item_ids = req.item_ids;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::journal::restore_items(&data_dir, session_id.as_deref(), item_ids.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(summary)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Restore execution failed"})),
+        ),
+    }
 }
 
 async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -1335,5 +1403,143 @@ mod tests {
         let text2 = String::from_utf8_lossy(frame2.data_ref().unwrap()).to_string();
         assert!(text2.contains("event: delta"), "got: {}", text2);
         assert!(text2.contains("4096"), "got: {}", text2);
+    }
+
+    #[tokio::test]
+    async fn history_and_restore_require_session_token() {
+        let (app, _state) = test_app();
+
+        let hist_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/history?limit=10")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let restore_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/restore")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"session_id":"ses_1"}"#))
+            .unwrap();
+        let restore_resp = app.oneshot(restore_req).await.unwrap();
+        assert_eq!(restore_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn history_and_restore_end_to_end_via_http() {
+        let (app, state) = test_app();
+        let work_dir =
+            std::env::temp_dir().join(format!("atlas_http_undo_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let f1 = work_dir.join("e2e_one.txt");
+        let f2 = work_dir.join("e2e_two.txt");
+        let f3 = work_dir.join("e2e_three.txt");
+        let b1 = b"HTTP E2E file one payload".to_vec();
+        let b2 = b"HTTP E2E file two payload!".to_vec();
+        let b3 = b"HTTP E2E file three payload!!".to_vec();
+        fs::write(&f1, &b1).unwrap();
+        fs::write(&f2, &b2).unwrap();
+        fs::write(&f3, &b3).unwrap();
+
+        // 1. Plan recycle
+        let plan_body = json!({
+            "paths": [
+                f1.to_string_lossy(),
+                f2.to_string_lossy(),
+                f3.to_string_lossy(),
+            ]
+        });
+        let plan_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/recycle/plan")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(plan_body.to_string()))
+            .unwrap();
+        let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
+        assert_eq!(plan_resp.status(), StatusCode::OK);
+        let plan_json: Value =
+            serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let plan_id = plan_json["plan_id"].as_str().unwrap().to_string();
+        let item_ids: Vec<String> = plan_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(item_ids.len(), 3);
+
+        // 2. Execute recycle
+        let exec_body = json!({
+            "confirmed": true,
+            "plan_id": plan_id,
+            "item_ids": item_ids
+        });
+        let exec_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/recycle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(exec_body.to_string()))
+            .unwrap();
+        let exec_resp = app.clone().oneshot(exec_req).await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_json: Value =
+            serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(exec_json["moved_count"].as_u64(), Some(3));
+        assert!(!f1.exists() && !f2.exists() && !f3.exists());
+
+        // 3. Query GET /api/history
+        let hist_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/history?limit=10")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let hist_json: Value =
+            serde_json::from_slice(&hist_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let session_id = hist_json["last_restorable_session_id"]
+            .as_str()
+            .expect("last_restorable_session_id present")
+            .to_string();
+        assert_eq!(hist_json["last_restorable_item_count"].as_u64(), Some(3));
+
+        // 4. Restore via POST /api/restore
+        let restore_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/restore")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"session_id": session_id}).to_string()))
+            .unwrap();
+        let restore_resp = app.oneshot(restore_req).await.unwrap();
+        assert_eq!(restore_resp.status(), StatusCode::OK);
+        let restore_json: Value =
+            serde_json::from_slice(&restore_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(restore_json["restored_count"].as_u64(), Some(3));
+        assert_eq!(restore_json["failed_count"].as_u64(), Some(0));
+
+        assert_eq!(fs::read(&f1).unwrap(), b1);
+        assert_eq!(fs::read(&f2).unwrap(), b2);
+        assert_eq!(fs::read(&f3).unwrap(), b3);
+
+        let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::remove_file(state.data_dir.join(crate::journal::JOURNAL_FILENAME));
     }
 }

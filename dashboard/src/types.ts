@@ -20,6 +20,7 @@ export type PageId =
   | 'cleanup'
   | 'tools'
   | 'history'
+  | 'undo'
   | 'settings';
 
 export interface AtlasBundle {

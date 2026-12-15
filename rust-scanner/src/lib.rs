@@ -1,6 +1,7 @@
 pub mod action;
 pub mod collectors;
 pub mod index;
+pub mod journal;
 pub mod mft;
 pub mod paths;
 pub mod project_guard;

@@ -1,3 +1,4 @@
+use crate::journal::{self, JournalRecord};
 use crate::paths::safe_read_json;
 use crate::safety::{
     self, canonicalize_with_winapi, check_deletable, check_path_syntactic, extract_volume_root,
@@ -426,6 +427,15 @@ pub fn is_allowlisted_cache_dir(path: &Path) -> bool {
 /// (`FOFX_RECYCLEONDELETE`), enforcing `safety::check_deletable` on every item and running
 /// each item isolated so one failure never aborts the rest of the batch.
 pub fn recycle_paths(paths: &[String]) -> Value {
+    recycle_paths_with_journal(paths, None, None)
+}
+
+pub fn recycle_paths_with_journal(
+    paths: &[String],
+    data_dir: Option<&Path>,
+    plan_id: Option<&str>,
+) -> Value {
+    let session_id = journal::new_session_id();
     let mut results: Vec<Value> = Vec::with_capacity(paths.len());
     let mut estimated_freed_bytes: u64 = 0;
     let mut moved_count: usize = 0;
@@ -448,21 +458,66 @@ pub fn recycle_paths(paths: &[String]) -> Value {
             Ok(t) => t,
             Err(reason) => {
                 failed_count += 1;
+                let err_msg = format!("Blocked: {}", reason.message);
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: "recycle_file".to_string(),
+                            original_path: p.to_string(),
+                            size: 0,
+                            mtime: None,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "blocked".to_string(),
+                            error: Some(err_msg.clone()),
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
                 results.push(json!({
                     "path": p,
                     "ok": false,
-                    "error": format!("Blocked: {}", reason.message),
+                    "error": err_msg,
                 }));
                 continue;
             }
         };
 
         let sz = target.size_bytes;
+        let kind = if target.is_dir {
+            "recycle_dir"
+        } else {
+            "recycle_file"
+        };
+        let canon_str = target.canonical_path.to_string_lossy().to_string();
         match recycle_canonical_target(&target) {
             Ok(()) => {
                 moved_count += 1;
                 estimated_freed_bytes = estimated_freed_bytes.saturating_add(sz);
                 let mb = ((sz as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: kind.to_string(),
+                            original_path: canon_str,
+                            size: sz,
+                            mtime: target.mtime_secs,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "ok".to_string(),
+                            error: None,
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
                 results.push(json!({
                     "path": p,
                     "ok": true,
@@ -471,6 +526,25 @@ pub fn recycle_paths(paths: &[String]) -> Value {
             }
             Err(e) => {
                 failed_count += 1;
+                if let Some(dir) = data_dir {
+                    let _ = journal::append_record(
+                        dir,
+                        &JournalRecord {
+                            item_id: journal::new_item_id(),
+                            session_id: session_id.clone(),
+                            timestamp: journal::now_rfc3339(),
+                            action_kind: kind.to_string(),
+                            original_path: canon_str,
+                            size: sz,
+                            mtime: target.mtime_secs,
+                            plan_id: plan_id.map(str::to_string),
+                            result: "error".to_string(),
+                            error: Some(e.clone()),
+                            restored_path: None,
+                            restored_item_id: None,
+                        },
+                    );
+                }
                 results.push(json!({
                     "path": p,
                     "ok": false,
@@ -491,6 +565,7 @@ pub fn recycle_paths(paths: &[String]) -> Value {
     let freed_mb = ((estimated_freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
     let measured_freed_mb = ((measured_freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
     json!({
+        "session_id": session_id,
         "moved_count": moved_count,
         "failed_count": failed_count,
         "freed_mb": freed_mb,
@@ -1870,12 +1945,48 @@ pub fn build_section_plan_with_store(
 }
 
 pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
+    execute_plan_items_with_journal(items, None, None)
+}
+
+pub fn execute_plan_items_with_journal(
+    items: Vec<PlannedItem>,
+    data_dir: Option<&Path>,
+    plan_id: Option<&str>,
+) -> Value {
     let t0 = Instant::now();
+    let session_id = journal::new_session_id();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut freed_mb = 0.0f64;
     let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
+
+    let log_journal = |action_kind: &str,
+                       original_path: String,
+                       size: u64,
+                       mtime: Option<u64>,
+                       result: &str,
+                       error: Option<String>| {
+        if let Some(dir) = data_dir {
+            let _ = journal::append_record(
+                dir,
+                &JournalRecord {
+                    item_id: journal::new_item_id(),
+                    session_id: session_id.clone(),
+                    timestamp: journal::now_rfc3339(),
+                    action_kind: action_kind.to_string(),
+                    original_path,
+                    size,
+                    mtime,
+                    plan_id: plan_id.map(str::to_string),
+                    result: result.to_string(),
+                    error,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            );
+        }
+    };
 
     // Snapshot disk free space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
@@ -1900,18 +2011,51 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 let target_trimmed = it.target.trim();
                 if target_trimmed.is_empty() {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Blocked: Empty Path"}));
+                    let msg = "Blocked: Empty Path".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 if let Some(reason) = check_path_syntactic(target_trimmed) {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason.message)}));
+                    let msg = format!("Blocked: {}", reason.message);
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let path_obj = Path::new(target_trimmed);
                 if !path_obj.exists() {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Already deleted / not found"}));
+                    let msg = "Already deleted / not found".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
 
@@ -1920,20 +2064,44 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                     Ok(c) => c,
                     Err(reason) => {
                         failed += 1;
-                        logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason.message)}));
+                        let msg = format!("Blocked: {}", reason.message);
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(
+                            json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                        );
                         continue;
                     }
                 };
+
+                let canon_str = canonical.canonical_path.to_string_lossy().to_string();
 
                 // TOCTOU re-validation: verify size & mtime haven't changed since planning
                 if let Some(expected_sz) = it.snapshot_size_bytes {
                     if !canonical.is_dir && canonical.size_bytes != expected_sz {
                         failed += 1;
+                        let msg =
+                            "Blocked: file size changed since plan was created (please re-plan)"
+                                .to_string();
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
                         logs.push(json!({
                             "id": it.id,
                             "target": it.target,
                             "ok": false,
-                            "message": "Blocked: file size changed since plan was created (please re-plan)"
+                            "message": msg
                         }));
                         continue;
                     }
@@ -1941,11 +2109,22 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 if let Some(expected_mtime) = it.snapshot_mtime_secs {
                     if canonical.mtime_secs != Some(expected_mtime) {
                         failed += 1;
+                        let msg =
+                            "Blocked: item was modified since plan was created (please re-plan)"
+                                .to_string();
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
                         logs.push(json!({
                             "id": it.id,
                             "target": it.target,
                             "ok": false,
-                            "message": "Blocked: item was modified since plan was created (please re-plan)"
+                            "message": msg
                         }));
                         continue;
                     }
@@ -1957,10 +2136,26 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                         estimated_freed_bytes =
                             estimated_freed_bytes.saturating_add(canonical.size_bytes);
                         freed_mb += it.size_mb;
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "ok",
+                            None,
+                        );
                         logs.push(json!({"id": it.id, "target": it.target, "ok": true, "message": format!("Moved to Recycle Bin ({:.2} MB)", it.size_mb)}));
                     }
                     Err(e) => {
                         failed += 1;
+                        log_journal(
+                            &it.kind,
+                            canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                            "error",
+                            Some(e.clone()),
+                        );
                         logs.push(
                             json!({"id": it.id, "target": it.target, "ok": false, "message": e}),
                         );
@@ -1971,7 +2166,18 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 let parts: Vec<&str> = it.target.splitn(2, "||").collect();
                 if parts.len() != 2 {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Invalid git_worktree_remove target format"}));
+                    let msg = "Invalid git_worktree_remove target format".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let (repo, wt_path) = (parts[0].trim(), parts[1].trim());
@@ -1979,12 +2185,24 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                     Ok(()) => {
                         succeeded += 1;
                         freed_mb += it.size_mb;
+                        log_journal(&it.kind, wt_path.to_string(), 0, None, "ok", None);
                         logs.push(json!({"id": it.id, "target": wt_path, "ok": true, "message": "Removed clean Git worktree safely"}));
                     }
                     Err(reason) => {
                         failed += 1;
                         let br = reason.to_block_reason();
-                        logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": format!("Blocked: {}", br.message)}));
+                        let msg = format!("Blocked: {}", br.message);
+                        log_journal(
+                            &it.kind,
+                            wt_path.to_string(),
+                            0,
+                            None,
+                            "blocked",
+                            Some(msg.clone()),
+                        );
+                        logs.push(
+                            json!({"id": it.id, "target": wt_path, "ok": false, "message": msg}),
+                        );
                     }
                 }
             }
@@ -1992,25 +2210,72 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 let parts: Vec<&str> = it.target.splitn(2, "||").collect();
                 if parts.len() != 2 {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Invalid git_branch_delete target format (expected repo||branch)"}));
+                    let msg = "Invalid git_branch_delete target format (expected repo||branch)"
+                        .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let (repo, branch) = (parts[0].trim(), parts[1].trim());
                 if let Err(reason) = validate_safe_branch_delete(repo, branch) {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason)}));
+                    let msg = format!("Blocked: {}", reason);
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let repo_path = Path::new(repo);
                 if !repo_path.exists() {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Repository path not found"}));
+                    let msg = "Repository path not found".to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 let safe_merged = list_safe_merged_branches(repo_path);
                 if !safe_merged.iter().any(|b| b == branch) {
                     failed += 1;
-                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Blocked: working tree is dirty or branch is not safely merged into HEAD"}));
+                    let msg =
+                        "Blocked: working tree is dirty or branch is not safely merged into HEAD"
+                            .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": msg}),
+                    );
                     continue;
                 }
                 // Strictly execute `git branch -d -- <branch>` (NEVER `-D`)
@@ -2021,16 +2286,41 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 match out {
                     Ok(o) if o.status.success() => {
                         succeeded += 1;
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "ok",
+                            None,
+                        );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": true, "message": format!("Safely deleted merged local branch '{}' via `git branch -d`", branch)}));
                     }
                     Ok(o) => {
                         failed += 1;
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "error",
+                            Some(err.clone()),
+                        );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
                     Err(e) => {
                         failed += 1;
-                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": e.to_string()}));
+                        let err = e.to_string();
+                        log_journal(
+                            &it.kind,
+                            format!("{} ({})", repo, branch),
+                            0,
+                            None,
+                            "error",
+                            Some(err.clone()),
+                        );
+                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
                 }
             }
@@ -2038,11 +2328,22 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                 let target_path = Path::new(it.target.trim());
                 if !is_allowlisted_cache_dir(target_path) {
                     failed += 1;
+                    let msg =
+                        "Blocked: run_cache_clean target is not in the server cache allowlist"
+                            .to_string();
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(msg.clone()),
+                    );
                     logs.push(json!({
                         "id": it.id,
                         "target": it.target,
                         "ok": false,
-                        "message": "Blocked: run_cache_clean target is not in the server cache allowlist"
+                        "message": msg
                     }));
                     continue;
                 }
@@ -2054,14 +2355,31 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                         let p = entry.path();
                         if let Ok(target) = check_deletable(&p) {
                             if !target.is_dir {
+                                let canon_str = target.canonical_path.to_string_lossy().to_string();
                                 match recycle_canonical_target(&target) {
                                     Ok(()) => {
                                         cleared += 1;
                                         cleared_bytes =
                                             cleared_bytes.saturating_add(target.size_bytes);
+                                        log_journal(
+                                            "run_cache_clean_item",
+                                            canon_str,
+                                            target.size_bytes,
+                                            target.mtime_secs,
+                                            "ok",
+                                            None,
+                                        );
                                     }
-                                    Err(_) => {
+                                    Err(e) => {
                                         child_failed += 1;
+                                        log_journal(
+                                            "run_cache_clean_item",
+                                            canon_str,
+                                            target.size_bytes,
+                                            target.mtime_secs,
+                                            "error",
+                                            Some(e),
+                                        );
                                     }
                                 }
                             }
@@ -2081,11 +2399,20 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
             }
             _ => {
                 failed += 1;
+                let msg = format!("Blocked: unsupported action kind '{}'", it.kind);
+                log_journal(
+                    &it.kind,
+                    it.target.clone(),
+                    0,
+                    None,
+                    "blocked",
+                    Some(msg.clone()),
+                );
                 logs.push(json!({
                     "id": it.id,
                     "target": it.target,
                     "ok": false,
-                    "message": format!("Blocked: unsupported action kind '{}'", it.kind)
+                    "message": msg
                 }));
             }
         }
@@ -2104,6 +2431,7 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
         ((measured_freed_bytes as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
 
     json!({
+        "session_id": session_id,
         "engine": "ATLAS Rust Native Executor (COM IFileOperation Recycle Bin)",
         "elapsed_ms": t0.elapsed().as_millis(),
         "succeeded": succeeded,

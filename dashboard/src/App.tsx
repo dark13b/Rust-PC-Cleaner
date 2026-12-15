@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
-  Wrench, History, Settings, Search, RefreshCw, Menu, X, Compass,
+  Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
   Command, Volume2, VolumeX,
 } from 'lucide-react';
 import {
@@ -26,6 +26,7 @@ import {
 import {
   CleanupPlannerPage, SkillsAndToolsPage, AuditHistoryPage, SettingsPage,
 } from './pages/PlanningAndMeta';
+import { HistoryAndUndoPage, UndoLastCleanupBar } from './pages/HistoryAndUndo';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
 
@@ -47,6 +48,7 @@ const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
   { id: 'cleanup', icon: Trash2 },
   { id: 'tools', icon: Wrench },
   { id: 'history', icon: History },
+  { id: 'undo', icon: RotateCcw },
   { id: 'settings', icon: Settings },
 ];
 
@@ -193,7 +195,17 @@ function AtlasShell() {
       scanStatus,
     };
     switch (page) {
-      case 'command': return <CommandCenterPage {...props} />;
+      case 'command':
+        return (
+          <>
+            <UndoLastCleanupBar
+              onNavigateHistory={() => setPage('undo')}
+              onRestored={loadBundle}
+              onToast={showToast}
+            />
+            <CommandCenterPage {...props} />
+          </>
+        );
       case 'storage': return <StorageExplorerPage {...props} />;
       case 'files': return <FileIntelligencePage {...props} />;
       case 'duplicates': return <DuplicateFinderPage {...props} />;
@@ -210,6 +222,7 @@ function AtlasShell() {
       case 'cleanup': return <CleanupPlannerPage {...props} />;
       case 'tools': return <SkillsAndToolsPage {...props} />;
       case 'history': return <AuditHistoryPage {...props} />;
+      case 'undo': return <HistoryAndUndoPage onRestored={loadBundle} onToast={showToast} />;
       case 'settings': return <SettingsPage {...props} />;
     }
   };
@@ -220,8 +233,8 @@ function AtlasShell() {
       <ToastBanner message={toast} />
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 start-0 z-40 w-64 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
-          mobileNav ? 'translate-x-0' : 'ltr:-translate-x-full rtl:translate-x-full'
+        className={`fixed inset-y-0 start-0 z-40 w-64 shrink-0 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
+          mobileNav ? 'translate-x-0' : 'max-lg:ltr:-translate-x-full max-lg:rtl:translate-x-full'
         }`}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-[#F1EFEA]">
