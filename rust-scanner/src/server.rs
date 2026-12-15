@@ -1,6 +1,7 @@
 use crate::action::{
-    build_recycle_plan_for_paths, build_section_plan_with_store, execute_plan_items_with_journal,
-    recycle_paths_with_journal, validate_duplicate_group_recycle, PlanStore,
+    build_recycle_plan_for_paths_with_data_dir, build_section_plan_with_store,
+    execute_plan_items_with_journal, recycle_paths_with_journal, validate_duplicate_group_recycle,
+    PlanStore,
 };
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
@@ -10,6 +11,9 @@ use crate::index::FolderSizeDelta;
 use crate::mft;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
+use crate::settings::{
+    ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
+};
 use crate::sync::sync_after_recycle;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderName, Method, StatusCode, Uri};
@@ -241,6 +245,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/history", get(api_history))
         .route("/api/restore", post(api_restore))
         .route("/api/open-folder", post(api_open_folder))
+        .route("/api/settings", get(api_get_settings).put(api_put_settings))
+        .route("/api/duplicates/ignore", post(api_duplicates_ignore))
+        .route("/api/duplicates/unignore", post(api_duplicates_unignore))
         .fallback(serve_embedded_spa)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -670,8 +677,11 @@ async fn api_recycle_plan(
         );
     }
     let paths = req.paths;
-    let Ok((stored, body)) =
-        tokio::task::spawn_blocking(move || build_recycle_plan_for_paths(&paths)).await
+    let data_dir = state.data_dir.clone();
+    let Ok((stored, body)) = tokio::task::spawn_blocking(move || {
+        build_recycle_plan_for_paths_with_data_dir(&paths, Some(&data_dir))
+    })
+    .await
     else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -846,6 +856,80 @@ async fn api_recycle(
             "error": "Direct path recycling is disabled. Provide {plan_id, item_ids} from a server plan or {group_hash, paths} for verified duplicates."
         })),
     )
+}
+
+#[derive(Deserialize)]
+struct DuplicateIgnoreRequest {
+    hash_sha256: String,
+}
+
+async fn api_get_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let data_dir = state.data_dir.clone();
+    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({})))
+}
+
+async fn api_put_settings(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AtlasSettings>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || save_settings(&data_dir, &payload)).await;
+    match res {
+        Ok(Ok(saved)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to save settings"})),
+        ),
+    }
+}
+
+async fn api_duplicates_ignore(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DuplicateIgnoreRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res =
+        tokio::task::spawn_blocking(move || ignore_duplicate_group(&data_dir, &req.hash_sha256))
+            .await;
+    match res {
+        Ok(Ok(saved)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to ignore duplicate group"})),
+        ),
+    }
+}
+
+async fn api_duplicates_unignore(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DuplicateIgnoreRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res =
+        tokio::task::spawn_blocking(move || unignore_duplicate_group(&data_dir, &req.hash_sha256))
+            .await;
+    match res {
+        Ok(Ok(saved)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to unignore duplicate group"})),
+        ),
+    }
 }
 
 async fn api_section_prompt_plan(
@@ -1541,5 +1625,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&work_dir);
         let _ = fs::remove_file(state.data_dir.join(crate::journal::JOURNAL_FILENAME));
+    }
+
+    #[tokio::test]
+    async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
+        let (app, state) = test_app();
+
+        // Missing token -> 401
+        let unauth_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // PUT /api/settings with token -> 200 and persisted
+        let put_body = json!({
+            "exclusions": ["*.bak", "D:\\KeepThis"],
+            "min_project_age_days": 21,
+            "ignored_duplicate_groups": [],
+            "font_scale": 125,
+            "reduced_motion": true
+        });
+        let put_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(put_body.to_string()))
+            .unwrap();
+        let put_resp = app.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_bytes = put_resp.into_body().collect().await.unwrap().to_bytes();
+        let put_json: Value = serde_json::from_slice(&put_bytes).unwrap();
+        assert_eq!(put_json["font_scale"], 125);
+        assert_eq!(put_json["min_project_age_days"], 21);
+
+        // POST /api/duplicates/ignore -> persists hash
+        let ign_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/duplicates/ignore")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"hash_sha256":"abc12345"}"#))
+            .unwrap();
+        let ign_resp = app.clone().oneshot(ign_req).await.unwrap();
+        assert_eq!(ign_resp.status(), StatusCode::OK);
+        let ign_bytes = ign_resp.into_body().collect().await.unwrap().to_bytes();
+        let ign_json: Value = serde_json::from_slice(&ign_bytes).unwrap();
+        assert_eq!(ign_json["ignored_duplicate_groups"], json!(["abc12345"]));
+
+        // GET /api/settings reflects both
+        let get_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let get_resp = app.oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+        let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(get_json["font_scale"], 125);
+        assert_eq!(get_json["ignored_duplicate_groups"], json!(["abc12345"]));
     }
 }

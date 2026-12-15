@@ -2315,6 +2315,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
 
     let mut add_cleanup = |title: String,
                            bucket_type: &str,
+                           risk: &str,
                            risk_tier: &str,
                            timeline: &str,
                            gb: f64,
@@ -2334,6 +2335,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "id": id,
             "title": title,
             "category": bucket_type,
+            "risk": risk,
             "risk_tier": risk_tier,
             "timeline": timeline,
             "recoverable_gb": round_dp(gb, 3),
@@ -2347,10 +2349,10 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "item_count": count_label,
             "approval_required": true,
         }));
-        let cls_lbl = if risk_tier == "Low-Risk" {
+        let cls_lbl = if risk == "safe" {
             "Safe Cleanup Candidate"
-        } else if risk_tier == "Archive" {
-            "Archive Recommended"
+        } else if risk == "advanced" {
+            "Advanced Review Required"
         } else {
             "Review Required"
         };
@@ -2362,7 +2364,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             confidence,
             gb,
             perf_benefit,
-            risk_tier,
+            risk,
             what_changes.to_string(),
             evidence,
             "None (disjoint bucket)",
@@ -2380,6 +2382,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         add_cleanup(
             "Clear User Temp Files & Old Crash Dumps".to_string(),
             "Cache & Temp Cleanup",
+            "safe",
             "Low-Risk",
             "Quick Wins",
             temp_gb + dump_gb,
@@ -2399,14 +2402,15 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             add_cleanup(
                 "Empty Windows Recycle Bin".to_string(),
                 "Cache & Temp Cleanup",
-                "Low-Risk",
+                "moderate",
+                "Moderate-Risk",
                 "Quick Wins",
                 rb_gb,
                 "High",
                 "Permanently clears already-deleted items sitting in $Recycle.Bin.",
                 "Items were previously sent to Recycle Bin by the user.",
                 "Immediate free space recovery",
-                "Low — verify nothing needed is inside before emptying",
+                "Moderate — verify nothing needed is inside before emptying",
                 "Not reversible once emptied",
                 format!("{} items consuming {:.2} GB", rb_cnt, rb_gb),
                 format!("{} items", rb_cnt),
@@ -2430,6 +2434,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
                 "Prune Reproducible Package Manager Caches (npm/pnpm/pip/uv/cargo/bun/nuget)"
                     .to_string(),
                 "Dev Environment Cleanup",
+                "safe",
                 "Low-Risk",
                 "Quick Wins",
                 pkg_gb,
@@ -2456,15 +2461,16 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         if ai_gb > 0.1 {
             add_cleanup(
                 "Review & Prune Unused Local AI Model Caches (HuggingFace / Ollama)".to_string(),
-                "Dev Environment Cleanup",
-                "Moderate-Risk",
+                "AI Model Caches",
+                "advanced",
+                "Advanced",
                 "This Week",
                 ai_gb,
                 "Medium",
                 "Removes unused local LLM/diffusion weights while keeping active models.",
-                "AI weights are reproducible but large to re-download.",
+                "AI weights are large to re-download and must be explicitly selected.",
                 "Major storage relief on primary drive",
-                "Medium — requires re-downloading if needed again",
+                "Advanced — requires re-downloading large weights if needed again",
                 "Re-downloadable from HuggingFace/Ollama",
                 format!("{:.2} GB in local AI model stores", ai_gb),
                 "AI model stores".to_string(),
@@ -2482,6 +2488,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         add_cleanup(
             "Remove Verified Exact Duplicate Files (BLAKE3 Confirmed)".to_string(),
             "Duplicate Removal",
+            "safe",
             "Low-Risk",
             "Quick Wins",
             dup_gb,
@@ -2507,15 +2514,16 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             + unnec["incomplete_downloads"]["count"].as_u64().unwrap_or(0);
         add_cleanup(
             "Remove Obsolete Installers (>30d) & Incomplete Downloads".to_string(),
-            "Cache & Temp Cleanup",
-            "Low-Risk",
-            "Quick Wins",
+            "Downloads & Installers",
+            "advanced",
+            "Advanced",
+            "This Week",
             inst_gb + inc_gb,
             "High",
             "Moves old .exe/.msi installers in Downloads and .crdownload/.part files to Recycle Bin.",
-            "Installers are rarely needed once software is installed; partial downloads are broken.",
+            "Downloads and installers are user-initiated files and require explicit opt-in.",
             "Cleans Downloads and frees C: drive space",
-            "Very low",
+            "Advanced — review before removing installers you may want offline",
             "Reversible via Recycle Bin",
             format!("Installers: {:.2} GB, Partial: {:.2} GB", inst_gb, inc_gb),
             format!("{} files", cnt),
@@ -2531,16 +2539,17 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             .unwrap_or(0);
         add_cleanup(
             "Archive or Remove Old Compressed Archives (>90d) in Downloads".to_string(),
-            "Archiving",
-            "Archive",
+            "Downloads & Installers",
+            "advanced",
+            "Advanced",
             "This Week",
             arch_gb,
             "Medium",
             "Move large old .zip/.rar/.7z/.iso files out of Downloads or remove if already extracted.",
-            "Downloads often accumulates extracted archives that stay indefinitely.",
+            "Downloads archives may contain user-authored or unique files; opt-in only.",
             "Frees primary drive space",
-            "Low when moved to archive",
-            "Fully reversible",
+            "Advanced — verify contents are extracted or backed up first",
+            "Reversible via Recycle Bin",
             format!("{} archives totaling {:.2} GB", cnt, arch_gb),
             format!("{} files", cnt),
         );
@@ -2556,6 +2565,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         add_cleanup(
             "Clean Reproducible Project Caches (Intermediate / DerivedDataCache / Media Cache)".to_string(),
             "Dev Environment Cleanup",
+            "moderate",
             "Moderate-Risk",
             "This Week",
             pcache_gb,
@@ -2563,7 +2573,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "Removes generated build/render caches for inactive creative/Unreal projects while keeping all source files intact.",
             "Generated caches can be rebuilt from source projects.",
             "Recovers substantial space without touching source assets",
-            "Medium — next project open will rebuild shaders/caches",
+            "Moderate — next project open will rebuild shaders/caches",
             "Reproducible from project source",
             format!("{} cache directories totaling {:.2} GB", cnt, pcache_gb),
             format!("{} dirs", cnt),
@@ -2594,6 +2604,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         add_cleanup(
             format!("Clean Up {} Inactive/Merged Git Worktree(s)", wt_inactive),
             "Git Worktree Cleanup",
+            "moderate",
             "Moderate-Risk",
             "This Week",
             (wt_mb / 1024.0).max(0.01),
@@ -2601,17 +2612,17 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "Runs `git worktree remove` only on verified merged/clean worktrees after approval.",
             "Eliminates redundant working trees and stale worktree metadata.",
             "Reduces dev clutter and frees disk space",
-            "Low for merged clean worktrees; verify unique commits first",
+            "Moderate — verify unique commits first",
             "Branches remain in Git history if merged",
             format!("{} inactive/completed secondary worktrees", wt_inactive),
             format!("{} worktrees", wt_inactive),
         );
     }
 
-    let low_risk_gb = round_dp(
+    let safe_gb = round_dp(
         cleanup_actions
             .iter()
-            .filter(|a| a["risk_tier"].as_str() == Some("Low-Risk"))
+            .filter(|a| a["risk"].as_str() == Some("safe"))
             .map(|a| a["recoverable_gb"].as_f64().unwrap_or(0.0))
             .sum(),
         2,
@@ -2619,20 +2630,22 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
     let mod_risk_gb = round_dp(
         cleanup_actions
             .iter()
-            .filter(|a| a["risk_tier"].as_str() == Some("Moderate-Risk"))
+            .filter(|a| a["risk"].as_str() == Some("moderate"))
             .map(|a| a["recoverable_gb"].as_f64().unwrap_or(0.0))
             .sum(),
         2,
     );
-    let archive_gb = round_dp(
+    let advanced_gb = round_dp(
         cleanup_actions
             .iter()
-            .filter(|a| a["risk_tier"].as_str() == Some("Archive"))
+            .filter(|a| a["risk"].as_str() == Some("advanced"))
             .map(|a| a["recoverable_gb"].as_f64().unwrap_or(0.0))
             .sum(),
         2,
     );
-    let total_rec_gb = round_dp(low_risk_gb + mod_risk_gb + archive_gb, 2);
+    let low_risk_gb = safe_gb;
+    let archive_gb = advanced_gb;
+    let total_rec_gb = round_dp(safe_gb + mod_risk_gb + advanced_gb, 2);
 
     // Health scores
     let c_used = storage["drives"]
@@ -2781,6 +2794,9 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "generated_at": now,
             "totals": {
                 "total_recoverable_gb": total_rec_gb,
+                "safe_gb": safe_gb,
+                "moderate_gb": mod_risk_gb,
+                "advanced_gb": advanced_gb,
                 "low_risk_gb": low_risk_gb,
                 "moderate_risk_gb": mod_risk_gb,
                 "archive_gb": archive_gb,

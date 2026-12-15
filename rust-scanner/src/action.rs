@@ -1,8 +1,8 @@
 use crate::journal::{self, JournalRecord};
 use crate::paths::safe_read_json;
 use crate::safety::{
-    self, canonicalize_with_winapi, check_deletable, check_path_syntactic, extract_volume_root,
-    normalize_path_lower,
+    self, canonicalize_with_winapi, check_deletable, check_deletable_with_context,
+    check_path_syntactic, extract_volume_root, normalize_path_lower, SafetyContext,
 };
 use chrono::DateTime;
 use rayon::prelude::*;
@@ -423,11 +423,16 @@ pub fn is_allowlisted_cache_dir(path: &Path) -> bool {
         .any(|allowed| allowed == &norm)
 }
 
-/// Safely moves user-confirmed paths to the Windows Recycle Bin via COM `IFileOperation`
-/// (`FOFX_RECYCLEONDELETE`), enforcing `safety::check_deletable` on every item and running
-/// each item isolated so one failure never aborts the rest of the batch.
 pub fn recycle_paths(paths: &[String]) -> Value {
     recycle_paths_with_journal(paths, None, None)
+}
+
+/// Safely moves user-confirmed paths to the Windows Recycle Bin via COM `IFileOperation`
+/// (`FOFX_RECYCLEONDELETE`), enforcing `safety::check_deletable_with_context` (including user
+/// exclusions from `settings.json`) on every item and running each item isolated so one failure
+/// never aborts the rest of the batch.
+pub fn recycle_paths_with_data_dir(paths: &[String], data_dir: Option<&Path>) -> Value {
+    recycle_paths_with_journal(paths, data_dir, None)
 }
 
 pub fn recycle_paths_with_journal(
@@ -440,6 +445,10 @@ pub fn recycle_paths_with_journal(
     let mut estimated_freed_bytes: u64 = 0;
     let mut moved_count: usize = 0;
     let mut failed_count: usize = 0;
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
 
     // Snapshot free disk space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
@@ -454,7 +463,7 @@ pub fn recycle_paths_with_journal(
 
     for raw_p in paths {
         let p = raw_p.trim();
-        let target = match check_deletable(Path::new(p)) {
+        let target = match check_deletable_with_context(Path::new(p), &safety_ctx) {
             Ok(t) => t,
             Err(reason) => {
                 failed_count += 1;
@@ -482,6 +491,7 @@ pub fn recycle_paths_with_journal(
                     "path": p,
                     "ok": false,
                     "error": err_msg,
+                    "block_code": reason.code,
                 }));
                 continue;
             }
@@ -1202,6 +1212,58 @@ fn load_json(data_dir: &Path, name: &str) -> Value {
     safe_read_json(&data_dir.join(name)).unwrap_or(Value::Null)
 }
 
+fn default_risk_tier() -> String {
+    "moderate".to_string()
+}
+
+fn default_item_category() -> String {
+    "General".to_string()
+}
+
+/// Classifies a filesystem path into WS5 risk tiers: `"safe" | "moderate" | "advanced"`.
+/// AI models, Downloads, old installers, and user-authored folders are always `"advanced"`.
+pub fn classify_path_risk(path: &str) -> &'static str {
+    let norm = normalize_path_lower(path);
+    // Advanced: AI models, Downloads, installers, user-authored libraries
+    if norm.contains("\\downloads\\")
+        || norm.contains("\\documents\\")
+        || norm.contains("\\desktop\\")
+        || norm.contains("\\pictures\\")
+        || norm.contains("\\videos\\")
+        || norm.contains("\\music\\")
+        || norm.contains("\\.ollama\\")
+        || norm.contains("\\huggingface\\")
+        || norm.contains("\\lm-studio\\")
+        || norm.contains("\\comfyui\\")
+        || norm.ends_with(".exe")
+        || norm.ends_with(".msi")
+        || norm.ends_with(".msix")
+        || norm.ends_with(".iso")
+        || norm.ends_with(".gguf")
+        || norm.ends_with(".safetensors")
+        || norm.ends_with(".ckpt")
+    {
+        return "advanced";
+    }
+    // Safe: transient temp/crash dumps and reproducible package caches
+    if norm.contains("\\temp\\")
+        || norm.contains("\\tmp\\")
+        || norm.contains("\\crashdumps\\")
+        || norm.contains("\\npm-cache\\")
+        || norm.contains("\\pip\\cache\\")
+        || norm.contains("\\uv\\cache\\")
+        || norm.contains("\\yarn\\cache\\")
+        || norm.contains("\\pnpm\\store\\")
+        || norm.contains("\\inetcache\\")
+        || norm.ends_with(".tmp")
+        || norm.ends_with(".dmp")
+        || norm.ends_with(".mdmp")
+    {
+        return "safe";
+    }
+    "moderate"
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PlannedItem {
     pub id: String,
@@ -1210,6 +1272,12 @@ pub struct PlannedItem {
     pub target: String,
     pub size_mb: f64,
     pub reason: String,
+    #[serde(default = "default_risk_tier")]
+    pub risk: String, // "safe" | "moderate" | "advanced"
+    #[serde(default = "default_item_category")]
+    pub category: String,
+    #[serde(default)]
+    pub excluded_by_rule: bool,
     pub exists_live: bool,
     pub blocked_reason: Option<String>,
     /// Server-side TOCTOU snapshot captured at plan creation time.
@@ -1282,8 +1350,20 @@ fn capture_live_snapshot(path: &str) -> (Option<u64>, Option<u64>) {
 /// Forgotten Files, Inspector drawer). Every path is checked with `safety::check_deletable` and
 /// snapshotted for TOCTOU verification.
 pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
+    build_recycle_plan_for_paths_with_data_dir(paths, None)
+}
+
+pub fn build_recycle_plan_for_paths_with_data_dir(
+    paths: &[String],
+    data_dir: Option<&Path>,
+) -> (StoredPlan, Value) {
     let plan_id = generate_plan_id();
     let mut items: Vec<PlannedItem> = Vec::with_capacity(paths.len());
+    let mut excluded_by_rules_count = 0usize;
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
 
     for (idx, raw) in paths.iter().take(100).enumerate() {
         let p = raw.trim().to_string();
@@ -1291,22 +1371,32 @@ pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
         let exists = path_obj.exists();
         let is_dir = path_obj.is_dir();
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
-        let (size_mb, blocked) = match check_deletable(path_obj) {
-            Ok(target) => (
-                ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
-                None,
-            ),
-            Err(reason) => (
-                snap_sz
-                    .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
-                    .unwrap_or(0.0),
-                Some(reason.message),
-            ),
-        };
+        let (size_mb, blocked, excluded_by_rule) =
+            match check_deletable_with_context(path_obj, &safety_ctx) {
+                Ok(target) => (
+                    ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
+                    None,
+                    false,
+                ),
+                Err(reason) => {
+                    let is_user_ex = reason.code == "user_excluded";
+                    if is_user_ex {
+                        excluded_by_rules_count += 1;
+                    }
+                    (
+                        snap_sz
+                            .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
+                            .unwrap_or(0.0),
+                        Some(reason.message),
+                        is_user_ex,
+                    )
+                }
+            };
         let label = path_obj
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| p.clone());
+        let risk = classify_path_risk(&p).to_string();
         items.push(PlannedItem {
             id: format!("REC-{}", idx + 1),
             kind: if is_dir {
@@ -1318,6 +1408,9 @@ pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
             target: p,
             size_mb,
             reason: "User-selected item for Recycle Bin".to_string(),
+            risk,
+            category: "Direct Selection".to_string(),
+            excluded_by_rule,
             exists_live: exists,
             blocked_reason: blocked,
             snapshot_size_bytes: snap_sz,
@@ -1339,6 +1432,7 @@ pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
         "expires_in_seconds": PLAN_TTL.as_secs(),
         "executable_count": safe_count,
         "blocked_protected_count": blocked_count,
+        "excluded_by_rules_count": excluded_by_rules_count,
         "items": items,
     });
     (stored, body)
@@ -1443,6 +1537,12 @@ pub fn build_section_plan_with_store(
     let mut items: Vec<PlannedItem> = Vec::new();
     let mut live_checked = 0usize;
     let mut already_deleted = 0usize;
+    let mut excluded_by_rules_count = 0usize;
+    let settings = crate::settings::load_settings(data_dir);
+    let safety_ctx = SafetyContext {
+        settings_dir: Some(data_dir.to_path_buf()),
+        ..Default::default()
+    };
 
     let summary_msg: String = match section {
         "duplicates" => {
@@ -1451,8 +1551,17 @@ pub fn build_section_plan_with_store(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            let ignored_set: HashSet<String> = settings
+                .ignored_duplicate_groups
+                .iter()
+                .map(|h| h.to_lowercase())
+                .collect();
             let candidates: Vec<(String, String, f64, String, Option<String>)> = groups
                 .iter()
+                .filter(|g| {
+                    let h = g["hash_sha256"].as_str().unwrap_or("").to_lowercase();
+                    !ignored_set.contains(&h)
+                })
                 .flat_map(|g| {
                     let fmb = g["file_size_mb"].as_f64().unwrap_or(0.0);
                     let cat = g["category"].as_str().unwrap_or("File").to_string();
@@ -1506,7 +1615,17 @@ pub fn build_section_plan_with_store(
                 if prompt_mentions_image(&pl) && !cat.to_lowercase().contains("image") {
                     continue;
                 }
-                let blocked = check_deletable(Path::new(&p)).err().map(|r| r.message);
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
                 items.push(PlannedItem {
                     id: format!("DUP-{}", idx + 1),
@@ -1515,6 +1634,9 @@ pub fn build_section_plan_with_store(
                     target: p,
                     size_mb: (mb * 100.0).round() / 100.0,
                     reason: format!("Verified BLAKE3 redundant copy ({})", cat),
+                    risk: "safe".to_string(),
+                    category: "Duplicates".to_string(),
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
@@ -1525,7 +1647,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your prompt.",
+                "Smart filter live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your filter.",
                 live_checked, already_deleted, items.len()
             )
         }
@@ -1555,9 +1677,19 @@ pub fn build_section_plan_with_store(
                 if !is_safe_inactive {
                     continue;
                 }
-                let blocked = crate::project_guard::validate_worktree_removal(&repo, &path)
-                    .err()
-                    .map(|r| r.to_block_reason().message);
+                let (blocked, excluded_by_rule) =
+                    match crate::settings::check_exclusions_list(&path, &settings.exclusions) {
+                        Err(r) => {
+                            excluded_by_rules_count += 1;
+                            (Some(r.message), true)
+                        }
+                        Ok(()) => (
+                            crate::project_guard::validate_worktree_removal(&repo, &path)
+                                .err()
+                                .map(|r| r.to_block_reason().message),
+                            false,
+                        ),
+                    };
                 items.push(PlannedItem {
                     id: format!("WT-{}", idx + 1),
                     kind: "git_worktree_remove".to_string(),
@@ -1569,6 +1701,9 @@ pub fn build_section_plan_with_store(
                     target: format!("{}||{}", repo, path),
                     size_mb: mb,
                     reason: format!("{} · Clean working tree (0 uncommitted changes)", st),
+                    risk: "moderate".to_string(),
+                    category: "Git Worktrees".to_string(),
+                    excluded_by_rule,
                     exists_live: exists,
                     blocked_reason: blocked,
                     snapshot_size_bytes: None,
@@ -1576,7 +1711,7 @@ pub fn build_section_plan_with_store(
                 });
             }
             format!(
-                "Rust inspected {} secondary worktrees. {} clean/inactive worktree(s) ready for safe removal (all dirty worktrees strictly protected).",
+                "Smart filter inspected {} secondary worktrees. {} clean/inactive worktree(s) ready for safe removal (all dirty worktrees strictly protected).",
                 live_checked,
                 items.len()
             )
@@ -1644,8 +1779,30 @@ pub fn build_section_plan_with_store(
                 {
                     continue;
                 }
-                let blocked = check_deletable(Path::new(&p)).err().map(|r| r.message);
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+                let risk = classify_path_risk(&p).to_string();
+                let category = if pl_path.contains("\\downloads\\") {
+                    "Downloads & Installers"
+                } else if pl_path.contains("\\temp\\")
+                    || pl_path.ends_with(".tmp")
+                    || pl_path.ends_with(".dmp")
+                {
+                    "Temp & Caches"
+                } else {
+                    "Large Files"
+                }
+                .to_string();
                 items.push(PlannedItem {
                     id: format!("FIL-{}", idx + 1),
                     kind: "recycle_file".to_string(),
@@ -1653,6 +1810,9 @@ pub fn build_section_plan_with_store(
                     target: p,
                     size_mb: (mb * 100.0).round() / 100.0,
                     reason: format!("Live-verified active file ({:.1} MB)", mb),
+                    risk,
+                    category,
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
@@ -1663,7 +1823,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust live-verified {} files ({} already deleted). Matched {} active file(s) for review/cleanup.",
+                "Smart filter live-verified {} files ({} already deleted). Matched {} active file(s) for review/cleanup.",
                 live_checked, already_deleted, items.len()
             )
         }
@@ -1684,11 +1844,29 @@ pub fn build_section_plan_with_store(
                 if !ex || mb < min_mb {
                     continue;
                 }
-                if repro.contains("AI Models") && !prompt_mentions_ai_models(&pl) {
+                let is_ai_model = repro.contains("AI Models");
+                if is_ai_model && !prompt_mentions_ai_models(&pl) {
                     continue;
                 }
-                let blocked = check_deletable(Path::new(&p)).err().map(|r| r.message);
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+                let risk = if is_ai_model { "advanced" } else { "safe" }.to_string();
+                let category = if is_ai_model {
+                    "AI Model Caches"
+                } else {
+                    "Package Caches"
+                }
+                .to_string();
                 items.push(PlannedItem {
                     id: format!("CAC-{}", idx + 1),
                     kind: "recycle_dir".to_string(),
@@ -1696,6 +1874,9 @@ pub fn build_section_plan_with_store(
                     target: p,
                     size_mb: mb,
                     reason: format!("{} — safe to clear and auto-rebuilds on demand", repro),
+                    risk,
+                    category,
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
@@ -1724,6 +1905,9 @@ pub fn build_section_plan_with_store(
                             target: temp_dir,
                             size_mb: ((t_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
                             reason: "Transient temporary files safe to purge".to_string(),
+                            risk: "safe".to_string(),
+                            category: "Temp & Caches".to_string(),
+                            excluded_by_rule: false,
                             exists_live: true,
                             blocked_reason: None,
                             snapshot_size_bytes: None,
@@ -1733,7 +1917,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust live-checked {} reproducible dev/system cache locations. {} actionable cleanup item(s) ready.",
+                "Smart filter live-checked {} reproducible dev/system cache locations. {} actionable cleanup item(s) ready.",
                 live_checked,
                 items.len()
             )
@@ -1758,13 +1942,22 @@ pub fn build_section_plan_with_store(
                 }
                 let pg_cfg =
                     crate::project_guard::ProjectGuardConfig::from_settings(Some(data_dir));
-                let safety_ctx = safety::SafetyContext {
+                let pro_safety_ctx = SafetyContext {
+                    settings_dir: Some(data_dir.to_path_buf()),
                     min_project_age_days_override: Some(pg_cfg.min_project_age_days),
                     ..Default::default()
                 };
-                let blocked = safety::check_deletable_with_context(Path::new(&p), &safety_ctx)
-                    .err()
-                    .map(|r| r.message);
+                let (blocked, excluded_by_rule) =
+                    match check_deletable_with_context(Path::new(&p), &pro_safety_ctx) {
+                        Ok(_) => (None, false),
+                        Err(r) => {
+                            let is_ex = r.code == "user_excluded";
+                            if is_ex {
+                                excluded_by_rules_count += 1;
+                            }
+                            (Some(r.message), is_ex)
+                        }
+                    };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
                 items.push(PlannedItem {
                     id: format!("PRO-{}", idx + 1),
@@ -1777,6 +1970,9 @@ pub fn build_section_plan_with_store(
                     target: p,
                     size_mb: mb,
                     reason: "Reproducible project cache (Intermediate / DerivedDataCache / Media Cache) — original source files untouched".to_string(),
+                    risk: "moderate".to_string(),
+                    category: "Project Caches".to_string(),
+                    excluded_by_rule,
                     exists_live: true,
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
@@ -1787,7 +1983,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust verified {} generated project cache folders. All {} engineering/creative source assets remain strictly PROTECTED.",
+                "Smart filter verified {} generated project cache folders. All {} engineering/creative source assets remain strictly PROTECTED.",
                 live_checked, protected_count
             )
         }
@@ -1840,6 +2036,9 @@ pub fn build_section_plan_with_store(
                         reason:
                             "Merged local branch on clean working tree — safe `git branch -d` only"
                                 .to_string(),
+                        risk: "moderate".to_string(),
+                        category: "Git Branches".to_string(),
+                        excluded_by_rule: false,
                         exists_live: path_obj.exists(),
                         blocked_reason: blocked,
                         snapshot_size_bytes: None,
@@ -1854,7 +2053,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
+                "Smart filter inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
                 live_checked,
                 items.len()
             )
@@ -1868,6 +2067,16 @@ pub fn build_section_plan_with_store(
                 let title = it["title"].as_str().unwrap_or("").to_string();
                 let action = it["recommended_action"].as_str().unwrap_or("").to_string();
                 let gb = it["storage_impact_gb"].as_f64().unwrap_or(0.0);
+                let risk_str = it["risk_level"]
+                    .as_str()
+                    .unwrap_or("moderate")
+                    .to_lowercase();
+                let risk = match risk_str.as_str() {
+                    "safe" | "low-risk" | "low" => "safe",
+                    "advanced" | "archive" | "high" => "advanced",
+                    _ => "moderate",
+                }
+                .to_string();
                 let matches_sec = match section {
                     "git" => cat.contains("git"),
                     "hardware" => cat.contains("hardware"),
@@ -1887,6 +2096,9 @@ pub fn build_section_plan_with_store(
                             it["classification"].as_str().unwrap_or("Review"),
                             it["severity"].as_str().unwrap_or("Info")
                         ),
+                        risk,
+                        category: it["category"].as_str().unwrap_or("Advisory").to_string(),
+                        excluded_by_rule: false,
                         exists_live: true,
                         blocked_reason: None,
                         snapshot_size_bytes: None,
@@ -1895,7 +2107,7 @@ pub fn build_section_plan_with_store(
                 }
             }
             format!(
-                "Rust analyzed live '{}' section state for prompt '{}'. Generated {} targeted diagnostic/remediation recommendation(s).",
+                "Smart filter analyzed live '{}' section state for filter '{}'. Generated {} targeted diagnostic/remediation recommendation(s).",
                 section,
                 prompt.chars().take(60).collect::<String>(),
                 items.len()
@@ -1919,7 +2131,7 @@ pub fn build_section_plan_with_store(
     };
 
     let response = json!({
-        "engine": "ATLAS Native Rust Action Engine",
+        "engine": "ATLAS Native Rust Smart Filter",
         "plan_id": plan_id,
         "expires_in_seconds": PLAN_TTL.as_secs(),
         "section": section,
@@ -1935,6 +2147,7 @@ pub fn build_section_plan_with_store(
         "already_deleted_skipped": already_deleted,
         "executable_count": safe_items.len(),
         "blocked_protected_count": blocked_cnt,
+        "excluded_by_rules_count": excluded_by_rules_count,
         "estimated_reclaim_mb": (total_mb * 100.0).round() / 100.0,
         "estimated_reclaim_gb": (total_mb / 1024.0 * 100.0).round() / 100.0,
         "summary": summary_msg,
@@ -1946,6 +2159,10 @@ pub fn build_section_plan_with_store(
 
 pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
     execute_plan_items_with_journal(items, None, None)
+}
+
+pub fn execute_plan_items_with_data_dir(items: Vec<PlannedItem>, data_dir: Option<&Path>) -> Value {
+    execute_plan_items_with_journal(items, data_dir, None)
 }
 
 pub fn execute_plan_items_with_journal(
@@ -1960,6 +2177,10 @@ pub fn execute_plan_items_with_journal(
     let mut freed_mb = 0.0f64;
     let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
+    let safety_ctx = SafetyContext {
+        settings_dir: data_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
 
     let log_journal = |action_kind: &str,
                        original_path: String,
@@ -2059,8 +2280,8 @@ pub fn execute_plan_items_with_journal(
                     continue;
                 }
 
-                // Re-validate safety via safety::check_deletable
-                let canonical = match check_deletable(path_obj) {
+                // Re-validate safety via safety::check_deletable_with_context (enforces user exclusions too)
+                let canonical = match check_deletable_with_context(path_obj, &safety_ctx) {
                     Ok(c) => c,
                     Err(reason) => {
                         failed += 1;
@@ -2353,7 +2574,7 @@ pub fn execute_plan_items_with_journal(
                 if let Ok(rd) = fs::read_dir(target_path) {
                     for entry in rd.flatten().take(300) {
                         let p = entry.path();
-                        if let Ok(target) = check_deletable(&p) {
+                        if let Ok(target) = check_deletable_with_context(&p, &safety_ctx) {
                             if !target.is_dir {
                                 let canon_str = target.canonical_path.to_string_lossy().to_string();
                                 match recycle_canonical_target(&target) {
@@ -2600,6 +2821,9 @@ mod tests {
                 target: nonexistent.to_string(),
                 size_mb: 12.5,
                 reason: "Test non-existent target".to_string(),
+                risk: "safe".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -2612,6 +2836,9 @@ mod tests {
                 target: r"D:\Projects\drawing.DWG".to_string(),
                 size_mb: 5.0,
                 reason: "Test protected extension".to_string(),
+                risk: "advanced".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -2624,6 +2851,9 @@ mod tests {
                 target: "".to_string(),
                 size_mb: 1.0,
                 reason: "Test empty target".to_string(),
+                risk: "moderate".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: false,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -2918,6 +3148,9 @@ mod tests {
                 target: format!("{}||main", repo),
                 size_mb: 0.0,
                 reason: "test".to_string(),
+                risk: "moderate".to_string(),
+                category: "Git Branches".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -2930,6 +3163,9 @@ mod tests {
                 target: format!("{}||-D", repo),
                 size_mb: 0.0,
                 reason: "test".to_string(),
+                risk: "moderate".to_string(),
+                category: "Git Branches".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -2958,6 +3194,9 @@ mod tests {
             target: dir.to_string_lossy().to_string(),
             size_mb: 0.01,
             reason: "forged".to_string(),
+            risk: "safe".to_string(),
+            category: "Temp & Caches".to_string(),
+            excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
             snapshot_size_bytes: None,
@@ -3073,6 +3312,9 @@ mod tests {
                 target: dir.join("model.rvt").to_string_lossy().to_string(),
                 size_mb: 1.0,
                 reason: "fail first".to_string(),
+                risk: "advanced".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
                 snapshot_size_bytes: None,
@@ -3086,6 +3328,9 @@ mod tests {
                 target: good_file.to_string_lossy().to_string(),
                 size_mb: 0.01,
                 reason: "ok second".to_string(),
+                risk: "safe".to_string(),
+                category: "Test".to_string(),
+                excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
                 snapshot_size_bytes: snap_sz,
@@ -3106,5 +3351,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\AppData\Local\Temp\a.tmp"),
+            "safe"
+        );
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\Downloads\setup.exe"),
+            "advanced"
+        );
+        assert_eq!(
+            classify_path_risk(r"C:\Users\Dev\.ollama\models\llama.gguf"),
+            "advanced"
+        );
+        assert_eq!(
+            classify_path_risk(r"D:\Workspace\Project\Intermediate\cache.bin"),
+            "moderate"
+        );
+
+        let data_dir = env::temp_dir().join(format!(
+            "atlas_action_exclusions_data_{}",
+            std::process::id()
+        ));
+        let work_dir = env::temp_dir().join(format!(
+            "atlas_action_exclusions_work_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let keep_file = work_dir.join("keep_me.bak");
+        let tmp_file = work_dir.join("clean_me.tmp");
+        fs::write(&keep_file, b"keep").unwrap();
+        fs::write(&tmp_file, b"clean").unwrap();
+
+        let settings = crate::settings::AtlasSettings {
+            exclusions: vec!["*.bak".to_string()],
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        let storage_json = json!({
+            "largest_files": [
+                { "name": "keep_me.bak", "path": keep_file.to_string_lossy(), "mb": 10.0 },
+                { "name": "clean_me.tmp", "path": tmp_file.to_string_lossy(), "mb": 5.0 },
+            ]
+        });
+        crate::paths::atomic_write_json(&data_dir.join("storage.json"), &storage_json).unwrap();
+
+        let (_stored, resp) = build_section_plan_with_store(&data_dir, "storage", "clean");
+        assert_eq!(resp["excluded_by_rules_count"].as_u64(), Some(1));
+        let items = resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let bak_item = items.iter().find(|i| i["label"] == "keep_me.bak").unwrap();
+        assert_eq!(bak_item["excluded_by_rule"], true);
+        assert!(bak_item["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Excluded by user rule"));
+        let tmp_item = items.iter().find(|i| i["label"] == "clean_me.tmp").unwrap();
+        assert_eq!(tmp_item["risk"], "safe");
+        assert!(tmp_item["blocked_reason"].is_null());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

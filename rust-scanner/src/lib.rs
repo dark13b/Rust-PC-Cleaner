@@ -8,4 +8,5 @@ pub mod project_guard;
 pub mod safety;
 pub mod scanner;
 pub mod server;
+pub mod settings;
 pub mod sync;

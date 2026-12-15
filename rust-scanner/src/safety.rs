@@ -111,6 +111,9 @@ pub type CustomSafetyCheck = Box<dyn Fn(&Path) -> Result<(), BlockReason> + Send
 /// hook in cleanly during Phase B without restructuring `safety.rs`.
 pub struct SafetyContext {
     pub data_dir: Option<PathBuf>,
+    /// Optional override directory for loading `settings.json` user exclusions without
+    /// altering the protected ATLAS `data_dir` root.
+    pub settings_dir: Option<PathBuf>,
     pub user_home_override: Option<PathBuf>,
     pub extra_exact_protected: Vec<PathBuf>,
     pub extra_recursive_protected: Vec<PathBuf>,
@@ -126,6 +129,7 @@ impl Default for SafetyContext {
     fn default() -> Self {
         Self {
             data_dir: None,
+            settings_dir: None,
             user_home_override: None,
             extra_exact_protected: Vec::new(),
             extra_recursive_protected: Vec::new(),
@@ -684,6 +688,7 @@ pub fn check_recycle_bin_capacity(
 fn verify_directory_tree_safe(
     dir: &Path,
     roots: &ProtectedRoots,
+    user_exclusions: &[String],
     max_entries: usize,
     max_duration: Duration,
 ) -> Result<u64, BlockReason> {
@@ -755,6 +760,18 @@ fn verify_directory_tree_safe(
                     ),
                 ));
             }
+            if let Err(reason) =
+                crate::settings::check_exclusions_list(&child_norm, user_exclusions)
+            {
+                return Err(BlockReason::new(
+                    "user_excluded",
+                    format!(
+                        "Directory contains user-excluded item '{}': {}",
+                        child_path.display(),
+                        reason.message
+                    ),
+                ));
+            }
 
             let meta = fs::symlink_metadata(&child_path).map_err(|e| {
                 BlockReason::new(
@@ -808,6 +825,12 @@ pub fn check_deletable_with_context(
     }
 
     let roots = collect_protected_roots(ctx);
+    let settings_dir = ctx
+        .settings_dir
+        .clone()
+        .or_else(|| ctx.data_dir.clone())
+        .unwrap_or_else(|| resolve_data_dir_path(false));
+    let user_exclusions = crate::settings::load_settings(&settings_dir).exclusions;
 
     // 1. Pre-check syntactic path rules before touching the filesystem
     //    (blocks drive roots like D:\ even if unmounted, and protected system paths with ..)
@@ -818,6 +841,7 @@ pub fn check_deletable_with_context(
     if has_path_traversal(trimmed) {
         return Err(BlockReason::new("path_traversal", "Path Traversal Blocked"));
     }
+    crate::settings::check_exclusions_list(&pre_norm, &user_exclusions)?;
 
     // 2. Reject reparse points (junctions, symlinks, mount points) BEFORE following them
     let sym_meta = fs::symlink_metadata(path).map_err(|e| {
@@ -837,10 +861,11 @@ pub fn check_deletable_with_context(
     let canonical_path = canonicalize_with_winapi(path)?;
     let canonical_norm = normalize_path_lower(&canonical_path.to_string_lossy());
 
-    // 4. Re-check all protected roots, known folders, AI-agent rules, and pro extensions on canonical path
+    // 4. Re-check all protected roots, known folders, AI-agent rules, pro extensions, and user exclusions on canonical path
     if let Some(reason) = check_static_rules(&canonical_norm, &roots) {
         return Err(reason);
     }
+    crate::settings::check_exclusions_list(&canonical_norm, &user_exclusions)?;
 
     // 5. Drive type check: anything other than DRIVE_FIXED is blocked
     let volume_root = extract_volume_root(&canonical_norm).ok_or_else(|| {
@@ -857,6 +882,7 @@ pub fn check_deletable_with_context(
         verify_directory_tree_safe(
             &canonical_path,
             &roots,
+            &user_exclusions,
             ctx.max_walk_entries,
             ctx.max_walk_duration,
         )?
@@ -1152,5 +1178,51 @@ mod tests {
         assert_eq!(err.code, "dir_walk_cap_exceeded");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_exclusions_from_settings_are_enforced() {
+        let data_dir = make_temp_dir("exclusions_data");
+        let work_dir = make_temp_dir("exclusions_work");
+        let kept_file = work_dir.join("keep_me.bak");
+        let normal_file = work_dir.join("disposable.tmp");
+        let kept_sub = work_dir.join("protected_sub");
+        fs::create_dir_all(&kept_sub).unwrap();
+        let nested_file = kept_sub.join("notes.txt");
+
+        fs::write(&kept_file, b"important").unwrap();
+        fs::write(&normal_file, b"temp").unwrap();
+        fs::write(&nested_file, b"nested").unwrap();
+
+        let settings = crate::settings::AtlasSettings {
+            exclusions: vec!["*.bak".to_string(), kept_sub.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        let ctx = SafetyContext {
+            data_dir: Some(data_dir.clone()),
+            ..Default::default()
+        };
+
+        let err_glob = check_deletable_with_context(&kept_file, &ctx)
+            .expect_err("Glob-excluded file must be blocked");
+        assert_eq!(err_glob.code, "user_excluded");
+
+        let err_nested = check_deletable_with_context(&nested_file, &ctx)
+            .expect_err("Prefix-excluded file must be blocked");
+        assert_eq!(err_nested.code, "user_excluded");
+
+        let err_parent = check_deletable_with_context(&work_dir, &ctx)
+            .expect_err("Parent dir containing excluded file must be blocked");
+        assert_eq!(err_parent.code, "user_excluded");
+
+        assert!(
+            check_deletable_with_context(&normal_file, &ctx).is_ok(),
+            "Non-excluded temp file should be allowed"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }
