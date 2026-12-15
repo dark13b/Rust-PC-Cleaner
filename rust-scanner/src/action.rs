@@ -1,4 +1,5 @@
 use crate::paths::safe_read_json;
+use chrono::DateTime;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,13 +7,17 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
     SHFILEOPSTRUCTW,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const MAX_SAFE_THRESHOLD_BYTES: f64 = 1_125_899_906_842_624.0; // 1 PB upper bound to prevent overflow
 
 const PROTECTED_ROOTS: &[&str] = &[
     "c:\\windows",
@@ -169,46 +174,127 @@ pub fn recycle_paths(paths: &[String]) -> Value {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SizeUnit {
+    Kb,
+    Mb,
+    Gb,
+    Tb,
+}
+
+impl SizeUnit {
+    fn to_bytes_multiplier(self) -> f64 {
+        match self {
+            SizeUnit::Kb => 1024.0,
+            SizeUnit::Mb => 1_048_576.0,
+            SizeUnit::Gb => 1_073_741_824.0,
+            SizeUnit::Tb => 1_099_511_627_776.0,
+        }
+    }
+
+    fn to_mb_multiplier(self) -> f64 {
+        match self {
+            SizeUnit::Kb => 1.0 / 1024.0,
+            SizeUnit::Mb => 1.0,
+            SizeUnit::Gb => 1024.0,
+            SizeUnit::Tb => 1_048_576.0,
+        }
+    }
+}
+
+fn match_unit_suffix(token: &str) -> Option<(&str, SizeUnit)> {
+    // Check longest suffixes first so "تيرابايت" matches before "تيرا", etc.
+    const SUFFIXES: &[(&str, SizeUnit)] = &[
+        ("تيرابايت", SizeUnit::Tb),
+        ("جيجابايت", SizeUnit::Gb),
+        ("غيغابايت", SizeUnit::Gb),
+        ("ميجابايت", SizeUnit::Mb),
+        ("ميغابايت", SizeUnit::Mb),
+        ("كيلوبايت", SizeUnit::Kb),
+        ("تيرا", SizeUnit::Tb),
+        ("جيجا", SizeUnit::Gb),
+        ("غيغا", SizeUnit::Gb),
+        ("ميجا", SizeUnit::Mb),
+        ("ميغا", SizeUnit::Mb),
+        ("كيلو", SizeUnit::Kb),
+        ("tib", SizeUnit::Tb),
+        ("gib", SizeUnit::Gb),
+        ("mib", SizeUnit::Mb),
+        ("kib", SizeUnit::Kb),
+        ("tb", SizeUnit::Tb),
+        ("gb", SizeUnit::Gb),
+        ("mb", SizeUnit::Mb),
+        ("kb", SizeUnit::Kb),
+    ];
+    for (suf, unit) in SUFFIXES {
+        if let Some(num_part) = token.strip_suffix(suf) {
+            if !num_part.is_empty() {
+                return Some((num_part, *unit));
+            }
+        }
+    }
+    None
+}
+
+fn match_standalone_unit(token: &str) -> Option<SizeUnit> {
+    let clean = token.trim_matches(|c: char| !c.is_alphanumeric());
+    match clean {
+        "kb" | "kib" | "كيلو" | "كيلوبايت" => Some(SizeUnit::Kb),
+        "mb" | "mib" | "ميجا" | "ميغا" | "ميجابايت" | "ميغابايت" => Some(SizeUnit::Mb),
+        "gb" | "gib" | "جيجا" | "غيغا" | "جيجابايت" | "غيغابايت" => Some(SizeUnit::Gb),
+        "tb" | "tib" | "تيرا" | "تيرابايت" => Some(SizeUnit::Tb),
+        _ => None,
+    }
+}
+
+fn safe_size_to_mb(value: f64, unit: SizeUnit) -> Option<f64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let bytes = value * unit.to_bytes_multiplier();
+    if !bytes.is_finite() || bytes > MAX_SAFE_THRESHOLD_BYTES {
+        return None;
+    }
+    let mb = value * unit.to_mb_multiplier();
+    if mb.is_finite() {
+        Some(mb)
+    } else {
+        None
+    }
+}
+
+/// Extracts a size threshold in bytes from English or Arabic prompts (KB, MB, GB, TB).
+/// Returns `None` on overflow, negative values, or when no size threshold is present.
+pub fn extract_size_threshold_bytes(prompt: &str) -> Option<u64> {
+    let mb = extract_mb_threshold(prompt)?;
+    let bytes = mb * 1_048_576.0;
+    if !bytes.is_finite() || bytes < 0.0 || bytes > (u64::MAX as f64) {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
 pub fn extract_mb_threshold(prompt: &str) -> Option<f64> {
-    // Matches numbers like "100mb", "100 mb", "1gb", "50 ميجا", "2 جيجا"
+    // Matches numbers like "512kb", "512 KB", "100mb", "0.5 GB", "1.5 TB",
+    // "500 كيلوبايت", "50 ميجا", "2 جيجابايت", "1.5 تيرابايت"
     let prompt_lower = prompt.to_lowercase();
     let tokens: Vec<&str> = prompt_lower.split_whitespace().collect();
     for (i, tok) in tokens.iter().enumerate() {
         let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
-        if clean.ends_with("gb") {
-            if let Ok(v) = clean.trim_end_matches("gb").parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    return Some(v * 1024.0);
-                }
-            }
-        } else if clean.ends_with("mb") {
-            if let Ok(v) = clean.trim_end_matches("mb").parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    return Some(v);
-                }
-            }
-        } else if clean.ends_with("جيجا") || clean.ends_with("غيغا") {
-            let num_part = clean.trim_end_matches("جيجا").trim_end_matches("غيغا");
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some((num_part, unit)) = match_unit_suffix(clean) {
             if let Ok(v) = num_part.parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    return Some(v * 1024.0);
-                }
-            }
-        } else if clean.ends_with("ميجا") || clean.ends_with("ميغا") {
-            let num_part = clean.trim_end_matches("ميجا").trim_end_matches("ميغا");
-            if let Ok(v) = num_part.parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    return Some(v);
+                if let Some(mb) = safe_size_to_mb(v, unit) {
+                    return Some(mb);
                 }
             }
         } else if let Ok(v) = clean.parse::<f64>() {
-            if v.is_finite() && v >= 0.0 {
-                if let Some(next) = tokens.get(i + 1) {
-                    if next.starts_with("gb") || next.contains("جيجا") || next.contains("غيغا") {
-                        return Some(v * 1024.0);
-                    }
-                    if next.starts_with("mb") || next.contains("ميجا") || next.contains("ميغا") {
-                        return Some(v);
+            if let Some(next) = tokens.get(i + 1) {
+                if let Some(unit) = match_standalone_unit(next) {
+                    if let Some(mb) = safe_size_to_mb(v, unit) {
+                        return Some(mb);
                     }
                 }
             }
@@ -217,20 +303,361 @@ pub fn extract_mb_threshold(prompt: &str) -> Option<f64> {
     None
 }
 
+/// Extracts an age threshold in days from prompts such as `> 90d`, `> 1y`,
+/// `older than 30 days`, `أقدم من 90 يوم`, `6 months`, etc.
+pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
+    let pl = prompt.to_lowercase();
+    let tokens: Vec<&str> = pl.split_whitespace().collect();
+
+    fn parse_age_multiplier(unit: &str) -> Option<u64> {
+        let u = unit.trim_matches(|c: char| !c.is_alphanumeric());
+        match u {
+            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage"
+            | "tagen" | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日"
+            | "일" => Some(1),
+            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع"
+            | "اسابيع" | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta"
+            | "週間" | "주" => Some(7),
+            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور"
+            | "monat" | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月"
+            | "개월" => Some(30),
+            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام"
+            | "أعوام" | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano"
+            | "anos" | "年" | "yıl" | "yil" | "년" => Some(365),
+            _ => None,
+        }
+    }
+
+    const ATTACHED_SUFFIXES: &[(&str, u64)] = &[
+        ("months", 30),
+        ("month", 30),
+        ("weeks", 7),
+        ("week", 7),
+        ("years", 365),
+        ("year", 365),
+        ("days", 1),
+        ("day", 1),
+        ("mos", 30),
+        ("mo", 30),
+        ("yrs", 365),
+        ("yr", 365),
+        ("wks", 7),
+        ("wk", 7),
+        ("يوم", 1),
+        ("أيام", 1),
+        ("ايام", 1),
+        ("شهر", 30),
+        ("أشهر", 30),
+        ("سنة", 365),
+        ("سنوات", 365),
+        ("个月", 30),
+        ("天", 1),
+        ("年", 365),
+        ("日", 1),
+        ("일", 1),
+        ("년", 365),
+        ("d", 1),
+        ("w", 7),
+        ("y", 365),
+    ];
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+        if clean.is_empty() {
+            continue;
+        }
+        // Check attached form like "90d", "1y", "30days", "90يوم"
+        for (suf, mult) in ATTACHED_SUFFIXES {
+            if let Some(num_part) = clean.strip_suffix(suf) {
+                if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(v) = num_part.parse::<u64>() {
+                        if v > 0 {
+                            return v.checked_mul(*mult);
+                        }
+                    }
+                }
+            }
+        }
+        // Check separated form like "30 days", "90 يوم", "1 year"
+        if clean.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(v) = clean.parse::<u64>() {
+                if v > 0 {
+                    if let Some(next) = tokens.get(i + 1) {
+                        if let Some(mult) = parse_age_multiplier(next) {
+                            return v.checked_mul(mult);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts extension filters from prompts like `*.log`, `*.zip`, `*.tmp`, `.log`, `.mp4`.
+/// Returns normalized lowercase extensions with leading dot (e.g. `[".log", ".zip"]`).
+pub fn extract_extension_filters(prompt: &str) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    for raw_tok in prompt.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')) {
+        let tok = raw_tok.trim();
+        let candidate = if let Some(rest) = tok.strip_prefix("*.") {
+            Some(rest)
+        } else if let Some(rest) = tok.strip_prefix('.') {
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(raw_ext) = candidate {
+            let ext_clean = raw_ext.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            if !ext_clean.is_empty()
+                && ext_clean.len() <= 12
+                && ext_clean.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && ext_clean.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                let norm = format!(".{}", ext_clean.to_lowercase());
+                if !exts.contains(&norm) {
+                    exts.push(norm);
+                }
+            }
+        }
+    }
+    exts
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
 pub fn prompt_wants_mutation(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    pl.contains("delete")
-        || pl.contains("clean")
-        || pl.contains("remove")
-        || pl.contains("recycle")
-        || pl.contains("prune")
-        || pl.contains("clear")
-        || pl.contains("حذف")
-        || pl.contains("احذف")
-        || pl.contains("نظف")
-        || pl.contains("تنظيف")
-        || pl.contains("امسح")
-        || pl.contains("ازل")
+    contains_any(
+        &pl,
+        &[
+            // English
+            "delete", "clean", "remove", "recycle", "prune", "clear", "purge", "erase", "wipe",
+            // Arabic
+            "حذف", "احذف", "نظف", "تنظيف", "امسح", "مسح", "ازل", "إزالة", "ازالة", "تطهير",
+            // German
+            "löschen", "loeschen", "bereinigen", "entfernen", "aufräumen", "aufraeumen", "leeren",
+            // Spanish
+            "eliminar", "limpiar", "borrar", "quitar", "vaciar", "depurar",
+            // Chinese
+            "删除", "清理", "清除", "移除", "删掉", "清空",
+            // Turkish
+            "sil", "temizle", "kaldır", "kaldir", "temizlik", "boşalt",
+            // Japanese
+            "削除", "クリーン", "消去", "整理", "片付け", "掃除",
+            // Korean
+            "삭제", "정리", "제거", "청소", "비우기", "지우기",
+        ],
+    )
+}
+
+pub fn prompt_mentions_duplicates(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "duplicate", "dup", "مكرر", "المكررة", "duplikat", "doppelt", "duplicado", "重复",
+            "yinelenen", "kopya", "重複", "중복",
+        ],
+    )
+}
+
+pub fn prompt_mentions_cache(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "cache", "كاش", "ذاكرة مؤقتة", "zwischenspeicher", "caché", "缓存", "önbellek",
+            "onbellek", "キャッシュ", "캐시",
+        ],
+    )
+}
+
+pub fn prompt_mentions_temp(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "temp", "tmp", "dump", "مؤقت", "مؤقتة", "temporär", "temporario", "temporal", "临时",
+            "geçici", "gecici", "一時", "임시",
+        ],
+    )
+}
+
+pub fn prompt_mentions_downloads(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "download", "تنزيل", "التنزيلات", "descarga", "下载", "indirilen", "ダウンロード",
+            "다운로드",
+        ],
+    )
+}
+
+pub fn prompt_mentions_worktrees(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "worktree", "شجرة عمل", "أشجار العمل", "arbeitsbaum", "árbol de trabajo", "工作树",
+            "çalışma ağacı", "ワークツリー", "워크트리",
+        ],
+    )
+}
+
+pub fn prompt_mentions_branches(prompt: &str) -> bool {
+    let pl = prompt.to_lowercase();
+    contains_any(
+        &pl,
+        &[
+            "branch", "branches", "merged", "فرع", "فروع", "مدمج", "zweig", "zweige", "rama",
+            "ramas", "分支", "dal", "dallar", "ブランチ", "브랜치",
+        ],
+    )
+}
+
+fn prompt_mentions_video(pl: &str) -> bool {
+    contains_any(
+        pl,
+        &["video", "فيديو", "vídeo", "视频", "ビデオ", "동영상", "비디오"],
+    )
+}
+
+fn prompt_mentions_image(pl: &str) -> bool {
+    contains_any(
+        pl,
+        &[
+            "image", "photo", "صور", "صورة", "bild", "imagen", "图片", "图像", "resim", "görsel",
+            "画像", "이미지", "사진",
+        ],
+    )
+}
+
+fn prompt_mentions_ai_models(pl: &str) -> bool {
+    contains_any(
+        pl,
+        &[
+            "ai", "model", "hugging", "ollama", "نموذج", "نماذج", "ذكاء", "modell", "modelo",
+            "模型", "モデル", "모델",
+        ],
+    )
+}
+
+/// Validates that a local Git branch deletion is strictly safe:
+/// - Never allows `main`, `master`, or `HEAD`
+/// - Never allows flag-like branch names (starting with `-`, preventing `-D` / `--force` injection)
+/// - Never allows invalid git ref characters or protected/traversal repo paths
+pub fn validate_safe_branch_delete(repo: &str, branch: &str) -> Result<(), &'static str> {
+    let repo_t = repo.trim();
+    if repo_t.is_empty() {
+        return Err("Empty repository path");
+    }
+    if is_protected_path(repo_t).is_some() {
+        return Err("Protected or unsafe repository path");
+    }
+    let br = branch.trim();
+    if br.is_empty() {
+        return Err("Empty branch name");
+    }
+    if br.starts_with('-') {
+        return Err("Invalid branch name: flag injection blocked");
+    }
+    let lower = br.to_lowercase();
+    if matches!(lower.as_str(), "main" | "master" | "head") {
+        return Err("Protected primary branch (main/master/HEAD) cannot be deleted");
+    }
+    if br.contains("..")
+        || br.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '\\' | '?' | '*' | '[')
+        })
+    {
+        return Err("Invalid characters in branch name");
+    }
+    Ok(())
+}
+
+fn run_git_quiet(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Lists local branches already merged into HEAD that are safe to delete with `git branch -d`.
+/// Returns an empty Vec if the working tree is dirty, git is unavailable, or no safe branches exist.
+pub fn list_safe_merged_branches(repo: &Path) -> Vec<String> {
+    let Some(status) = run_git_quiet(repo, &["status", "--porcelain"]) else {
+        return Vec::new();
+    };
+    if !status.is_empty() {
+        return Vec::new();
+    }
+    let current = run_git_quiet(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .unwrap_or_else(|| "HEAD".to_string());
+    let Some(merged_out) = run_git_quiet(repo, &["branch", "--merged"]) else {
+        return Vec::new();
+    };
+    let repo_str = repo.to_string_lossy();
+    merged_out
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('*') || trimmed.starts_with('+') {
+                return None;
+            }
+            if trimmed == current || trimmed.starts_with('(') {
+                return None;
+            }
+            if validate_safe_branch_delete(&repo_str, trimmed).is_ok() {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn file_age_days(mtime_iso: Option<&str>, path: &str) -> Option<u64> {
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if let Some(iso) = mtime_iso {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+            let ts = dt.timestamp().max(0) as u64;
+            return Some(now_ts.saturating_sub(ts) / 86400);
+        }
+    }
+    let mtime = fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now_ts.saturating_sub(mtime) / 86400)
+}
+
+fn path_matches_extensions(path: &str, ext_filters: &[String]) -> bool {
+    if ext_filters.is_empty() {
+        return true;
+    }
+    Path::new(path)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .map(|ext| ext_filters.iter().any(|f| f == &ext))
+        .unwrap_or(false)
 }
 
 fn load_json(data_dir: &Path, name: &str) -> Value {
@@ -240,7 +667,7 @@ fn load_json(data_dir: &Path, name: &str) -> Value {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PlannedItem {
     pub id: String,
-    pub kind: String, // "recycle_file" | "recycle_dir" | "git_worktree_remove" | "run_cache_clean" | "info"
+    pub kind: String, // "recycle_file" | "recycle_dir" | "git_worktree_remove" | "git_branch_delete" | "run_cache_clean" | "info"
     pub label: String,
     pub target: String,
     pub size_mb: f64,
@@ -253,6 +680,8 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
     let t0 = Instant::now();
     let pl = prompt.to_lowercase();
     let min_mb = extract_mb_threshold(&pl).unwrap_or(0.0);
+    let min_age_days = extract_age_days_threshold(&pl);
+    let ext_filters = extract_extension_filters(prompt);
     let wants_delete = prompt_wants_mutation(&pl);
 
     let mut items: Vec<PlannedItem> = Vec::new();
@@ -267,7 +696,7 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let candidates: Vec<(String, String, f64, String)> = groups
+            let candidates: Vec<(String, String, f64, String, Option<String>)> = groups
                 .iter()
                 .flat_map(|g| {
                     let fmb = g["file_size_mb"].as_f64().unwrap_or(0.0);
@@ -284,21 +713,22 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                                 f["path"].as_str().unwrap_or("").to_string(),
                                 fmb,
                                 cat.clone(),
+                                f["mtime"].as_str().map(|s| s.to_string()),
                             )
                         })
                 })
                 .collect();
 
-            let checked: Vec<(String, String, f64, String, bool)> = candidates
+            let checked: Vec<(String, String, f64, String, Option<String>, bool)> = candidates
                 .into_par_iter()
-                .map(|(nm, p, mb, cat)| {
+                .map(|(nm, p, mb, cat, mtime)| {
                     let ex = Path::new(&p).exists();
-                    (nm, p, mb, cat, ex)
+                    (nm, p, mb, cat, mtime, ex)
                 })
                 .collect();
 
             live_checked = checked.len();
-            for (idx, (nm, p, mb, cat, ex)) in checked.into_iter().enumerate() {
+            for (idx, (nm, p, mb, cat, mtime, ex)) in checked.into_iter().enumerate() {
                 if !ex {
                     already_deleted += 1;
                     continue;
@@ -306,10 +736,19 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if mb < min_mb {
                     continue;
                 }
-                if pl.contains("video") && !cat.to_lowercase().contains("video") {
+                if !path_matches_extensions(&p, &ext_filters) {
                     continue;
                 }
-                if pl.contains("image") && !cat.to_lowercase().contains("image") {
+                if let Some(min_age) = min_age_days {
+                    let age = file_age_days(mtime.as_deref(), &p).unwrap_or(0);
+                    if age < min_age {
+                        continue;
+                    }
+                }
+                if prompt_mentions_video(&pl) && !cat.to_lowercase().contains("video") {
+                    continue;
+                }
+                if prompt_mentions_image(&pl) && !cat.to_lowercase().contains("image") {
                     continue;
                 }
                 let blocked = is_protected_path(&p).map(|s| s.to_string());
@@ -419,13 +858,23 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if mb < min_mb {
                     continue;
                 }
-                let pl_path = p.to_lowercase();
-                if (pl.contains("download") || pl.contains("تنزيل"))
-                    && !pl_path.contains("\\downloads\\")
-                {
+                if !path_matches_extensions(&p, &ext_filters) {
                     continue;
                 }
-                if (pl.contains("temp") || pl.contains("مؤقت") || pl.contains("dump"))
+                if let Some(min_age) = min_age_days {
+                    let age = f["age_days"]
+                        .as_u64()
+                        .or_else(|| file_age_days(f["mtime"].as_str(), &p))
+                        .unwrap_or(0);
+                    if age < min_age {
+                        continue;
+                    }
+                }
+                let pl_path = p.to_lowercase();
+                if prompt_mentions_downloads(&pl) && !pl_path.contains("\\downloads\\") {
+                    continue;
+                }
+                if prompt_mentions_temp(&pl)
                     && !pl_path.contains("\\temp\\")
                     && !pl_path.ends_with(".dmp")
                     && !pl_path.ends_with(".tmp")
@@ -469,11 +918,7 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
                 if !ex || mb < min_mb {
                     continue;
                 }
-                if repro.contains("AI Models")
-                    && !pl.contains("ai")
-                    && !pl.contains("model")
-                    && !pl.contains("hugging")
-                {
+                if repro.contains("AI Models") && !prompt_mentions_ai_models(&pl) {
                     continue;
                 }
                 items.push(PlannedItem {
@@ -563,6 +1008,71 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
             );
         }
 
+        "git" | "branches" => {
+            let git_doc = load_json(data_dir, "git_repos.json");
+            let repos = git_doc["repositories"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut br_idx = 0usize;
+            for repo in &repos {
+                let repo_path = repo["path"].as_str().unwrap_or("");
+                let repo_name = repo["name"].as_str().unwrap_or("repo");
+                if repo_path.is_empty() {
+                    continue;
+                }
+                let dirty = repo["uncommitted_changes"].as_u64().unwrap_or(0)
+                    + repo["untracked_files"].as_u64().unwrap_or(0);
+                live_checked += 1;
+                if dirty > 0 {
+                    continue;
+                }
+                let path_obj = Path::new(repo_path);
+                let safe_branches = if path_obj.exists() {
+                    list_safe_merged_branches(path_obj)
+                } else {
+                    repo["merged_branches"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|b| validate_safe_branch_delete(repo_path, b).is_ok())
+                                .map(|b| b.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for br in safe_branches {
+                    br_idx += 1;
+                    let blocked = validate_safe_branch_delete(repo_path, &br)
+                        .err()
+                        .map(|s| s.to_string());
+                    items.push(PlannedItem {
+                        id: format!("BR-{}", br_idx),
+                        kind: "git_branch_delete".to_string(),
+                        label: format!("{} ({})", repo_name, br),
+                        target: format!("{}||{}", repo_path, br),
+                        size_mb: 0.0,
+                        reason: "Merged local branch on clean working tree — safe `git branch -d` only"
+                            .to_string(),
+                        exists_live: path_obj.exists(),
+                        blocked_reason: blocked,
+                    });
+                    if items.len() >= 100 {
+                        break;
+                    }
+                }
+                if items.len() >= 100 {
+                    break;
+                }
+            }
+            summary_msg = format!(
+                "Rust inspected {} Git repositories. Found {} safe merged local branch(es) on clean working trees eligible for `git branch -d` (main/master/HEAD and dirty repos strictly protected).",
+                live_checked,
+                items.len()
+            );
+        }
+
         _ => {
             let cls = load_json(data_dir, "classification.json");
             let all_items = cls["items"].as_array().cloned().unwrap_or_default();
@@ -619,6 +1129,11 @@ pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value
         "section": section,
         "prompt": prompt,
         "wants_mutation": wants_delete,
+        "filters": {
+            "min_mb": min_mb,
+            "min_age_days": min_age_days,
+            "extensions": ext_filters,
+        },
         "elapsed_ms": t0.elapsed().as_millis(),
         "live_checked_count": live_checked,
         "already_deleted_skipped": already_deleted,
@@ -688,6 +1203,52 @@ pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
                             failed += 1;
                             logs.push(json!({"id": it.id, "target": wt_path, "ok": false, "message": e.to_string()}));
                         }
+                    }
+                }
+            }
+            "git_branch_delete" => {
+                let parts: Vec<&str> = it.target.splitn(2, "||").collect();
+                if parts.len() != 2 {
+                    failed += 1;
+                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Invalid git_branch_delete target format (expected repo||branch)"}));
+                    continue;
+                }
+                let (repo, branch) = (parts[0].trim(), parts[1].trim());
+                if let Err(reason) = validate_safe_branch_delete(repo, branch) {
+                    failed += 1;
+                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": format!("Blocked: {}", reason)}));
+                    continue;
+                }
+                let repo_path = Path::new(repo);
+                if !repo_path.exists() {
+                    failed += 1;
+                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Repository path not found"}));
+                    continue;
+                }
+                let safe_merged = list_safe_merged_branches(repo_path);
+                if !safe_merged.iter().any(|b| b == branch) {
+                    failed += 1;
+                    logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": "Blocked: working tree is dirty or branch is not safely merged into HEAD"}));
+                    continue;
+                }
+                // Strictly execute `git branch -d -- <branch>` (NEVER `-D`)
+                let out = Command::new("git")
+                    .args(["-C", repo, "branch", "-d", "--", branch])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                match out {
+                    Ok(o) if o.status.success() => {
+                        succeeded += 1;
+                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": true, "message": format!("Safely deleted merged local branch '{}' via `git branch -d`", branch)}));
+                    }
+                    Ok(o) => {
+                        failed += 1;
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": e.to_string()}));
                     }
                 }
             }
@@ -919,5 +1480,263 @@ mod tests {
         assert!(!summary.contains("10,126"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_kb_mb_gb_tb_and_arabic_size_units_with_overflow_guard() {
+        assert_eq!(extract_mb_threshold("delete files > 512 KB"), Some(0.5));
+        assert_eq!(extract_mb_threshold("clean logs over 512kb"), Some(0.5));
+        assert_eq!(extract_mb_threshold("remove files > 0.5 GB"), Some(512.0));
+        assert_eq!(
+            extract_mb_threshold("find archives > 1.5 TB"),
+            Some(1.5 * 1024.0 * 1024.0)
+        );
+        assert_eq!(
+            extract_size_threshold_bytes("clean > 512 KB"),
+            Some(512 * 1024)
+        );
+        assert_eq!(
+            extract_size_threshold_bytes("clean > 0.5 GB"),
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(
+            extract_size_threshold_bytes("clean > 1.5 TB"),
+            Some(1_649_267_441_664)
+        );
+
+        // Arabic KB / MB / GB / TB units
+        assert_eq!(
+            extract_mb_threshold("احذف الملفات أكبر من 512 كيلوبايت"),
+            Some(0.5)
+        );
+        assert_eq!(extract_mb_threshold("نظف أكثر من 1024 كيلو"), Some(1.0));
+        assert_eq!(extract_mb_threshold("احذف أكبر من 250 ميجابايت"), Some(250.0));
+        assert_eq!(
+            extract_mb_threshold("نظف ملفات فوق 2 جيجابايت"),
+            Some(2048.0)
+        );
+        assert_eq!(
+            extract_mb_threshold("امسح أكبر من 1.5 تيرابايت"),
+            Some(1.5 * 1024.0 * 1024.0)
+        );
+        assert_eq!(
+            extract_mb_threshold("حذف 1تيرا"),
+            Some(1024.0 * 1024.0)
+        );
+
+        // Overflow / invalid guards
+        assert_eq!(extract_mb_threshold("delete > 999999999999 TB"), None);
+        assert_eq!(extract_mb_threshold("delete > 1e308 GB"), None);
+        assert_eq!(extract_size_threshold_bytes("delete > 999999999999 TB"), None);
+    }
+
+    #[test]
+    fn recognizes_multilingual_action_and_target_synonyms() {
+        // Mutation synonyms across 8 languages
+        let mutation_prompts = [
+            "Clean old cache files",                      // English
+            "احذف الملفات المكررة",                        // Arabic
+            "Alte Duplikate löschen und Cache bereinigen", // German
+            "Eliminar duplicados y limpiar caché",         // Spanish
+            "清理重复文件和临时缓存",                        // Chinese
+            "Yinelenen dosyaları sil ve önbellek temizle", // Turkish
+            "重複ファイルを削除してキャッシュをクリーン",    // Japanese
+            "중복 파일 삭제 및 임시 캐시 정리",             // Korean
+        ];
+        for p in mutation_prompts {
+            assert!(
+                prompt_wants_mutation(p),
+                "Expected mutation intent for prompt: {}",
+                p
+            );
+        }
+
+        // Category synonyms
+        assert!(prompt_mentions_duplicates("Duplikate löschen"));
+        assert!(prompt_mentions_duplicates("Eliminar duplicados"));
+        assert!(prompt_mentions_duplicates("清理重复文件"));
+        assert!(prompt_mentions_duplicates("Yinelenen dosyaları sil"));
+        assert!(prompt_mentions_duplicates("重複ファイルを削除"));
+        assert!(prompt_mentions_duplicates("중복 파일 삭제"));
+
+        assert!(prompt_mentions_cache("Zwischenspeicher leeren"));
+        assert!(prompt_mentions_cache("Limpiar caché"));
+        assert!(prompt_mentions_cache("清空缓存"));
+        assert!(prompt_mentions_cache("Önbellek temizle"));
+        assert!(prompt_mentions_cache("キャッシュ削除"));
+        assert!(prompt_mentions_cache("캐시 정리"));
+
+        assert!(prompt_mentions_temp("Temporäre Dateien entfernen"));
+        assert!(prompt_mentions_temp("Borrar archivos temporales"));
+        assert!(prompt_mentions_temp("清理临时文件"));
+        assert!(prompt_mentions_temp("Geçici dosyaları sil"));
+        assert!(prompt_mentions_temp("一時ファイルを削除"));
+        assert!(prompt_mentions_temp("임시 파일 제거"));
+
+        assert!(prompt_mentions_worktrees("Arbeitsbaum entfernen"));
+        assert!(prompt_mentions_worktrees("清理工作树"));
+        assert!(prompt_mentions_worktrees("ワークツリーを整理"));
+        assert!(prompt_mentions_worktrees("워크트리 정리"));
+
+        assert!(prompt_mentions_branches("Gemergte Zweige löschen"));
+        assert!(prompt_mentions_branches("Eliminar ramas fusionadas"));
+        assert!(prompt_mentions_branches("清理已合并分支"));
+        assert!(prompt_mentions_branches("فروع مدمجة"));
+        assert!(prompt_mentions_branches("マージ済みブランチを削除"));
+        assert!(prompt_mentions_branches("병합된 브랜치 삭제"));
+    }
+
+    #[test]
+    fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets() {
+        assert_eq!(extract_age_days_threshold("delete logs > 90d"), Some(90));
+        assert_eq!(extract_age_days_threshold("clean archives > 1y"), Some(365));
+        assert_eq!(
+            extract_age_days_threshold("remove files older than 30 days"),
+            Some(30)
+        );
+        assert_eq!(
+            extract_age_days_threshold("احذف الملفات أقدم من 90 يوم"),
+            Some(90)
+        );
+        assert_eq!(
+            extract_age_days_threshold("archive files older than 6 months"),
+            Some(180)
+        );
+
+        assert_eq!(
+            extract_extension_filters("clean *.log and *.tmp files > 50 MB"),
+            vec![".log".to_string(), ".tmp".to_string()]
+        );
+        assert_eq!(
+            extract_extension_filters("delete *.ZIP, *.dwg, *.psd, *.blend > 0.5 GB"),
+            vec![
+                ".zip".to_string(),
+                ".dwg".to_string(),
+                ".psd".to_string(),
+                ".blend".to_string()
+            ]
+        );
+
+        // End-to-end plan verification: even when prompt explicitly matches *.dwg, *.psd, *.blend,
+        // protected extensions MUST remain strictly blocked!
+        let dir = env::temp_dir().join(format!("atlas_ext_filter_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let log_file = dir.join("old.log");
+        let dwg_file = dir.join("blueprint.dwg");
+        let psd_file = dir.join("poster.psd");
+        let blend_file = dir.join("scene.blend");
+        fs::write(&log_file, "log data").unwrap();
+        fs::write(&dwg_file, "cad data").unwrap();
+        fs::write(&psd_file, "psd data").unwrap();
+        fs::write(&blend_file, "blend data").unwrap();
+
+        atomic_write_json(
+            &dir.join("forgotten_files.json"),
+            &json!({
+                "large_forgotten_files": [
+                    {
+                        "path": log_file.to_string_lossy(),
+                        "name": "old.log",
+                        "mb": 120.0,
+                        "age_days": 120
+                    },
+                    {
+                        "path": dwg_file.to_string_lossy(),
+                        "name": "blueprint.dwg",
+                        "mb": 200.0,
+                        "age_days": 400
+                    },
+                    {
+                        "path": psd_file.to_string_lossy(),
+                        "name": "poster.psd",
+                        "mb": 150.0,
+                        "age_days": 200
+                    },
+                    {
+                        "path": blend_file.to_string_lossy(),
+                        "name": "scene.blend",
+                        "mb": 180.0,
+                        "age_days": 250
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let plan = build_section_plan(
+            &dir,
+            "forgotten",
+            "delete *.log *.dwg *.psd *.blend older than 90 days > 100 MB",
+        );
+        assert_eq!(plan["executable_count"].as_u64(), Some(1));
+        assert_eq!(plan["blocked_protected_count"].as_u64(), Some(3));
+        let items = plan["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 4);
+        for item in items {
+            let label = item["label"].as_str().unwrap_or("");
+            if label == "old.log" {
+                assert!(item["blocked_reason"].is_null());
+            } else {
+                assert_eq!(
+                    item["blocked_reason"].as_str(),
+                    Some("Protected Engineering/Creative Source Asset"),
+                    "Protected asset {} MUST be blocked even when explicitly matched",
+                    label
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_safe_merged_branch_deletion_rules() {
+        let repo = r"D:\Projects\my-repo";
+        assert!(validate_safe_branch_delete(repo, "feat/old-merged").is_ok());
+        assert!(validate_safe_branch_delete(repo, "fix/issue-42").is_ok());
+
+        // Primary branches strictly blocked
+        assert!(validate_safe_branch_delete(repo, "main").is_err());
+        assert!(validate_safe_branch_delete(repo, "MAIN").is_err());
+        assert!(validate_safe_branch_delete(repo, "master").is_err());
+        assert!(validate_safe_branch_delete(repo, "HEAD").is_err());
+
+        // Flag injection (including -D / --force) strictly blocked
+        assert!(validate_safe_branch_delete(repo, "-D").is_err());
+        assert!(validate_safe_branch_delete(repo, "--force").is_err());
+        assert!(validate_safe_branch_delete(repo, "-D feat/test").is_err());
+
+        // Invalid ref characters & protected repo paths blocked
+        assert!(validate_safe_branch_delete(repo, "feat..bad").is_err());
+        assert!(validate_safe_branch_delete(repo, "").is_err());
+        assert!(validate_safe_branch_delete(r"C:\Windows\System32", "feat/x").is_err());
+
+        // Execution rejects main/master/-D without invoking force delete
+        let res = execute_plan_items(vec![
+            PlannedItem {
+                id: "BR-MAIN".to_string(),
+                kind: "git_branch_delete".to_string(),
+                label: "repo (main)".to_string(),
+                target: format!("{}||main", repo),
+                size_mb: 0.0,
+                reason: "test".to_string(),
+                exists_live: true,
+                blocked_reason: None,
+            },
+            PlannedItem {
+                id: "BR-FORCE".to_string(),
+                kind: "git_branch_delete".to_string(),
+                label: "repo (-D)".to_string(),
+                target: format!("{}||-D", repo),
+                size_mb: 0.0,
+                reason: "test".to_string(),
+                exists_live: true,
+                blocked_reason: None,
+            },
+        ]);
+        assert_eq!(res["succeeded"].as_u64(), Some(0));
+        assert_eq!(res["failed"].as_u64(), Some(2));
     }
 }
