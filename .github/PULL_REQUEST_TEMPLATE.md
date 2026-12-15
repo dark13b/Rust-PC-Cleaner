@@ -1,22 +1,37 @@
-## Summary
-Brief description of what this PR changes and why.
+## Summary & Linked Issue
 
-Closes #(issue)
+<!-- Concise summary of what changed and why it justifies its review/maintenance cost. -->
 
-## Type of Change
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Documentation / OSS governance
-- [ ] CI / tooling / refactor
+Closes #
 
-## Verification
-Describe the commands you ran locally and their results:
-- [ ] `cd rust-scanner && cargo check && cargo test`
+## Verification Run
+
+<!-- Record exact commands executed on the final diff and their actual results. -->
+
+- [ ] `cd rust-scanner && cargo fmt --check`
+- [ ] `cd rust-scanner && cargo clippy --all-targets -- -D warnings`
+- [ ] `cd rust-scanner && cargo test`
 - [ ] `cd dashboard && npm ci && npm run build`
-- [ ] `python -m py_compile` on modified Python files (and `unittest` if applicable)
+- [ ] `cd dashboard && npm run test:a11y`
+- [ ] `atlas.exe selftest`
+- [ ] Security probes (`Host`, `Origin`, `Sec-Fetch-Site`, `X-Atlas-Token`, zero CORS) *(required if touching `server.rs`)*
 
-## Safety & Privacy Checklist
-- [ ] No permanent deletion introduced (all cleanup routes through `SHFileOperationW` Recycle Bin with `FOF_ALLOWUNDO`).
-- [ ] Protected Windows system directory and engineering/creative extension denylists remain intact.
-- [ ] Server remains bound strictly to `127.0.0.1` with zero telemetry or cloud uploads.
-- [ ] No personal audit data (`data/`, `reports/`, `*.db`), credentials, local user paths, or machine names are included in the diff.
+**Results / notes:**
+-
+
+## Unavailable / Untested Coverage
+
+<!-- Explicitly state anything you could not run or verify (e.g., elevated MFT/USN scan, non-Windows host), or write "None". -->
+
+-
+
+## Non-Negotiable Safety & Scope Checklist
+
+- [ ] Single concern per PR; issue claimed/linked before coding.
+- [ ] Bug fixes include a regression test (temp-dir only; never touches live user folders).
+- [ ] No permanent deletion introduced (COM `IFileOperation` + `FOFX_RECYCLEONDELETE` only).
+- [ ] Two-step server-side plans + TOCTOU re-validation remain intact.
+- [ ] Fail-closed `safety.rs` protections remain intact (protected roots, pro-app masters, AI-agent data, git/project guard).
+- [ ] Strict `127.0.0.1` binding, `X-Atlas-Token`, `Host`/`Origin`/`Sec-Fetch-Site` checks, and zero telemetry preserved.
+- [ ] UI string/layout changes ship EN + AR translations and preserve RTL + a11y *(or N/A)*.
+- [ ] Zero personal data (`data/`, `reports/`, `snapshots/`, `journal.jsonl`, `*.db`, machine names, local user paths) in diff.
