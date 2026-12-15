@@ -24,21 +24,26 @@ axum = "0.8"
 blake3 = "1.5"
 chrono = "0.4"
 dashmap = "6.1"
+getrandom = "0.2"
 mime_guess = "2"
 open = "5"
 rayon = "1.10"
 rust-embed = "8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+subtle = "2"
 sysinfo = "0.33"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-tower-http = { version = "0.6", features = ["cors"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
 ] }
 winreg = "0.55"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

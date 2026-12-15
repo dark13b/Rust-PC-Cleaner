@@ -6,8 +6,9 @@ use crate::collectors::{
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, Method, StatusCode, Uri};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::http::{header, HeaderName, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,8 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use sysinfo::{Networks, System};
-use tower_http::cors::{Any, CorsLayer};
+
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+const ATLAS_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-atlas-token");
+const SEC_FETCH_SITE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 pub const DATASETS: &[&str] = &[
     "summary",
@@ -70,8 +75,20 @@ pub struct AppState {
     pub host: String,
     pub port: u16,
     pub data_dir: PathBuf,
+    pub session_token: String,
     pub scan_state: Mutex<ScanState>,
     telemetry: Mutex<LiveTelemetryState>,
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable for session token generation");
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
 }
 
 impl AppState {
@@ -84,6 +101,7 @@ impl AppState {
             host,
             port,
             data_dir,
+            session_token: generate_session_token(),
             scan_state: Mutex::new(ScanState::default()),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
@@ -94,12 +112,99 @@ impl AppState {
     }
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let ip_host = format!("127.0.0.1:{}", port);
+    let local_host = format!("localhost:{}", port);
+    host == ip_host || host.eq_ignore_ascii_case(&local_host)
+}
 
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let ip_origin = format!("http://127.0.0.1:{}", port);
+    let local_origin = format!("http://localhost:{}", port);
+    origin == ip_origin || origin.eq_ignore_ascii_case(&local_origin)
+}
+
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+
+    // 1. Strict Host header check (prevents DNS rebinding)
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| is_allowed_host(h, state.port))
+        .unwrap_or(false);
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Forbidden Host header"})),
+        )
+            .into_response();
+    }
+
+    // 2. Reject cross-site Sec-Fetch-Site requests
+    if let Some(sfs) = headers.get(&SEC_FETCH_SITE_HEADER) {
+        let is_cross_site = sfs
+            .to_str()
+            .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(true);
+        if is_cross_site {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "Cross-site requests are forbidden"})),
+            )
+                .into_response();
+        }
+    }
+
+    // 3. Reject non-GET requests with a foreign Origin header
+    if req.method() != Method::GET {
+        if let Some(origin_val) = headers.get(header::ORIGIN) {
+            let origin_ok = origin_val
+                .to_str()
+                .ok()
+                .map(|o| is_allowed_origin(o, state.port))
+                .unwrap_or(false);
+            if !origin_ok {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "Forbidden Origin header"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 4. Require per-launch session token on all /api/* routes except /api/health
+    let path = req.uri().path();
+    if path.starts_with("/api/") && path != "/api/health" {
+        let token_ok = headers
+            .get(&ATLAS_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|t| token_matches(t, &state.session_token))
+            .unwrap_or(false);
+        if !token_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Missing or invalid session token"})),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/live-telemetry", get(api_live_telemetry))
@@ -117,7 +222,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/open-folder", post(api_open_folder))
         .fallback(serve_embedded_spa)
-        .layer(cors)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -602,7 +711,17 @@ async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, Json<Value>
     }
 }
 
-async fn serve_embedded_spa(uri: Uri) -> Response {
+fn inject_atlas_token(html_bytes: &[u8], token: &str) -> String {
+    let html = String::from_utf8_lossy(html_bytes);
+    let meta_tag = format!("<meta name=\"atlas-token\" content=\"{}\" />", token);
+    if html.contains("</head>") {
+        html.replacen("</head>", &format!("    {}\n  </head>", meta_tag), 1)
+    } else {
+        format!("{}\n{}", meta_tag, html)
+    }
+}
+
+async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let req_path = uri.path().trim_start_matches('/');
     let candidate = if req_path.is_empty() {
         "index.html"
@@ -610,24 +729,30 @@ async fn serve_embedded_spa(uri: Uri) -> Response {
         req_path
     };
 
-    if let Some(asset) = DashboardAssets::get(candidate) {
-        let mime = mime_guess::from_path(candidate)
-            .first_or_octet_stream()
-            .to_string();
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime)],
-            asset.data.into_owned(),
-        )
-            .into_response();
+    if candidate != "index.html" {
+        if let Some(asset) = DashboardAssets::get(candidate) {
+            let mime = mime_guess::from_path(candidate)
+                .first_or_octet_stream()
+                .to_string();
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, mime)],
+                asset.data.into_owned(),
+            )
+                .into_response();
+        }
     }
 
-    // SPA fallback to index.html
+    // Serve index.html (both for root and SPA fallback) with per-launch session token injected
     if let Some(index) = DashboardAssets::get("index.html") {
+        let body = inject_atlas_token(&index.data, &state.session_token);
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
-            index.data.into_owned(),
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            body,
         )
             .into_response();
     }
@@ -637,4 +762,170 @@ async fn serve_embedded_spa(uri: Uri) -> Response {
         Json(json!({"message": "ATLAS API running (dashboard assets not embedded)."})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_app() -> (Router, Arc<AppState>) {
+        let dir = std::env::temp_dir().join(format!("atlas_server_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let state = AppState::new("127.0.0.1".to_string(), 8742, dir);
+        let router = build_router(Arc::clone(&state));
+        (router, state)
+    }
+
+    #[tokio::test]
+    async fn foreign_origin_on_post_returns_403() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/recycle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"confirmed":true,"paths":["C:\\tmp\\x"]}"#))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn sec_fetch_site_cross_site_returns_403() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/bundle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&SEC_FETCH_SITE_HEADER, "cross-site")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn bad_host_returns_403() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/bundle")
+            .header(header::HOST, "evil.example:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn missing_token_returns_401() {
+        let (app, _state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/inspect-path")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"path":"C:\\"}"#))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn valid_token_and_same_origin_returns_200() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/verify-paths")
+            .header(header::HOST, "localhost:8742")
+            .header(header::ORIGIN, "http://localhost:8742")
+            .header(&SEC_FETCH_SITE_HEADER, "same-origin")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"paths":[]}"#))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn health_has_no_cors_header_even_with_foreign_origin() {
+        let (app, _state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/health")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_body_exceeding_1mb_is_rejected() {
+        let (app, state) = test_app();
+        let oversized = vec![b'a'; MAX_REQUEST_BODY_BYTES + 1024];
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/verify-paths")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(oversized))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn index_html_injects_session_token_meta_tag() {
+        let (app, state) = test_app();
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&bytes);
+        let expected_meta = format!(
+            "<meta name=\"atlas-token\" content=\"{}\" />",
+            state.session_token
+        );
+        assert!(
+            html.contains(&expected_meta),
+            "index.html should contain injected atlas-token meta tag"
+        );
+    }
 }
