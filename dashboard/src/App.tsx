@@ -11,6 +11,7 @@ import {
   MagneticButton, ToastBanner, fireConfettiBurst, playSpellSound, setSoundEnabled,
 } from './components/DesignSpells';
 import { LanguageSelector } from './components/LanguageSelector';
+import { apiFetch } from './api';
 import { AtlasBundle, PageId } from './types';
 import { I18nProvider, getNavLabel, useI18n } from './i18n';
 import {
@@ -99,7 +100,7 @@ function AtlasShell() {
 
   const loadBundle = async () => {
     try {
-      const res = await fetch('/api/bundle');
+      const res = await apiFetch('/api/bundle');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setBundle(data);
@@ -119,7 +120,7 @@ function AtlasShell() {
     if (!scanStatus.running) return;
     const id = setInterval(async () => {
       try {
-        const r = await fetch('/api/rescan/status');
+        const r = await apiFetch('/api/rescan/status');
         const st = await r.json();
         setScanStatus(st);
         if (!st.running) {
@@ -134,7 +135,7 @@ function AtlasShell() {
 
   const triggerRescan = async (cat: string) => {
     try {
-      const r = await fetch(`/api/rescan/${cat}`, { method: 'POST' });
+      const r = await apiFetch(`/api/rescan/${cat}`, { method: 'POST' });
       if (r.ok) {
         setScanStatus({ running: true, category: cat, log_tail: [`Started ${cat} rescan...`] });
       }

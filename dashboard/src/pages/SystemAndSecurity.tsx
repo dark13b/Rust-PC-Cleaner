@@ -3,6 +3,7 @@ import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, CartesianGrid,
 } from 'recharts';
 import { Battery, Lock, Play, Pause } from 'lucide-react';
+import { apiFetch } from '../api';
 import { AtlasBundle, PageId, fmtGB } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, LimitationsBox, severityTone } from '../components/UiPrimitives';
@@ -342,7 +343,7 @@ export function PerformancePage({ bundle }: CommonProps) {
     let active = true;
     const poll = async () => {
       try {
-        const r = await fetch('/api/live-telemetry');
+        const r = await apiFetch('/api/live-telemetry');
         if (!r.ok || !active) return;
         const pt = await r.json();
         setLivePoints((prev) => [

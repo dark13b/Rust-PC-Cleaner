@@ -1,3 +1,5 @@
+import { apiFetch } from './api';
+
 export type { Lang } from './i18n';
 
 export type PageId =
@@ -104,7 +106,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 
 export async function openLocalFolder(path: string): Promise<boolean> {
   try {
-    const res = await fetch('/api/open-folder', {
+    const res = await apiFetch('/api/open-folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),

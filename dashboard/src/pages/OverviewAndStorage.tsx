@@ -6,6 +6,7 @@ import {
   Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
   Trash2, CheckCircle2, RefreshCw, Eye,
 } from 'lucide-react';
+import { apiFetch } from '../api';
 import { AtlasBundle, Lang, PageId, exportCSV, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import {
@@ -696,7 +697,7 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
   const verifyLive = async () => {
     setVerifying(true);
     try {
-      const r = await fetch('/api/verify-paths', {
+      const r = await apiFetch('/api/verify-paths', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paths: files.slice(0, 150).map((f: any) => f.path) }),
@@ -840,7 +841,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
       (dups.verified_groups || []).slice(0, 40).forEach((g: any) => {
         (g.files || []).forEach((f: any) => paths.push(f.path));
       });
-      const r = await fetch('/api/verify-paths', {
+      const r = await apiFetch('/api/verify-paths', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paths: paths.slice(0, 200) }),

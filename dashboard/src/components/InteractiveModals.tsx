@@ -3,6 +3,7 @@ import {
   X, FolderOpen, Copy, Check, Trash2, AlertTriangle, CheckCircle2,
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
 } from 'lucide-react';
+import { apiFetch } from '../api';
 import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
 
@@ -25,7 +26,7 @@ export function InspectorDrawer({
   const load = async (target: string) => {
     setLoading(true);
     try {
-      const r = await fetch('/api/inspect-path', {
+      const r = await apiFetch('/api/inspect-path', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: target }),
@@ -222,7 +223,7 @@ export function RecycleConfirmModal({
   const execute = async () => {
     setBusy(true);
     try {
-      const r = await fetch('/api/recycle', {
+      const r = await apiFetch('/api/recycle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirmed: true, paths }),

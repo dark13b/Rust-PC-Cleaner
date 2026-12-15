@@ -4,6 +4,7 @@ import {
   Sparkles, Cpu, Play, ShieldCheck, Trash2, CheckSquare, Square,
   AlertTriangle, CheckCircle2, X, Loader2, Terminal,
 } from 'lucide-react';
+import { apiFetch } from '../api';
 import { Lang, PageId, fmtGB } from '../types';
 import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge } from './UiPrimitives';
@@ -45,7 +46,7 @@ export function SectionPromptBar({
     setPlanning(true);
     setExecResult(null);
     try {
-      const r = await fetch('/api/section-prompt/plan', {
+      const r = await apiFetch('/api/section-prompt/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ section, prompt: q }),
@@ -72,7 +73,7 @@ export function SectionPromptBar({
     if (selectedItems.length === 0) return;
     setExecuting(true);
     try {
-      const r = await fetch('/api/section-prompt/execute', {
+      const r = await apiFetch('/api/section-prompt/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirmed: true, items: selectedItems }),
