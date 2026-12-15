@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, INVALID_FILE_SIZE,
+    CreateFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandle, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_SIZE,
+    OPEN_EXISTING,
 };
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -29,6 +33,36 @@ const DAY_SECS: f64 = 86400.0;
 
 fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Queries `(volume_serial, file_index, n_number_of_links)` via `GetFileInformationByHandle`.
+/// Uses a metadata-only handle (`dwDesiredAccess = 0`) so it never triggers data reads.
+pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
+    let wide = to_wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, file_index, info.nNumberOfLinks))
 }
 
 fn allocated_file_size(path: &Path, logical_size: u64) -> u64 {
@@ -424,6 +458,8 @@ pub fn run_storage_scan_with_summary(
     let total_alloc_bytes = AtomicU64::new(0);
     let cloud_skipped = AtomicU64::new(0);
     let reparse_skipped = AtomicU64::new(0);
+    let hardlinks_deduplicated = AtomicU64::new(0);
+    let seen_hardlinks: DashMap<(u32, u64), ()> = DashMap::new();
     let recycle_bin_bytes = AtomicU64::new(0);
     let recycle_bin_files = AtomicU64::new(0);
     let inaccessible_count = AtomicUsize::new(0);
@@ -544,6 +580,22 @@ pub fn run_storage_scan_with_summary(
                     if (attrs & CLOUD_FLAGS) != 0 {
                         ctx.cloud_skipped.fetch_add(1, Ordering::Relaxed);
                         continue;
+                    }
+
+                    // Hardlink deduplication via GetFileInformationByHandle:
+                    // Collapse paths sharing (volume_serial, file_index) into one entry so we
+                    // never double-count storage bytes or report hardlinks as duplicates.
+                    if let Some((vol_serial, file_index, n_links)) = query_hardlink_identity(&path)
+                    {
+                        if n_links > 1
+                            && ctx
+                                .seen_hardlinks
+                                .insert((vol_serial, file_index), ())
+                                .is_some()
+                        {
+                            ctx.hardlinks_deduplicated.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     }
 
                     let logical_sz = meta.len();
@@ -809,6 +861,8 @@ pub fn run_storage_scan_with_summary(
             total_alloc_bytes: &'a AtomicU64,
             cloud_skipped: &'a AtomicU64,
             reparse_skipped: &'a AtomicU64,
+            hardlinks_deduplicated: &'a AtomicU64,
+            seen_hardlinks: &'a DashMap<(u32, u64), ()>,
             recycle_bin_bytes: &'a AtomicU64,
             recycle_bin_files: &'a AtomicU64,
             inaccessible_count: &'a AtomicUsize,
@@ -845,6 +899,8 @@ pub fn run_storage_scan_with_summary(
             total_alloc_bytes: &total_alloc_bytes,
             cloud_skipped: &cloud_skipped,
             reparse_skipped: &reparse_skipped,
+            hardlinks_deduplicated: &hardlinks_deduplicated,
+            seen_hardlinks: &seen_hardlinks,
             recycle_bin_bytes: &recycle_bin_bytes,
             recycle_bin_files: &recycle_bin_files,
             inaccessible_count: &inaccessible_count,
@@ -955,8 +1011,20 @@ pub fn run_storage_scan_with_summary(
                     }
                 }
                 for (fh, mut fitems) in fmap {
-                    // Re-verify existence right before emitting
-                    fitems.retain(|it| Path::new(&it.0).exists());
+                    // Re-verify existence and deduplicate hardlinks right before emitting
+                    let mut seen_inodes: HashSet<(u32, u64)> = HashSet::new();
+                    fitems.retain(|it| {
+                        let p = Path::new(&it.0);
+                        if !p.exists() {
+                            return false;
+                        }
+                        if let Some((vs, fi, n_links)) = query_hardlink_identity(p) {
+                            if n_links > 1 && !seen_inodes.insert((vs, fi)) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
                     if fitems.len() < 2 {
                         continue;
                     }
@@ -1154,7 +1222,7 @@ pub fn run_storage_scan_with_summary(
             "total_dirs_inspected": total_dirs.load(Ordering::Relaxed),
             "cloud_only_files_skipped": cloud_skipped.load(Ordering::Relaxed),
             "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
-            "hardlinks_deduplicated": 0,
+            "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
             "recycle_bin_excluded_files": rb_f,
             "inaccessible_dirs_count": inaccessible_count.load(Ordering::Relaxed),
         },
@@ -1328,6 +1396,74 @@ pub fn run_storage_scan_with_summary(
     })
 }
 
+/// Scans a single directory tree with the same `GetFileInformationByHandle` hardlink deduplication
+/// and BLAKE3 duplicate verification used by `run_storage_scan_with_summary`.
+/// Returns `(verified_duplicate_groups, hardlinks_deduplicated, unique_total_bytes)`.
+pub fn scan_dir_hardlinks_and_duplicates(
+    root: &Path,
+    min_size_bytes: u64,
+) -> (Vec<Vec<PathBuf>>, u64, u64) {
+    let mut seen_hardlinks: HashSet<(u32, u64)> = HashSet::new();
+    let mut hardlinks_deduplicated: u64 = 0;
+    let mut unique_total_bytes: u64 = 0;
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            let path = entry.path();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if (attrs & CLOUD_FLAGS) != 0 {
+                    continue;
+                }
+                if let Some((vol_serial, file_index, n_links)) = query_hardlink_identity(&path) {
+                    if n_links > 1 && !seen_hardlinks.insert((vol_serial, file_index)) {
+                        hardlinks_deduplicated += 1;
+                        continue;
+                    }
+                }
+                let sz = meta.len();
+                unique_total_bytes = unique_total_bytes.saturating_add(sz);
+                if sz >= min_size_bytes {
+                    by_size.entry(sz).or_default().push(path);
+                }
+            }
+        }
+    }
+
+    let mut dup_groups: Vec<Vec<PathBuf>> = Vec::new();
+    for (_sz, paths) in by_size {
+        if paths.len() < 2 {
+            continue;
+        }
+        let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for p in paths {
+            if let Some(h) = full_blake3(&p.to_string_lossy()) {
+                by_hash.entry(h).or_default().push(p);
+            }
+        }
+        for (_h, group) in by_hash {
+            if group.len() >= 2 {
+                dup_groups.push(group);
+            }
+        }
+    }
+
+    (dup_groups, hardlinks_deduplicated, unique_total_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1383,5 +1519,41 @@ mod tests {
         assert!(table.contains("4.500 GB"));
         assert!(table.contains("312 files (28.750 GB)"));
         assert!(table.contains("6.4 s"));
+    }
+
+    #[test]
+    fn hardlinked_files_are_deduplicated_and_not_reported_as_duplicates() {
+        let root = std::env::temp_dir().join(format!("atlas_hardlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let payload = vec![0xABu8; 4096];
+        let orig = root.join("orig.bin");
+        let link1 = root.join("link1.bin");
+        let link2 = root.join("link2.bin");
+        fs::write(&orig, &payload).unwrap();
+        fs::hard_link(&orig, &link1).unwrap();
+        fs::hard_link(&orig, &link2).unwrap();
+
+        // Hardlinks alone: 0 duplicate groups, 2 hardlinks deduplicated, bytes counted only once
+        let (dups, hl_dedup, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+        assert!(
+            dups.is_empty(),
+            "Hardlinked files must NOT be reported as duplicates: {:?}",
+            dups
+        );
+        assert_eq!(hl_dedup, 2);
+        assert_eq!(unique_bytes, 4096);
+
+        // Now add an independent copy with identical bytes -> must be reported as 1 duplicate group of 2 files
+        let independent_copy = root.join("copy.bin");
+        fs::write(&independent_copy, &payload).unwrap();
+        let (dups2, hl_dedup2, unique_bytes2) = scan_dir_hardlinks_and_duplicates(&root, 1);
+        assert_eq!(dups2.len(), 1);
+        assert_eq!(dups2[0].len(), 2);
+        assert_eq!(hl_dedup2, 2);
+        assert_eq!(unique_bytes2, 8192);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
