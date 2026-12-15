@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
+### Added
+- **Full 8-Language Localization & Complete Arabic RTL (`dashboard/`, #4, #11)**:
+  - Added full multi-language UI support across **8 languages**: English (`en`), Arabic (`ar`, complete RTL), German (`de`), Spanish (`es`), Simplified Chinese (`zh`), Turkish (`tr`), Japanese (`ja`), and Korean (`ko`).
+  - Added accessible `LanguageSelector` dropdown with `atlas_lang` `localStorage` persistence and automatic `document.documentElement.dir` / `lang` synchronization.
+  - Refactored all 18 views, modals, Command Palette, and Live Section Prompt Bar to use 532 strongly-typed translation keys (`Record<TranslationKey, string>`) with logical RTL CSS utilities (`start`/`end`/`ps`/`pe`) and isolated LTR paths.
+- **`atlas-scanner` CLI `--json`, `--summary`, `--data-dir`, and `--help` Flags (`rust-scanner/`, #5, #10)**:
+  - `--json`: emits a clean machine-readable JSON scan summary to stdout while routing progress logs to stderr.
+  - `--summary`: emits a human-readable summary table (drives scanned, total files/size, BLAKE3 duplicates & reclaimable GB, protected pro assets, elapsed time).
+  - `--data-dir <PATH>` and `-h` / `--help` with unit-tested CLI argument parsing and serialization.
+- **Deeper `atlas_action` Filters, Multilingual Prompts & Safe Merged Git Branch Pruning (`rust-scanner/src/action.rs`, #6, #3, #10)**:
+  - Extended size threshold parser to support **KB, MB, GB, TB** (English & Arabic units such as `كيلوبايت`, `ميجابايت`, `جيجابايت`, `تيرابايت`) with overflow guards.
+  - Added multilingual action & target synonyms across all 8 languages (`en`, `ar`, `de`, `es`, `zh`, `tr`, `ja`, `ko`).
+  - Added age thresholds (`> 90d`, `> 1y`, `older than 30 days`, `أقدم من 90 يوم`) and extension filters (`*.log`, `*.zip`, `*.tmp`) while strictly enforcing the protected CAD/BIM/3D/creative extension and Windows system path denylists.
+  - Added safe merged local Git branch pruning using strictly `git branch -d -- <branch>` (never `-D`, never `main`/`master`/`HEAD`, clean working trees only).
+- **Roadmap Collectors Upgrade (`rust-scanner/src/collectors.rs`, #3, #10)**:
+  - Safe prunable merged branch detection in `git_repos.json`.
+  - Read-only duplicate & idle MCP / AI-agent process detection (`node`, `python`, `uvx`, `npx`) in `performance.json`.
+  - Read-only Docker Desktop & WSL2 `.vhdx` virtual disk size reporting in `dev_dependencies.json`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added
@@ -49,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dark13b/Rust-PC-Cleaner/releases/tag/v1.0.0
