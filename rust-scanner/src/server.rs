@@ -248,6 +248,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/duplicates/ignore", post(api_duplicates_ignore))
         .route("/api/duplicates/unignore", post(api_duplicates_unignore))
+        .route("/api/startup", get(api_startup_list))
+        .route("/api/startup/toggle", post(api_startup_toggle))
+        .route("/api/startup/undo", post(api_startup_undo))
+        .route("/api/apps/uninstall", post(api_apps_uninstall))
+        .route("/api/apps/leftovers/scan", post(api_apps_leftovers_scan))
+        .route("/api/apps/leftovers/plan", post(api_apps_leftovers_plan))
+        .route(
+            "/api/apps/leftovers/reg-export",
+            post(api_apps_leftovers_reg_export),
+        )
+        .route(
+            "/api/apps/leftovers/reg-remove",
+            post(api_apps_leftovers_reg_remove),
+        )
         .fallback(serve_embedded_spa)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1066,6 +1080,224 @@ async fn api_restore(
     }
 }
 
+#[derive(Deserialize)]
+struct StartupToggleRequest {
+    scope: String,
+    name: String,
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+struct StartupUndoRequest {
+    item_id: String,
+}
+
+#[derive(Deserialize)]
+struct UninstallLaunchRequest {
+    hive: String,
+    subkey: String,
+}
+
+#[derive(Deserialize)]
+struct LeftoverScanRequest {
+    app_name: String,
+    publisher: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LeftoverPlanRequest {
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RegExportRequest {
+    hive: String,
+    subkey: String,
+}
+
+#[derive(Deserialize)]
+struct RegRemoveRequest {
+    hive: String,
+    subkey: String,
+    confirmed: Option<bool>,
+}
+
+async fn api_startup_list() -> Json<Value> {
+    let res = tokio::task::spawn_blocking(crate::startup::get_startup_overview).await;
+    match res {
+        Ok(overview) => Json(serde_json::to_value(overview).unwrap_or_else(|_| json!({}))),
+        Err(_) => Json(json!({"error": "Failed to query startup entries"})),
+    }
+}
+
+async fn api_startup_toggle(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartupToggleRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::toggle_startup_entry(&data_dir, &req.scope, &req.name, req.enable)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Startup toggle task failed"})),
+        ),
+    }
+}
+
+async fn api_startup_undo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartupUndoRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::undo_startup_toggle(&data_dir, &req.item_id)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Startup undo task failed"})),
+        ),
+    }
+}
+
+async fn api_apps_uninstall(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UninstallLaunchRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::launch_app_uninstall(&data_dir, &req.hive, &req.subkey)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Uninstall launch task failed"})),
+        ),
+    }
+}
+
+async fn api_apps_leftovers_scan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LeftoverScanRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::scan_app_leftovers(&data_dir, &req.app_name, req.publisher.as_deref())
+    })
+    .await;
+    match res {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Leftover scan failed"})),
+        ),
+    }
+}
+
+async fn api_apps_leftovers_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LeftoverPlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.paths.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No leftover paths provided"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        build_recycle_plan_for_paths_with_data_dir(&req.paths, Some(&data_dir))
+    })
+    .await;
+    match res {
+        Ok((stored, body)) => {
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+            (StatusCode::OK, Json(body))
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Leftover plan creation failed"})),
+        ),
+    }
+}
+
+async fn api_apps_leftovers_reg_export(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegExportRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::export_uninstall_key_reg_backup(&data_dir, &req.hive, &req.subkey)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Registry backup export failed"})),
+        ),
+    }
+}
+
+async fn api_apps_leftovers_reg_remove(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegRemoveRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required to remove registry key"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::startup::remove_uninstall_key_with_backup(&data_dir, &req.hive, &req.subkey)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Registry key removal failed"})),
+        ),
+    }
+}
+
 async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, Json<Value>) {
     let target = payload["path"].as_str().unwrap_or("").trim().to_string();
     let p = Path::new(&target);
@@ -1693,5 +1925,59 @@ mod tests {
         let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
         assert_eq!(get_json["font_scale"], 125);
         assert_eq!(get_json["ignored_duplicate_groups"], json!(["abc12345"]));
+    }
+
+    #[tokio::test]
+    async fn ws9_startup_and_leftovers_endpoints_enforce_auth_and_confirmation() {
+        let (app, state) = test_app();
+
+        // Missing token on GET /api/startup -> 401
+        let unauth_req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/startup")
+            .header(header::HOST, "127.0.0.1:8742")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Foreign Origin on POST /api/startup/toggle -> 403
+        let foreign_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/startup/toggle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"scope":"HKCU","name":"Fake","enable":false}"#,
+            ))
+            .unwrap();
+        let foreign_resp = app.clone().oneshot(foreign_req).await.unwrap();
+        assert_eq!(foreign_resp.status(), StatusCode::FORBIDDEN);
+
+        // POST /api/apps/leftovers/reg-remove without confirmed:true -> 400
+        let unconfirmed_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/apps/leftovers/reg-remove")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"hive":"HKCU","subkey":"NonExistent"}"#))
+            .unwrap();
+        let unconfirmed_resp = app.clone().oneshot(unconfirmed_req).await.unwrap();
+        assert_eq!(unconfirmed_resp.status(), StatusCode::BAD_REQUEST);
+
+        // POST /api/apps/leftovers/reg-export with traversal subkey -> 400
+        let bad_subkey_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/apps/leftovers/reg-export")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"hive":"HKCU","subkey":"..\\Run"}"#))
+            .unwrap();
+        let bad_subkey_resp = app.oneshot(bad_subkey_req).await.unwrap();
+        assert_eq!(bad_subkey_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

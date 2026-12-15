@@ -48,6 +48,70 @@ export function normalizeRiskTier(raw?: string | null): RiskTier {
   return 'moderate';
 }
 
+export interface StartupEntry {
+  id: string;
+  scope: string;
+  name: string;
+  command: string;
+  enabled: boolean;
+  disabled_at?: string | null;
+  impact: 'high' | 'medium' | 'low' | 'not_measured' | string;
+  impact_ms?: number | null;
+  requires_admin: boolean;
+}
+
+export interface BootDurationInfo {
+  available: boolean;
+  boot_time_ms?: number | null;
+  main_path_boot_time_ms?: number | null;
+  post_boot_time_ms?: number | null;
+  recorded_at?: string | null;
+  source: string;
+  note?: string | null;
+}
+
+export interface StartupOverview {
+  entries: StartupEntry[];
+  boot_duration: BootDurationInfo;
+}
+
+export interface LeftoverFileEntry {
+  path: string;
+  root_label: string;
+  is_dir: boolean;
+  size_bytes: number;
+  file_count: number;
+  deletable: boolean;
+  block_reason?: string | null;
+  risk: string;
+}
+
+export interface LeftoverRegistryKey {
+  hive: string;
+  subkey: string;
+  full_path: string;
+  display_name: string;
+  publisher?: string | null;
+  install_location?: string | null;
+  uninstall_string?: string | null;
+  reason: string;
+}
+
+export interface LeftoverScanResult {
+  app_name: string;
+  publisher?: string | null;
+  files: LeftoverFileEntry[];
+  registry_keys: LeftoverRegistryKey[];
+  total_deletable_bytes: number;
+}
+
+export interface RegBackupResult {
+  backup_path: string;
+  full_key_path: string;
+  content: string;
+  value_count: number;
+}
+
 export interface AtlasBundle {
   summary: any;
   system_inventory: any;

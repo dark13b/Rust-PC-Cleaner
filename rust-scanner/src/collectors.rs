@@ -1753,22 +1753,25 @@ pub fn collect_software_and_security(
     // 1. Installed Applications via winreg
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut apps: Vec<Value> = Vec::new();
-    let uninstall_roots: &[(winreg::HKEY, &str)] = &[
+    let uninstall_roots: &[(&str, winreg::HKEY, &str)] = &[
         (
+            "HKLM",
             HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         ),
         (
+            "HKLM32",
             HKEY_LOCAL_MACHINE,
             r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
         ),
         (
+            "HKCU",
             HKEY_CURRENT_USER,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         ),
     ];
 
-    for (hkey, sub) in uninstall_roots {
+    for (hive_label, hkey, sub) in uninstall_roots {
         let root = RegKey::predef(*hkey);
         let Ok(key) = root.open_subkey(sub) else {
             continue;
@@ -1795,6 +1798,10 @@ pub fn collect_software_and_security(
                 .unwrap_or_else(|_| "Unknown".to_string());
             let install_date: Option<String> = app_key.get_value("InstallDate").ok();
             let install_location: Option<String> = app_key.get_value("InstallLocation").ok();
+            let has_uninstall_string = app_key
+                .get_value::<String, _>("UninstallString")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
             let est_kb: u32 = app_key.get_value("EstimatedSize").unwrap_or(0);
             let size_mb = if est_kb > 0 {
                 Some(round_dp((est_kb as f64) / 1024.0, 2))
@@ -1809,6 +1816,9 @@ pub fn collect_software_and_security(
                 "install_date": install_date,
                 "install_location": install_location,
                 "estimated_size_mb": size_mb,
+                "registry_hive": hive_label,
+                "registry_subkey": sub_name,
+                "has_uninstall_string": has_uninstall_string,
                 "usage_status": "Usage tracking unavailable (Windows does not expose reliable last-used per Win32 app)",
             }));
         }
@@ -1821,22 +1831,25 @@ pub fn collect_software_and_security(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Startup Run keys
-    let mut startup_run: Vec<Value> = Vec::new();
-    for (scope, hkey) in [("HKCU", HKEY_CURRENT_USER), ("HKLM", HKEY_LOCAL_MACHINE)] {
-        if let Ok(k) =
-            RegKey::predef(hkey).open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
-        {
-            for (vname, val) in k.enum_values().flatten() {
-                let cmd_str = format!("{}", val);
-                startup_run.push(json!({
-                    "Scope": scope,
-                    "Name": vname,
-                    "Command": cmd_str,
-                }));
-            }
-        }
-    }
+    // Startup Run keys enriched with StartupApproved\Run state & Event 101 impact
+    let startup_entries = crate::startup::list_startup_entries();
+    let boot_duration = crate::startup::query_boot_duration();
+    let startup_run: Vec<Value> = startup_entries
+        .iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "Scope": e.scope,
+                "Name": e.name,
+                "Command": e.command,
+                "enabled": e.enabled,
+                "disabled_at": e.disabled_at,
+                "impact": e.impact,
+                "impact_ms": e.impact_ms,
+                "requires_admin": e.requires_admin,
+            })
+        })
+        .collect();
 
     // Overlapping categories
     let groups_check: &[(&str, &[&str])] = &[
@@ -1900,6 +1913,7 @@ pub fn collect_software_and_security(
         },
         "applications": apps,
         "startup_run_keys": startup_run,
+        "boot_duration": boot_duration,
         "startup_cim": [],
         "overlapping_software": overlaps,
         "updates_available": [],
