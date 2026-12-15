@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](#prerequisites)
 
-**ATLAS** is a 100% local, privacy-first Windows PC auditing, storage intelligence, and safe cleanup platform. It combines a **32-thread Rust parallel scanner (`rayon` + `BLAKE3`)**, a native Windows Recycle Bin action engine (`SHFileOperationW`), a localhost-only Python API server, and an **18-view React + TypeScript dashboard** with English and Arabic (RTL) support.
+**ATLAS** is a 100% local, privacy-first Windows PC auditing, storage intelligence, and safe cleanup platform. It combines a **32-thread Rust parallel scanner (`rayon` + `BLAKE3`)** with `--json` / `--summary` CLI reporting, a native Windows Recycle Bin action engine (`SHFileOperationW`) with multilingual prompt filters and safe merged Git branch pruning, and an **18-view React + TypeScript dashboard** localized in **8 languages** (**EN · AR (RTL) · DE · ES · ZH · TR · JA · KO**).
 
 > **Verified Benchmark:** **8.3M files scanned in 4.4 minutes across 32 threads** on NTFS drives, measuring true allocated disk size (`GetCompressedFileSizeW`) and performing two-stage parallel **BLAKE3** hashing for exact duplicate detection.
 
@@ -78,7 +78,7 @@ ATLAS is organized into four focused layers that communicate exclusively over lo
 ```text
 +-------------------------------------------------------------------+
 |  dashboard/   React 18 + TypeScript + Vite + Tailwind + Recharts  |
-|  18 interactive views, Live Section Prompt Bar, EN / AR (RTL)     |
+|  18 interactive views, Live Prompt Bar, 8 Languages + Arabic RTL  |
 +-------------------------------+-----------------------------------+
                                 | HTTP (127.0.0.1:8742 only)
 +-------------------------------v-----------------------------------+
@@ -100,10 +100,10 @@ ATLAS is organized into four focused layers that communicate exclusively over lo
 
 ### Core Components
 
-- **Rust 32-Thread Parallel Scanner (`rust-scanner/src/main.rs`)**: Uses `rayon` work-stealing across CPU cores, queries true Windows allocated size via `GetCompressedFileSizeW`, excludes `$Recycle.Bin`, skips reparse points and cloud-only OneDrive placeholders, verifies live file existence, and computes two-stage **BLAKE3** hashes for zero-false-positive duplicate detection.
-- **Rust Live Section Action Engine (`rust-scanner/src/bin/atlas_action.rs`)**: Powers the Live Section Prompt Bar across all 18 views (English and Arabic prompts with MB/GB threshold parsing), generates a selectable **Dry-Run Preview**, and executes cleanup natively via Windows Recycle Bin (`SHFileOperationW`).
-- **Python Audit Pipeline & Local API (`engine/`, `server/api.py`)**: Collects hardware, Git repository/worktree, application, OS, and security inventory into local `data/` JSON files (gitignored) and streams 2-second live CPU/RAM/Disk/Network/GPU telemetry.
-- **18-View Interactive Dashboard (`dashboard/`)**: Command Center, Storage Explorer (clickable Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings — with `Ctrl+K` Command Palette, Live Disk Inspector Drawer, and English / Arabic (RTL) switching.
+- **Rust 32-Thread Parallel Scanner (`rust-scanner/src/main.rs`)**: Uses `rayon` work-stealing across CPU cores, queries true Windows allocated size via `GetCompressedFileSizeW`, excludes `$Recycle.Bin`, skips reparse points and cloud-only OneDrive placeholders, verifies live file existence, computes two-stage **BLAKE3** hashes for zero-false-positive duplicate detection, and supports `--json`, `--summary`, `--data-dir <PATH>`, and `--help` CLI flags.
+- **Rust Live Section Action Engine (`rust-scanner/src/bin/atlas_action.rs`)**: Powers the Live Section Prompt Bar across all 18 views with multilingual prompts (8 languages), **KB/MB/GB/TB** size thresholds (English & Arabic), age thresholds (`> 90d`, `older than 30 days`), extension filters (`*.log`, `*.tmp`), safe merged Git branch pruning (`git branch -d` only), selectable **Dry-Run Preview**, and native Windows Recycle Bin execution (`SHFileOperationW`).
+- **Native Rust Collectors & Optional Python Audit Pipeline (`rust-scanner/src/collectors.rs`, `engine/`, `server/api.py`)**: Collects hardware, Git repository/worktree/merged-branch inventory, duplicate/idle MCP & AI-agent processes, read-only Docker/WSL2 `.vhdx` disk sizes, applications, OS, and security posture into local `data/` JSON files (gitignored) and streams 2-second live CPU/RAM/Disk/Network/GPU telemetry.
+- **18-View Interactive Dashboard (`dashboard/`)**: Command Center, Storage Explorer (clickable Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings — with `Ctrl+K` Command Palette, Live Disk Inspector Drawer, and **8-language localization** (**EN, AR (RTL), DE, ES, ZH, TR, JA, KO**).
 
 ---
 
