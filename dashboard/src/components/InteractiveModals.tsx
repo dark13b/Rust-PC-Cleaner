@@ -146,7 +146,7 @@ export function InspectorDrawer({
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
                     <div className="text-[10px] text-slate-400">Direct Size</div>
                     <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                      {info.is_dir ? `${info.children?.length || 0} direct items` : info.size_mb >= 1024 ? fmtGB(info.size_mb / 1024) : `${info.size_mb} MB`}
+                      {info.is_dir ? `${info.children?.length || 0} direct items` : (info.size_mb ?? 0) >= 1024 ? fmtGB((info.size_mb ?? 0) / 1024) : `${info.size_mb ?? 0} MB`}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
@@ -180,7 +180,7 @@ export function InspectorDrawer({
                           <span className="truncate font-medium text-slate-800">{c.name}</span>
                         </div>
                         <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                          {c.is_dir ? 'Folder →' : `${(c.size_bytes / 1048576).toFixed(1)} MB`}
+                          {c.is_dir ? 'Folder →' : `${((c.size_bytes || 0) / 1048576).toFixed(1)} MB`}
                         </span>
                       </button>
                     ))}

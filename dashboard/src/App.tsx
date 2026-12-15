@@ -272,8 +272,11 @@ export default function App() {
         </nav>
 
         <AtlasCompanionOrb
-          healthScore={bundle?.summary?.health_scores?.overall ?? 75}
-          cUsedPct={bundle?.storage?.drives?.find((d: any) => d.drive === 'C:')?.used_percent ?? 50}
+          healthScore={bundle?.summary?.health_scores?.overall ?? 0}
+          cUsedPct={bundle?.storage?.drives?.find((d: any) => d.drive === 'C:')?.used_percent ?? 0}
+          filesInspected={bundle?.summary?.kpis?.files_inspected ?? bundle?.storage?.summary?.total_files_inspected ?? 0}
+          lowRiskRecoverableGb={bundle?.summary?.kpis?.low_risk_recoverable_gb ?? bundle?.cleanup_plan?.totals?.low_risk_gb ?? 0}
+          protectedProFiles={bundle?.summary?.kpis?.protected_pro_files ?? bundle?.projects?.summary?.total_protected_files ?? 0}
         />
 
         <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between">

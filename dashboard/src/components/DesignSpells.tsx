@@ -214,25 +214,37 @@ export function AnimatedNumber({
 }
 
 /* ==================== 5. LIVING ATLAS COMPANION ORB ==================== */
-const COMPANION_TIPS = [
-  'Tip: Press Ctrl+K anytime to warp anywhere!',
-  'Your Rust scanner checked 8.3M files at 32-thread speed!',
-  'Drag & throw your folders in the Gravity Universe!',
-  'C: is at 95% — 119 GB of low-risk cleanup is waiting!',
-  '10,126 engineering/creative files are safely protected.',
-  'Try toggling Zero-G in the Storage Universe!',
-];
-
 export function AtlasCompanionOrb({
   healthScore,
   cUsedPct,
+  filesInspected = 0,
+  lowRiskRecoverableGb = 0,
+  protectedProFiles = 0,
 }: {
   healthScore: number;
   cUsedPct: number;
+  filesInspected?: number;
+  lowRiskRecoverableGb?: number;
+  protectedProFiles?: number;
 }) {
   const [eye, setEye] = useState({ x: 0, y: 0 });
   const [tipIdx, setTipIdx] = useState<number | null>(null);
   const orbRef = useRef<HTMLDivElement>(null);
+
+  const companionTips = [
+    'Tip: Press Ctrl+K anytime to warp anywhere!',
+    filesInspected > 0
+      ? `Your Rust scanner checked ${filesInspected.toLocaleString()} files locally!`
+      : 'Run your first full PC scan to map local drives and duplicates!',
+    'Drag & throw your folders in the Gravity Universe!',
+    lowRiskRecoverableGb > 0
+      ? `C: is at ${Math.round(cUsedPct)}% — ${fmtGB(lowRiskRecoverableGb)} of low-risk cleanup is waiting!`
+      : 'All cleanup actions stay preview-only until you explicitly approve.',
+    protectedProFiles > 0
+      ? `${protectedProFiles.toLocaleString()} engineering/creative files are safely protected.`
+      : 'Engineering, CAD, BIM, and creative source files are automatically protected.',
+    'Try toggling Zero-G in the Storage Universe!',
+  ];
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -248,7 +260,7 @@ export function AtlasCompanionOrb({
     return () => window.removeEventListener('mousemove', onMove);
   }, []);
 
-  const stressed = cUsedPct >= 90 || healthScore < 50;
+  const stressed = cUsedPct >= 90 || (healthScore > 0 && healthScore < 50);
   const grad = stressed
     ? 'from-rose-400 via-amber-400 to-violet-500'
     : 'from-blue-500 via-indigo-500 to-violet-500';
@@ -263,7 +275,7 @@ export function AtlasCompanionOrb({
             exit={{ opacity: 0, y: 6, scale: 0.94 }}
             className="mb-2 rounded-xl border border-blue-200/80 bg-blue-50/90 px-3 py-2 text-[11px] font-medium text-blue-900 shadow-sm"
           >
-            {COMPANION_TIPS[tipIdx]}
+            {companionTips[tipIdx % companionTips.length]}
           </motion.div>
         )}
       </AnimatePresence>
@@ -275,7 +287,7 @@ export function AtlasCompanionOrb({
           whileTap={{ scale: 0.9 }}
           onClick={() => {
             playSpellSound('pop');
-            const next = tipIdx === null ? 0 : (tipIdx + 1) % COMPANION_TIPS.length;
+            const next = tipIdx === null ? 0 : (tipIdx + 1) % companionTips.length;
             setTipIdx(next);
             if (next === 0) fireConfettiBurst();
           }}
@@ -377,6 +389,16 @@ export function StorageGravityUniverse({
       if (!ctx) return;
       ctx.clearRect(0, 0, W, H);
       const bs = bubblesRef.current;
+
+      if (bs.length === 0) {
+        ctx.save();
+        ctx.fillStyle = '#94A3B8';
+        ctx.textAlign = 'center';
+        ctx.font = '500 12px Inter, sans-serif';
+        ctx.fillText('Run a full PC scan to populate the Storage Gravity Universe', W / 2, H / 2);
+        ctx.restore();
+        return;
+      }
 
       for (let i = 0; i < bs.length; i++) {
         const b = bs[i];
@@ -925,7 +947,7 @@ export function OrbitalDriveSystem({
                   className="pointer-events-auto absolute -top-3 left-1/2 -translate-x-1/2 h-6 w-6 rounded-full text-[10px] font-bold text-white shadow-md flex items-center justify-center cursor-pointer border-2 border-white"
                   title={`${d.drive} — ${pct}% used`}
                 >
-                  {d.drive.replace(':', '')}
+                  {String(d.drive || '').replace(':', '')}
                 </motion.button>
               </motion.div>
             </React.Fragment>
