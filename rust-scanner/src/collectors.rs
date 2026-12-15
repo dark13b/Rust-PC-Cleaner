@@ -42,6 +42,194 @@ fn parse_opt_u64(s: &str) -> Option<u64> {
     parse_opt_f64(s).map(|v| v.round().max(0.0) as u64)
 }
 
+fn classify_mcp_agent_signature(proc_name: &str, cmdline: &str) -> Option<String> {
+    let name_l = proc_name.to_lowercase();
+    let is_agent_runtime = matches!(
+        name_l.as_str(),
+        "node.exe"
+            | "node"
+            | "python.exe"
+            | "python"
+            | "python3.exe"
+            | "pythonw.exe"
+            | "uvx.exe"
+            | "uvx"
+            | "npx.exe"
+            | "npx"
+            | "bun.exe"
+            | "bun"
+            | "deno.exe"
+            | "deno"
+    );
+    if !is_agent_runtime {
+        return None;
+    }
+    let cmd_l = cmdline.to_lowercase();
+    let mcp_patterns = [
+        "@modelcontextprotocol/",
+        "modelcontextprotocol",
+        "mcp-server",
+        "mcp_server",
+        "fastmcp",
+        "server-filesystem",
+        "server-github",
+        "server-postgres",
+        "server-memory",
+        "server-puppeteer",
+        "playwright-mcp",
+        "context7-mcp",
+        "claude-code",
+        "antigravity-mcp",
+    ];
+    let has_mcp_token = mcp_patterns.iter().any(|p| cmd_l.contains(p))
+        || cmd_l
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '='))
+            .any(|tok| tok == "mcp" || tok.starts_with("mcp-") || tok.ends_with("-mcp"));
+    if !has_mcp_token {
+        return None;
+    }
+    // Extract a stable, compact signature (runtime + matching MCP package/script token)
+    let matched_tok = cmdline
+        .split_whitespace()
+        .find(|t| {
+            let tl = t.to_lowercase();
+            tl.contains("mcp")
+                || tl.contains("modelcontextprotocol")
+                || tl.contains("claude-code")
+        })
+        .map(|t| {
+            let clean = t.trim_matches(|c| c == '"' || c == '\'');
+            Path::new(clean)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| clean.to_string())
+        })
+        .unwrap_or_else(|| "mcp-agent".to_string());
+    Some(format!("{}:{}", name_l, matched_tok.to_lowercase()))
+}
+
+fn filter_safe_merged_branches(raw_merged_out: &str, current_branch: &str) -> Vec<String> {
+    raw_merged_out
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('*')
+                || trimmed.starts_with('+')
+                || trimmed.starts_with('(')
+            {
+                return None;
+            }
+            let lower = trimmed.to_lowercase();
+            if matches!(lower.as_str(), "main" | "master" | "head") || trimmed == current_branch {
+                return None;
+            }
+            Some(trimmed.to_string())
+        })
+        .collect()
+}
+
+fn detect_docker_and_wsl_vhdx(local_app_data: &Path) -> (Vec<Value>, Vec<Value>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut docker_vhdx: Vec<Value> = Vec::new();
+    let mut wsl_vhdx: Vec<Value> = Vec::new();
+
+    let mut push_disk = |target: &mut Vec<Value>, label: String, path: PathBuf| {
+        if !path.is_file() {
+            return;
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            return;
+        }
+        let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        target.push(json!({
+            "name": label,
+            "path": path.to_string_lossy().to_string(),
+            "size_bytes": sz,
+            "size_mb": fmt_mb(sz),
+            "size_gb": fmt_gb(sz),
+        }));
+    };
+
+    // Known Docker Desktop WSL2 virtual disk locations
+    let docker_candidates = [
+        (
+            "Docker Desktop (docker_data.vhdx)",
+            local_app_data.join("Docker").join("wsl").join("disk").join("docker_data.vhdx"),
+        ),
+        (
+            "Docker Desktop Data (ext4.vhdx)",
+            local_app_data.join("Docker").join("wsl").join("data").join("ext4.vhdx"),
+        ),
+        (
+            "Docker Desktop Main (ext4.vhdx)",
+            local_app_data.join("Docker").join("wsl").join("main").join("ext4.vhdx"),
+        ),
+    ];
+    for (label, p) in docker_candidates {
+        push_disk(&mut docker_vhdx, label.to_string(), p);
+    }
+
+    // WSL2 distros under %LOCALAPPDATA%\Packages\*\LocalState\ext4.vhdx
+    let packages_dir = local_app_data.join("Packages");
+    if let Ok(rd) = fs::read_dir(&packages_dir) {
+        for entry in rd.flatten() {
+            let candidate = entry.path().join("LocalState").join("ext4.vhdx");
+            if candidate.is_file() {
+                let pkg_name = entry.file_name().to_string_lossy().to_string();
+                let short = pkg_name.split('_').next().unwrap_or(&pkg_name).to_string();
+                push_disk(&mut wsl_vhdx, format!("WSL2 ({})", short), candidate);
+            }
+        }
+    }
+
+    // Newer WSL2 distros under %LOCALAPPDATA%\wsl\*\ext4.vhdx
+    let wsl_root = local_app_data.join("wsl");
+    if let Ok(rd) = fs::read_dir(&wsl_root) {
+        for entry in rd.flatten() {
+            let candidate = entry.path().join("ext4.vhdx");
+            if candidate.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                push_disk(&mut wsl_vhdx, format!("WSL2 ({})", name), candidate);
+            }
+        }
+    }
+
+    // Registered WSL2 distros via HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss
+    if let Ok(lxss) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+    {
+        for sub_name in lxss.enum_keys().flatten() {
+            if let Ok(dkey) = lxss.open_subkey(&sub_name) {
+                let distro_name: String = dkey
+                    .get_value("DistributionName")
+                    .unwrap_or_else(|_| sub_name.clone());
+                let base_path: String = dkey.get_value("BasePath").unwrap_or_default();
+                let clean_base = base_path.trim_start_matches(r"\\?\");
+                if !clean_base.is_empty() {
+                    let candidate = PathBuf::from(clean_base).join("ext4.vhdx");
+                    if candidate.is_file() {
+                        if distro_name.to_lowercase().contains("docker") {
+                            push_disk(
+                                &mut docker_vhdx,
+                                format!("Docker WSL ({})", distro_name),
+                                candidate,
+                            );
+                        } else {
+                            push_disk(&mut wsl_vhdx, format!("WSL2 ({})", distro_name), candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    docker_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+    wsl_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+    (docker_vhdx, wsl_vhdx)
+}
+
 /// Best-effort single-shot `nvidia-smi` live GPU reading (returns `None` gracefully if absent).
 pub fn query_nvidia_smi_live() -> Option<Value> {
     let out = run_cmd_quiet(
@@ -469,25 +657,102 @@ fn collect_system_impl(
         }));
     }
 
-    // Top processes by RAM & CPU
+    // Top processes by RAM & CPU + duplicate/idle MCP & AI-agent process detection
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let mut procs: Vec<(u32, String, f64, f64)> = Vec::new();
     let mut grouped: HashMap<String, (usize, f64, f64)> = HashMap::new();
+    let mut mcp_raw: Vec<(u32, String, String, f64, f64)> = Vec::new();
+    let mut mcp_sig_groups: HashMap<String, Vec<(u32, f64)>> = HashMap::new();
 
     for (pid, proc_) in sys.processes() {
         let name = proc_.name().to_string_lossy().to_string();
         let ram_mb = round_dp((proc_.memory() as f64) / 1_048_576.0, 1);
         let cpu_p = round_dp(proc_.cpu_usage() as f64, 1);
-        procs.push((pid.as_u32(), name.clone(), ram_mb, cpu_p));
+        let pid_u32 = pid.as_u32();
+        procs.push((pid_u32, name.clone(), ram_mb, cpu_p));
         grouped
-            .entry(name)
+            .entry(name.clone())
             .and_modify(|e| {
                 e.0 += 1;
                 e.1 = round_dp(e.1 + ram_mb, 1);
                 e.2 = round_dp(e.2 + cpu_p, 1);
             })
             .or_insert((1, ram_mb, cpu_p));
+
+        let cmdline = proc_
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(sig) = classify_mcp_agent_signature(&name, &cmdline) {
+            mcp_sig_groups
+                .entry(sig.clone())
+                .or_default()
+                .push((pid_u32, ram_mb));
+            mcp_raw.push((pid_u32, name, sig, ram_mb, cpu_p));
+        }
     }
+
+    let mut mcp_dup_groups: Vec<Value> = mcp_sig_groups
+        .iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .map(|(sig, list)| {
+            let total_mb = round_dp(list.iter().map(|(_, m)| *m).sum(), 1);
+            let pids: Vec<u32> = list.iter().map(|(p, _)| *p).collect();
+            json!({
+                "signature": sig,
+                "count": list.len(),
+                "total_ram_mb": total_mb,
+                "pids": pids,
+            })
+        })
+        .collect();
+    mcp_dup_groups.sort_by(|a, b| {
+        b["total_ram_mb"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["total_ram_mb"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mcp_total_ram_mb = round_dp(mcp_raw.iter().map(|p| p.3).sum(), 1);
+    let mcp_idle_count = mcp_raw.iter().filter(|p| p.4 < 0.5).count();
+    let mut mcp_processes_json: Vec<Value> = mcp_raw
+        .into_iter()
+        .map(|(pid, name, sig, ram_mb, cpu_p)| {
+            let is_dup = mcp_sig_groups
+                .get(&sig)
+                .map(|v| v.len() >= 2)
+                .unwrap_or(false);
+            json!({
+                "pid": pid,
+                "name": name,
+                "signature": sig,
+                "ram_mb": ram_mb,
+                "cpu_percent": cpu_p,
+                "is_idle": cpu_p < 0.5,
+                "is_duplicate": is_dup,
+            })
+        })
+        .collect();
+    mcp_processes_json.sort_by(|a, b| {
+        b["ram_mb"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["ram_mb"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    mcp_processes_json.truncate(50);
+
+    let mcp_agent_summary = json!({
+        "total_detected": mcp_processes_json.len(),
+        "duplicate_groups_count": mcp_dup_groups.len(),
+        "idle_count": mcp_idle_count,
+        "total_ram_mb": mcp_total_ram_mb,
+        "duplicate_groups": mcp_dup_groups,
+        "processes": mcp_processes_json,
+    });
 
     let mut top_ram_grouped: Vec<Value> = grouped
         .into_iter()
@@ -590,6 +855,7 @@ fn collect_system_impl(
         "top_ram_grouped": top_ram_grouped,
         "top_ram_processes": top_ram_procs,
         "top_cpu_processes": top_cpu_procs,
+        "mcp_agent_processes": mcp_agent_summary,
         "bottlenecks": bottlenecks,
     });
     atomic_write_json(&data_dir.join("performance.json"), &perf)
@@ -888,13 +1154,14 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
                     .unwrap_or_default();
 
             let merged_branches: Vec<String> = run_git_in(&rpath, &["branch", "--merged"])
-                .map(|s| {
-                    s.lines()
-                        .map(|l| l.trim().trim_start_matches("* ").to_string())
-                        .filter(|l| !l.is_empty() && l != "main" && l != "master" && l != &branch)
-                        .collect()
-                })
+                .map(|s| filter_safe_merged_branches(&s, &branch))
                 .unwrap_or_default();
+            let is_clean_working_tree = uncommitted == 0 && untracked == 0;
+            let safe_prunable_merged_branches: Vec<String> = if is_clean_working_tree {
+                merged_branches.clone()
+            } else {
+                Vec::new()
+            };
             let merged_set: HashSet<&str> = merged_branches.iter().map(|s| s.as_str()).collect();
 
             // Worktrees
@@ -1024,6 +1291,12 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
                 "local_branches": local_branches.into_iter().take(30).collect::<Vec<_>>(),
                 "merged_branches_count": merged_branches.len(),
                 "merged_branches": merged_branches.into_iter().take(20).collect::<Vec<_>>(),
+                "is_clean_working_tree": is_clean_working_tree,
+                "safe_prunable_merged_branches_count": safe_prunable_merged_branches.len(),
+                "safe_prunable_merged_branches": safe_prunable_merged_branches
+                    .into_iter()
+                    .take(20)
+                    .collect::<Vec<_>>(),
                 "stale_branches_count": 0,
                 "stale_branches": [],
                 "gone_upstream_count": 0,
@@ -1068,6 +1341,10 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         .iter()
         .map(|r| r["merged_branches_count"].as_u64().unwrap_or(0))
         .sum();
+    let total_safe_prunable_merged: u64 = repos
+        .iter()
+        .map(|r| r["safe_prunable_merged_branches_count"].as_u64().unwrap_or(0))
+        .sum();
     let total_stashes: u64 = repos
         .iter()
         .map(|r| r["stash_count"].as_u64().unwrap_or(0))
@@ -1086,6 +1363,7 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
             "unpushed_repositories": 0,
             "total_stale_branches": 0,
             "total_merged_branches": total_merged,
+            "total_safe_prunable_merged_branches": total_safe_prunable_merged,
             "total_gone_upstream_branches": 0,
             "total_stashes": total_stashes,
             "duplicate_clones_count": duplicate_clones.len(),
@@ -1264,12 +1542,48 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
     }
     caches.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
 
+    let local_app_data = env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Local"));
+    let (docker_vhdx, wsl_vhdx) = detect_docker_and_wsl_vhdx(&local_app_data);
+    let docker_vhdx_bytes: u64 = docker_vhdx
+        .iter()
+        .filter_map(|v| v["size_bytes"].as_u64())
+        .sum();
+    let wsl_vhdx_bytes: u64 = wsl_vhdx
+        .iter()
+        .filter_map(|v| v["size_bytes"].as_u64())
+        .sum();
+    let mut all_vhdx: Vec<Value> = Vec::with_capacity(docker_vhdx.len() + wsl_vhdx.len());
+    all_vhdx.extend(docker_vhdx.iter().cloned());
+    all_vhdx.extend(wsl_vhdx.iter().cloned());
+    all_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+
+    let docker_cli_present = run_cmd_quiet("docker", &["--version"]).is_some();
+    let wsl_cli_present = run_cmd_quiet("wsl", &["--version"]).is_some();
+
     let dev_out = json!({
         "generated_at": now,
         "package_and_model_caches": caches,
         "total_reproducible_caches_gb": fmt_gb(total_cache_bytes),
-        "docker": { "available": false, "running": false, "summary": [], "note": "Optional CLI" },
-        "wsl": { "available": false, "distros": [] },
+        "docker": {
+            "available": docker_cli_present || !docker_vhdx.is_empty(),
+            "running": false,
+            "summary": [],
+            "vhdx_files": docker_vhdx,
+            "total_vhdx_gb": fmt_gb(docker_vhdx_bytes),
+            "note": "Read-only VHDX disk size inspection (Docker/WSL2 virtual disks)",
+        },
+        "wsl": {
+            "available": wsl_cli_present || !wsl_vhdx.is_empty(),
+            "distros": wsl_vhdx,
+            "total_vhdx_gb": fmt_gb(wsl_vhdx_bytes),
+        },
+        "virtual_disks": {
+            "total_count": all_vhdx.len(),
+            "total_gb": fmt_gb(docker_vhdx_bytes + wsl_vhdx_bytes),
+            "disks": all_vhdx,
+        },
     });
     atomic_write_json(&data_dir.join("dev_dependencies.json"), &dev_out)
         .map_err(|e| format!("Failed to write dev_dependencies.json: {}", e))?;
@@ -2299,4 +2613,84 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         cleanup_actions.len()
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_mcp_and_ai_agent_processes_accurately() {
+        assert_eq!(
+            classify_mcp_agent_signature(
+                "node.exe",
+                r"node.exe C:\Users\dev\node_modules\@modelcontextprotocol\server-filesystem\dist\index.js"
+            ),
+            Some("node.exe:index.js".to_string())
+        );
+        assert!(classify_mcp_agent_signature(
+            "uvx.exe",
+            "uvx mcp-server-sqlite --db-path data.db"
+        )
+        .is_some());
+        assert!(classify_mcp_agent_signature(
+            "python.exe",
+            "python -m fastmcp run server.py"
+        )
+        .is_some());
+        assert!(classify_mcp_agent_signature(
+            "npx.exe",
+            "npx -y @modelcontextprotocol/server-github"
+        )
+        .is_some());
+
+        // Non-MCP processes or unrelated runtimes should NOT match
+        assert_eq!(
+            classify_mcp_agent_signature("node.exe", "node.exe vite --port 5173"),
+            None
+        );
+        assert_eq!(
+            classify_mcp_agent_signature("chrome.exe", "chrome.exe --mcp-flag"),
+            None
+        );
+    }
+
+    #[test]
+    fn filters_safe_merged_branches_excluding_primary_and_current() {
+        let raw = "* main\n  master\n  HEAD\n  (HEAD detached at 1234abc)\n+ feat/in-worktree\n  feat/merged-one\n  fix/merged-two\n";
+        let safe = filter_safe_merged_branches(raw, "main");
+        assert_eq!(
+            safe,
+            vec!["feat/merged-one".to_string(), "fix/merged-two".to_string()]
+        );
+    }
+
+    #[test]
+    fn detects_docker_and_wsl_vhdx_sizes_read_only() {
+        let dir = env::temp_dir().join(format!("atlas_vhdx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let docker_disk = dir.join("Docker").join("wsl").join("disk").join("docker_data.vhdx");
+        let wsl_disk = dir
+            .join("Packages")
+            .join("CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc")
+            .join("LocalState")
+            .join("ext4.vhdx");
+        fs::create_dir_all(docker_disk.parent().unwrap()).unwrap();
+        fs::create_dir_all(wsl_disk.parent().unwrap()).unwrap();
+        fs::write(&docker_disk, vec![0u8; 4096]).unwrap();
+        fs::write(&wsl_disk, vec![0u8; 8192]).unwrap();
+
+        let (docker_list, wsl_list) = detect_docker_and_wsl_vhdx(&dir);
+        assert!(docker_list
+            .iter()
+            .any(|v| v["path"].as_str() == Some(docker_disk.to_string_lossy().as_ref())
+                && v["size_bytes"].as_u64() == Some(4096)));
+        assert!(wsl_list
+            .iter()
+            .any(|v| v["path"].as_str() == Some(wsl_disk.to_string_lossy().as_ref())
+                && v["size_bytes"].as_u64() == Some(8192)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

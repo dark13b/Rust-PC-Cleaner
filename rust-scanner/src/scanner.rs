@@ -2,7 +2,7 @@ use crate::paths::atomic_write_json;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -315,7 +315,98 @@ struct TreeNode {
     children: Vec<TreeNode>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ScanSummary {
+    pub generated_at: String,
+    pub data_dir: String,
+    pub drives_scanned: usize,
+    pub total_files: u64,
+    pub total_dirs: u64,
+    pub total_size_bytes: u64,
+    pub total_size_gb: f64,
+    pub total_capacity_gb: f64,
+    pub total_used_gb: f64,
+    pub total_free_gb: f64,
+    pub duplicate_groups_count: usize,
+    pub duplicate_redundant_files: u64,
+    pub duplicate_reclaimable_bytes: u64,
+    pub duplicate_reclaimable_gb: f64,
+    pub protected_pro_assets_count: u64,
+    pub protected_pro_assets_gb: f64,
+    pub recycle_bin_excluded_files: u64,
+    pub elapsed_seconds: f64,
+}
+
+impl ScanSummary {
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize scan summary: {}", e))
+    }
+
+    pub fn format_summary_table(&self) -> String {
+        let sep = "+----------------------------------+----------------------------------+";
+        let rows = [
+            ("Drives Scanned", format!("{}", self.drives_scanned)),
+            (
+                "Total Files / Dirs",
+                format!("{} files ({} dirs)", self.total_files, self.total_dirs),
+            ),
+            ("Total Size Scanned", format!("{:.3} GB", self.total_size_gb)),
+            (
+                "Drive Capacity (Used / Free)",
+                format!(
+                    "{:.2} GB / {:.2} GB (of {:.2} GB)",
+                    self.total_used_gb, self.total_free_gb, self.total_capacity_gb
+                ),
+            ),
+            (
+                "Verified Duplicates",
+                format!(
+                    "{} files in {} groups",
+                    self.duplicate_redundant_files, self.duplicate_groups_count
+                ),
+            ),
+            (
+                "Duplicate Reclaimable",
+                format!("{:.3} GB", self.duplicate_reclaimable_gb),
+            ),
+            (
+                "Protected Pro Assets",
+                format!(
+                    "{} files ({:.3} GB)",
+                    self.protected_pro_assets_count, self.protected_pro_assets_gb
+                ),
+            ),
+            (
+                "Recycle Bin Excluded",
+                format!("{} files", self.recycle_bin_excluded_files),
+            ),
+            ("Elapsed Time", format!("{:.1} s", self.elapsed_seconds)),
+            ("Data Directory", self.data_dir.clone()),
+        ];
+
+        let mut out = String::new();
+        out.push_str(sep);
+        out.push('\n');
+        out.push_str("| ATLAS Storage Scan Summary       | Value                            |\n");
+        out.push_str(sep);
+        out.push('\n');
+        for (k, v) in rows {
+            out.push_str(&format!("| {:<32} | {:<32} |\n", k, v));
+        }
+        out.push_str(sep);
+        out
+    }
+}
+
 pub fn run_storage_scan(data_dir: &Path, on_log: impl Fn(String)) -> Result<(), String> {
+    run_storage_scan_with_summary(data_dir, on_log).map(|_| ())
+}
+
+pub fn run_storage_scan_with_summary(
+    data_dir: &Path,
+    on_log: impl Fn(String),
+) -> Result<ScanSummary, String> {
     let t0 = Instant::now();
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
 
@@ -1078,11 +1169,12 @@ pub fn run_storage_scan(data_dir: &Path, on_log: impl Fn(String)) -> Result<(), 
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;
 
+    let verified_dup_groups_count = verified_dups.len();
     let dups_out = serde_json::json!({
         "generated_at": now_iso,
         "scanner_engine": "Rust BLAKE3 Parallel Verifier",
         "summary": {
-            "verified_groups_count": verified_dups.len(),
+            "verified_groups_count": verified_dup_groups_count,
             "verified_redundant_files": total_dup_files,
             "total_recoverable_bytes": total_dup_rec,
             "total_recoverable_gb": fmt_gb(total_dup_rec),
@@ -1197,14 +1289,95 @@ pub fn run_storage_scan(data_dir: &Path, on_log: impl Fn(String)) -> Result<(), 
     atomic_write_json(&data_dir.join("unnecessary_files.json"), &unnec_out)
         .map_err(|e| format!("Failed to write unnecessary_files.json: {}", e))?;
 
+    let total_files_count = total_files.load(Ordering::Relaxed);
+    let total_dirs_count = total_dirs.load(Ordering::Relaxed);
+    let total_alloc_sz = total_alloc_bytes.load(Ordering::Relaxed);
+
     on_log(format!(
         "[RUST] DONE in {:.1}s! {} files scanned, {:.2} GB allocated, {} verified BLAKE3 dup files ({:.2} GB recoverable), {} Recycle Bin deleted files excluded!",
         elapsed,
-        total_files.load(Ordering::Relaxed),
-        fmt_gb(total_alloc_bytes.load(Ordering::Relaxed)),
+        total_files_count,
+        fmt_gb(total_alloc_sz),
         total_dup_files,
         fmt_gb(total_dup_rec),
         rb_f
     ));
-    Ok(())
+    Ok(ScanSummary {
+        generated_at: now_iso,
+        data_dir: data_dir.to_string_lossy().to_string(),
+        drives_scanned: drives.len(),
+        total_files: total_files_count,
+        total_dirs: total_dirs_count,
+        total_size_bytes: total_alloc_sz,
+        total_size_gb: fmt_gb(total_alloc_sz),
+        total_capacity_gb: fmt_gb(total_cap),
+        total_used_gb: fmt_gb(total_used),
+        total_free_gb: fmt_gb(total_free),
+        duplicate_groups_count: verified_dup_groups_count,
+        duplicate_redundant_files: total_dup_files,
+        duplicate_reclaimable_bytes: total_dup_rec,
+        duplicate_reclaimable_gb: fmt_gb(total_dup_rec),
+        protected_pro_assets_count: total_pro_files,
+        protected_pro_assets_gb: fmt_gb(total_pro_bytes),
+        recycle_bin_excluded_files: rb_f,
+        elapsed_seconds: elapsed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_summary() -> ScanSummary {
+        ScanSummary {
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            data_dir: r"C:\ATLAS\data".to_string(),
+            drives_scanned: 2,
+            total_files: 125_430,
+            total_dirs: 14_210,
+            total_size_bytes: 536_870_912_000,
+            total_size_gb: 500.0,
+            total_capacity_gb: 1000.0,
+            total_used_gb: 600.0,
+            total_free_gb: 400.0,
+            duplicate_groups_count: 18,
+            duplicate_redundant_files: 42,
+            duplicate_reclaimable_bytes: 4_831_838_208,
+            duplicate_reclaimable_gb: 4.5,
+            protected_pro_assets_count: 312,
+            protected_pro_assets_gb: 28.75,
+            recycle_bin_excluded_files: 9,
+            elapsed_seconds: 6.4,
+        }
+    }
+
+    #[test]
+    fn scan_summary_serializes_to_valid_json_roundtrip() {
+        let summary = sample_summary();
+        let json_str = summary.to_json_string().expect("serialize summary");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("must be valid JSON");
+        assert_eq!(parsed["drives_scanned"], 2);
+        assert_eq!(parsed["total_files"], 125_430);
+        assert_eq!(parsed["duplicate_redundant_files"], 42);
+        assert_eq!(parsed["duplicate_reclaimable_gb"], 4.5);
+        assert_eq!(parsed["protected_pro_assets_count"], 312);
+        assert_eq!(parsed["elapsed_seconds"], 6.4);
+
+        let back: ScanSummary = serde_json::from_str(&json_str).expect("deserialize summary");
+        assert_eq!(back, summary);
+    }
+
+    #[test]
+    fn scan_summary_formats_human_readable_table() {
+        let table = sample_summary().format_summary_table();
+        assert!(table.contains("ATLAS Storage Scan Summary"));
+        assert!(table.contains("Drives Scanned"));
+        assert!(table.contains("125430 files"));
+        assert!(table.contains("500.000 GB"));
+        assert!(table.contains("42 files in 18 groups"));
+        assert!(table.contains("4.500 GB"));
+        assert!(table.contains("312 files (28.750 GB)"));
+        assert!(table.contains("6.4 s"));
+    }
 }
