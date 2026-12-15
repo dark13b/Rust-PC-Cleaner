@@ -19,7 +19,23 @@
 
 ## Quick Start
 
-### 1. Clone and Install Python Runtime Dependency
+### Option A: Download `atlas-windows-x64.exe` (Zero-Install — Recommended)
+
+No Python, Node.js, or Rust toolchain required. Just download and run a single ~5 MB executable:
+
+1. Download **`atlas-windows-x64.exe`** (and optional `SHA256SUMS.txt`) from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
+2. *(Optional)* Verify integrity in PowerShell:
+   ```powershell
+   Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256
+   ```
+3. Double-click **`atlas-windows-x64.exe`** (or run it from PowerShell).
+   - ATLAS binds strictly to `http://127.0.0.1:8742`, runs an instant system bootstrap into `%LOCALAPPDATA%\ATLAS\data`, and automatically opens the 18-view dashboard in your default browser.
+   - Click **Start Full PC Scan** on the welcome banner to run your first read-only deep scan.
+   - Optional CLI flags: `--portable` (store data in `./atlas-data` next to the `.exe`), `--no-browser`, `--port <PORT>` (or `ATLAS_PORT` / `ATLAS_DATA_DIR` env vars).
+
+### Option B: Build from Source (Developers)
+
+#### 1. Clone and Install Python Runtime Dependency
 ```powershell
 git clone https://github.com/dark13b/Rust-PC-Cleaner.git
 cd Rust-PC-Cleaner
