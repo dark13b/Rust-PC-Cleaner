@@ -21,7 +21,7 @@ export function ApplicationsPage({ bundle }: CommonProps) {
   const sum = appsData.summary || {};
   const [query, setQuery] = useState('');
   const apps = (appsData.applications || []).filter((a: any) =>
-    !query || a.name.toLowerCase().includes(query.toLowerCase()) || a.publisher.toLowerCase().includes(query.toLowerCase())
+    !query || String(a.name || '').toLowerCase().includes(query.toLowerCase()) || String(a.publisher || '').toLowerCase().includes(query.toLowerCase())
   );
 
   return (
@@ -141,11 +141,11 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
         <BentoCard title="Processor & Platform" subtitle={`${inv.computer?.Manufacturer || ''} ${inv.computer?.Model || ''}`}>
           <div className="space-y-1.5 text-xs">
             <div className="font-semibold text-slate-900">{cpu.Name || 'Unknown CPU'}</div>
-            <div className="text-slate-500">Cores / Threads: <strong className="text-slate-800">{cpu.NumberOfCores} / {cpu.NumberOfLogicalProcessors}</strong></div>
-            <div className="text-slate-500">Max Clock: <strong className="text-slate-800">{cpu.MaxClockSpeed} MHz</strong></div>
-            <div className="text-slate-500">Motherboard: <strong className="text-slate-800">{mb.Manufacturer} {mb.Product}</strong></div>
-            <div className="text-slate-500">BIOS: <strong className="text-slate-800">{bios.SMBIOSBIOSVersion}</strong></div>
-            <div className="text-slate-500">CPU Temp: <Badge tone="amber">{hw.cpu_temp_status}</Badge></div>
+            <div className="text-slate-500">Cores / Threads: <strong className="text-slate-800">{cpu.NumberOfCores ?? '—'} / {cpu.NumberOfLogicalProcessors ?? '—'}</strong></div>
+            <div className="text-slate-500">Max Clock: <strong className="text-slate-800">{cpu.MaxClockSpeed != null ? `${cpu.MaxClockSpeed} MHz` : '—'}</strong></div>
+            <div className="text-slate-500">Motherboard: <strong className="text-slate-800">{[mb.Manufacturer, mb.Product].filter(Boolean).join(' ') || '—'}</strong></div>
+            <div className="text-slate-500">BIOS: <strong className="text-slate-800">{bios.SMBIOSBIOSVersion ?? '—'}</strong></div>
+            <div className="text-slate-500">CPU Temp: <Badge tone="amber">{hw.cpu_temp_status ?? '—'}</Badge></div>
           </div>
         </BentoCard>
 
@@ -153,11 +153,11 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
           {nvGpus.length > 0 ? (
             nvGpus.map((g: any, i: number) => (
               <div key={i} className="space-y-1.5 text-xs">
-                <div className="font-semibold text-slate-900">{g.name}</div>
-                <div className="text-slate-500">Driver: <strong className="font-mono text-slate-800">{g.driver_version}</strong></div>
-                <div className="text-slate-500">VRAM: <strong className="text-slate-800">{g.vram_used_mb} / {g.vram_total_mb} MB</strong></div>
+                <div className="font-semibold text-slate-900">{g.name || 'GPU'}</div>
+                <div className="text-slate-500">Driver: <strong className="font-mono text-slate-800">{g.driver_version ?? '—'}</strong></div>
+                <div className="text-slate-500">VRAM: <strong className="text-slate-800">{g.vram_used_mb ?? '—'} / {g.vram_total_mb ?? '—'} MB</strong></div>
                 <div className="text-slate-500">Temp: <Badge tone={(g.temperature_c || 0) >= 80 ? 'coral' : 'blue'}>{g.temperature_c ?? '—'} °C</Badge></div>
-                <div className="text-slate-500">Power: <strong className="text-slate-800">{g.power_draw_w ?? '—'}W / {g.power_limit_w ?? '—'}W ({g.pstate})</strong></div>
+                <div className="text-slate-500">Power: <strong className="text-slate-800">{g.power_draw_w ?? '—'}W / {g.power_limit_w ?? '—'}W{g.pstate ? ` (${g.pstate})` : ''}</strong></div>
               </div>
             ))
           ) : (
@@ -165,12 +165,12 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
           )}
         </BentoCard>
 
-        <BentoCard title="Memory & Battery" subtitle={`${inv.ram?.total_gb || 0} GB Total Physical RAM`}>
+        <BentoCard title="Memory & Battery" subtitle={`${inv.ram?.total_gb ?? 0} GB Total Physical RAM`}>
           <div className="space-y-2 text-xs">
             {ramMods.map((m: any, i: number) => (
               <div key={i} className="flex justify-between rounded-lg bg-slate-50 px-2.5 py-1.5">
                 <span className="font-medium text-slate-700">{m.DeviceLocator || `DIMM ${i + 1}`}</span>
-                <span className="font-mono text-slate-900">{Math.round((m.Capacity || 0) / 1024 ** 3)} GB @ {m.ConfiguredClockSpeed || m.Speed} MHz</span>
+                <span className="font-mono text-slate-900">{Math.round((m.Capacity || 0) / 1024 ** 3)} GB @ {m.ConfiguredClockSpeed || m.Speed || '—'} MHz</span>
               </div>
             ))}
             {batts.map((b: any, i: number) => (
@@ -180,7 +180,7 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
                   <Badge tone={(b.wear_percent || 0) >= 25 ? 'amber' : 'blue'}>{b.health_percent ?? '—'}% ({b.wear_percent ?? '—'}% wear)</Badge>
                 </div>
                 <div className="mt-1 text-[11px] text-slate-600">
-                  {b.full_charge_capacity_mwh?.toLocaleString()} / {b.design_capacity_mwh?.toLocaleString()} mWh · Cycles: {b.cycle_count ?? 'N/A'}
+                  {b.full_charge_capacity_mwh?.toLocaleString() ?? '—'} / {b.design_capacity_mwh?.toLocaleString() ?? '—'} mWh · Cycles: {b.cycle_count ?? 'N/A'}
                 </div>
               </div>
             ))}
@@ -198,8 +198,8 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
                 <Badge tone={d.HealthStatus === 'Healthy' ? 'blue' : 'coral'}>{d.HealthStatus}</Badge>
               </div>
               <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-600">
-                <span>Bus / Media: <strong>{d.BusType} / {d.MediaType}</strong></span>
-                <span>Capacity: <strong>{d.SizeGB} GB</strong></span>
+                <span>Bus / Media: <strong>{d.BusType ?? '—'} / {d.MediaType ?? '—'}</strong></span>
+                <span>Capacity: <strong>{d.SizeGB != null ? `${d.SizeGB} GB` : '—'}</strong></span>
                 <span>Temp: <strong>{d.Temperature !== null && d.Temperature !== undefined ? `${d.Temperature}°C` : 'Admin required'}</strong></span>
                 <span>Wear: <strong>{d.Wear !== null && d.Wear !== undefined ? `${d.Wear}%` : 'Admin required'}</strong></span>
               </div>
@@ -382,28 +382,28 @@ export function PerformancePage({ bundle }: CommonProps) {
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{liveMode ? 'Live RAM Utilization' : 'Avg RAM Utilization'}</div>
           <div className={`mt-1 text-2xl font-bold ${((liveMode && latestLive ? latestLive.ram_percent : avg.ram_percent) || 0) >= 80 ? 'text-rose-600' : 'text-blue-600'}`}>
-            {liveMode && latestLive ? latestLive.ram_percent : avg.ram_percent || 0}%
+            {liveMode && latestLive ? (latestLive.ram_percent ?? 0) : (avg.ram_percent ?? 0)}%
           </div>
           <div className="text-[11px] text-slate-400">
-            {liveMode && latestLive ? `${latestLive.ram_used_gb} / ${latestLive.ram_total_gb} GB` : `${avg.ram_used_gb} / ${avg.ram_total_gb} GB`}
+            {liveMode && latestLive ? `${latestLive.ram_used_gb ?? 0} / ${latestLive.ram_total_gb ?? 0} GB` : `${avg.ram_used_gb ?? 0} / ${avg.ram_total_gb ?? 0} GB`}
           </div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{liveMode ? 'Live CPU Utilization' : 'Avg CPU Utilization'}</div>
           <div className="mt-1 text-2xl font-bold text-violet-600">
-            {liveMode && latestLive ? latestLive.cpu_percent : avg.cpu_percent || 0}%
+            {liveMode && latestLive ? (latestLive.cpu_percent ?? 0) : (avg.cpu_percent ?? 0)}%
           </div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{liveMode ? 'Live Disk R/W' : 'Commit / Swap Usage'}</div>
           <div className="mt-1 text-2xl font-bold text-amber-600">
-            {liveMode && latestLive ? `${latestLive.disk_read_mb_s}/${latestLive.disk_write_mb_s} MB/s` : `${avg.swap_percent || 0}%`}
+            {liveMode && latestLive ? `${latestLive.disk_read_mb_s ?? 0}/${latestLive.disk_write_mb_s ?? 0} MB/s` : `${avg.swap_percent ?? 0}%`}
           </div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{liveMode && latestLive?.gpu ? 'Live GPU Temp / Util' : 'Active Processes'}</div>
           <div className="mt-1 text-2xl font-bold text-slate-900">
-            {liveMode && latestLive?.gpu ? `${latestLive.gpu.temp_c}°C · ${latestLive.gpu.util_pct}%` : perf.total_processes || 0}
+            {liveMode && latestLive?.gpu ? `${latestLive.gpu.temp_c ?? '—'}°C · ${latestLive.gpu.util_pct ?? '—'}%` : (perf.total_processes ?? 0)}
           </div>
         </BentoCard>
       </div>
@@ -514,7 +514,7 @@ export function SecurityPage({ bundle }: CommonProps) {
               <div key={c.path} className="rounded-xl border border-slate-100 bg-slate-50/60 p-3 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-900 flex items-center gap-1.5"><Lock className="h-3.5 w-3.5 text-violet-600" /> {c.description}</span>
-                  <Badge tone={c.risk.startsWith('High') ? 'coral' : 'violet'}>Redacted</Badge>
+                  <Badge tone={String(c.risk || '').startsWith('High') ? 'coral' : 'violet'}>Redacted</Badge>
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-slate-500">{c.path}</div>
                 <div className="mt-1 text-[11px] text-slate-600">{c.risk}</div>

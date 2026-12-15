@@ -35,6 +35,11 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     openFolder: 'Open in Explorer',
     noData: 'No data collected for this section yet.',
     approvalNotice: 'Approval Queue Only — No files are modified or deleted automatically.',
+    firstRunTitle: 'Welcome to ATLAS — Run Your First Deep Scan',
+    firstRunSubtitle: 'Your local Rust-powered PC Intelligence Center is ready. Start a read-only deep scan to inspect all local drives, BLAKE3 duplicates, Git worktrees, caches, and system health.',
+    firstRunCta: 'Start Full PC Scan',
+    firstRunScanning: 'Scanning Your PC...',
+    firstRunBadge: 'First-Run Setup · 100% Local & Read-Only',
   },
   ar: {
     brandSub: 'مركز ذكاء الحاسوب الشخصي',
@@ -49,5 +54,10 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     openFolder: 'فتح المجلد',
     noData: 'لا توجد بيانات متاحة لهذا القسم حالياً.',
     approvalNotice: 'قائمة موافقات فقط — لا يتم حذف أو تعديل أي ملف تلقائياً.',
+    firstRunTitle: 'مرحباً بك في ATLAS — شغّل أول فحص شامل لجهازك',
+    firstRunSubtitle: 'مركز ذكاء الحاسوب المحلي المدعوم بـ Rust جاهز للعمل. ابدأ فحصاً شاملاً للقراءة فقط لتحليل الأقراص، المكررات المؤكدة بـ BLAKE3، مساحات Git، الكاشات، وصحة النظام.',
+    firstRunCta: 'بدء الفحص الشامل للجهاز',
+    firstRunScanning: 'جارٍ فحص جهازك الآن...',
+    firstRunBadge: 'الإعداد الأولي · محلي 100% وقراءة فقط',
   },
 };

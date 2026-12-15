@@ -254,7 +254,7 @@ export function SectionPromptBar({
                     <span>
                       <strong>Rust Native Execution Complete:</strong> {execResult.succeeded || 0} succeeded,{' '}
                       {execResult.failed || 0} skipped/failed · Reclaimed{' '}
-                      <strong>{execResult.freed_mb >= 1024 ? fmtGB(execResult.freed_gb) : `${execResult.freed_mb} MB`}</strong>{' '}
+                      <strong>{(execResult.freed_mb ?? 0) >= 1024 ? fmtGB(execResult.freed_gb) : `${execResult.freed_mb ?? 0} MB`}</strong>{' '}
                       in {execResult.elapsed_ms}ms (via Windows Recycle Bin).
                     </span>
                   </div>

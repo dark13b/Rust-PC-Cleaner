@@ -7,7 +7,8 @@ import {
   ChevronDown, ArrowLeft, Layers, Files, CopyCheck, Clock, Download,
   Trash2, CheckCircle2, RefreshCw, Eye, Search, ArrowUpDown,
 } from 'lucide-react';
-import { AtlasBundle, PageId, exportCSV, fmtGB, fmtTime } from '../types';
+import { AtlasBundle, Lang, PageId, exportCSV, fmtGB, fmtTime } from '../types';
+import { UI_TEXT } from '../i18n';
 import {
   Badge, BentoCard, CHART_COLORS, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
 } from '../components/UiPrimitives';
@@ -20,10 +21,20 @@ interface CommonProps {
   onNavigate: (p: PageId) => void;
   onInspectPath: (p: string) => void;
   onRequestRecycle: (paths: string[]) => void;
+  lang?: Lang;
+  onTriggerRescan?: (cat: string) => void;
+  scanStatus?: any;
 }
 
 /* ==================== 01. COMMAND CENTER ==================== */
-export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonProps) {
+export function CommandCenterPage({
+  bundle,
+  onNavigate,
+  onInspectPath,
+  lang = 'en',
+  onTriggerRescan,
+  scanStatus,
+}: CommonProps) {
   const sum = bundle.summary || {};
   const hs = sum.health_scores || {};
   const k = sum.kpis || {};
@@ -31,6 +42,146 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
   const actions = bundle.cleanup_plan?.actions || [];
   const items = bundle.classification?.items || [];
   const criticals = items.filter((i: any) => i.classification === 'Critical Issue');
+  const isFirstRun = (bundle.storage?.summary?.total_files_inspected || 0) === 0;
+  const t = UI_TEXT[lang] || UI_TEXT.en;
+  const isScanning = !!scanStatus?.running;
+  const latestScanLog = scanStatus?.log_tail?.[scanStatus.log_tail.length - 1];
+
+  const roadmapSteps = useMemo(() => {
+    // Step 01: Exact Duplicates (BLAKE3)
+    const dupSum = bundle.duplicates?.summary || {};
+    const dupGb = Number(dupSum.total_recoverable_gb || 0);
+    const dupFiles = Number(dupSum.verified_redundant_files || 0);
+    const dupGroups = Number(dupSum.verified_groups_count || 0);
+    const step1 =
+      dupGb > 0 || dupFiles > 0
+        ? {
+            step: '01',
+            title: dupGb > 0 ? `Reclaim ${fmtGB(dupGb)} Exact Duplicates` : `Review ${dupFiles.toLocaleString()} Duplicate Copies`,
+            desc: `Move ${dupFiles.toLocaleString()} verified BLAKE3 redundant copies across ${dupGroups.toLocaleString()} groups to Recycle Bin.`,
+            impact: `${fmtGB(dupGb)} · Low Risk`,
+            page: 'duplicates' as PageId,
+            tone: 'blue' as const,
+          }
+        : {
+            step: '01',
+            title: 'No Exact Duplicates Detected',
+            desc: 'Run a full scan or open Duplicate Finder to verify BLAKE3 file hashes.',
+            impact: '0.00 GB · Ready',
+            page: 'duplicates' as PageId,
+            tone: 'blue' as const,
+          };
+
+    // Step 02: Caches & Temp (from cleanup_plan low-risk non-duplicate actions, fallback to dev_dependencies caches)
+    const nonDupLowRiskActions = actions.filter(
+      (a: any) =>
+        a.risk_tier === 'Low-Risk' &&
+        !String(a.id || '').toLowerCase().includes('dup') &&
+        !String(a.title || '').toLowerCase().includes('duplicate')
+    );
+    const nonDupLowRiskGb = nonDupLowRiskActions.reduce(
+      (acc: number, a: any) => acc + Number(a.recoverable_gb || 0),
+      0
+    );
+    const devCacheGb = Number(bundle.dev_dependencies?.total_reproducible_caches_gb || 0);
+    const cacheGb = nonDupLowRiskGb > 0 ? nonDupLowRiskGb : devCacheGb;
+    const step2 =
+      cacheGb > 0
+        ? {
+            step: '02',
+            title: `Clear Caches & Temp (${fmtGB(cacheGb)})`,
+            desc:
+              nonDupLowRiskActions.length > 0
+                ? `Review ${nonDupLowRiskActions.length} low-risk cache & temp action(s) in Cleanup Planner.`
+                : 'Prune reproducible AppData, Shader, and package manager caches.',
+            impact: `${fmtGB(cacheGb)} · Low Risk`,
+            page: 'cleanup' as PageId,
+            tone: 'violet' as const,
+          }
+        : {
+            step: '02',
+            title: 'Caches & Temp Ready',
+            desc: 'No reproducible cache or temp cleanup actions queued yet.',
+            impact: '0.00 GB · Ready',
+            page: 'cleanup' as PageId,
+            tone: 'violet' as const,
+          };
+
+    // Step 03: Git Worktrees
+    const wtSum = bundle.worktrees?.summary || {};
+    const wtList = bundle.worktrees?.worktrees || [];
+    const inactiveWt = Number(wtSum.inactive_or_completed_worktrees || 0);
+    const dirtyWt = Number(wtSum.dirty_secondary_worktrees || 0);
+    const secondaryWt = Number(wtSum.secondary_worktrees || 0);
+    const wtReclaimMb = wtList
+      .filter((w: any) => !w.is_primary && !String(w.status || '').toLowerCase().includes('dirty'))
+      .reduce((acc: number, w: any) => acc + Number(w.size_mb || 0), 0);
+    const wtReclaimGb = wtReclaimMb / 1024;
+    const step3 =
+      inactiveWt > 0 || secondaryWt > 0
+        ? {
+            step: '03',
+            title:
+              inactiveWt > 0
+                ? `Trim ${inactiveWt} Inactive Worktree${inactiveWt === 1 ? '' : 's'}`
+                : `Review ${secondaryWt} Secondary Worktree${secondaryWt === 1 ? '' : 's'}`,
+            desc:
+              dirtyWt > 0
+                ? `Clean inactive Git worktrees while protecting ${dirtyWt} dirty one${dirtyWt === 1 ? '' : 's'}.`
+                : 'Inspect secondary Git worktrees for safe cleanup.',
+            impact: wtReclaimGb >= 0.01 ? `${fmtGB(wtReclaimGb)} · Clean Dev` : 'Clean Dev',
+            page: 'worktrees' as PageId,
+            tone: 'amber' as const,
+          }
+        : {
+            step: '03',
+            title: 'Git Worktrees Clean',
+            desc: 'No inactive secondary Git worktrees detected on this machine.',
+            impact: '0 Pending · Ready',
+            page: 'worktrees' as PageId,
+            tone: 'amber' as const,
+          };
+
+    // Step 04: Hardware Health & RAM
+    const hw = bundle.hardware_health || {};
+    const batt = hw.battery?.batteries?.[0];
+    const battHealth = batt?.health_percent;
+    const battHealthNum = battHealth !== undefined && battHealth !== null && battHealth !== '' ? Number(battHealth) : NaN;
+    const hasBattHealth = Number.isFinite(battHealthNum);
+    const hwIssuesCount = (hw.issues || []).length;
+    const ramPct = bundle.performance?.averages?.ram_percent;
+    const step4 =
+      hasBattHealth
+        ? {
+            step: '04',
+            title: 'Check Battery & Idle RAM',
+            desc: `Battery at ${battHealthNum.toFixed(1)}% health${ramPct ? `; avg RAM at ${ramPct}%` : ''}. Review sensors & SMART disks.`,
+            impact: battHealthNum < 60 ? `${battHealthNum.toFixed(0)}% Health · Check` : `${battHealthNum.toFixed(0)}% Health`,
+            page: 'hardware' as PageId,
+            tone: battHealthNum < 60 ? ('coral' as const) : ('blue' as const),
+          }
+        : hwIssuesCount > 0
+        ? {
+            step: '04',
+            title: `Review ${hwIssuesCount} Hardware Alert${hwIssuesCount === 1 ? '' : 's'}`,
+            desc: 'Inspect physical disks, GPU telemetry, and hardware diagnostics.',
+            impact: `${hwIssuesCount} Alert${hwIssuesCount === 1 ? '' : 's'}`,
+            page: 'hardware' as PageId,
+            tone: 'coral' as const,
+          }
+        : {
+            step: '04',
+            title: 'Check Hardware & Idle RAM',
+            desc: ramPct
+              ? `Avg RAM at ${ramPct}%. Inspect CPU, GPU, SMART disks, and live telemetry.`
+              : 'Inspect CPU, GPU, SMART disks, and live hardware telemetry.',
+            impact: 'Hardware & Speed',
+            page: 'hardware' as PageId,
+            tone: 'blue' as const,
+          };
+
+    return [step1, step2, step3, step4];
+  }, [bundle, actions]);
 
   const riskChart = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -44,8 +195,39 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
     <div className="space-y-5">
       <FreshnessBar
         timestamp={sum.generated_at}
-        note={`${sum.machine_name || 'PC'} · ${sum.machine_model || ''} · ${sum.os_caption || ''}`}
+        note={[sum.machine_name || 'PC', sum.machine_model, sum.os_caption].filter(Boolean).join(' · ')}
       />
+
+      {/* First-Run Welcome CTA Banner (shown before first deep storage scan) */}
+      {isFirstRun && (
+        <div className="rounded-2xl border border-blue-200/90 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 p-5 sm:p-6 text-white shadow-md">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div className="space-y-1.5 max-w-2xl">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-0.5 text-[11px] font-semibold backdrop-blur-xs">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{t.firstRunBadge}</span>
+              </div>
+              <h2 className="text-lg sm:text-xl font-extrabold tracking-tight">{t.firstRunTitle}</h2>
+              <p className="text-xs sm:text-sm text-blue-50/90 leading-relaxed">{t.firstRunSubtitle}</p>
+            </div>
+            <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
+              <button
+                disabled={isScanning || !onTriggerRescan}
+                onClick={() => onTriggerRescan?.('all')}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-xs sm:text-sm font-bold text-blue-700 shadow-sm hover:bg-blue-50 disabled:opacity-75 transition cursor-pointer"
+              >
+                <RefreshCw className={`h-4 w-4 ${isScanning ? 'animate-spin' : ''}`} />
+                <span>{isScanning ? t.firstRunScanning : t.firstRunCta}</span>
+              </button>
+              {isScanning && (
+                <div className="rounded-xl bg-white/15 px-3 py-1.5 text-[11px] font-mono text-blue-50 max-w-xs truncate">
+                  {latestScanLog || `Running ${scanStatus?.category || 'all'} scan...`}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Hero Bento Row: Overall Score + Domain Rings */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -113,7 +295,7 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
         {[
           { label: 'Total Recoverable', value: fmtGB(k.estimated_recoverable_gb), sub: `Low-risk: ${fmtGB(k.low_risk_recoverable_gb)}`, color: 'text-blue-600', page: 'cleanup' as PageId },
-          { label: 'Verified Duplicates', value: (k.verified_duplicate_files || 0).toLocaleString(), sub: `${k.verified_duplicate_groups || 0} SHA-256 groups`, color: 'text-violet-600', page: 'duplicates' as PageId },
+          { label: 'Verified Duplicates', value: (k.verified_duplicate_files || 0).toLocaleString(), sub: `${k.verified_duplicate_groups || 0} BLAKE3 groups`, color: 'text-violet-600', page: 'duplicates' as PageId },
           { label: 'Git Repos / Stale', value: `${k.git_repos_total || 0} / ${k.stale_branches || 0}`, sub: `${k.inactive_worktrees || 0} inactive worktrees`, color: 'text-indigo-600', page: 'git' as PageId },
           { label: 'Protected Pro Assets', value: (k.protected_pro_files || 0).toLocaleString(), sub: 'CAD, BIM, 3D, Creative', color: 'text-violet-700', page: 'projects' as PageId },
           { label: 'Abandoned Candidates', value: (k.abandoned_projects || 0).toLocaleString(), sub: 'Inactive repos & scratch', color: 'text-amber-600', page: 'ai_workspaces' as PageId },
@@ -134,11 +316,15 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
       {/* Drives + Critical Issues + Classification Distribution */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <BentoCard className="lg:col-span-5" title="Local Drives Overview (3D Interactive)" subtitle="Hover for 3D tilt · Click any drive to explore">
-          <div className="space-y-3">
-            {drives.map((d: any) => (
-              <LiquidDriveCard key={d.drive} drive={d} onClick={() => onNavigate('storage')} />
-            ))}
-          </div>
+          {drives.length === 0 ? (
+            <p className="text-xs text-slate-500 py-6 text-center">No drives scanned yet. Start a full PC scan to map local storage.</p>
+          ) : (
+            <div className="space-y-3">
+              {drives.map((d: any) => (
+                <LiquidDriveCard key={d.drive} drive={d} onClick={() => onNavigate('storage')} />
+              ))}
+            </div>
+          )}
         </BentoCard>
 
         <BentoCard
@@ -215,16 +401,11 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
       {/* Guided Action Roadmap: Where to Start First */}
       <BentoCard
         title="Guided Action Roadmap — Recommended Starting Sequence"
-        subtitle="Prioritized by highest safety and immediate relief for C: drive and RAM"
+        subtitle="Dynamically computed from your latest audit — prioritized by safety and immediate relief"
         action={<Badge tone="blue">4-Step Plan</Badge>}
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {[
-            { step: '01', title: 'Reclaim 91 GB Exact Duplicates', desc: 'Move verified BLAKE3 redundant copies to Recycle Bin.', impact: '91.0 GB · Low Risk', page: 'duplicates' as PageId, tone: 'blue' as const },
-            { step: '02', title: 'Clear Caches & Temp (28 GB)', desc: 'Prune AppData, Shader, Bun/npm/Cargo/uv caches.', impact: '28.2 GB · Low Risk', page: 'cleanup' as PageId, tone: 'violet' as const },
-            { step: '03', title: 'Trim 31 Merged Worktrees', desc: 'Clean inactive Git worktrees while protecting 29 dirty ones.', impact: '3.8 GB · Clean Dev', page: 'worktrees' as PageId, tone: 'amber' as const },
-            { step: '04', title: 'Check Battery & Idle RAM', desc: 'Battery at 32.7% health; close duplicate MCP processes.', impact: 'Hardware & Speed', page: 'hardware' as PageId, tone: 'coral' as const },
-          ].map((item) => (
+          {roadmapSteps.map((item) => (
             <button
               key={item.step}
               onClick={() => onNavigate(item.page)}
@@ -254,18 +435,22 @@ export function CommandCenterPage({ bundle, onNavigate, onInspectPath }: CommonP
           </button>
         }
       >
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {actions.slice(0, 6).map((a: any) => (
-            <div key={a.id} className="rounded-xl border border-slate-100 bg-slate-50/50 p-3.5">
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <Badge tone={severityTone(a.risk_tier)}>{a.risk_tier}</Badge>
-                <span className="text-sm font-bold text-blue-600">{fmtGB(a.recoverable_gb)}</span>
+        {actions.length === 0 ? (
+          <p className="text-xs text-slate-500">No recovery opportunities queued yet. Run a full scan to analyze recoverable storage.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {actions.slice(0, 6).map((a: any) => (
+              <div key={a.id} className="rounded-xl border border-slate-100 bg-slate-50/50 p-3.5">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <Badge tone={severityTone(a.risk_tier)}>{a.risk_tier}</Badge>
+                  <span className="text-sm font-bold text-blue-600">{fmtGB(a.recoverable_gb)}</span>
+                </div>
+                <div className="text-xs font-semibold text-slate-900">{a.title}</div>
+                <p className="mt-1 text-[11px] text-slate-500 line-clamp-2">{a.evidence}</p>
               </div>
-              <div className="text-xs font-semibold text-slate-900">{a.title}</div>
-              <p className="mt-1 text-[11px] text-slate-500 line-clamp-2">{a.evidence}</p>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </BentoCard>
 
       <LimitationsBox items={hs.missing_data_notes} />
@@ -476,11 +661,11 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
     const list = files.filter((f: any) => {
       if (catFilter !== 'All' && f.category !== catFilter) return false;
       if (liveExists[f.path] === false) return false;
-      if (q && !f.name.toLowerCase().includes(q) && !f.path.toLowerCase().includes(q)) return false;
+      if (q && !String(f.name || '').toLowerCase().includes(q) && !String(f.path || '').toLowerCase().includes(q)) return false;
       return true;
     });
     return [...list].sort((a: any, b: any) => {
-      if (sortBy === 'name') return a.name.localeCompare(b.name);
+      if (sortBy === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
       if (sortBy === 'mtime') return String(b.mtime).localeCompare(String(a.mtime));
       return (b.bytes || 0) - (a.bytes || 0);
     });
@@ -709,7 +894,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Badge tone="violet">{g.category}</Badge>
-                  <Badge tone="coral">Save {g.recoverable_mb >= 1024 ? fmtGB(g.recoverable_mb / 1024) : `${g.recoverable_mb} MB`}</Badge>
+                  <Badge tone="coral">Save {(g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`}</Badge>
                 </div>
               </button>
               {isOpen && (
@@ -814,7 +999,7 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
                     <div className="font-mono text-[10px] text-slate-400 truncate">{f.path}</div>
                   </td>
                   <td className="py-2.5 pr-3 text-slate-600">{f.age_days} days</td>
-                  <td className="py-2.5 pr-3 font-mono font-semibold">{f.mb >= 1024 ? fmtGB(f.mb / 1024) : `${f.mb} MB`}</td>
+                  <td className="py-2.5 pr-3 font-mono font-semibold">{(f.mb ?? 0) >= 1024 ? fmtGB((f.mb ?? 0) / 1024) : `${f.mb ?? 0} MB`}</td>
                   <td className="py-2.5 pr-3">
                     <Badge tone={severityTone(f.classification)}>{f.classification}</Badge>
                   </td>

@@ -62,7 +62,7 @@ export function ProjectObservatoryPage({ bundle, favorites, onToggleFavorite }: 
                   <Badge tone="violet">Protected · {fmtGB(a.gb)}</Badge>
                 </div>
                 <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500">
-                  <span>{a.count.toLocaleString()} files across {a.folder_count} folder(s)</span>
+                  <span>{(a.count || 0).toLocaleString()} files across {a.folder_count ?? 0} folder(s)</span>
                   <span>Latest: {fmtTime(a.latest_mtime)}</span>
                 </div>
                 {a.samples?.slice(0, 2).map((s: any) => (
@@ -87,7 +87,7 @@ export function ProjectObservatoryPage({ bundle, favorites, onToggleFavorite }: 
                   <div className="text-[10px] text-slate-400">{c.kind}</div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <Badge tone="amber">{c.size_mb >= 1024 ? fmtGB(c.size_mb / 1024) : `${c.size_mb} MB`}</Badge>
+                  <Badge tone="amber">{(c.size_mb ?? 0) >= 1024 ? fmtGB((c.size_mb ?? 0) / 1024) : `${c.size_mb ?? 0} MB`}</Badge>
                   <PathActions path={c.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
                 </div>
               </div>
@@ -208,7 +208,7 @@ export function GitRepositoriesPage({ bundle, favorites, onToggleFavorite }: Com
                   <td className="py-2.5 pr-3 text-slate-600">
                     {r.local_branches_count} {r.stale_branches_count > 0 && <span className="text-amber-600">({r.stale_branches_count} stale)</span>}
                   </td>
-                  <td className="py-2.5 pr-3 font-mono">{r.total_mb >= 1024 ? fmtGB(r.total_mb / 1024) : `${r.total_mb} MB`}</td>
+                  <td className="py-2.5 pr-3 font-mono">{(r.total_mb ?? 0) >= 1024 ? fmtGB((r.total_mb ?? 0) / 1024) : `${r.total_mb ?? 0} MB`}</td>
                   <td className="py-2.5 pr-3"><Badge tone={severityTone(r.activity_status)}>{r.activity_status}</Badge></td>
                   <td className="py-2.5 text-right">
                     <PathActions path={r.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
@@ -270,7 +270,7 @@ export function WorktreeManagerPage({ bundle, favorites, onToggleFavorite }: Com
                   </div>
                   <div className="flex items-center gap-2">
                     <Badge tone={severityTone(w.status)}>{w.status}</Badge>
-                    <Badge tone="neutral">{w.size_mb} MB</Badge>
+                    <Badge tone="neutral">{w.size_mb ?? 0} MB</Badge>
                     <PathActions path={w.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
                   </div>
                 </div>
@@ -350,7 +350,7 @@ export function AiWorkspacesPage({ bundle, favorites, onToggleFavorite }: Common
                 {scratch.map((p: any) => (
                   <tr key={p.path}>
                     <td className="py-2 pr-3 font-medium text-slate-900">{p.name}</td>
-                    <td className="py-2 pr-3 font-mono">{p.size_mb >= 1024 ? fmtGB(p.size_mb / 1024) : `${p.size_mb} MB`}</td>
+                    <td className="py-2 pr-3 font-mono">{(p.size_mb ?? 0) >= 1024 ? fmtGB((p.size_mb ?? 0) / 1024) : `${p.size_mb ?? 0} MB`}</td>
                     <td className="py-2 pr-3 text-slate-500">{p.age_days}d ago</td>
                     <td className="py-2 pr-3"><Badge tone={severityTone(p.status)}>{p.status}</Badge></td>
                     <td className="py-2 text-right"><PathActions path={p.path} favorites={favorites} onToggleFavorite={onToggleFavorite} /></td>

@@ -220,7 +220,7 @@ export function SkillsAndToolsPage({ bundle }: CommonProps) {
                   </td>
                   <td className="py-2.5 pr-3 text-slate-600">{t.category}</td>
                   <td className="py-2.5 pr-3 font-mono text-[11px]">{t.version}</td>
-                  <td className="py-2.5 pr-3"><Badge tone={t.status.includes('Skipped') || t.status.includes('Not') ? 'amber' : 'blue'}>{t.status}</Badge></td>
+                  <td className="py-2.5 pr-3"><Badge tone={String(t.status || '').includes('Skipped') || String(t.status || '').includes('Not') ? 'amber' : 'blue'}>{t.status ?? '—'}</Badge></td>
                   <td className="py-2.5 pr-3 text-slate-600">{t.security_verification}</td>
                   <td className="py-2.5 text-slate-600">{(t.audit_tasks || []).join(', ')}</td>
                 </tr>
