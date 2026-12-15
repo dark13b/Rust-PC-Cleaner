@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Check, Copy, FolderOpen, Star, Clock, AlertTriangle, Info } from 'lucide-react';
-import { copyToClipboard, fmtTime, openLocalFolder } from '../types';
+import { Check, Copy, FolderOpen, Star, Clock, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
+import { RiskTier, copyToClipboard, fmtTime, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
 import { AnimatedNumber } from './DesignSpells';
 
@@ -81,11 +81,59 @@ export function Badge({
 
 export function severityTone(sev?: string): 'coral' | 'amber' | 'blue' | 'violet' | 'neutral' {
   const s = (sev || '').toLowerCase();
-  if (s.includes('critical') || s.includes('high') || s.includes('dirty') || s.includes('missing')) return 'coral';
+  if (s.includes('critical') || s.includes('high') || s.includes('dirty') || s.includes('missing') || s === 'advanced') return 'coral';
   if (s.includes('medium') || s.includes('moderate') || s.includes('review') || s.includes('warn') || s.includes('archive')) return 'amber';
   if (s.includes('protected')) return 'violet';
   if (s.includes('low') || s.includes('safe') || s.includes('active') || s.includes('healthy')) return 'blue';
   return 'neutral';
+}
+
+export function RiskBadge({ risk }: { risk?: string | null }) {
+  const { t } = useI18n();
+  const tier: RiskTier = normalizeRiskTier(risk);
+  const tone = tier === 'safe' ? 'blue' : tier === 'advanced' ? 'coral' : 'amber';
+  const label = tier === 'safe' ? t('risk.safe') : tier === 'advanced' ? t('risk.advanced') : t('risk.moderate');
+  return <Badge tone={tone}>{label}</Badge>;
+}
+
+export function ChartTableToggle({
+  mode,
+  onChange,
+}: {
+  mode: 'chart' | 'table';
+  onChange: (next: 'chart' | 'table') => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div
+      role="group"
+      aria-label={t('a11y.chartFallbackToggle')}
+      className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px]"
+    >
+      <button
+        type="button"
+        onClick={() => onChange('chart')}
+        aria-pressed={mode === 'chart'}
+        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition cursor-pointer ${
+          mode === 'chart' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <BarChart2 className="h-3 w-3" aria-hidden="true" />
+        {t('a11y.viewChart')}
+      </button>
+      <button
+        type="button"
+        onClick={() => onChange('table')}
+        aria-pressed={mode === 'table'}
+        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition cursor-pointer ${
+          mode === 'table' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        <Table2 className="h-3 w-3" aria-hidden="true" />
+        {t('a11y.viewTable')}
+      </button>
+    </div>
+  );
 }
 
 export function ScoreRing({ score, label, size = 96 }: { score: number; label: string; size?: number }) {
@@ -160,6 +208,7 @@ export function PathActions({
   return (
     <div className="inline-flex items-center gap-1">
       <button
+        type="button"
         onClick={async (e) => {
           e.stopPropagation();
           await copyToClipboard(path);
@@ -167,31 +216,37 @@ export function PathActions({
           setTimeout(() => setCopied(false), 1500);
         }}
         title={copied ? t('common.copied') : t('common.copyPath')}
-        className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
+        aria-label={copied ? t('common.copied') : t('common.copyPath')}
+        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
       >
-        {copied ? <Check className="h-3.5 w-3.5 text-blue-600" /> : <Copy className="h-3.5 w-3.5" />}
+        {copied ? <Check className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
       </button>
       <button
+        type="button"
         onClick={(e) => {
           e.stopPropagation();
           openLocalFolder(path);
         }}
         title={t('common.openFolder')}
-        className="rounded-lg p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer"
+        aria-label={t('common.openFolder')}
+        className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer"
       >
-        <FolderOpen className="h-3.5 w-3.5" />
+        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
       <button
+        type="button"
         onClick={(e) => {
           e.stopPropagation();
           onToggleFavorite(path);
         }}
         title={t('common.pinFavorite')}
+        aria-label={t('common.pinFavorite')}
+        aria-pressed={isFav}
         className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
-          isFav ? 'text-amber-500 bg-amber-50' : 'text-slate-400 hover:bg-amber-50 hover:text-amber-500'
+          isFav ? 'text-amber-600 bg-amber-50' : 'text-slate-500 hover:bg-amber-50 hover:text-amber-600'
         }`}
       >
-        <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+        <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-400' : ''}`} aria-hidden="true" />
       </button>
     </div>
   );

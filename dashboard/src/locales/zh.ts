@@ -1,6 +1,6 @@
 import type { TranslationDict } from './en';
 
-export const zh: TranslationDict = {
+export const zh: Partial<TranslationDict> = {
   // Navigation labels (18 views)
   'nav.command': '指挥中心',
   'nav.storage': '存储浏览器',

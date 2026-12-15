@@ -23,6 +23,31 @@ export type PageId =
   | 'undo'
   | 'settings';
 
+export type RiskTier = 'safe' | 'moderate' | 'advanced';
+
+export interface AtlasSettings {
+  exclusions: string[];
+  min_project_age_days: number;
+  ignored_duplicate_groups: string[];
+  font_scale: number;
+  reduced_motion: boolean;
+}
+
+export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
+  exclusions: [],
+  min_project_age_days: 14,
+  ignored_duplicate_groups: [],
+  font_scale: 100,
+  reduced_motion: false,
+};
+
+export function normalizeRiskTier(raw?: string | null): RiskTier {
+  const s = (raw || '').toLowerCase();
+  if (s === 'safe' || s === 'low-risk' || s === 'low') return 'safe';
+  if (s === 'advanced' || s === 'archive' || s === 'high') return 'advanced';
+  return 'moderate';
+}
+
 export interface AtlasBundle {
   summary: any;
   system_inventory: any;

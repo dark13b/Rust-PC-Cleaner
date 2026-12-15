@@ -78,6 +78,13 @@ export function playSpellSound(kind: 'click' | 'pop' | 'chime' | 'whoosh') {
 
 /* ==================== 2. CONFETTI PARTICLE BURST ==================== */
 export function fireConfettiBurst() {
+  if (typeof window !== 'undefined') {
+    const osReduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const userReduced = document.documentElement.classList.contains('reduce-motion');
+    if (osReduced || userReduced) return;
+  }
   playSpellSound('chime');
   const canvas = document.createElement('canvas');
   canvas.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9999;width:100vw;height:100vh;';
@@ -232,7 +239,7 @@ export function AtlasCompanionOrb({
   const { t } = useI18n();
   const [eye, setEye] = useState({ x: 0, y: 0 });
   const [tipIdx, setTipIdx] = useState<number | null>(null);
-  const orbRef = useRef<HTMLDivElement>(null);
+  const orbRef = useRef<HTMLButtonElement>(null);
 
   const companionTips = [
     t('spells.tipCtrlK'),
@@ -284,7 +291,8 @@ export function AtlasCompanionOrb({
       </AnimatePresence>
 
       <div className="flex items-center gap-2.5">
-        <motion.div
+        <motion.button
+          type="button"
           ref={orbRef}
           whileHover={{ scale: 1.12, rotate: [0, -6, 6, 0] }}
           whileTap={{ scale: 0.9 }}
@@ -295,6 +303,7 @@ export function AtlasCompanionOrb({
             if (next === 0) fireConfettiBurst();
           }}
           title={t('spells.orbTooltip')}
+          aria-label={t('spells.orbTooltip')}
           className={`relative h-10 w-10 shrink-0 rounded-2xl bg-gradient-to-br ${grad} shadow-md cursor-pointer flex items-center justify-center`}
         >
           <motion.div
@@ -302,7 +311,7 @@ export function AtlasCompanionOrb({
             transition={{ repeat: Infinity, duration: 2.8, ease: 'easeInOut' }}
             className={`absolute inset-0 rounded-2xl bg-gradient-to-br ${grad} blur-md -z-10`}
           />
-          <svg width="26" height="26" viewBox="0 0 26 26">
+          <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
             <circle cx={9 + eye.x} cy={12 + eye.y} r="2.2" fill="#FFFFFF" />
             <circle cx={17 + eye.x} cy={12 + eye.y} r="2.2" fill="#FFFFFF" />
             <path
@@ -313,7 +322,7 @@ export function AtlasCompanionOrb({
               fill="none"
             />
           </svg>
-        </motion.div>
+        </motion.button>
 
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-bold text-slate-800 flex items-center gap-1">

@@ -4,13 +4,13 @@ import {
 } from 'recharts';
 import {
   Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
-  Trash2, CheckCircle2, RefreshCw, Eye,
+  Trash2, CheckCircle2, RefreshCw, Eye, EyeOff, FolderOpen, ArrowUpDown, CheckSquare,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { AtlasBundle, Lang, PageId, exportCSV, fmtGB, fmtTime } from '../types';
+import { AtlasBundle, AtlasSettings, Lang, PageId, exportCSV, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
 import {
-  Badge, BentoCard, CHART_COLORS, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
+  Badge, BentoCard, CHART_COLORS, ChartTableToggle, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
 } from '../components/UiPrimitives';
 import { LiquidDriveCard, OrbitalDriveSystem, StorageGravityUniverse } from '../components/DesignSpells';
 
@@ -24,6 +24,9 @@ interface CommonProps {
   lang?: Lang;
   onTriggerRescan?: (cat: string) => void;
   scanStatus?: any;
+  settings?: AtlasSettings;
+  onIgnoreDuplicate?: (hash: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 /* ==================== 01. COMMAND CENTER ==================== */
@@ -35,6 +38,7 @@ export function CommandCenterPage({
   scanStatus,
 }: CommonProps) {
   const { t, lang } = useI18n();
+  const [classMixView, setClassMixView] = useState<'chart' | 'table'>('chart');
   const sum = bundle.summary || {};
   const hs = sum.health_scores || {};
   const k = sum.kpis || {};
@@ -366,27 +370,55 @@ export function CommandCenterPage({
           </div>
         </BentoCard>
 
-        <BentoCard className="lg:col-span-3" title={t('command.classMixTitle')} subtitle={t('command.classMixSub')}>
-          <div className="h-56" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie data={riskChart} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72} paddingAngle={3}>
-                  {riskChart.map((_, idx) => (
-                    <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
+        <BentoCard
+          className="lg:col-span-3"
+          title={t('command.classMixTitle')}
+          subtitle={t('command.classMixSub')}
+          action={<ChartTableToggle mode={classMixView} onChange={setClassMixView} />}
+        >
+          {classMixView === 'chart' ? (
+            <>
+              <div className="h-56" dir="ltr" role="img" aria-label={t('command.classMixTitle')}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={riskChart} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72} paddingAngle={3}>
+                      {riskChart.map((_, idx) => (
+                        <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="flex flex-wrap gap-1.5 justify-center">
+                {riskChart.map((r, idx) => (
+                  <span key={r.name} className="inline-flex items-center gap-1 text-[10px] text-slate-600">
+                    <span className="h-2 w-2 rounded-full" style={{ background: CHART_COLORS[idx % CHART_COLORS.length] }} />
+                    {r.name} ({r.value})
+                  </span>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-start text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-600">
+                    <th className="py-1.5 pe-2">{t('common.category')}</th>
+                    <th className="py-1.5 text-end">{t('common.items', { count: '' }).trim()}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {riskChart.map((r) => (
+                    <tr key={r.name}>
+                      <td className="py-1.5 pe-2 font-medium text-slate-800">{r.name}</td>
+                      <td className="py-1.5 text-end font-mono font-semibold text-slate-900">{r.value}</td>
+                    </tr>
                   ))}
-                </Pie>
-                <Tooltip />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-          <div className="flex flex-wrap gap-1.5 justify-center">
-            {riskChart.map((r, idx) => (
-              <span key={r.name} className="inline-flex items-center gap-1 text-[10px] text-slate-600">
-                <span className="h-2 w-2 rounded-full" style={{ background: CHART_COLORS[idx % CHART_COLORS.length] }} />
-                {r.name} ({r.value})
-              </span>
-            ))}
-          </div>
+                </tbody>
+              </table>
+            </div>
+          )}
         </BentoCard>
       </div>
 
@@ -502,6 +534,8 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
   const [trail, setTrail] = useState<any[]>([]);
+  const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
+  const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const activeRoot = trail.length > 0 ? trail[trail.length - 1] : null;
   const currentNodes = activeRoot ? (activeRoot.children || []) : hierarchy;
 
@@ -536,26 +570,31 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
         title={t('storage.treemapTitle')}
         subtitle={t('storage.treemapSub')}
         action={
-          trail.length > 0 ? (
-            <button
-              onClick={() => setTrail(trail.slice(0, -1))}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" /> {t('storage.upOneLevel')}
-            </button>
-          ) : (
-            <Badge tone="blue">{t('storage.allLocalDrives')}</Badge>
-          )
+          <div className="flex flex-wrap items-center gap-2">
+            <ChartTableToggle mode={treemapView} onChange={setTreemapView} />
+            {trail.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setTrail(trail.slice(0, -1))}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" /> {t('storage.upOneLevel')}
+              </button>
+            ) : (
+              <Badge tone="blue">{t('storage.allLocalDrives')}</Badge>
+            )}
+          </div>
         }
       >
-        <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-slate-500">
-          <button onClick={() => setTrail([])} className="font-medium text-blue-600 hover:underline cursor-pointer">
+        <nav aria-label={t('storage.treemapTitle')} className="mb-3 flex flex-wrap items-center gap-1 text-xs text-slate-600">
+          <button type="button" onClick={() => setTrail([])} className="font-medium text-blue-600 hover:underline cursor-pointer">
             {t('storage.computer')}
           </button>
           {trail.map((trItem, i) => (
             <React.Fragment key={trItem.path}>
-              <ChevronRight className="h-3.5 w-3.5 text-slate-400 rtl:rotate-180" />
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 rtl:rotate-180" aria-hidden="true" />
               <button
+                type="button"
                 onClick={() => setTrail(trail.slice(0, i + 1))}
                 className="font-medium text-slate-700 hover:text-blue-600 cursor-pointer"
                 dir="ltr"
@@ -564,30 +603,78 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
               </button>
             </React.Fragment>
           ))}
-        </div>
+        </nav>
 
-        <div className="h-72 w-full" dir="ltr">
-          <ResponsiveContainer width="100%" height="100%">
-            <Treemap
-              data={treemapData}
-              dataKey="size"
-              nameKey="name"
-              stroke="#FFFFFF"
-              fill="#3B82F6"
-              content={
-                <TreemapTile
-                  onTileClick={(node: any) => {
-                    if (node.children && node.children.length > 0) {
-                      setTrail([...trail, node]);
-                    } else if (node.path) {
-                      onInspectPath(node.path);
-                    }
-                  }}
-                />
-              }
-            />
-          </ResponsiveContainer>
-        </div>
+        {treemapView === 'chart' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('storage.treemapTitle')}>
+            <ResponsiveContainer width="100%" height="100%">
+              <Treemap
+                data={treemapData}
+                dataKey="size"
+                nameKey="name"
+                stroke="#FFFFFF"
+                fill="#3B82F6"
+                content={
+                  <TreemapTile
+                    onTileClick={(node: any) => {
+                      if (node.children && node.children.length > 0) {
+                        setTrail([...trail, node]);
+                      } else if (node.path) {
+                        onInspectPath(node.path);
+                      }
+                    }}
+                  />
+                }
+              />
+            </ResponsiveContainer>
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <table className="w-full text-start text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-600">
+                  <th className="py-2 pe-3">{t('common.folder')}</th>
+                  <th className="py-2 pe-3">{t('common.size')}</th>
+                  <th className="py-2 pe-3">{t('common.files', { count: '' }).trim()}</th>
+                  <th className="py-2 text-end">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {currentNodes.map((n: any) => (
+                  <tr key={n.path} className="hover:bg-slate-50/70">
+                    <td className="py-2 pe-3">
+                      {n.children?.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => setTrail([...trail, n])}
+                          className="font-semibold text-blue-700 hover:underline cursor-pointer text-start"
+                          dir="ltr"
+                        >
+                          {n.name}
+                        </button>
+                      ) : (
+                        <span className="font-semibold text-slate-800" dir="ltr">{n.name}</span>
+                      )}
+                      <div className="font-mono text-[10px] text-slate-500 truncate max-w-md" dir="ltr">{n.path}</div>
+                    </td>
+                    <td className="py-2 pe-3 font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(n.gb)}</td>
+                    <td className="py-2 pe-3 font-mono text-slate-600">{(n.files || 0).toLocaleString()}</td>
+                    <td className="py-2 text-end">
+                      <button
+                        type="button"
+                        onClick={() => onInspectPath(n.path)}
+                        aria-label={`${t('common.liveInspect')}: ${n.name}`}
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         {/* Drill-down Folder List */}
         <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -631,21 +718,46 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
 
       {/* Distribution by File Type + Special Buckets */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <BentoCard title={t('storage.byCategoryTitle')} subtitle={t('storage.byCategorySub')}>
-          <div className="h-72" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={byCat} layout="vertical" margin={{ left: 20, right: 20 }}>
-                <XAxis type="number" tick={{ fontSize: 11 }} />
-                <YAxis type="category" dataKey="category" width={145} tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v: any) => [`${v} GB`, t('common.size')]} />
-                <Bar dataKey="gb" radius={[0, 8, 8, 0]}>
-                  {byCat.map((_: any, i: number) => (
-                    <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+        <BentoCard
+          title={t('storage.byCategoryTitle')}
+          subtitle={t('storage.byCategorySub')}
+          action={<ChartTableToggle mode={catChartView} onChange={setCatChartView} />}
+        >
+          {catChartView === 'chart' ? (
+            <div className="h-72" dir="ltr" role="img" aria-label={t('storage.byCategoryTitle')}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={byCat} layout="vertical" margin={{ left: 20, right: 20 }}>
+                  <XAxis type="number" tick={{ fontSize: 11 }} />
+                  <YAxis type="category" dataKey="category" width={145} tick={{ fontSize: 11 }} />
+                  <Tooltip formatter={(v: any) => [`${v} GB`, t('common.size')]} />
+                  <Bar dataKey="gb" radius={[0, 8, 8, 0]}>
+                    {byCat.map((_: any, i: number) => (
+                      <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-72 overflow-y-auto">
+              <table className="w-full text-start text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-600">
+                    <th className="py-2 pe-3">{t('common.category')}</th>
+                    <th className="py-2 text-end">{t('common.size')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {byCat.map((c: any) => (
+                    <tr key={c.category}>
+                      <td className="py-2 pe-3 font-medium text-slate-800">{c.category}</td>
+                      <td className="py-2 text-end font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(c.gb)}</td>
+                    </tr>
                   ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+                </tbody>
+              </table>
+            </div>
+          )}
         </BentoCard>
 
         <BentoCard title={t('storage.specialBucketsTitle')} subtitle={t('storage.specialBucketsSub')}>
@@ -822,15 +934,101 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
 }
 
 /* ==================== 04. DUPLICATE FINDER ==================== */
-export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
+function parentFolderOf(p: string): string {
+  const normalized = (p || '').replace(/\//g, '\\');
+  const idx = normalized.lastIndexOf('\\');
+  return idx > 0 ? normalized.slice(0, idx) : normalized;
+}
+
+export function DuplicateFinderPage({
+  bundle,
+  favorites,
+  onToggleFavorite,
+  onNavigate,
+  onInspectPath,
+  onRequestRecycle,
+  settings,
+  onIgnoreDuplicate,
+  onToast,
+}: CommonProps) {
   const { t } = useI18n();
   const dups = bundle.duplicates || {};
   const sum = dups.summary || {};
-  const [tab, setTab] = useState<'verified' | 'near'>('verified');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [selectedCopies, setSelectedCopies] = useState<Record<string, boolean>>({});
   const [liveExists, setLiveExists] = useState<Record<string, boolean>>({});
   const [verifying, setVerifying] = useState(false);
+  const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
+  const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
+  const [folderPick, setFolderPick] = useState('');
+
+  const ignoredSet = useMemo(
+    () => new Set((settings?.ignored_duplicate_groups || []).map((h) => h.toLowerCase())),
+    [settings?.ignored_duplicate_groups]
+  );
+
+  const visibleGroups = useMemo(() => {
+    const raw = (dups.verified_groups || []).filter(
+      (g: any) => !ignoredSet.has(String(g.hash_sha256 || '').toLowerCase())
+    );
+    const sorted = [...raw].sort((a: any, b: any) => {
+      let cmp = 0;
+      if (sortBy === 'size') {
+        cmp = (a.recoverable_mb || 0) - (b.recoverable_mb || 0);
+      } else if (sortBy === 'count') {
+        cmp = (a.copies || 0) - (b.copies || 0);
+      } else {
+        const pa = String(a.files?.[0]?.path || '').toLowerCase();
+        const pb = String(b.files?.[0]?.path || '').toLowerCase();
+        cmp = pa.localeCompare(pb);
+      }
+      return sortDir === 'desc' ? -cmp : cmp;
+    });
+    return sorted;
+  }, [dups.verified_groups, ignoredSet, sortBy, sortDir]);
+
+  // Unique folders containing at least one redundant (non-recommended-keep) copy
+  const duplicateFolders = useMemo(() => {
+    const counts = new Map<string, number>();
+    visibleGroups.forEach((g: any) => {
+      (g.files || []).forEach((f: any) => {
+        if (!f.is_recommended_keep && f.path) {
+          const dir = parentFolderOf(f.path);
+          counts.set(dir, (counts.get(dir) || 0) + 1);
+        }
+      });
+    });
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 60);
+  }, [visibleGroups]);
+
+  const selectAllInFolder = () => {
+    if (!folderPick) return;
+    const prefix = folderPick.toLowerCase();
+    const next = { ...selectedCopies };
+    let added = 0;
+    visibleGroups.forEach((g: any) => {
+      const files = g.files || [];
+      // Safety invariant: always leave at least one copy unselected per group
+      const candidates = files.filter((f: any) => {
+        const fDir = parentFolderOf(f.path || '').toLowerCase();
+        return (
+          !f.is_recommended_keep &&
+          liveExists[f.path] !== false &&
+          (fDir === prefix || fDir.startsWith(`${prefix}\\`))
+        );
+      });
+      candidates.forEach((f: any) => {
+        if (!next[f.path]) {
+          next[f.path] = true;
+          added += 1;
+        }
+      });
+    });
+    setSelectedCopies(next);
+    onToast?.(t('duplicates.selectFolderToast', { count: added, folder: folderPick }));
+  };
 
   const selectedList = Object.entries(selectedCopies).filter(([, v]) => v).map(([k]) => k);
 
@@ -838,7 +1036,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
     setVerifying(true);
     try {
       const paths: string[] = [];
-      (dups.verified_groups || []).slice(0, 40).forEach((g: any) => {
+      visibleGroups.slice(0, 40).forEach((g: any) => {
         (g.files || []).forEach((f: any) => paths.push(f.path));
       });
       const r = await apiFetch('/api/verify-paths', {
@@ -853,83 +1051,181 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
     }
   };
 
+  const ignoredCount = (dups.verified_groups || []).length - visibleGroups.length;
+
   return (
     <div className="space-y-5">
       <FreshnessBar timestamp={dups.generated_at} note={t('duplicates.freshnessNote')} />
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">{t('duplicates.kpiGroups')}</div>
-          <div className="mt-1 text-2xl font-bold text-blue-600">{sum.verified_groups_count || 0}</div>
+          <div className="text-[11px] text-slate-600">{t('duplicates.kpiGroups')}</div>
+          <div className="mt-1 text-2xl font-bold text-blue-600">{visibleGroups.length}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">{t('duplicates.kpiCopies')}</div>
+          <div className="text-[11px] text-slate-600">{t('duplicates.kpiCopies')}</div>
           <div className="mt-1 text-2xl font-bold text-violet-600">{sum.verified_redundant_files || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">{t('duplicates.kpiRecoverable')}</div>
+          <div className="text-[11px] text-slate-600">{t('duplicates.kpiRecoverable')}</div>
           <div className="mt-1 text-2xl font-bold text-rose-600" dir="ltr">{fmtGB(sum.total_recoverable_gb)}</div>
         </BentoCard>
         <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-500">{t('duplicates.kpiSelected')}</div>
-          <div className="mt-1 text-2xl font-bold text-amber-600">{selectedList.length}</div>
+          <div className="text-[11px] text-slate-600">{t('duplicates.kpiSelected')}</div>
+          <div className="mt-1 text-2xl font-bold text-amber-700">{selectedList.length}</div>
         </BentoCard>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => setTab('verified')}
-            className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer ${tab === 'verified' ? 'bg-blue-600 text-white' : 'bg-white border border-slate-200 text-slate-700'}`}
-          >
-            {t('duplicates.verifiedTab', { count: (dups.verified_groups || []).length })}
-          </button>
-          <button
-            onClick={verifyAllVisible}
-            disabled={verifying}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} /> {t('common.verifyLiveDisk')}
-          </button>
+      {/* WS12 #5: Recycle Bin Only Notice + Ignored Groups Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200/80 bg-blue-50/50 px-3.5 py-2 text-xs text-blue-900">
+        <span>{t('duplicates.recycleOnlyNotice')}</span>
+        {ignoredCount > 0 && (
+          <div className="flex items-center gap-2">
+            <Badge tone="neutral">{t('duplicates.ignoredBanner', { count: ignoredCount })}</Badge>
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="font-semibold text-blue-700 hover:underline cursor-pointer"
+            >
+              {t('duplicates.manageIgnored')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* WS12 #5: Sort + Select-by-Folder Toolbar */}
+      <div className="bento-card p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-600">{t('duplicates.sortBy')}</span>
+            {(
+              [
+                { id: 'size', label: t('duplicates.sortSize') },
+                { id: 'count', label: t('duplicates.sortCount') },
+                { id: 'path', label: t('duplicates.sortPath') },
+              ] as const
+            ).map((opt) => (
+              <button
+                type="button"
+                key={opt.id}
+                aria-pressed={sortBy === opt.id}
+                onClick={() => setSortBy(opt.id)}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                  sortBy === opt.id
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+              aria-label={sortDir === 'desc' ? t('duplicates.sortDesc') : t('duplicates.sortAsc')}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+              {sortDir === 'desc' ? t('duplicates.sortDesc') : t('duplicates.sortAsc')}
+            </button>
+            <button
+              type="button"
+              onClick={verifyAllVisible}
+              disabled={verifying}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLiveDisk')}
+            </button>
+          </div>
+
+          {selectedList.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onRequestRecycle(selectedList)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
+            </button>
+          )}
         </div>
 
-        {selectedList.length > 0 && (
-          <button
-            onClick={() => onRequestRecycle(selectedList)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
-          >
-            <Trash2 className="h-3.5 w-3.5" /> {t('duplicates.moveSelected', { count: selectedList.length })}
-          </button>
+        {/* Select all duplicates inside folder X */}
+        {duplicateFolders.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+            <label htmlFor="dup-folder-select" className="text-xs font-semibold text-slate-600">
+              {t('duplicates.selectFolderLabel')}
+            </label>
+            <select
+              id="dup-folder-select"
+              value={folderPick}
+              onChange={(e) => setFolderPick(e.target.value)}
+              className="flex-1 min-w-[200px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
+              dir="ltr"
+            >
+              <option value="">{t('duplicates.selectFolderPlaceholder')}</option>
+              {duplicateFolders.map(([dir, cnt]) => (
+                <option key={dir} value={dir}>
+                  {dir} ({cnt})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={!folderPick}
+              onClick={selectAllInFolder}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+            >
+              <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.selectFolderBtn')}
+            </button>
+          </div>
         )}
       </div>
 
       <div className="space-y-3">
-        {(dups.verified_groups || []).slice(0, 80).map((g: any) => {
+        {visibleGroups.slice(0, 80).map((g: any) => {
           const isOpen = !!expanded[g.hash_sha256];
           const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
           return (
             <div key={g.hash_sha256} className="bento-card overflow-hidden">
-              <button
-                onClick={() => setExpanded({ ...expanded, [g.hash_sha256]: !isOpen })}
-                className="w-full flex items-center justify-between gap-3 p-4 text-start hover:bg-slate-50/70 cursor-pointer"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  {isOpen ? <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" /> : <ChevronRight className="h-4 w-4 text-slate-400 shrink-0 rtl:rotate-180" />}
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-slate-900 truncate">
-                      <span dir="ltr">{g.files?.[0]?.name || t('duplicates.groupFallback')}</span>{' '}
-                      <span className="font-normal text-slate-400">{t('duplicates.identicalCopies', { count: g.copies })}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
-                      <span dir="ltr">BLAKE3: <span className="font-mono">{g.hash_sha256}…</span></span> · {t('duplicates.retainReason')} {g.reason}
+              <div className="flex items-center justify-between gap-2 p-4 hover:bg-slate-50/70">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => setExpanded({ ...expanded, [g.hash_sha256]: !isOpen })}
+                  className="flex-1 flex items-center justify-between gap-3 text-start cursor-pointer min-w-0"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    {isOpen ? (
+                      <ChevronDown className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-slate-500 shrink-0 rtl:rotate-180" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 truncate">
+                        <span dir="ltr">{g.files?.[0]?.name || t('duplicates.groupFallback')}</span>{' '}
+                        <span className="font-normal text-slate-500">{t('duplicates.identicalCopies', { count: g.copies })}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        <span dir="ltr">BLAKE3: <span className="font-mono">{g.hash_sha256}…</span></span> · {t('duplicates.retainReason')} {g.reason}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Badge tone="violet">{g.category}</Badge>
-                  <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
-                </div>
-              </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Badge tone="violet">{g.category}</Badge>
+                    <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onIgnoreDuplicate?.(g.hash_sha256)}
+                  title={t('duplicates.ignoreForever')}
+                  aria-label={`${t('duplicates.ignoreForever')}: ${g.files?.[0]?.name || g.hash_sha256}`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer shrink-0"
+                >
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">{t('duplicates.ignoreForever')}</span>
+                </button>
+              </div>
               {isOpen && (
                 <div className="border-t border-slate-100 bg-slate-50/40 p-4 space-y-2">
                   {g.files.map((f: any) => {
@@ -945,28 +1241,48 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
                               type="checkbox"
                               checked={!!selectedCopies[f.path]}
                               onChange={(e) => setSelectedCopies({ ...selectedCopies, [f.path]: e.target.checked })}
+                              aria-label={t('a11y.selectItem', { name: f.path })}
                               className="h-4 w-4 rounded accent-rose-600 cursor-pointer shrink-0"
                             />
                           )}
-                          <div className="min-w-0 cursor-pointer" onClick={() => onInspectPath(f.path)}>
+                          <div className="min-w-0">
                             <div className="flex items-center gap-2">
                               <Badge tone={gone ? 'neutral' : f.is_recommended_keep ? 'blue' : 'amber'}>
                                 {gone ? t('duplicates.alreadyDeleted') : f.is_recommended_keep ? t('duplicates.recommendedKeep') : t('duplicates.redundantCopy')}
                               </Badge>
-                              <span className="font-mono text-[11px] text-slate-700 truncate hover:text-blue-600" dir="ltr">{f.path}</span>
+                              <button
+                                type="button"
+                                onClick={() => onInspectPath(f.path)}
+                                className="font-mono text-[11px] text-slate-700 truncate hover:text-blue-600 cursor-pointer text-start"
+                                dir="ltr"
+                              >
+                                {f.path}
+                              </button>
                             </div>
-                            <div className="mt-1 text-[10px] text-slate-400">
+                            <div className="mt-1 text-[10px] text-slate-500">
                               {t('common.modified')}: <span dir="ltr">{fmtTime(f.mtime)}</span>
                             </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
+                            type="button"
+                            onClick={() => openLocalFolder(f.path)}
+                            title={t('common.openFolderShort')}
+                            aria-label={`${t('common.openFolderShort')}: ${f.name || f.path}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span className="hidden md:inline">{t('common.openFolderShort')}</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => onInspectPath(f.path)}
                             title={t('common.inspectLive')}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                            aria-label={`${t('common.inspectLive')}: ${f.name || f.path}`}
+                            className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
                           >
-                            <Eye className="h-3.5 w-3.5" />
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                           <PathActions path={f.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
                         </div>
@@ -986,6 +1302,7 @@ export function DuplicateFinderPage({ bundle, favorites, onToggleFavorite, onIns
 /* ==================== 05. FORGOTTEN FILES ==================== */
 export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
   const { t } = useI18n();
+  const [ageChartView, setAgeChartView] = useState<'chart' | 'table'>('chart');
   const fg = bundle.forgotten_files || {};
   const buckets = fg.age_buckets || {};
   const chartData = Object.entries(buckets).map(([k, v]: [string, any]) => ({
@@ -998,21 +1315,48 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
     <div className="space-y-5">
       <FreshnessBar timestamp={fg.generated_at} note={t('forgotten.freshnessNote')} />
 
-      <BentoCard title={t('forgotten.ageTitle')} subtitle={t('forgotten.ageSub')}>
-        <div className="h-64" dir="ltr">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData}>
-              <XAxis dataKey="bucket" tick={{ fontSize: 11 }} />
-              <YAxis tick={{ fontSize: 11 }} />
-              <Tooltip formatter={(v: any) => [`${v} GB`, t('common.storage')]} />
-              <Bar dataKey="gb" radius={[8, 8, 0, 0]}>
-                {chartData.map((_, i) => (
-                  <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+      <BentoCard
+        title={t('forgotten.ageTitle')}
+        subtitle={t('forgotten.ageSub')}
+        action={<ChartTableToggle mode={ageChartView} onChange={setAgeChartView} />}
+      >
+        {ageChartView === 'chart' ? (
+          <div className="h-64" dir="ltr" role="img" aria-label={t('forgotten.ageTitle')}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData}>
+                <XAxis dataKey="bucket" tick={{ fontSize: 11 }} />
+                <YAxis tick={{ fontSize: 11 }} />
+                <Tooltip formatter={(v: any) => [`${v} GB`, t('common.storage')]} />
+                <Bar dataKey="gb" radius={[8, 8, 0, 0]}>
+                  {chartData.map((_, i) => (
+                    <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-start text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-600">
+                  <th className="py-2 pe-3">{t('common.age')}</th>
+                  <th className="py-2 pe-3">{t('common.size')}</th>
+                  <th className="py-2 text-end">{t('common.files', { count: '' }).trim()}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {chartData.map((row) => (
+                  <tr key={row.bucket}>
+                    <td className="py-2 pe-3 font-medium text-slate-800">{row.bucket}</td>
+                    <td className="py-2 pe-3 font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(row.gb)}</td>
+                    <td className="py-2 text-end font-mono text-slate-600">{row.count.toLocaleString()}</td>
+                  </tr>
                 ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+              </tbody>
+            </table>
+          </div>
+        )}
       </BentoCard>
 
       <BentoCard title={t('forgotten.inactiveTitle')} subtitle={t('forgotten.inactiveSub')}>

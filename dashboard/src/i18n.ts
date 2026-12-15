@@ -123,7 +123,7 @@ export const SUPPORTED_LANGUAGES: readonly LanguageMeta[] = [
 
 export const LANG_STORAGE_KEY = 'atlas_lang';
 
-export const TRANSLATIONS: Record<Lang, TranslationDict> = {
+export const TRANSLATIONS: Record<Lang, Partial<TranslationDict>> = {
   en,
   ar,
   de,
