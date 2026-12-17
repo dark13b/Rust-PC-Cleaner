@@ -278,12 +278,12 @@ impl AtlasDesktopApp {
     }
 
     pub fn confirm_pending_recycle(&mut self, cx: &mut Context<Self>) {
-        let Some(preview) = self.pending_preview.take() else {
-            return;
-        };
         if self.busy_label.is_some() {
             return;
         }
+        let Some(preview) = self.pending_preview.take() else {
+            return;
+        };
         self.busy_label = Some("Moving approved items to Recycle Bin...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
