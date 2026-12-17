@@ -1,6 +1,7 @@
 use crate::cleaners::{
-    bytes_to_mb, metadata_age_and_last_used, now_unix_secs, system_time_to_unix_secs, CleanerItem,
-    CleanerOptions, CleanerScanReport,
+    age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
+    now_unix_secs, system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
+    CleanerScanReport,
 };
 use crate::safety::{
     is_autocad_backup_filename, is_blender_backup_filename, normalize_path_lower,
@@ -48,6 +49,56 @@ pub fn default_revit_journal_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Returns default Autodesk Revit `CollaborationCache` and `PacCache` directories (Issue #42):
+/// `%LOCALAPPDATA%\Autodesk\Revit\*\CollaborationCache` and `PacCache`.
+pub fn default_revit_collab_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Ok(local) = env::var("LOCALAPPDATA") else {
+        return dirs;
+    };
+    let revit_root = PathBuf::from(local).join("Autodesk").join("Revit");
+    let Ok(rd) = fs::read_dir(&revit_root) else {
+        return dirs;
+    };
+    for entry in rd.flatten() {
+        for sub in ["CollaborationCache", "PacCache"] {
+            let p = entry.path().join(sub);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Checks whether a sibling primary model file with any extension in `primary_exts`
+/// exists in the same folder and has a strictly newer mtime than `backup_mtime`.
+fn find_newer_sibling_primary(
+    backup_path: &std::path::Path,
+    backup_mtime: u64,
+    primary_exts: &[&str],
+) -> Option<String> {
+    let stem = backup_path.file_stem()?.to_string_lossy();
+    let parent = backup_path.parent()?;
+    for ext in primary_exts {
+        let candidate = parent.join(format!("{}.{}", stem, ext));
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            continue;
+        }
+        if let Some(pm) = meta.modified().ok().and_then(system_time_to_unix_secs) {
+            if pm > backup_mtime {
+                return candidate
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Returns ONLY default Adobe Photoshop / Premiere / After Effects media cache directories.
@@ -252,6 +303,68 @@ pub fn scan_pro_app_project_roots(
                         });
                         next_id += 1;
                     }
+                    continue;
+                }
+
+                // 4. Expanded BIM/CAD backups & caches (Issue #42):
+                //    Rhino (.3dmbak -> .3dm), SketchUp (.skb -> .skp),
+                //    ArchiCAD (.bpn -> .pln), Navisworks (.nwc -> .nwd/.rvt/.dwg/.ifc).
+                //    ONLY flagged when a strictly newer sibling primary model exists.
+                let bim_rule: Option<(&str, &str, &[&str], &str)> =
+                    if fname_lower.ends_with(".3dmbak") {
+                        Some(("PRO-RHN", "rhino_backup", &["3dm"], "Rhino backup"))
+                    } else if fname_lower.ends_with(".skb") {
+                        Some(("PRO-SKP", "sketchup_backup", &["skp"], "SketchUp backup"))
+                    } else if fname_lower.ends_with(".bpn") {
+                        Some(("PRO-ARC", "archicad_backup", &["pln"], "ArchiCAD backup"))
+                    } else if fname_lower.ends_with(".nwc") {
+                        Some((
+                            "PRO-NWC",
+                            "navisworks_cache",
+                            &["nwd", "rvt", "dwg", "ifc"],
+                            "Navisworks cache",
+                        ))
+                    } else {
+                        None
+                    };
+
+                if let Some((prefix, subcat, primary_exts, desc)) = bim_rule {
+                    let (bak_mtime, age_days, last_used) =
+                        metadata_age_and_last_used(&meta, now_secs);
+                    if let Some(bm) = bak_mtime {
+                        if age_days.unwrap_or(0) >= min_age_days {
+                            if let Some(primary_name) =
+                                find_newer_sibling_primary(&path, bm, primary_exts)
+                            {
+                                let sz = meta.len();
+                                items.push(CleanerItem {
+                                    id: format!("{}-{}", prefix, next_id),
+                                    cleaner: "pro_apps".to_string(),
+                                    subcategory: subcat.to_string(),
+                                    label: fname,
+                                    path: path.to_string_lossy().to_string(),
+                                    size_bytes: sz,
+                                    size_mb: bytes_to_mb(sz),
+                                    age_days,
+                                    last_used,
+                                    risk: "moderate".to_string(),
+                                    preselected: false,
+                                    action_kind: "recycle_file".to_string(),
+                                    command_preview: None,
+                                    requires_admin: false,
+                                    info_only: false,
+                                    reason: format!(
+                                        "{} older than sibling primary '{}' (primary protected)",
+                                        desc, primary_name
+                                    ),
+                                    blocked_reason: None,
+                                    model_name: Some(primary_name),
+                                    is_dir: false,
+                                });
+                                next_id += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -432,6 +545,79 @@ pub fn scan_adobe_media_caches(cache_dirs: &[PathBuf], min_age_days: u64) -> Vec
     items
 }
 
+/// Scans Revit `CollaborationCache` / `PacCache` directories (Issue #42),
+/// strictly including ONLY items older than `min_age_days` (default/floor 30 days).
+pub fn scan_revit_collaboration_caches(
+    cache_dirs: &[PathBuf],
+    min_age_days: u64,
+) -> Vec<CleanerItem> {
+    let effective_min_age = min_age_days.max(DEFAULT_REVIT_JOURNAL_MIN_AGE_DAYS);
+    let now_secs = now_unix_secs();
+    let mut items = Vec::new();
+    let mut next_id = 1usize;
+
+    for dir in cache_dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let (sz, age_days, last_used, is_dir) = if meta.is_dir() {
+                let (s, newest_mt, fc) = dir_stats_bounded(&path, MAX_WALK_ENTRIES);
+                if s == 0 && fc == 0 {
+                    continue;
+                }
+                let age = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                (s, age, newest_mt.and_then(unix_secs_to_rfc3339), true)
+            } else {
+                let (_mt, age, lu) = metadata_age_and_last_used(&meta, now_secs);
+                (meta.len(), age, lu, false)
+            };
+            if age_days.unwrap_or(0) < effective_min_age {
+                continue;
+            }
+            items.push(CleanerItem {
+                id: format!("PRO-RVTC-{}", next_id),
+                cleaner: "pro_apps".to_string(),
+                subcategory: "revit_collaboration_cache".to_string(),
+                label: fname,
+                path: path.to_string_lossy().to_string(),
+                size_bytes: sz,
+                size_mb: bytes_to_mb(sz),
+                age_days,
+                last_used,
+                risk: "moderate".to_string(),
+                preselected: false,
+                action_kind: if is_dir {
+                    "recycle_dir".to_string()
+                } else {
+                    "recycle_file".to_string()
+                },
+                command_preview: None,
+                requires_admin: false,
+                info_only: false,
+                reason: format!(
+                    "Revit CollaborationCache/PacCache entry older than {} days",
+                    effective_min_age
+                ),
+                blocked_reason: None,
+                model_name: None,
+                is_dir,
+            });
+            next_id += 1;
+        }
+    }
+
+    items
+}
+
 /// Top-level Pro-app junk scan.
 pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
     let backup_min_age = opts.min_age_days.unwrap_or(DEFAULT_PRO_BACKUP_MIN_AGE_DAYS);
@@ -467,6 +653,12 @@ pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
             scanned_roots.push(d.to_string_lossy().to_string());
         }
         items.extend(scan_adobe_media_caches(&adirs, adobe_min_age));
+
+        let cdirs = default_revit_collab_cache_dirs();
+        for d in &cdirs {
+            scanned_roots.push(d.to_string_lossy().to_string());
+        }
+        items.extend(scan_revit_collaboration_caches(&cdirs, journal_min_age));
     }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
@@ -482,10 +674,10 @@ pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
         info_items: Vec::new(),
         items,
         notes: vec![
-            "Master files (.rvt, .rfa, .dwg, .blend, .psd, .prproj, .aep) remain strictly protected."
+            "Master files (.rvt, .rfa, .dwg, .3dm, .skp, .pln, .nwd, .blend, .psd, .prproj, .aep, .drp, .c4d, .hip*) remain strictly protected."
                 .to_string(),
             format!(
-                "Revit backups keep newest {} per model; AutoCAD backups require a newer sibling .dwg.",
+                "Revit backups keep newest {} per model; AutoCAD/Rhino/SketchUp/ArchiCAD/Navisworks backups require a newer sibling primary model.",
                 DEFAULT_REVIT_KEEP_NEWEST
             ),
         ],
