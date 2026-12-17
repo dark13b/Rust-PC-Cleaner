@@ -222,7 +222,7 @@ export function DuplicatesPage({
           role="tab"
           aria-selected={activeTab === 'files'}
           onClick={() => setActiveTab('files')}
-          className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
             activeTab === 'files'
               ? 'bg-blue-600 text-white'
               : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -235,7 +235,7 @@ export function DuplicatesPage({
           role="tab"
           aria-selected={activeTab === 'folders'}
           onClick={() => setActiveTab('folders')}
-          className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
             activeTab === 'folders'
               ? 'bg-blue-600 text-white'
               : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -309,7 +309,7 @@ export function DuplicatesPage({
                     type="button"
                     aria-expanded={showAdvancedFilter}
                     onClick={() => setShowAdvancedFilter((v) => !v)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
                     {t('mode.advancedFilter')}
@@ -381,7 +381,7 @@ export function DuplicatesPage({
                   type="button"
                   onClick={verifyAllVisible}
                   disabled={verifying}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLiveDisk')}
                 </button>
@@ -391,7 +391,7 @@ export function DuplicatesPage({
                 <button
                   type="button"
                   onClick={() => onRequestRecycle(selectedList)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
                 </button>
@@ -422,7 +422,7 @@ export function DuplicatesPage({
                   type="button"
                   disabled={!folderPick}
                   onClick={selectAllInFolder}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
                 >
                   <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.selectFolderBtn')}
                 </button>

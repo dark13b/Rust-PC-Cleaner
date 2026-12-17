@@ -670,7 +670,7 @@ export function SquarifiedTreemap({
       const tailFiles = tail.reduce((s, d) => s + Number(d.node?.files || 0), 0);
       main.push({
         name: `${otherLabel} (${tail.length})`,
-        size: Number(tailSize.toFixed(2)),
+        size: Number(Math.max(0.0001, tailSize).toFixed(4)),
         node: { name: otherLabel, gb: tailSize, files: tailFiles, isOther: true },
       });
     } else {

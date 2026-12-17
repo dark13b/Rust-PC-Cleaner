@@ -149,15 +149,16 @@ export function DiskMapPage({
 
   const treemapData = useMemo(() => {
     return currentNodes
-      .filter((n: any) => (n.gb || 0) > 0.05)
+      .filter((n: any) => Number(n.bytes || 0) > 0 || Number(n.gb || 0) > 0)
       .slice(0, 20)
       .map((n: any, idx: number) => {
         const key = String(n.path || '').toLowerCase();
+        const baseGb = Number(n.gb || 0) > 0 ? Number(n.gb) : Number(n.bytes || 0) / 1_073_741_824;
         const extraGb = (liveDeltas[key] || 0) / 1_073_741_824;
-        const effectiveGb = Math.max(0.01, (n.gb || 0) + extraGb);
+        const effectiveGb = Math.max(0.0001, baseGb + extraGb);
         return {
           name: n.name,
-          size: Number(effectiveGb.toFixed(2)),
+          size: Number(effectiveGb.toFixed(4)),
           path: n.path,
           fill: palette[idx % palette.length],
           node: n,
@@ -199,17 +200,17 @@ export function DiskMapPage({
           <Badge tone={streamState === 'live' ? 'blue' : streamState === 'reconnecting' ? 'amber' : 'neutral'}>
             <Radio className={`h-3 w-3 ${streamState === 'live' ? 'animate-pulse' : ''}`} aria-hidden="true" />
             {streamState === 'live'
-              ? `Live USN (${deltaCount} deltas)`
+              ? t('storage.streamLive', { count: deltaCount })
               : streamState === 'reconnecting'
-              ? 'Reconnecting stream...'
-              : 'Manual refresh mode'}
+              ? t('storage.streamReconnecting')
+              : t('storage.streamManual')}
           </Badge>
           {!isAdvanced && (
             <button
               type="button"
               aria-expanded={showFilterExport}
               onClick={() => setShowFilterExport((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
               {t('mode.filterAndExport')}
@@ -221,9 +222,9 @@ export function DiskMapPage({
                 type="button"
                 onClick={() => {
                   exportAuditReport(bundle, 'csv', settings?.chart_palette);
-                  onToast?.('Exported WizTree-compatible CSV audit report');
+                  onToast?.(t('storage.exportCsvToast'));
                 }}
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" /> CSV
               </button>
@@ -231,9 +232,9 @@ export function DiskMapPage({
                 type="button"
                 onClick={() => {
                   exportAuditReport(bundle, 'json', settings?.chart_palette);
-                  onToast?.('Exported JSON storage audit snapshot');
+                  onToast?.(t('storage.exportJsonToast'));
                 }}
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" /> JSON
               </button>
@@ -241,11 +242,11 @@ export function DiskMapPage({
                 type="button"
                 onClick={() => {
                   exportAuditReport(bundle, 'html', settings?.chart_palette);
-                  onToast?.('Exported standalone offline HTML audit report');
+                  onToast?.(t('storage.exportHtmlToast'));
                 }}
-                className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
               >
-                <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> HTML Report
+                <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('storage.htmlReport')}
               </button>
             </>
           )}
@@ -302,7 +303,7 @@ export function DiskMapPage({
               <button
                 type="button"
                 onClick={() => setTrail(trail.slice(0, -1))}
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" /> {t('storage.upOneLevel')}
               </button>
@@ -326,7 +327,7 @@ export function DiskMapPage({
                     setUserNavigatedRoot(false);
                     setTrail(drv.children?.length ? [drv] : []);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
                     isSelected
                       ? 'bg-blue-600 text-white shadow-2xs'
                       : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -347,7 +348,7 @@ export function DiskMapPage({
                 setUserNavigatedRoot(true);
                 setTrail([]);
               }}
-              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              className={`min-h-[40px] rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
                 trail.length === 0
                   ? 'bg-blue-600 text-white shadow-2xs'
                   : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -371,7 +372,7 @@ export function DiskMapPage({
           </button>
           {trail.map((trItem, i) => (
             <React.Fragment key={trItem.path}>
-              <ChevronRight className="h-3.5 w-3.5 text-slate-400 rtl:rotate-180" aria-hidden="true" />
+              <ChevronRight className="h-3.5 w-3.5 text-slate-600 rtl:rotate-180" aria-hidden="true" />
               <button
                 type="button"
                 onClick={() => setTrail(trail.slice(0, i + 1))}
@@ -463,14 +464,14 @@ export function DiskMapPage({
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
                     <FolderTree className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />
                     <span className="truncate" dir="ltr">{n.name}</span>
-                    {canDrill && <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0 rtl:rotate-180" aria-hidden="true" />}
+                    {canDrill && <ChevronRight className="h-3.5 w-3.5 text-slate-600 shrink-0 rtl:rotate-180" aria-hidden="true" />}
                   </div>
-                  <div className="text-[11px] text-slate-400 truncate font-mono" dir="ltr">{n.path}</div>
+                  <div className="text-[11px] text-slate-600 truncate font-mono" dir="ltr">{n.path}</div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <div className="text-end">
                     <div className="text-xs font-bold text-slate-900" dir="ltr">{fmtGB(n.gb)}</div>
-                    <div className="text-[10px] text-slate-400">{t('common.files', { count: (n.files || 0).toLocaleString() })}</div>
+                    <div className="text-[10px] text-slate-600">{t('common.files', { count: (n.files || 0).toLocaleString() })}</div>
                   </div>
                   <button
                     type="button"
@@ -480,7 +481,7 @@ export function DiskMapPage({
                     }}
                     title={t('common.liveInspect')}
                     aria-label={`${t('common.liveInspect')}: ${n.name}`}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                    className="rounded-lg p-1.5 text-slate-600 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
                   >
                     <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -503,10 +504,10 @@ export function DiskMapPage({
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
-                    <span className="font-mono text-[10px] text-slate-400" dir="ltr">#{idx + 1}</span>
+                    <span className="font-mono text-[10px] text-slate-600" dir="ltr">#{idx + 1}</span>
                     <span className="truncate" dir="ltr">{dir.name}</span>
                   </div>
-                  <div className="text-[11px] font-mono text-slate-400 truncate" dir="ltr">{dir.path}</div>
+                  <div className="text-[11px] font-mono text-slate-600 truncate" dir="ltr">{dir.path}</div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="text-xs font-bold text-slate-900 font-mono" dir="ltr">{fmtGB(dir.gb)}</span>
@@ -574,7 +575,7 @@ export function DiskMapPage({
               <div key={b.bucket} className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-xs">
                 <div>
                   <div className="font-semibold text-slate-800">{b.bucket}</div>
-                  <div className="text-[11px] text-slate-400">{t('common.files', { count: (b.count || 0).toLocaleString() })}</div>
+                  <div className="text-[11px] text-slate-600">{t('common.files', { count: (b.count || 0).toLocaleString() })}</div>
                 </div>
                 <Badge tone={b.gb >= 20 ? 'coral' : b.gb >= 5 ? 'amber' : 'blue'}><span dir="ltr">{fmtGB(b.gb)}</span></Badge>
               </div>

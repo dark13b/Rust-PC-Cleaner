@@ -249,7 +249,7 @@ export function CommandCenterPage({
           >
             <div className="text-[11px] font-medium text-slate-500">{tile.label}</div>
             <div className={`mt-1 text-2xl font-bold tracking-tight ${tile.color}`} dir="ltr">{tile.value}</div>
-            <div className="mt-1 text-[11px] text-slate-400 truncate">{tile.sub}</div>
+            <div className="mt-1 text-[11px] text-slate-600 truncate">{tile.sub}</div>
           </button>
         ))}
       </div>
@@ -421,9 +421,9 @@ export function CommandCenterPage({
             </span>
           </div>
           {showHealthDetails ? (
-            <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+            <ChevronDown className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />
           ) : (
-            <ChevronRight className="h-4 w-4 text-slate-400 shrink-0 rtl:rotate-180" aria-hidden="true" />
+            <ChevronRight className="h-4 w-4 text-slate-600 shrink-0 rtl:rotate-180" aria-hidden="true" />
           )}
         </button>
         {showHealthDetails && (

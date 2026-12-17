@@ -4,6 +4,7 @@ import {
   FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen, Download,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { useI18n } from '../i18n';
 import {
   AllCleanersReport, AtlasBundle, CleanerItem, CompressPreview, fmtGB, openLocalFolder,
 } from '../types';
@@ -31,12 +32,19 @@ function fmtBytesMb(bytes: number): string {
 
 /* ==================== #23 DEDICATED CLEANERS PANEL ==================== */
 export function CleanersPanel({
+  simpleMode = false,
   onRefreshBundle,
   onToast,
+  onReportChange,
+  previewTrigger = 0,
 }: {
+  simpleMode?: boolean;
   onRefreshBundle?: () => void;
   onToast?: (msg: string) => void;
+  onReportChange?: (report: AllCleanersReport | null) => void;
+  previewTrigger?: number;
 }) {
+  const { t } = useI18n();
   const [report, setReport] = useState<AllCleanersReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,6 +67,7 @@ export function CleanersPanel({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: AllCleanersReport = await res.json();
       setReport(data);
+      onReportChange?.(data);
       const initial = new Set<string>();
       (data.reports || []).forEach((r) => {
         (r.items || []).forEach((it) => {
@@ -183,11 +192,21 @@ export function CleanersPanel({
     setSelectedIds(next);
   };
 
+  useEffect(() => {
+    if (previewTrigger > 0 && selectedItems.length > 0 && !planning) {
+      void buildPlan();
+    }
+  }, [previewTrigger]);
+
   return (
     <div className="space-y-4">
       <BentoCard
-        title="Dedicated Cleaners & Safe Reclaim"
-        subtitle="Windows Update caches, package caches (npm/cargo/uv), creative backups (Revit/AutoCAD/Blender), and AI model caches — always via dry-run plan + Recycle Bin."
+        title={simpleMode ? t('quickClean.cleanersSimpleTitle') : 'Dedicated Cleaners & Safe Reclaim'}
+        subtitle={
+          simpleMode
+            ? t('quickClean.cleanersSimpleSub')
+            : 'Windows Update caches, package caches (npm/cargo/uv), creative backups (Revit/AutoCAD/Blender), and AI model caches — always via dry-run plan + Recycle Bin.'
+        }
         action={
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="cleaner-min-age" className="text-xs text-slate-600">
@@ -200,14 +219,14 @@ export function CleanersPanel({
               max={365}
               value={minAgeDays}
               onChange={(e) => setMinAgeDays(Math.max(0, Number(e.target.value) || 0))}
-              className="w-16 rounded-xl border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
+              className="w-16 min-h-[40px] rounded-xl border border-slate-200 bg-white px-2 py-1 text-xs font-mono"
               dir="ltr"
             />
             <button
               type="button"
               disabled={loading}
               onClick={() => scan(minAgeDays)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
               Rescan Cleaners
@@ -256,7 +275,7 @@ export function CleanersPanel({
                 type="button"
                 disabled={selectedItems.length === 0 || planning}
                 onClick={buildPlan}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                 {planning ? 'Generating Dry-Run Plan...' : `Preview Dry-Run Plan (${selectedItems.length})`}
@@ -299,7 +318,7 @@ export function CleanersPanel({
                     <button
                       type="button"
                       onClick={() => setPlan(null)}
-                      className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      className="min-h-[44px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -307,7 +326,7 @@ export function CleanersPanel({
                       type="button"
                       disabled={executing}
                       onClick={executePlan}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       {executing ? 'Moving to Recycle Bin...' : 'Confirm Move to Recycle Bin'}
@@ -516,7 +535,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               type="button"
               disabled={loading || !folderPath.trim()}
               onClick={runPreview}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
             >
               <Archive className="h-3.5 w-3.5" aria-hidden="true" />
               {loading ? 'Analyzing...' : 'Preview LZX Savings'}
@@ -577,7 +596,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 type="button"
                 disabled={executing}
                 onClick={runExecute}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
                 {executing ? 'Compressing...' : 'Execute LZX Compression'}
@@ -586,7 +605,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 type="button"
                 disabled={undoing}
                 onClick={runUndo}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 {undoing ? 'Decompressing...' : '1-Click Undo (compact /U)'}

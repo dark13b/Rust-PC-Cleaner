@@ -1,13 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { PageId } from './types';
 import { en, type TranslationDict, type TranslationKey as BaseTranslationKey } from './locales/en';
-import { ar } from './locales/ar';
-import { de } from './locales/de';
-import { es } from './locales/es';
-import { zh } from './locales/zh';
-import { tr } from './locales/tr';
-import { ja } from './locales/ja';
-import { ko } from './locales/ko';
 
 const UNDO_STRINGS_EN = {
   'nav.undo': 'History & Undo',
@@ -322,16 +315,37 @@ export const SUPPORTED_LANGUAGES: readonly LanguageMeta[] = [
 
 export const LANG_STORAGE_KEY = 'atlas_lang';
 
-export const TRANSLATIONS: Record<Lang, Partial<TranslationDict>> = {
+export const TRANSLATIONS: Partial<Record<Lang, Partial<TranslationDict>>> = {
   en,
-  ar,
-  de,
-  es,
-  zh,
-  tr,
-  ja,
-  ko,
 };
+
+const LOCALE_LOADERS: Record<Exclude<Lang, 'en'>, () => Promise<Partial<TranslationDict>>> = {
+  ar: () => import('./locales/ar').then((m) => m.ar),
+  de: () => import('./locales/de').then((m) => m.de),
+  es: () => import('./locales/es').then((m) => m.es),
+  zh: () => import('./locales/zh').then((m) => m.zh),
+  tr: () => import('./locales/tr').then((m) => m.tr),
+  ja: () => import('./locales/ja').then((m) => m.ja),
+  ko: () => import('./locales/ko').then((m) => m.ko),
+};
+
+const pendingLocaleLoads: Partial<Record<Lang, Promise<Partial<TranslationDict>>>> = {};
+
+export async function loadLocale(lang: Lang): Promise<Partial<TranslationDict>> {
+  if (TRANSLATIONS[lang]) return TRANSLATIONS[lang]!;
+  if (lang === 'en') return en;
+  if (!pendingLocaleLoads[lang]) {
+    pendingLocaleLoads[lang] = LOCALE_LOADERS[lang]()
+      .then((dict) => {
+        TRANSLATIONS[lang] = dict;
+        return dict;
+      })
+      .finally(() => {
+        delete pendingLocaleLoads[lang];
+      });
+  }
+  return pendingLocaleLoads[lang]!;
+}
 
 export function isValidLang(value: string | null | undefined): value is Lang {
   return !!value && SUPPORTED_LANGUAGES.some((l) => l.code === value);
@@ -462,6 +476,7 @@ const I18nContext = createContext<I18nContextValue>({
 
 export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangState] = useState<Lang>(getInitialLang);
+  const [localeRevision, setLocaleRevision] = useState(0);
   const meta = getLanguageMeta(lang);
 
   const setLang = (next: Lang) => {
@@ -471,12 +486,27 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore storage errors
     }
+    if (next !== 'en' && !TRANSLATIONS[next]) {
+      void loadLocale(next).then(() => setLocaleRevision((r) => r + 1));
+    }
   };
 
   useEffect(() => {
     document.documentElement.dir = meta.dir;
     document.documentElement.lang = meta.code;
   }, [meta.dir, meta.code]);
+
+  useEffect(() => {
+    let active = true;
+    if (lang !== 'en' && !TRANSLATIONS[lang]) {
+      void loadLocale(lang).then(() => {
+        if (active) setLocaleRevision((r) => r + 1);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [lang]);
 
   const value = useMemo<I18nContextValue>(
     () => ({
@@ -486,7 +516,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       setLang,
       t: (key, params) => translate(lang, key, params),
     }),
-    [lang, meta]
+    [lang, meta, localeRevision]
   );
 
   return React.createElement(I18nContext.Provider, { value }, children);

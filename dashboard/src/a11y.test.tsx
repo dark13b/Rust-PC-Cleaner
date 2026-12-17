@@ -7,6 +7,7 @@ import axe from 'axe-core';
 import { I18nProvider } from './i18n';
 import { DEFAULT_ATLAS_SETTINGS, AtlasBundle } from './types';
 import { CommandCenterPage } from './pages/CommandCenterPage';
+import { QuickCleanPage } from './pages/QuickCleanPage';
 import { DiskMapPage } from './pages/DiskMapPage';
 import { FileIntelligencePage } from './pages/FileIntelligencePage';
 import { DuplicatesPage } from './pages/DuplicatesPage';
@@ -254,6 +255,7 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
 
   it.each([
     ['CommandCenterPage', () => <CommandCenterPage {...commonProps} />],
+    ['QuickCleanPage', () => <QuickCleanPage {...commonProps} />],
     ['FileIntelligencePage', () => <FileIntelligencePage {...commonProps} />],
     ['DuplicatesPage', () => <DuplicatesPage {...commonProps} />],
     ['ForgottenFilesPage', () => <ForgottenFilesPage {...commonProps} />],

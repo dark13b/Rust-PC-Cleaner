@@ -2,12 +2,12 @@
 
 @layer base {
   body {
-    font-family: 'Inter', 'Cairo', 'Microsoft YaHei', 'Yu Gothic', 'Malgun Gothic', system-ui, -apple-system, sans-serif;
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Cairo', 'Microsoft YaHei', 'Yu Gothic', 'Malgun Gothic', system-ui, -apple-system, sans-serif;
     background-color: #FAF9F6;
     color: #1E293B;
   }
   code, pre, .font-mono {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-family: 'Cascadia Code', 'Consolas', ui-monospace, monospace;
   }
   [dir='rtl'] .font-mono {
     unicode-bidi: isolate;

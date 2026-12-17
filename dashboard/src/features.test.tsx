@@ -5,6 +5,7 @@ import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { I18nProvider } from './i18n';
 import App from './App';
 import { DiskMapPage } from './pages/DiskMapPage';
+import { QuickCleanPage } from './pages/QuickCleanPage';
 import { invalidateDatasetCache, useDataset } from './api';
 import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
@@ -507,5 +508,126 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     await waitFor(() => expect(view.getAllByText('Me').length).toBeGreaterThan(0));
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/api/index/children?path=C%3A%5CUsers&limit=100'))).toBe(true);
     expect(onInspect).not.toHaveBeenCalled();
+  });
+
+  it('Audit #2 DiskMapPage renders Treemap tiles for <50 MB folders without going blank', () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
+    const smallBundle: AtlasBundle = {
+      ...SAMPLE_BUNDLE,
+      storage: {
+        ...SAMPLE_BUNDLE.storage,
+        hierarchy: [
+          {
+            name: 'C:',
+            path: 'C:\\',
+            gb: 0.03,
+            bytes: 32_505_856,
+            files: 40,
+            children: [
+              { name: 'SmallDocs', path: 'C:\\SmallDocs', bytes: 20_971_520, gb: 0.0195, files: 18, is_dir: true },
+              { name: 'TinyLogs', path: 'C:\\TinyLogs', bytes: 11_534_336, gb: 0.0107, files: 22, is_dir: true },
+            ],
+          },
+        ],
+      },
+    };
+
+    const view = render(
+      <I18nProvider>
+        <DiskMapPage
+          bundle={smallBundle}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    const treemap = view.getByRole('img', { name: /Treemap/i });
+    const tiles = treemap.querySelectorAll('g[role="button"]');
+    expect(tiles.length).toBe(2);
+    expect(treemap.textContent).toContain('SmallDocs');
+    expect(treemap.textContent).toContain('TinyLogs');
+  });
+
+  it('Monkey-Brain QuickCleanPage renders 1-Click Safe Clean Hero, 3-step strip, reassurance, and plain LZX title', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            generated_at: '2026-04-01T00:00:00Z',
+            total_cleanable_bytes: 0,
+            total_cleanable_mb: 0,
+            total_items: 0,
+            reports: [],
+            available: false,
+            snapshot_count: 0,
+            entries: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+
+    const onRescan = vi.fn();
+    const reclaimBundle: AtlasBundle = {
+      ...SAMPLE_BUNDLE,
+      storage: {
+        ...SAMPLE_BUNDLE.storage,
+        summary: { total_used_gb: 420, total_free_gb: 580, total_files_inspected: 5000 },
+      },
+      cleanup_plan: {
+        totals: { safe_gb: 4.5, total_recoverable_gb: 4.5 },
+      },
+    };
+
+    const view = render(
+      <I18nProvider>
+        <QuickCleanPage
+          bundle={reclaimBundle}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+          onTriggerRescan={onRescan}
+        />
+      </I18nProvider>
+    );
+
+    expect(view.getByText('4.50 GB of safe junk ready to clear')).toBeTruthy();
+    expect(view.getByText('1. Scan')).toBeTruthy();
+    expect(view.getByText('2. Safe Junk Only')).toBeTruthy();
+    expect(view.getByText('3. Recycle Bin (1-Click Undo)')).toBeTruthy();
+    expect(view.getByText(/Never touches personal files, photos, or projects/i)).toBeTruthy();
+    expect(view.getByRole('button', { name: /Clean 4\.50 GB Safely/i })).toBeTruthy();
+    expect(view.getByText('Shrink Old Folders — Safe & Reversible')).toBeTruthy();
+    cleanup();
+
+    // Clean PC state (0 reclaimable)
+    const cleanBundle: AtlasBundle = {
+      ...reclaimBundle,
+      summary: { ...SAMPLE_BUNDLE.summary, kpis: { low_risk_recoverable_gb: 0 } },
+      cleanup_plan: { totals: { safe_gb: 0 } },
+    };
+    const cleanView = render(
+      <I18nProvider>
+        <QuickCleanPage
+          bundle={cleanBundle}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+          onTriggerRescan={onRescan}
+        />
+      </I18nProvider>
+    );
+    expect(cleanView.getByText('Your PC looks clean!')).toBeTruthy();
+    fireEvent.click(cleanView.getByRole('button', { name: /Scan Again/i }));
+    expect(onRescan).toHaveBeenCalledWith('storage');
   });
 });
