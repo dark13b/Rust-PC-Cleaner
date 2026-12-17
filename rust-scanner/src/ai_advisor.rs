@@ -123,23 +123,73 @@ pub struct AiAnalyzeResponse {
     pub metadata_item_count: usize,
 }
 
-/// Validates that an LLM endpoint URL uses `http://` (loopback only unless Ollama) or `https://`.
+/// Validates that an LLM endpoint URL uses `https://` (or `http://` strictly for exact loopback
+/// hosts `127.0.0.1`, `localhost`, `[::1]`), with no userinfo (`@`), whitespace, or control chars.
 pub fn validate_endpoint_url(url: &str, provider: LlmProvider) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Ok(provider.default_endpoint().to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Ok(trimmed.to_string());
-    }
-    if lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    if trimmed
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
     {
+        return Err("Endpoint URL must not contain whitespace or control characters".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (is_https, rest) = if let Some(r) = lower.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(
+            "Endpoint must use https:// (or http:// only for local loopback endpoints)".to_string(),
+        );
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Endpoint URL has an invalid or disallowed authority".to_string());
+    }
+
+    if is_https {
         return Ok(trimmed.to_string());
     }
-    Err("Endpoint must use https:// (or http:// only for local loopback endpoints)".to_string())
+
+    // Plaintext HTTP is restricted strictly to exact loopback hosts (optional valid :port).
+    let (host, port_opt) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        if after_v6.is_empty() {
+            ("[::1]", None)
+        } else if let Some(p) = after_v6.strip_prefix(':') {
+            ("[::1]", Some(p))
+        } else {
+            return Err("Invalid IPv6 loopback authority".to_string());
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    let is_loopback_host = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if !is_loopback_host {
+        return Err(
+            "Plaintext http:// is only allowed for exact loopback hosts (127.0.0.1, localhost, [::1])"
+                .to_string(),
+        );
+    }
+    if let Some(port_str) = port_opt {
+        let valid_port = !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false);
+        if !valid_port {
+            return Err("Endpoint URL has an invalid port number".to_string());
+        }
+    }
+
+    Ok(trimmed.to_string())
 }
 
 fn mask_key_hint(key: &str) -> Option<String> {
@@ -257,6 +307,9 @@ pub fn store_api_key(data_dir: &Path, api_key: &str) -> Result<(), String> {
             let _ = fs::remove_file(&path);
         }
         return Ok(());
+    }
+    if trimmed.chars().any(|c| c.is_ascii_control()) {
+        return Err("API key must not contain newline or control characters".to_string());
     }
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
     let protected = protect_secret(trimmed.as_bytes())?;
@@ -582,6 +635,17 @@ fn send_json_post_via_stdin(
     auth_header: Option<(String, String)>,
     provider: LlmProvider,
 ) -> Result<String, String> {
+    if url
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err("Refusing to send request to URL containing control characters".to_string());
+    }
+    if let Some((ref k, ref v)) = auth_header {
+        if k.chars().any(|c| c.is_ascii_control()) || v.chars().any(|c| c.is_ascii_control()) {
+            return Err("Refusing to send header containing control characters".to_string());
+        }
+    }
     let envelope = json!({
         "url": url,
         "auth_name": auth_header.as_ref().map(|(k, _)| k.as_str()),
@@ -803,5 +867,52 @@ mod tests {
             let reply = extract_provider_reply(provider, &sample_resp).unwrap();
             assert!(reply.contains("advice"));
         }
+    }
+
+    #[test]
+    fn endpoint_url_and_api_key_reject_bypasses_and_control_chars() {
+        // Valid endpoints
+        assert!(
+            validate_endpoint_url("http://127.0.0.1:11434/api/chat", LlmProvider::Ollama).is_ok()
+        );
+        assert!(
+            validate_endpoint_url("http://localhost:11434/api/chat", LlmProvider::Ollama).is_ok()
+        );
+        assert!(validate_endpoint_url("http://[::1]:11434/api/chat", LlmProvider::Ollama).is_ok());
+        assert!(validate_endpoint_url(
+            "https://api.openai.com/v1/chat/completions",
+            LlmProvider::OpenaiCompatible
+        )
+        .is_ok());
+
+        // Bypass & injection attempts must be rejected
+        assert!(
+            validate_endpoint_url("http://localhost.evil.com/api", LlmProvider::Ollama).is_err()
+        );
+        assert!(
+            validate_endpoint_url("http://localhost@evil.com/api", LlmProvider::Ollama).is_err()
+        );
+        assert!(
+            validate_endpoint_url("http://127.0.0.1.evil.com/api", LlmProvider::Ollama).is_err()
+        );
+        assert!(
+            validate_endpoint_url("http://127.0.0.1:@evil.com/api", LlmProvider::Ollama).is_err()
+        );
+        assert!(validate_endpoint_url(
+            "https://user@api.openai.com/v1",
+            LlmProvider::OpenaiCompatible
+        )
+        .is_err());
+        assert!(validate_endpoint_url(
+            "https://api.openai.com/v1\nheader = evil",
+            LlmProvider::OpenaiCompatible
+        )
+        .is_err());
+
+        let dir = make_temp("badkey");
+        assert!(store_api_key(&dir, "sk-valid\ninjected-line").is_err());
+        assert!(store_api_key(&dir, "sk-valid\r\nX-Evil: 1").is_err());
+        assert!(store_api_key(&dir, "sk-valid\0null").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

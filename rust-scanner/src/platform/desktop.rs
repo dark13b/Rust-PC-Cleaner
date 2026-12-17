@@ -16,17 +16,43 @@ pub struct DesktopRuntimeInfo {
     pub webview2_installed: bool,
 }
 
-/// Validates that a desktop window target URL is strictly loopback (`127.0.0.1` or `localhost`).
+/// Validates that a desktop window target URL is strictly loopback (`127.0.0.1:<port>` or
+/// `localhost:<port>`) with numeric port digits followed only by `/`, `?`, `#`, or end-of-string
+/// (no `@`, no whitespace, no control characters).
 pub fn validate_loopback_url(url: &str) -> Result<(), String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://localhost:") {
-        Ok(())
-    } else {
-        Err(format!(
-            "Refusing to open non-loopback URL '{}' in ATLAS desktop shell",
-            url
-        ))
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err(
+            "Refusing to open empty or control-character URL in ATLAS desktop shell".to_string(),
+        );
     }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| lower.strip_prefix("http://localhost:"))
+        .ok_or_else(|| {
+            format!(
+                "Refusing to open non-loopback URL '{}' in ATLAS desktop shell",
+                url
+            )
+        })?;
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port_part = &rest[..auth_end];
+    let valid_port = !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+        && port_part.parse::<u16>().map(|p| p > 0).unwrap_or(false);
+    if !valid_port {
+        return Err(format!(
+            "Refusing to open malformed loopback URL '{}' in ATLAS desktop shell",
+            url
+        ));
+    }
+    Ok(())
 }
 
 /// Checks whether the Windows WebView2 Runtime is installed via HKLM/HKCU registry or Edge paths.
@@ -195,9 +221,15 @@ mod tests {
     fn loopback_url_validation_rejects_external_hosts() {
         assert!(validate_loopback_url("http://127.0.0.1:8742").is_ok());
         assert!(validate_loopback_url("http://localhost:8742/?view=what-grew").is_ok());
+        assert!(validate_loopback_url("http://127.0.0.1:8742#storage").is_ok());
         assert!(validate_loopback_url("https://evil.example.com").is_err());
         assert!(validate_loopback_url("http://192.168.1.5:8742").is_err());
         assert!(validate_loopback_url("file:///C:/Windows/win.ini").is_err());
+        // Authority & control-char bypasses
+        assert!(validate_loopback_url("http://127.0.0.1:@evil.com").is_err());
+        assert!(validate_loopback_url("http://localhost:8742@evil.com/path").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1:0/path").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1:8742\n--evil").is_err());
     }
 
     #[test]
