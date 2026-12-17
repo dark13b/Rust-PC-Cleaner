@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { m, AnimatePresence } from 'framer-motion';
 import {
   Filter, Play, ShieldCheck, Trash2,
   AlertTriangle, CheckCircle2, X, Loader2, Terminal, ShieldAlert,
@@ -196,7 +196,7 @@ export function SectionPromptBar({
       {/* Live Dry-Run Plan Preview & Safe Execution Panel */}
       <AnimatePresence>
         {plan && (
-          <motion.div
+          <m.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
@@ -397,7 +397,7 @@ export function SectionPromptBar({
                 </div>
               )}
             </div>
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </section>

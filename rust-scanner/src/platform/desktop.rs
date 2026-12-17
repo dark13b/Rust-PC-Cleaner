@@ -58,8 +58,7 @@ pub fn validate_loopback_url(url: &str) -> Result<(), String> {
 /// Checks whether the Windows WebView2 Runtime is installed via HKLM/HKCU registry or Edge paths.
 #[cfg(target_os = "windows")]
 pub fn is_webview2_installed() -> bool {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
-    use winreg::RegKey;
+    use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
     const WEBVIEW2_CLIENT_GUID: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
     let subkeys = [
@@ -77,7 +76,7 @@ pub fn is_webview2_installed() -> bool {
         let root = RegKey::predef(hive);
         for sub in &subkeys {
             if let Ok(key) = root.open_subkey_with_flags(sub, KEY_READ) {
-                if let Ok(pv) = key.get_value::<String, _>("pv") {
+                if let Ok(pv) = key.get_value::<String>("pv") {
                     if !pv.trim().is_empty() && pv.trim() != "0.0.0.0" {
                         return true;
                     }

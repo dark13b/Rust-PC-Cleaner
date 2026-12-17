@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { motion, AnimatePresence, useMotionValue, useSpring, useTransform, animate } from 'framer-motion';
+import { m, AnimatePresence, useMotionValue, useSpring, useTransform, animate } from 'framer-motion';
 import {
   Sparkles, Search, Command, Volume2, VolumeX, Orbit, ArrowRight, Zap,
   LayoutDashboard, HardDrive, Copy, FolderGit2, Gauge, Trash2, CheckCircle2,
@@ -165,7 +165,7 @@ export function MagneticButton({
   const sy = useSpring(y, { stiffness: 260, damping: 18, mass: 0.2 });
 
   return (
-    <motion.button
+    <m.button
       ref={ref}
       disabled={disabled}
       title={title}
@@ -188,7 +188,7 @@ export function MagneticButton({
       className={className}
     >
       {children}
-    </motion.button>
+    </m.button>
   );
 }
 
@@ -279,19 +279,19 @@ export function AtlasCompanionOrb({
     <div className="px-3 py-2.5 border-t border-[#F1EFEA] relative">
       <AnimatePresence>
         {tipIdx !== null && (
-          <motion.div
+          <m.div
             initial={{ opacity: 0, y: 8, scale: 0.92 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 6, scale: 0.94 }}
             className="mb-2 rounded-xl border border-blue-200/80 bg-blue-50/90 px-3 py-2 text-[11px] font-medium text-blue-900 shadow-sm"
           >
             {companionTips[tipIdx % companionTips.length]}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
 
       <div className="flex items-center gap-2.5">
-        <motion.button
+        <m.button
           type="button"
           ref={orbRef}
           whileHover={{ scale: 1.12, rotate: [0, -6, 6, 0] }}
@@ -306,7 +306,7 @@ export function AtlasCompanionOrb({
           aria-label={t('spells.orbTooltip')}
           className={`relative h-10 w-10 shrink-0 rounded-2xl bg-gradient-to-br ${grad} shadow-md cursor-pointer flex items-center justify-center`}
         >
-          <motion.div
+          <m.div
             animate={{ scale: [1, 1.18, 1], opacity: [0.35, 0.1, 0.35] }}
             transition={{ repeat: Infinity, duration: 2.8, ease: 'easeInOut' }}
             className={`absolute inset-0 rounded-2xl bg-gradient-to-br ${grad} blur-md -z-10`}
@@ -322,7 +322,7 @@ export function AtlasCompanionOrb({
               fill="none"
             />
           </svg>
-        </motion.button>
+        </m.button>
 
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-bold text-slate-800 flex items-center gap-1">
@@ -615,7 +615,7 @@ export function LiquidDriveCard({
   const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
 
   return (
-    <motion.div
+    <m.div
       onClick={() => {
         playSpellSound('click');
         onClick?.();
@@ -638,25 +638,25 @@ export function LiquidDriveCard({
         <span className="font-mono text-slate-600" dir="ltr">{fmtGB(drive.used_gb)} / {fmtGB(drive.total_gb)} ({pct}%)</span>
       </div>
       <div className="relative h-3 w-full rounded-full bg-slate-100 overflow-hidden z-10">
-        <motion.div
+        <m.div
           initial={{ width: 0 }}
           animate={{ width: `${Math.min(100, pct)}%` }}
           transition={{ duration: 0.9, ease: [0.22, 1, 0.36, 1] }}
           style={{ backgroundColor: waveColor }}
           className="h-full rounded-full relative overflow-hidden"
         >
-          <motion.div
+          <m.div
             animate={{ x: ['-100%', '100%'] }}
             transition={{ repeat: Infinity, duration: 2.4, ease: 'linear' }}
             className="absolute inset-0 bg-gradient-to-r from-transparent via-white/35 to-transparent"
           />
-        </motion.div>
+        </m.div>
       </div>
       <div className="mt-1.5 flex justify-between text-[11px] text-slate-500 relative z-10">
         <span>{t('common.free')} <strong className={isCritical ? 'text-rose-600' : 'text-slate-700'} dir="ltr">{fmtGB(drive.free_gb)}</strong></span>
         <span>{t('common.files', { count: (drive.files_count || 0).toLocaleString() })}</span>
       </div>
-    </motion.div>
+    </m.div>
   );
 }
 
@@ -721,14 +721,14 @@ export function CommandPalette({
     <AnimatePresence>
       {open && (
         <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4">
-          <motion.div
+          <m.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={onClose}
             className="fixed inset-0 bg-slate-900/20 backdrop-blur-xs"
           />
-          <motion.div
+          <m.div
             initial={{ opacity: 0, scale: 0.93, y: -18 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: -12 }}
@@ -756,7 +756,7 @@ export function CommandPalette({
             </div>
             <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
               {filtered.slice(0, 14).map((item) => (
-                <motion.button
+                <m.button
                   key={item.id}
                   whileHover={{ x: dir === 'rtl' ? -4 : 4, backgroundColor: '#EFF6FF' }}
                   transition={{ type: 'spring', stiffness: 450, damping: 28 }}
@@ -771,10 +771,10 @@ export function CommandPalette({
                   <span className="flex items-center gap-1 text-[10px] text-slate-400 shrink-0">
                     {item.group} <ArrowRight className="h-3 w-3 rtl:rotate-180" />
                   </span>
-                </motion.button>
+                </m.button>
               ))}
             </div>
-          </motion.div>
+          </m.div>
         </div>
       )}
     </AnimatePresence>
@@ -785,17 +785,17 @@ export function CommandPalette({
 export function AmbientAurora() {
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden -z-10">
-      <motion.div
+      <m.div
         animate={{ x: [0, 40, -20, 0], y: [0, -30, 20, 0], scale: [1, 1.08, 0.96, 1] }}
         transition={{ repeat: Infinity, duration: 22, ease: 'easeInOut' }}
         className="absolute -top-24 -left-24 h-[420px] w-[420px] rounded-full bg-blue-300/15 blur-3xl"
       />
-      <motion.div
+      <m.div
         animate={{ x: [0, -35, 25, 0], y: [0, 35, -20, 0], scale: [1, 0.94, 1.07, 1] }}
         transition={{ repeat: Infinity, duration: 26, ease: 'easeInOut' }}
         className="absolute top-1/3 -right-24 h-[460px] w-[460px] rounded-full bg-violet-300/15 blur-3xl"
       />
-      <motion.div
+      <m.div
         animate={{ x: [0, 30, -30, 0], y: [0, -25, 15, 0] }}
         transition={{ repeat: Infinity, duration: 30, ease: 'easeInOut' }}
         className="absolute -bottom-28 left-1/3 h-[380px] w-[380px] rounded-full bg-rose-200/15 blur-3xl"
@@ -809,7 +809,7 @@ export function ToastBanner({ message }: { message: string | null }) {
   return (
     <AnimatePresence>
       {message && (
-        <motion.div
+        <m.div
           initial={{ opacity: 0, y: -18, scale: 0.92 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -12, scale: 0.94 }}
@@ -818,7 +818,7 @@ export function ToastBanner({ message }: { message: string | null }) {
         >
           <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" />
           <span>{message}</span>
-        </motion.div>
+        </m.div>
       )}
     </AnimatePresence>
   );
@@ -851,17 +851,17 @@ function DockItem({
     <div className="relative flex flex-col items-center">
       <AnimatePresence>
         {hovered && (
-          <motion.div
+          <m.div
             initial={{ opacity: 0, y: 4, scale: 0.9 }}
             animate={{ opacity: 1, y: -6, scale: 1 }}
             exit={{ opacity: 0, y: 4, scale: 0.9 }}
             className="absolute -top-9 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[10px] font-semibold text-slate-800 shadow-md pointer-events-none"
           >
             {label}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
-      <motion.button
+      <m.button
         ref={ref}
         style={{ width, height: width }}
         whileTap={{ scale: 0.88 }}
@@ -878,7 +878,7 @@ function DockItem({
         }`}
       >
         <Icon className="h-4 w-4" />
-      </motion.button>
+      </m.button>
       {active && <span className="mt-1 h-1 w-1 rounded-full bg-blue-600" />}
     </div>
   );
@@ -906,7 +906,7 @@ export function FloatingMagicDock({
   ];
 
   return (
-    <motion.div
+    <m.div
       dir="ltr"
       initial={{ opacity: 0, y: 24 }}
       animate={{ opacity: 1, y: 0 }}
@@ -925,7 +925,7 @@ export function FloatingMagicDock({
           onClick={() => (it.id === 'cmd' ? onOpenPalette() : onNavigate(it.id))}
         />
       ))}
-    </motion.div>
+    </m.div>
   );
 }
 
@@ -944,14 +944,14 @@ export function OrbitalDriveSystem({
     <div className="flex flex-col sm:flex-row items-center gap-6">
       <div className="relative h-56 w-56 shrink-0 flex items-center justify-center" dir="ltr">
         {/* Core Sun */}
-        <motion.div
+        <m.div
           animate={{ scale: [1, 1.07, 1] }}
           transition={{ repeat: Infinity, duration: 3.2, ease: 'easeInOut' }}
           className="h-14 w-14 rounded-full bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 flex flex-col items-center justify-center text-white shadow-lg z-10"
         >
           <span className="text-[10px] font-extrabold tracking-wider">ATLAS</span>
           <span className="text-[9px] opacity-80">{t('spells.orbitalDrives', { count: drives.length })}</span>
-        </motion.div>
+        </m.div>
 
         {/* Orbiting Drive Planets */}
         {drives.slice(0, 4).map((d, idx) => {
@@ -965,13 +965,13 @@ export function OrbitalDriveSystem({
                 className="absolute rounded-full border border-dashed border-slate-200/90 pointer-events-none"
                 style={{ width: radius * 2, height: radius * 2 }}
               />
-              <motion.div
+              <m.div
                 animate={{ rotate: 360 }}
                 transition={{ repeat: Infinity, duration: dur, ease: 'linear' }}
                 className="absolute pointer-events-none"
                 style={{ width: radius * 2, height: radius * 2 }}
               >
-                <motion.button
+                <m.button
                   whileHover={{ scale: 1.35 }}
                   onMouseEnter={() => setHovered(d)}
                   onMouseLeave={() => setHovered(null)}
@@ -984,8 +984,8 @@ export function OrbitalDriveSystem({
                   title={t('spells.orbitalUsedTitle', { drive: d.drive, pct })}
                 >
                   {String(d.drive || '').replace(':', '')}
-                </motion.button>
-              </motion.div>
+                </m.button>
+              </m.div>
             </React.Fragment>
           );
         })}

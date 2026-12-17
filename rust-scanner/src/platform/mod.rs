@@ -2,6 +2,8 @@ pub mod context_menu;
 pub mod desktop;
 pub mod linux;
 pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod registry;
 pub mod tray;
 
 use serde::{Deserialize, Serialize};

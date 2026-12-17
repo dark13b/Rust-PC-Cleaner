@@ -1,6 +1,10 @@
 use crate::journal::{
     append_record, new_item_id, new_session_id, now_rfc3339, read_all_records, JournalRecord,
 };
+use crate::platform::registry::{
+    RegKey, RegValue, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
+};
 use crate::safety::{check_deletable_with_context, SafetyContext};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,11 +15,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY,
-    REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
-};
-use winreg::{RegKey, RegValue, HKEY};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
@@ -1580,17 +1579,17 @@ pub fn scan_orphaned_uninstall_keys(app_name_filter: Option<&str>) -> Vec<Leftov
             };
 
             let publisher: Option<String> = app_key
-                .get_value::<String, _>("Publisher")
+                .get_value::<String>("Publisher")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let install_location: Option<String> = app_key
-                .get_value::<String, _>("InstallLocation")
+                .get_value::<String>("InstallLocation")
                 .ok()
                 .map(|s| s.trim().trim_matches('"').to_string())
                 .filter(|s| !s.is_empty());
             let uninstall_string: Option<String> = app_key
-                .get_value::<String, _>("UninstallString")
+                .get_value::<String>("UninstallString")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());

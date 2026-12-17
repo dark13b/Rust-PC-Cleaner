@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { motion } from 'framer-motion';
+import { m } from 'framer-motion';
 import { Check, Copy, FolderOpen, Star, Clock, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
 import { ChartPaletteId, RiskTier, copyToClipboard, fmtTime, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
@@ -40,7 +40,7 @@ export function BentoCard({
   const [spot, setSpot] = useState<{ x: number; y: number; show: boolean }>({ x: 0, y: 0, show: false });
 
   return (
-    <motion.div
+    <m.div
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: 'spring', stiffness: 320, damping: 28 }}
@@ -71,7 +71,7 @@ export function BentoCard({
         )}
         {children}
       </div>
-    </motion.div>
+    </m.div>
   );
 }
 

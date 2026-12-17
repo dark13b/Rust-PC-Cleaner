@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, m } from 'framer-motion';
 import { Check, ChevronDown, Globe } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type Lang, useI18n } from '../i18n';
 import { playSpellSound } from './DesignSpells';
@@ -65,7 +65,7 @@ export function LanguageSelector({
 
       <AnimatePresence>
         {open && (
-          <motion.ul
+          <m.ul
             role="listbox"
             aria-label={t('app.selectLanguage')}
             initial={{ opacity: 0, y: -6, scale: 0.96 }}
@@ -104,7 +104,7 @@ export function LanguageSelector({
                 </li>
               );
             })}
-          </motion.ul>
+          </m.ul>
         )}
       </AnimatePresence>
     </div>

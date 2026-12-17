@@ -2992,7 +2992,7 @@ mod tests {
         let _ = fs::remove_dir_all(&data_dir);
         fs::create_dir_all(&data_dir).unwrap();
 
-        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let state = AppState::new_for_test("127.0.0.1".to_string(), 8742, data_dir.clone());
         let mut rx = state.storage_delta_tx.subscribe();
         let sent = broadcast_folder_deltas(
             &state.storage_delta_tx,
@@ -3023,7 +3023,7 @@ mod tests {
         let victim = work_dir.join("oversized_temp.bin");
         fs::write(&victim, b"danger mode test payload").unwrap();
 
-        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let state = AppState::new_for_test("127.0.0.1".to_string(), 8742, data_dir.clone());
         let app = build_router(Arc::clone(&state));
 
         // 1. Disabled by default -> 403 FORBIDDEN

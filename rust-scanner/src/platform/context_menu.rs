@@ -54,8 +54,7 @@ fn percent_encode_query_component(s: &str) -> String {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::*;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
-    use winreg::RegKey;
+    use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, KEY_READ};
 
     pub fn register_under(
         dir_subkey: &str,
@@ -72,7 +71,7 @@ mod win_impl {
             let (key, _) = hkcu
                 .create_subkey(subkey)
                 .map_err(|e| format!("Failed to create HKCU\\{}: {}", subkey, e))?;
-            key.set_value("", &CONTEXT_MENU_LABEL)
+            key.set_value("", CONTEXT_MENU_LABEL)
                 .map_err(|e| format!("Failed to set menu label: {}", e))?;
             key.set_value("Icon", &icon_val)
                 .map_err(|e| format!("Failed to set menu icon: {}", e))?;
@@ -183,9 +182,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn hkcu_register_and_unregister_leaves_zero_leftover_keys() {
+        use crate::platform::registry::{RegKey, HKEY_CURRENT_USER};
         use std::time::{SystemTime, UNIX_EPOCH};
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

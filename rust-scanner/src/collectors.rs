@@ -1,4 +1,5 @@
 use crate::paths::{atomic_write_json, ensure_data_dirs, safe_read_json};
+use crate::platform::registry::{RegKey, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use crate::scanner::{fmt_gb, fmt_mb, get_fixed_drives};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -11,8 +12,6 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, Networks, System};
-use winreg::enums::*;
-use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -338,9 +337,9 @@ pub fn collect_tools_registry(data_dir: &Path, on_log: &impl Fn(String)) -> Resu
             "audit_tasks": ["Safe Cleanup Execution"],
         }),
         json!({
-            "name": "sysinfo + winreg Native Telemetry",
+            "name": "sysinfo + windows-sys Native Telemetry",
             "category": "Embedded Rust Engine",
-            "version": "sysinfo 0.33 / winreg 0.55",
+            "version": "sysinfo 0.33 / windows-sys 0.61",
             "source": "https://crates.io/crates/sysinfo",
             "location": "Embedded in atlas.exe",
             "reason": "Zero-dependency CPU, RAM, swap, process, disk, and Windows Registry inspection",
@@ -1741,7 +1740,7 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
     Ok(())
 }
 
-/// Native Rust Windows Software (Uninstall + Startup Run registry keys via `winreg`),
+/// Native Rust Windows Software (Uninstall + Startup Run registry keys via `windows-sys`),
 /// OS Health (minidumps), and Security posture collector.
 pub fn collect_software_and_security(
     data_dir: &Path,
@@ -1750,10 +1749,10 @@ pub fn collect_software_and_security(
     let _ = ensure_data_dirs(data_dir);
     let now = Utc::now().to_rfc3339();
 
-    // 1. Installed Applications via winreg
+    // 1. Installed Applications via native Windows registry helper
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut apps: Vec<Value> = Vec::new();
-    let uninstall_roots: &[(&str, winreg::HKEY, &str)] = &[
+    let uninstall_roots: &[(&str, HKEY, &str)] = &[
         (
             "HKLM",
             HKEY_LOCAL_MACHINE,
@@ -1799,7 +1798,7 @@ pub fn collect_software_and_security(
             let install_date: Option<String> = app_key.get_value("InstallDate").ok();
             let install_location: Option<String> = app_key.get_value("InstallLocation").ok();
             let has_uninstall_string = app_key
-                .get_value::<String, _>("UninstallString")
+                .get_value::<String>("UninstallString")
                 .ok()
                 .is_some_and(|s| !s.trim().is_empty());
             let est_kb: u32 = app_key.get_value("EstimatedSize").unwrap_or(0);

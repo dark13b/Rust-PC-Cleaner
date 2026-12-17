@@ -1,4 +1,5 @@
 use crate::paths::resolve_data_dir_path;
+use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
@@ -22,8 +23,6 @@ use windows::Win32::UI::Shell::{
     FOLDERID_SkyDrive, FOLDERID_Videos, SHGetKnownFolderPath, SHQueryRecycleBinW,
     KF_FLAG_DONT_VERIFY, SHQUERYRBINFO,
 };
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use winreg::RegKey;
 
 const DRIVE_FIXED: u32 = 3;
 pub const MAX_DIR_WALK_ENTRIES: usize = 200_000;
@@ -695,7 +694,7 @@ pub fn check_recycle_bin_capacity(
         if let Ok(key) =
             root.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer")
         {
-            if let Ok(no_recycle) = key.get_value::<u32, _>("NoRecycleFiles") {
+            if let Ok(no_recycle) = key.get_value::<u32>("NoRecycleFiles") {
                 if no_recycle != 0 {
                     return Err(BlockReason::new(
                         "recycle_bin_disabled",
@@ -732,7 +731,7 @@ pub fn check_recycle_bin_capacity(
             vol_guid
         );
         if let Ok(key) = hkcu.open_subkey(&subkey_path) {
-            if let Ok(nuke) = key.get_value::<u32, _>("NukeOnDelete") {
+            if let Ok(nuke) = key.get_value::<u32>("NukeOnDelete") {
                 if nuke != 0 {
                     return Err(BlockReason::new(
                         "recycle_bin_disabled",
@@ -743,7 +742,7 @@ pub fn check_recycle_bin_capacity(
                     ));
                 }
             }
-            if let Ok(max_mb) = key.get_value::<u32, _>("MaxCapacity") {
+            if let Ok(max_mb) = key.get_value::<u32>("MaxCapacity") {
                 let max_bytes = (max_mb as u64).saturating_mul(1_048_576);
                 if max_bytes == 0 || item_size_bytes > max_bytes {
                     return Err(BlockReason::new(

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
-import { motion, AnimatePresence, MotionConfig } from 'framer-motion';
+import { LazyMotion, domAnimation, m, AnimatePresence, MotionConfig } from 'framer-motion';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
@@ -374,6 +374,7 @@ function AtlasShell() {
 
   return (
     <MotionConfig reducedMotion={settings.reduced_motion ? 'always' : 'user'}>
+    <LazyMotion features={domAnimation} strict>
     <div className="min-h-screen flex bg-[#FAF9F6] text-slate-800 relative">
       <a
         href="#main-content"
@@ -427,9 +428,10 @@ function AtlasShell() {
                 }`}
               >
                 {active && (
-                  <motion.div
-                    layoutId="atlas-nav-pill"
-                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  <m.div
+                    initial={{ opacity: 0, scale: 0.96 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    transition={{ duration: 0.14 }}
                     className="absolute inset-0 rounded-xl bg-blue-50 border border-blue-200/70 shadow-2xs"
                   />
                 )}
@@ -563,7 +565,7 @@ function AtlasShell() {
             </div>
           ) : (
             <AnimatePresence mode="wait">
-              <motion.div
+              <m.div
                 key={page}
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -579,7 +581,7 @@ function AtlasShell() {
                 <Suspense fallback={<PageSkeleton />}>
                   {renderPage()}
                 </Suspense>
-              </motion.div>
+              </m.div>
             </AnimatePresence>
           )}
         </main>
@@ -623,6 +625,7 @@ function AtlasShell() {
         }}
       />
     </div>
+    </LazyMotion>
     </MotionConfig>
   );
 }
