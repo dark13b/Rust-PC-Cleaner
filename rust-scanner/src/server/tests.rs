@@ -170,6 +170,60 @@ async fn index_html_injects_session_token_meta_tag() {
 }
 
 #[tokio::test]
+async fn index_html_sets_offline_csp_and_security_headers() {
+    let (app, _state) = test_app();
+    let req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let headers = resp.headers();
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-security-policy header present");
+    assert!(
+        csp.contains("default-src 'self'"),
+        "CSP should contain default-src 'self', got: {}",
+        csp
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "CSP should contain frame-ancestors 'none', got: {}",
+        csp
+    );
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
 async fn execute_with_forged_item_id_is_rejected() {
     let (app, state) = test_app();
 

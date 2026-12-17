@@ -11,6 +11,8 @@ use std::sync::Arc;
 #[folder = "../dashboard/dist"]
 struct DashboardAssets;
 
+const OFFLINE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 fn inject_atlas_token(html_bytes: &[u8], token: &str) -> String {
     let html = String::from_utf8_lossy(html_bytes);
     let meta_tag = format!("<meta name=\"atlas-token\" content=\"{}\" />", token);
@@ -59,7 +61,11 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
             let mime = content_type_for_path(candidate);
             return (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
                 asset.data.into_owned(),
             )
                 .into_response();
@@ -72,8 +78,12 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
         return (
             StatusCode::OK,
             [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
-                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_SECURITY_POLICY, OFFLINE_CSP),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::REFERRER_POLICY, "no-referrer"),
             ],
             body,
         )
