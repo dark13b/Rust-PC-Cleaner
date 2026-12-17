@@ -1,0 +1,521 @@
+use super::middleware::ATLAS_TOKEN_HEADER;
+use super::routes_data::should_run_full_rescan_all;
+use super::tests::test_app;
+use super::*;
+use crate::index::VolumeIndex;
+use crate::settings::{load_settings, save_settings};
+use axum::body::Body;
+use axum::http::{header, Method, Request as HttpRequest, StatusCode};
+use chrono::Utc;
+use http_body_util::BodyExt;
+use std::fs;
+use tower::ServiceExt;
+#[test]
+fn disk_throughput_delta_handles_normal_initial_zero_and_wraparound() {
+    let mb = 1_048_576u64;
+    // Initial sample (prev = None) -> (0.0, 0.0)
+    assert_eq!(
+        compute_disk_throughput_mb_s(None, Some((10 * mb, 5 * mb)), 1.0),
+        (0.0, 0.0)
+    );
+    // Unavailable counter (curr = None) -> (0.0, 0.0)
+    assert_eq!(
+        compute_disk_throughput_mb_s(Some((10 * mb, 5 * mb)), None, 1.0),
+        (0.0, 0.0)
+    );
+    // Zero / negative dt -> (0.0, 0.0)
+    assert_eq!(
+        compute_disk_throughput_mb_s(Some((0, 0)), Some((10 * mb, 5 * mb)), 0.0),
+        (0.0, 0.0)
+    );
+    // Normal delta: 20 MB read, 10 MB write over 2.0s -> (10.0, 5.0) MB/s
+    assert_eq!(
+        compute_disk_throughput_mb_s(Some((100 * mb, 50 * mb)), Some((120 * mb, 60 * mb)), 2.0),
+        (10.0, 5.0)
+    );
+    // Counter wraparound / reset (curr < prev) -> safely clamps to 0.0
+    assert_eq!(
+        compute_disk_throughput_mb_s(Some((500 * mb, 300 * mb)), Some((10 * mb, 5 * mb)), 1.0),
+        (0.0, 0.0)
+    );
+}
+
+#[tokio::test]
+async fn storage_stream_broadcasts_folder_deltas_with_token_auth() {
+    let data_dir =
+        std::env::temp_dir().join(format!("atlas_sse_delta_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let state = AppState::new_for_test("127.0.0.1".to_string(), 8742, data_dir.clone());
+    let mut rx = state.storage_delta_tx.subscribe();
+    let sent = broadcast_folder_deltas(
+        &state.storage_delta_tx,
+        vec![FolderSizeDelta {
+            folder: r"C:\Work".to_string(),
+            delta_bytes: 4096,
+            new_total_bytes: 8192,
+            files_delta: 1,
+            timestamp: Utc::now().to_rfc3339(),
+        }],
+    );
+    assert_eq!(sent, 1);
+    let received = rx.recv().await.expect("delta received");
+    assert_eq!(received.folder, r"C:\Work");
+    assert_eq!(received.delta_bytes, 4096);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
+    let work_dir =
+        std::env::temp_dir().join(format!("atlas_danger_mode_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    let data_dir = work_dir.join("atlas_data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let victim = work_dir.join("oversized_temp.bin");
+    fs::write(&victim, b"danger mode test payload").unwrap();
+
+    let state = AppState::new_for_test("127.0.0.1".to_string(), 8742, data_dir.clone());
+    let app = build_router(Arc::clone(&state));
+
+    // 1. Disabled by default -> 403 FORBIDDEN
+    let disabled_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "confirmation_phrase": "PERMANENT DELETE 1 FILES",
+                "paths": [victim.to_string_lossy().to_string()]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp1 = app.clone().oneshot(disabled_req).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+    assert!(victim.exists());
+
+    // 2. Enable Danger Mode explicitly in Settings
+    let mut s = load_settings(&data_dir);
+    s.danger_mode_enabled = true;
+    save_settings(&data_dir, &s).unwrap();
+
+    // 3. Wrong typed phrase -> 400 BAD_REQUEST
+    let bad_phrase_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "confirmation_phrase": "delete it",
+                "paths": [victim.to_string_lossy().to_string()]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp2 = app.clone().oneshot(bad_phrase_req).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    assert!(victim.exists());
+
+    // 4. Exact phrase with C:\Windows + temp file: C:\Windows MUST still be blocked,
+    //    temp file deleted, and both logged in journal.jsonl with irreversible=true!
+    let ok_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "confirmation_phrase": "PERMANENT DELETE 2 FILES",
+                "paths": [r"C:\Windows", victim.to_string_lossy().to_string()],
+                "reason": "Exceeds Recycle Bin quota"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp3 = app.oneshot(ok_req).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let bytes3 = resp3.into_body().collect().await.unwrap().to_bytes();
+    let json3: Value = serde_json::from_slice(&bytes3).unwrap();
+    assert_eq!(json3["deleted_count"], 1);
+    assert_eq!(json3["failed_count"], 1);
+    assert_eq!(json3["irreversible"], true);
+    assert!(!victim.exists());
+
+    // Verify journal.jsonl contains irreversible audit marker and reason
+    let j_raw = fs::read_to_string(data_dir.join("journal.jsonl")).unwrap();
+    assert!(j_raw.contains("\"action_kind\":\"permanent_delete\""));
+    assert!(j_raw.contains("\"irreversible\":true"));
+    assert!(j_raw.contains("Exceeds Recycle Bin quota"));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn rescan_all_gating_respects_advanced_mode_and_full_override() {
+    assert!(!should_run_full_rescan_all(false, None));
+    assert!(!should_run_full_rescan_all(false, Some(false)));
+    assert!(should_run_full_rescan_all(false, Some(true)));
+    assert!(should_run_full_rescan_all(true, None));
+    assert!(should_run_full_rescan_all(true, Some(false)));
+    assert!(should_run_full_rescan_all(true, Some(true)));
+}
+
+#[tokio::test]
+async fn api_overview_returns_compact_first_paint_payload() {
+    let (app, state) = test_app();
+    fs::write(
+        state.data_dir.join("summary.json"),
+        json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "machine_name": "TEST-PC",
+            "kpis": { "total_capacity_gb": 500.0 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state.data_dir.join("storage.json"),
+        json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "summary": {
+                "drives_scanned": 1,
+                "total_capacity_gb": 500.0,
+                "total_used_gb": 200.0,
+                "total_free_gb": 300.0,
+                "total_scanned_gb": 180.0,
+                "total_files_inspected": 1234,
+                "total_dirs_inspected": 56
+            },
+            "drives": [{ "drive": "C:\\", "total_gb": 500.0, "used_gb": 200.0, "free_gb": 300.0 }],
+            "largest_files": [{ "path": "C:\\big.bin", "size_mb": 1024.0 }],
+            "largest_dirs": [{ "path": "C:\\Games", "size_gb": 50.0 }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state.data_dir.join("duplicates.json"),
+        json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "summary": {
+                "verified_groups_count": 12,
+                "total_recoverable_bytes": 536_870_912u64,
+                "duplicate_folder_groups_count": 3
+            },
+            "verified_groups": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        bytes.len() < 15_360,
+        "overview payload should stay <15 KB, got {} bytes",
+        bytes.len()
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    for key in [
+        "summary",
+        "storage_summary",
+        "duplicates_summary",
+        "cleanup_summary",
+        "hardware_summary",
+        "os_summary",
+        "security_summary",
+        "performance_summary",
+        "settings",
+        "scan_state",
+    ] {
+        assert!(body.get(key).is_some(), "missing overview key '{}'", key);
+    }
+    assert_eq!(body["storage_summary"]["counts"]["drives"], 1);
+    assert_eq!(body["storage_summary"]["counts"]["largest_files"], 1);
+    assert_eq!(body["duplicates_summary"]["group_count"], 12);
+    assert_eq!(
+        body["duplicates_summary"]["total_wasted_bytes"],
+        536_870_912u64
+    );
+    assert_eq!(body["settings"]["advanced_mode"], false);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn api_data_supports_pagination_filters_and_cache_invalidation() {
+    let (app, state) = test_app();
+    let storage_path = state.data_dir.join("storage.json");
+    fs::write(
+        &storage_path,
+        json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "summary": { "drives_scanned": 1 },
+            "largest_files": [
+                { "path": "C:\\Videos\\movie.mp4", "name": "movie.mp4", "ext": ".mp4", "size_mb": 800.0 },
+                { "path": "C:\\Logs\\debug.log", "name": "debug.log", "ext": ".log", "size_mb": 50.0 },
+                { "path": "C:\\Videos\\clip.mp4", "name": "clip.mp4", "ext": ".mp4", "size_mb": 200.0 }
+            ],
+            "largest_dirs": [
+                { "path": "C:\\Videos", "size_mb": 1000.0 },
+                { "path": "C:\\Logs", "size_mb": 50.0 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. No query params -> full backward-compatible JSON + populates cache
+    let req_full = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/data/storage")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_full = app.clone().oneshot(req_full).await.unwrap();
+    assert_eq!(resp_full.status(), StatusCode::OK);
+    let full_json: Value =
+        serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(full_json["largest_files"].as_array().unwrap().len(), 3);
+    assert!(state.dataset_cache.contains_key("storage"));
+
+    // 2. Paginated + filtered query (ext=mp4, min_mb=100, sort=size_desc, limit=1, offset=1)
+    let req_page = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/data/storage?ext=mp4&min_mb=100&sort=size_desc&offset=1&limit=1")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_page = app.clone().oneshot(req_page).await.unwrap();
+    assert_eq!(resp_page.status(), StatusCode::OK);
+    let page_json: Value =
+        serde_json::from_slice(&resp_page.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(page_json["total"], 2);
+    assert_eq!(page_json["offset"], 1);
+    assert_eq!(page_json["limit"], 1);
+    assert_eq!(page_json["has_more"], false);
+    assert_eq!(page_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page_json["items"][0]["name"], "clip.mp4");
+
+    // 3. Section switch (largest_dirs) + substring search (q=vid)
+    let req_sec = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/data/storage?section=largest_dirs&q=vid")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_sec = app.clone().oneshot(req_sec).await.unwrap();
+    let sec_json: Value =
+        serde_json::from_slice(&resp_sec.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sec_json["section"], "largest_dirs");
+    assert_eq!(sec_json["total"], 1);
+    assert_eq!(sec_json["items"][0]["path"], "C:\\Videos");
+
+    // 4. Cache invalidation when storage.json changes on disk (e.g. after recycle/rescan)
+    fs::write(
+        &storage_path,
+        json!({
+            "generated_at": "2026-01-02T00:00:00Z",
+            "summary": { "drives_scanned": 1 },
+            "largest_files": [
+                { "path": "C:\\Videos\\clip.mp4", "name": "clip.mp4", "ext": ".mp4", "size_mb": 200.0 }
+            ],
+            "largest_dirs": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let req_after = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/data/storage?limit=10")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_after = app.oneshot(req_after).await.unwrap();
+    let after_json: Value =
+        serde_json::from_slice(&resp_after.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(after_json["generated_at"], "2026-01-02T00:00:00Z");
+    assert_eq!(after_json["total"], 1);
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
+    let (app, state) = test_app();
+
+    // 1. Live FS fallback when no VolumeIndex exists
+    let live_dir = state.data_dir.join("live_probe");
+    let sub_dir = live_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(live_dir.join("small.txt"), vec![b'a'; 128]).unwrap();
+    fs::write(live_dir.join("large.bin"), vec![b'b'; 4096]).unwrap();
+
+    let encoded_live = live_dir.to_string_lossy().replace('\\', "%5C");
+    let req_live = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/index/children?path={}&limit=10", encoded_live))
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_live = app.clone().oneshot(req_live).await.unwrap();
+    assert_eq!(resp_live.status(), StatusCode::OK);
+    let live_json: Value =
+        serde_json::from_slice(&resp_live.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(live_json["source"], "live_fs");
+    let live_children = live_json["children"].as_array().unwrap();
+    assert_eq!(live_children.len(), 3);
+    assert_eq!(live_children[0]["name"], "large.bin");
+    assert_eq!(live_children[0]["size_bytes"], 4096);
+
+    // 2. VolumeIndex LZ4 index backed query (aggregates subfolder sizes & sorts descending)
+    let mut entries = std::collections::HashMap::new();
+    entries.insert(
+        10u64,
+        crate::index::IndexedEntry {
+            frn: 10,
+            parent_frn: 5,
+            name: "Work".to_string(),
+            path: r"Z:\Work".to_string(),
+            is_dir: true,
+            attributes: 0x10,
+            allocated_size: 0,
+            mtime: 1_700_000_000,
+            ctime: 1_700_000_000,
+            in_recycle_bin: false,
+        },
+    );
+    entries.insert(
+        11u64,
+        crate::index::IndexedEntry {
+            frn: 11,
+            parent_frn: 10,
+            name: "a.bin".to_string(),
+            path: r"Z:\Work\Nested\a.bin".to_string(),
+            is_dir: false,
+            attributes: 0x20,
+            allocated_size: 10_000_000,
+            mtime: 1_700_000_100,
+            ctime: 1_700_000_000,
+            in_recycle_bin: false,
+        },
+    );
+    entries.insert(
+        12u64,
+        crate::index::IndexedEntry {
+            frn: 12,
+            parent_frn: 5,
+            name: "readme.txt".to_string(),
+            path: r"Z:\readme.txt".to_string(),
+            is_dir: false,
+            attributes: 0x20,
+            allocated_size: 2_000,
+            mtime: 1_700_000_050,
+            ctime: 1_700_000_000,
+            in_recycle_bin: false,
+        },
+    );
+    let vol = VolumeIndex {
+        version: 1,
+        volume_serial: 0x1234_5678,
+        journal_id: 99,
+        last_usn: 500,
+        drive_root: r"Z:\".to_string(),
+        updated_at_unix: 1_700_000_100,
+        entries,
+    };
+    vol.save(&state.data_dir).unwrap();
+
+    let req_idx = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/index/children?path=Z:%5C&limit=10")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_idx = app.oneshot(req_idx).await.unwrap();
+    assert_eq!(resp_idx.status(), StatusCode::OK);
+    let idx_json: Value =
+        serde_json::from_slice(&resp_idx.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(idx_json["source"], "volume_index");
+    assert_eq!(idx_json["total"], 2);
+    let idx_children = idx_json["children"].as_array().unwrap();
+    assert_eq!(idx_children[0]["name"], "Work");
+    assert_eq!(idx_children[0]["is_dir"], true);
+    assert_eq!(idx_children[0]["size_bytes"], 10_000_000);
+    assert_eq!(idx_children[0]["file_count"], 1);
+    assert_eq!(idx_children[1]["name"], "readme.txt");
+    assert_eq!(idx_children[1]["size_bytes"], 2_000);
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn api_bundle_scope_simple_returns_only_simple_datasets() {
+    let (app, state) = test_app();
+    let req_simple = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/bundle?scope=simple")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_simple = app.clone().oneshot(req_simple).await.unwrap();
+    assert_eq!(resp_simple.status(), StatusCode::OK);
+    let simple_json: Value =
+        serde_json::from_slice(&resp_simple.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let simple_obj = simple_json.as_object().unwrap();
+    assert_eq!(simple_obj.len(), SIMPLE_DATASETS.len());
+    for ds in SIMPLE_DATASETS {
+        assert!(simple_obj.contains_key(*ds), "missing simple dataset {}", ds);
+    }
+    assert!(!simple_obj.contains_key("git_repos"));
+    assert!(!simple_obj.contains_key("tools_registry"));
+
+    let req_all = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/bundle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp_all = app.oneshot(req_all).await.unwrap();
+    assert_eq!(resp_all.status(), StatusCode::OK);
+    let all_json: Value =
+        serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(all_json.as_object().unwrap().len(), DATASETS.len());
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}

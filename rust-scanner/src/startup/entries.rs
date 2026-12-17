@@ -1,0 +1,599 @@
+use super::approved::{
+    classify_impact, decode_startup_approved, encode_startup_approved, extract_exe_basename_lower,
+    unix_secs_to_rfc3339,
+};
+use super::boot_events::{query_boot_duration, query_startup_impacts};
+use super::{
+    StartupApprovedState, StartupEntry, StartupOverview, StartupScope, StartupToggleResult,
+    CREATE_NO_WINDOW, SCHTASKS_TIMEOUT,
+};
+use crate::journal::{
+    append_record, new_item_id, new_session_id, now_rfc3339, read_all_records, JournalRecord,
+};
+use crate::platform::registry::{RegKey, RegValue, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+// ============================================================================
+// Startup Manager: list, reversible toggle via StartupApproved\Run, undo
+// ============================================================================
+
+fn read_approved_state_for_entry(scope: StartupScope, name: &str) -> StartupApprovedState {
+    let root = RegKey::predef(scope.hkey());
+    let Ok(approved_key) = root.open_subkey_with_flags(scope.approved_subkey(), KEY_READ) else {
+        return StartupApprovedState {
+            enabled: true,
+            disabled_at_unix_secs: None,
+            raw_flag: 0x02,
+        };
+    };
+    match approved_key.get_raw_value(name) {
+        Ok(val) => decode_startup_approved(&val.bytes),
+        Err(_) => StartupApprovedState {
+            enabled: true,
+            disabled_at_unix_secs: None,
+            raw_flag: 0x02,
+        },
+    }
+}
+
+/// Returns true if a Scheduled Task name or command belongs to critical Windows/Microsoft OS
+/// infrastructure that should be flagged as protected and never auto-disabled.
+pub fn is_protected_startup_item(name: &str, command: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    let c = command.trim().to_lowercase();
+    n.starts_with("\\microsoft\\windows\\")
+        || n.starts_with("\\microsoft\\office\\")
+        || n.contains("windows defender")
+        || n.contains("securityhealth")
+        || c.contains("\\windows\\system32\\securityhealthsystray.exe")
+        || c.contains("\\windows defender\\")
+}
+
+/// Resolves the Windows user or common Startup Folder path.
+pub fn startup_folder_path(scope: StartupScope) -> Option<PathBuf> {
+    match scope {
+        StartupScope::StartupFolderUser => env::var("APPDATA").ok().map(|base| {
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        }),
+        StartupScope::StartupFolderCommon => env::var("ProgramData").ok().map(|base| {
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        }),
+        _ => None,
+    }
+}
+
+/// Enumerates `.lnk`, `.url`, `.exe`, `.bat`, `.cmd` entries in a Startup Folder.
+pub fn list_startup_folder_entries_in(
+    dir: &Path,
+    scope: StartupScope,
+    impacts: &HashMap<String, u64>,
+) -> Vec<StartupEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        let approved = read_approved_state_for_entry(scope, &file_name);
+        let cmd_str = path.to_string_lossy().to_string();
+        let impact_ms =
+            extract_exe_basename_lower(&cmd_str).and_then(|exe| impacts.get(&exe).copied());
+        let impact = classify_impact(impact_ms).to_string();
+        let protected = is_protected_startup_item(&file_name, &cmd_str);
+        out.push(StartupEntry {
+            id: format!("{}:{}", scope.as_str(), file_name),
+            scope: scope.as_str().to_string(),
+            source: scope.source_badge().to_string(),
+            name: file_name,
+            command: cmd_str,
+            enabled: approved.enabled,
+            disabled_at: approved
+                .disabled_at_unix_secs
+                .and_then(unix_secs_to_rfc3339),
+            impact,
+            impact_ms,
+            requires_admin: scope.requires_admin(),
+            protected,
+        });
+    }
+    out
+}
+
+/// Parses a single CSV line respecting quoted fields and escaped `""`.
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if !in_quotes && cur.is_empty() => {
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Parses `schtasks /Query /FO CSV /V` output and returns deduplicated logon-triggered
+/// Scheduled Tasks as `StartupEntry` items, flagging protected Microsoft/OS tasks.
+pub fn parse_logon_scheduled_tasks_csv(
+    csv: &str,
+    impacts: &HashMap<String, u64>,
+) -> Vec<StartupEntry> {
+    let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return Vec::new();
+    };
+    let headers: Vec<String> = parse_csv_fields(header_line)
+        .into_iter()
+        .map(|h| h.trim().to_lowercase())
+        .collect();
+
+    let col_idx = |candidates: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| candidates.iter().any(|c| h == c))
+    };
+
+    let Some(task_name_col) = col_idx(&["taskname", "task name"]) else {
+        return Vec::new();
+    };
+    let status_col = col_idx(&["scheduled task state", "status"]);
+    let trigger_col = col_idx(&["schedule type", "trigger"]);
+    let cmd_col = col_idx(&["task to run", "command"]);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries = Vec::new();
+
+    for line in lines {
+        let fields = parse_csv_fields(line);
+        let Some(task_name_raw) = fields.get(task_name_col) else {
+            continue;
+        };
+        let task_name = task_name_raw.trim();
+        if task_name.is_empty() || task_name.eq_ignore_ascii_case("taskname") {
+            continue;
+        }
+
+        let trigger = trigger_col
+            .and_then(|i| fields.get(i))
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        if !trigger.contains("logon") && !trigger.contains("log on") {
+            continue;
+        }
+
+        let dedup_key = task_name.to_lowercase();
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+
+        let status = status_col
+            .and_then(|i| fields.get(i))
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        let enabled = !status.contains("disabled");
+        let command = cmd_col
+            .and_then(|i| fields.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let impact_ms =
+            extract_exe_basename_lower(&command).and_then(|exe| impacts.get(&exe).copied());
+        let impact = classify_impact(impact_ms).to_string();
+        let protected = is_protected_startup_item(task_name, &command);
+
+        entries.push(StartupEntry {
+            id: format!("{}:{}", StartupScope::ScheduledTask.as_str(), task_name),
+            scope: StartupScope::ScheduledTask.as_str().to_string(),
+            source: StartupScope::ScheduledTask.source_badge().to_string(),
+            name: task_name.to_string(),
+            command,
+            enabled,
+            disabled_at: None,
+            impact,
+            impact_ms,
+            requires_admin: true,
+            protected,
+        });
+    }
+
+    entries
+}
+
+fn query_logon_scheduled_tasks(impacts: &HashMap<String, u64>) -> Vec<StartupEntry> {
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/Query", "/FO", "CSV", "/V"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let Some(out) = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT)
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let csv = String::from_utf8_lossy(&out.stdout);
+    parse_logon_scheduled_tasks_csv(&csv, impacts)
+}
+
+/// Lists all Windows startup entries across Registry `Run` keys (HKCU, HKLM, HKLM32),
+/// User & Common Startup Folders, and logon-triggered Scheduled Tasks, enriched with
+/// enabled/disabled status, source badges, protection flags, and Event 101 impact.
+pub fn list_startup_entries() -> Vec<StartupEntry> {
+    let impacts = query_startup_impacts();
+    let mut entries = Vec::new();
+
+    for scope in [StartupScope::Hkcu, StartupScope::Hklm, StartupScope::Hklm32] {
+        let root = RegKey::predef(scope.hkey());
+        let Ok(run_key) = root.open_subkey_with_flags(scope.run_subkey(), KEY_READ) else {
+            continue;
+        };
+        for (name, val) in run_key.enum_values().flatten() {
+            let cmd_str = format!("{}", val);
+            let approved = read_approved_state_for_entry(scope, &name);
+            let impact_ms =
+                extract_exe_basename_lower(&cmd_str).and_then(|exe| impacts.get(&exe).copied());
+            let impact = classify_impact(impact_ms).to_string();
+            let protected = is_protected_startup_item(&name, &cmd_str);
+
+            entries.push(StartupEntry {
+                id: format!("{}:{}", scope.as_str(), name),
+                scope: scope.as_str().to_string(),
+                source: scope.source_badge().to_string(),
+                name,
+                command: cmd_str,
+                enabled: approved.enabled,
+                disabled_at: approved
+                    .disabled_at_unix_secs
+                    .and_then(unix_secs_to_rfc3339),
+                impact,
+                impact_ms,
+                requires_admin: scope.requires_admin(),
+                protected,
+            });
+        }
+    }
+
+    for folder_scope in [
+        StartupScope::StartupFolderUser,
+        StartupScope::StartupFolderCommon,
+    ] {
+        if let Some(dir) = startup_folder_path(folder_scope) {
+            entries.extend(list_startup_folder_entries_in(&dir, folder_scope, &impacts));
+        }
+    }
+
+    entries.extend(query_logon_scheduled_tasks(&impacts));
+
+    entries.sort_by(|a, b| {
+        a.scope
+            .cmp(&b.scope)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
+}
+
+pub fn get_startup_overview() -> StartupOverview {
+    StartupOverview {
+        entries: list_startup_entries(),
+        boot_duration: query_boot_duration(),
+    }
+}
+
+/// Reversibly enables or disables a startup entry across Registry Run keys,
+/// Startup Folder shortcuts (`StartupApproved\StartupFolder`), or logon Scheduled Tasks.
+/// NEVER deletes Run registry values, shortcut files, or scheduled tasks.
+/// Refuses disabling protected Windows/Microsoft OS items.
+/// Appends an audit record to `<data_dir>/journal.jsonl` so Undo can reverse it.
+pub fn toggle_startup_entry(
+    data_dir: &Path,
+    scope_str: &str,
+    name: &str,
+    enable: bool,
+) -> Result<StartupToggleResult, String> {
+    let scope = StartupScope::parse(scope_str).ok_or_else(|| {
+        format!(
+            "Unsupported startup scope '{}'; expected HKCU, HKLM, HKLM32, STARTUP_USER, STARTUP_COMMON, or SCHEDULED_TASK",
+            scope_str
+        )
+    })?;
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name.contains('\0') {
+        return Err("Invalid startup entry name".to_string());
+    }
+
+    if !enable && is_protected_startup_item(trimmed_name, "") {
+        return Err(format!(
+            "Blocked: '{}' is a protected Windows/Microsoft OS startup item and cannot be disabled",
+            trimmed_name
+        ));
+    }
+
+    let session_id = new_session_id();
+    let item_id = new_item_id();
+    let action_kind = if enable {
+        "startup_enable"
+    } else {
+        "startup_disable"
+    };
+
+    if matches!(scope, StartupScope::ScheduledTask) {
+        if trimmed_name.starts_with('-') {
+            return Err("Invalid scheduled task name".to_string());
+        }
+        let original_path = format!("{}\\Task\\{}", scope.as_str(), trimmed_name);
+        let flag = if enable { "/ENABLE" } else { "/DISABLE" };
+        let mut cmd = Command::new("schtasks");
+        cmd.args(["/Change", "/TN", trimmed_name, flag])
+            .creation_flags(CREATE_NO_WINDOW);
+        let res = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT);
+        return match res {
+            Some(out) if out.status.success() => {
+                let _ = append_record(
+                    data_dir,
+                    &JournalRecord {
+                        item_id: item_id.clone(),
+                        session_id: session_id.clone(),
+                        timestamp: now_rfc3339(),
+                        action_kind: action_kind.to_string(),
+                        original_path,
+                        size: 0,
+                        mtime: None,
+                        plan_id: None,
+                        result: "ok".to_string(),
+                        error: None,
+                        restored_path: None,
+                        restored_item_id: None,
+                    },
+                );
+                Ok(StartupToggleResult {
+                    ok: true,
+                    scope: scope.as_str().to_string(),
+                    name: trimmed_name.to_string(),
+                    enabled: enable,
+                    previous_enabled: !enable,
+                    session_id,
+                    item_id,
+                    error: None,
+                })
+            }
+            Some(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err_msg = format!(
+                    "Failed to {} scheduled task '{}' (Administrator privileges may be required): {}",
+                    if enable { "enable" } else { "disable" },
+                    trimmed_name,
+                    stderr
+                );
+                let _ = append_record(
+                    data_dir,
+                    &JournalRecord {
+                        item_id: item_id.clone(),
+                        session_id: session_id.clone(),
+                        timestamp: now_rfc3339(),
+                        action_kind: action_kind.to_string(),
+                        original_path,
+                        size: 0,
+                        mtime: None,
+                        plan_id: None,
+                        result: "error".to_string(),
+                        error: Some(err_msg.clone()),
+                        restored_path: None,
+                        restored_item_id: None,
+                    },
+                );
+                Err(err_msg)
+            }
+            None => Err(format!(
+                "Timed out or failed running schtasks for '{}'",
+                trimmed_name
+            )),
+        };
+    }
+
+    let root = RegKey::predef(scope.hkey());
+    let original_path = match scope {
+        StartupScope::StartupFolderUser | StartupScope::StartupFolderCommon => {
+            if trimmed_name.contains('\\')
+                || trimmed_name.contains('/')
+                || trimmed_name.contains("..")
+            {
+                return Err("Invalid startup folder shortcut name".to_string());
+            }
+            let folder = startup_folder_path(scope)
+                .ok_or_else(|| format!("Startup folder unavailable for {}", scope.as_str()))?;
+            if !folder.join(trimmed_name).is_file() {
+                return Err(format!(
+                    "Startup shortcut '{}' not found in {}",
+                    trimmed_name,
+                    folder.display()
+                ));
+            }
+            format!("{}\\StartupFolder\\{}", scope.as_str(), trimmed_name)
+        }
+        _ => {
+            let run_key = root
+                .open_subkey_with_flags(scope.run_subkey(), KEY_READ)
+                .map_err(|e| format!("Could not open {} Run key: {}", scope.as_str(), e))?;
+
+            // Verify the Run entry exists (never invent or delete Run entries).
+            if run_key.get_raw_value(trimmed_name).is_err() {
+                return Err(format!(
+                    "Startup entry '{}' not found in {}\\{}",
+                    trimmed_name,
+                    scope.as_str(),
+                    scope.run_subkey()
+                ));
+            }
+            format!("{}\\Run\\{}", scope.as_str(), trimmed_name)
+        }
+    };
+
+    let prev = read_approved_state_for_entry(scope, trimmed_name);
+    let encoded = encode_startup_approved(enable, None);
+    let reg_val = RegValue {
+        bytes: encoded.to_vec(),
+        vtype: REG_BINARY,
+    };
+
+    let write_res = root
+        .create_subkey_with_flags(scope.approved_subkey(), KEY_SET_VALUE | KEY_WRITE)
+        .and_then(|(approved_key, _)| approved_key.set_raw_value(trimmed_name, &reg_val));
+
+    match write_res {
+        Ok(()) => {
+            let _ = append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: item_id.clone(),
+                    session_id: session_id.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: action_kind.to_string(),
+                    original_path,
+                    size: 0,
+                    mtime: None,
+                    plan_id: None,
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            );
+            Ok(StartupToggleResult {
+                ok: true,
+                scope: scope.as_str().to_string(),
+                name: trimmed_name.to_string(),
+                enabled: enable,
+                previous_enabled: prev.enabled,
+                session_id,
+                item_id,
+                error: None,
+            })
+        }
+        Err(e) => {
+            let err_msg = if scope.requires_admin() {
+                format!(
+                    "Failed to update {} StartupApproved (Administrator privileges may be required): {}",
+                    scope.as_str(),
+                    e
+                )
+            } else {
+                format!("Failed to update {} StartupApproved: {}", scope.as_str(), e)
+            };
+            let _ = append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: item_id.clone(),
+                    session_id: session_id.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: action_kind.to_string(),
+                    original_path,
+                    size: 0,
+                    mtime: None,
+                    plan_id: None,
+                    result: "error".to_string(),
+                    error: Some(err_msg.clone()),
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            );
+            Err(err_msg)
+        }
+    }
+}
+
+/// Parses a startup journal `original_path` (`"{SCOPE}\\{Run|StartupFolder|Task}\\{Name}"`)
+/// back into `(scope, name)`.
+pub fn parse_startup_journal_path(original_path: &str) -> Option<(StartupScope, String)> {
+    let mut parts = original_path.splitn(3, '\\');
+    let scope_str = parts.next()?;
+    let mid = parts.next()?;
+    let name = parts.next()?;
+    if name.is_empty()
+        || !(mid.eq_ignore_ascii_case("Run")
+            || mid.eq_ignore_ascii_case("StartupFolder")
+            || mid.eq_ignore_ascii_case("Task"))
+    {
+        return None;
+    }
+    let scope = StartupScope::parse(scope_str)?;
+    Some((scope, name.to_string()))
+}
+
+/// Reverses a previously recorded `startup_enable` or `startup_disable` journal entry by `item_id`.
+pub fn undo_startup_toggle(data_dir: &Path, item_id: &str) -> Result<StartupToggleResult, String> {
+    let records = read_all_records(data_dir);
+    let target = records
+        .iter()
+        .find(|r| {
+            r.item_id == item_id.trim()
+                && r.result == "ok"
+                && (r.action_kind == "startup_enable" || r.action_kind == "startup_disable")
+        })
+        .ok_or_else(|| format!("Startup toggle record '{}' not found in journal", item_id))?;
+
+    let (scope, name) = parse_startup_journal_path(&target.original_path)
+        .ok_or_else(|| format!("Malformed startup journal path '{}'", target.original_path))?;
+
+    let restore_enable = target.action_kind == "startup_disable";
+    let res = toggle_startup_entry(data_dir, scope.as_str(), &name, restore_enable)?;
+
+    // Record restore link in journal
+    let _ = append_record(
+        data_dir,
+        &JournalRecord {
+            item_id: new_item_id(),
+            session_id: res.session_id.clone(),
+            timestamp: now_rfc3339(),
+            action_kind: "restore".to_string(),
+            original_path: target.original_path.clone(),
+            size: 0,
+            mtime: None,
+            plan_id: None,
+            result: "ok".to_string(),
+            error: None,
+            restored_path: Some(if restore_enable {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            }),
+            restored_item_id: Some(target.item_id.clone()),
+        },
+    );
+
+    Ok(res)
+}
