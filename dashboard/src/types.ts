@@ -18,6 +18,7 @@ export type PageId =
   | 'performance'
   | 'security'
   | 'cleanup'
+  | 'cleaners'
   | 'tools'
   | 'history'
   | 'undo'
@@ -58,12 +59,16 @@ export interface SnapshotDiffResponse {
   note: string | null;
 }
 
+export type ChartPaletteId = 'default' | 'okabe-ito' | 'viridis' | 'cividis';
+
 export interface AtlasSettings {
   exclusions: string[];
   min_project_age_days: number;
   ignored_duplicate_groups: string[];
   font_scale: number;
   reduced_motion: boolean;
+  high_contrast?: boolean;
+  chart_palette?: ChartPaletteId;
 }
 
 export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
@@ -72,7 +77,89 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   ignored_duplicate_groups: [],
   font_scale: 100,
   reduced_motion: false,
+  high_contrast: false,
+  chart_palette: 'default',
 };
+
+export interface CleanerItem {
+  id: string;
+  cleaner: string;
+  subcategory: string;
+  label: string;
+  path: string;
+  size_bytes: number;
+  size_mb: number;
+  age_days?: number | null;
+  last_used?: string | null;
+  risk: string;
+  preselected: boolean;
+  action_kind: string;
+  command_preview?: string | null;
+  requires_admin: boolean;
+  info_only: boolean;
+  reason: string;
+  blocked_reason?: string | null;
+  model_name?: string | null;
+  is_dir: boolean;
+}
+
+export interface CleanerScanReport {
+  cleaner: string;
+  min_age_days: number;
+  scanned_roots: string[];
+  total_cleanable_bytes: number;
+  total_cleanable_mb: number;
+  item_count: number;
+  info_items: CleanerItem[];
+  items: CleanerItem[];
+  notes: string[];
+}
+
+export interface AllCleanersReport {
+  generated_at: string;
+  total_cleanable_bytes: number;
+  total_cleanable_mb: number;
+  total_items: number;
+  reports: CleanerScanReport[];
+}
+
+export interface CompressPreview {
+  path: string;
+  canonical_path: string;
+  volume_root: string;
+  filesystem: string;
+  min_age_days: number;
+  age_days?: number | null;
+  last_used?: string | null;
+  file_count: number;
+  logical_bytes: number;
+  allocated_bytes: number;
+  estimated_saved_bytes: number;
+  estimated_saved_mb: number;
+  command_preview: string;
+  undo_command_preview: string;
+  eligible_by_age: boolean;
+}
+
+export interface DuplicateFolderGroup {
+  merkle_hash: string;
+  file_count: number;
+  total_bytes: number;
+  total_mb: number;
+  recoverable_bytes: number;
+  recoverable_mb: number;
+  folders: string[];
+}
+
+export interface StorageDeltaEvent {
+  path?: string;
+  folder_path?: string;
+  delta_bytes?: number;
+  new_size_bytes?: number;
+  file_delta?: number;
+  reason?: string;
+  timestamp?: string;
+}
 
 export function normalizeRiskTier(raw?: string | null): RiskTier {
   const s = (raw || '').toLowerCase();

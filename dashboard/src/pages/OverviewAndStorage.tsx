@@ -1,19 +1,32 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Treemap,
 } from 'recharts';
 import {
   Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
   Trash2, CheckCircle2, RefreshCw, Eye, EyeOff, FolderOpen, ArrowUpDown, CheckSquare,
+  Radio, Wand2, FileCode2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { AtlasBundle, AtlasSettings, Lang, PageId, exportCSV, fmtGB, fmtTime, openLocalFolder } from '../types';
+import {
+  AtlasBundle, AtlasSettings, DuplicateFolderGroup, Lang, PageId, StorageDeltaEvent,
+  exportCSV, fmtGB, fmtTime, openLocalFolder,
+} from '../types';
 import { useI18n } from '../i18n';
 import {
-  Badge, BentoCard, CHART_COLORS, ChartTableToggle, FreshnessBar, LimitationsBox, PathActions, ScoreRing, severityTone,
+  Badge, BentoCard, ChartTableToggle, FreshnessBar, LimitationsBox, PathActions, ScoreRing,
+  getChartPalette, severityTone,
 } from '../components/UiPrimitives';
 import { LiquidDriveCard, OrbitalDriveSystem, StorageGravityUniverse } from '../components/DesignSpells';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
+import {
+  EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
+} from '../components/PrecisionFilterBar';
+import { exportAuditReport } from '../utils/exportReport';
+import {
+  SmartDuplicateRule, applySmartDuplicateRule, canToggleDuplicateFolder,
+} from '../utils/duplicateRules';
+import { StreamConnectionState, subscribeStorageStream } from '../utils/storageStream';
 
 interface CommonProps {
   bundle: AtlasBundle;
@@ -38,8 +51,10 @@ export function CommandCenterPage({
   onRequestRecycle,
   onTriggerRescan,
   scanStatus,
+  settings,
 }: CommonProps) {
   const { t, lang } = useI18n();
+  const palette = getChartPalette(settings?.chart_palette);
   const [classMixView, setClassMixView] = useState<'chart' | 'table'>('chart');
   const sum = bundle.summary || {};
   const hs = sum.health_scores || {};
@@ -385,7 +400,7 @@ export function CommandCenterPage({
                   <PieChart>
                     <Pie data={riskChart} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72} paddingAngle={3}>
                       {riskChart.map((_, idx) => (
-                        <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
+                        <Cell key={idx} fill={palette[idx % palette.length]} />
                       ))}
                     </Pie>
                     <Tooltip />
@@ -395,7 +410,7 @@ export function CommandCenterPage({
               <div className="flex flex-wrap gap-1.5 justify-center">
                 {riskChart.map((r, idx) => (
                   <span key={r.name} className="inline-flex items-center gap-1 text-[10px] text-slate-600">
-                    <span className="h-2 w-2 rounded-full" style={{ background: CHART_COLORS[idx % CHART_COLORS.length] }} />
+                    <span className="h-2 w-2 rounded-full" style={{ background: palette[idx % palette.length] }} />
                     {r.name} ({r.value})
                   </span>
                 ))}
@@ -518,9 +533,10 @@ export function CommandCenterPage({
 }
 
 function TreemapTile(props: any) {
-  const { x, y, width, height, name, size, index, onTileClick, node } = props;
+  const { x, y, width, height, name, size, index, onTileClick, node, palette } = props;
   if (!width || !height || width < 42 || height < 26) return <g />;
-  const fill = CHART_COLORS[(index || 0) % CHART_COLORS.length];
+  const colors = palette || getChartPalette();
+  const fill = colors[(index || 0) % colors.length];
   return (
     <g
       onClick={() => node && onTileClick && onTileClick(node)}
@@ -540,13 +556,44 @@ function TreemapTile(props: any) {
 }
 
 /* ==================== 02. STORAGE EXPLORER ==================== */
-export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onInspectPath }: CommonProps) {
+export function StorageExplorerPage({
+  bundle,
+  favorites,
+  onToggleFavorite,
+  onInspectPath,
+  onRequestRecycle,
+  settings,
+  onToast,
+}: CommonProps) {
   const { t } = useI18n();
+  const palette = getChartPalette(settings?.chart_palette);
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
   const [trail, setTrail] = useState<any[]>([]);
   const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
+  const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
+  const [liveDeltas, setLiveDeltas] = useState<Record<string, number>>({});
+  const [deltaCount, setDeltaCount] = useState(0);
+  const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
+  const [selectedStorageFiles, setSelectedStorageFiles] = useState<Set<string>>(new Set());
+
+  // #26: Token-safe SSE live storage delta stream via fetch() + ReadableStream
+  useEffect(() => {
+    const unsubscribe = subscribeStorageStream({
+      onStateChange: setStreamState,
+      onDelta: (ev: StorageDeltaEvent) => {
+        const target = (ev.folder_path || ev.path || '').toLowerCase();
+        const deltaBytes = Number(ev.delta_bytes || 0);
+        if (target && deltaBytes !== 0) {
+          setLiveDeltas((prev) => ({ ...prev, [target]: (prev[target] || 0) + deltaBytes }));
+          setDeltaCount((c) => c + 1);
+        }
+      },
+    });
+    return unsubscribe;
+  }, []);
+
   const activeRoot = trail.length > 0 ? trail[trail.length - 1] : null;
   const currentNodes = activeRoot ? (activeRoot.children || []) : hierarchy;
 
@@ -554,27 +601,125 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
     return currentNodes
       .filter((n: any) => (n.gb || 0) > 0.05)
       .slice(0, 20)
-      .map((n: any, idx: number) => ({
-        name: n.name,
-        size: Number((n.gb || 0).toFixed(2)),
-        path: n.path,
-        fill: CHART_COLORS[idx % CHART_COLORS.length],
-        node: n,
-      }));
-  }, [currentNodes]);
+      .map((n: any, idx: number) => {
+        const key = String(n.path || '').toLowerCase();
+        const extraGb = (liveDeltas[key] || 0) / 1_073_741_824;
+        const effectiveGb = Math.max(0.01, (n.gb || 0) + extraGb);
+        return {
+          name: n.name,
+          size: Number(effectiveGb.toFixed(2)),
+          path: n.path,
+          fill: palette[idx % palette.length],
+          node: n,
+        };
+      });
+  }, [currentNodes, liveDeltas, palette]);
 
   const byCat = (st.by_category || []).slice(0, 10);
 
+  const storagePrecisionItems: PrecisionFilterItem[] = useMemo(() => {
+    const now = Date.now();
+    return (st.largest_files || []).map((f: any) => {
+      const mtimeMs = f.mtime ? Date.parse(f.mtime) : NaN;
+      const ageDays = Number.isFinite(mtimeMs) ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : null;
+      return {
+        id: String(f.path),
+        path: String(f.path),
+        name: f.name,
+        sizeBytes: Number(f.bytes ?? Math.round((f.gb || 0) * 1_073_741_824)),
+        ageDays,
+      };
+    });
+  }, [st.largest_files]);
+
   return (
     <div className="space-y-5">
-      <FreshnessBar
-        timestamp={st.generated_at}
-        note={t('storage.freshnessNote', {
-          hardlinks: (st.summary?.hardlinks_deduplicated || 0).toLocaleString(),
-          cloud: (st.summary?.cloud_only_files_skipped || 0).toLocaleString(),
-          reparse: (st.summary?.reparse_points_skipped || 0).toLocaleString(),
-        })}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex-1 min-w-[240px]">
+          <FreshnessBar
+            timestamp={st.generated_at}
+            note={t('storage.freshnessNote', {
+              hardlinks: (st.summary?.hardlinks_deduplicated || 0).toLocaleString(),
+              cloud: (st.summary?.cloud_only_files_skipped || 0).toLocaleString(),
+              reparse: (st.summary?.reparse_points_skipped || 0).toLocaleString(),
+            })}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          <Badge tone={streamState === 'live' ? 'blue' : streamState === 'reconnecting' ? 'amber' : 'neutral'}>
+            <Radio className={`h-3 w-3 ${streamState === 'live' ? 'animate-pulse' : ''}`} aria-hidden="true" />
+            {streamState === 'live'
+              ? `Live USN (${deltaCount} deltas)`
+              : streamState === 'reconnecting'
+              ? 'Reconnecting stream...'
+              : 'Manual refresh mode'}
+          </Badge>
+          <button
+            type="button"
+            onClick={() => {
+              exportAuditReport(bundle, 'csv', settings?.chart_palette);
+              onToast?.('Exported WizTree-compatible CSV audit report');
+            }}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              exportAuditReport(bundle, 'json', settings?.chart_palette);
+              onToast?.('Exported JSON storage audit snapshot');
+            }}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> JSON
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              exportAuditReport(bundle, 'html', settings?.chart_palette);
+              onToast?.('Exported standalone offline HTML audit report');
+            }}
+            className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+          >
+            <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> HTML Report
+          </button>
+        </div>
+      </div>
+
+      {/* #65 Precision Filter & Selection Builder for Storage */}
+      {storagePrecisionItems.length > 0 && (
+        <div className="space-y-2">
+          <PrecisionFilterBar
+            title="Storage Precision Filter & Selection Builder"
+            items={storagePrecisionItems}
+            selectedIds={selectedStorageFiles}
+            filter={precisionFilter}
+            onChangeFilter={setPrecisionFilter}
+            onSelectMatching={(ids) => {
+              const next = new Set(selectedStorageFiles);
+              ids.forEach((id) => next.add(id));
+              setSelectedStorageFiles(next);
+            }}
+            onDeselectMatching={(ids) => {
+              const next = new Set(selectedStorageFiles);
+              ids.forEach((id) => next.delete(id));
+              setSelectedStorageFiles(next);
+            }}
+          />
+          {selectedStorageFiles.size > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => onRequestRecycle(Array.from(selectedStorageFiles))}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Move {selectedStorageFiles.size} Selected to Recycle Bin
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Interactive Treemap + Drill-down */}
       <BentoCard
@@ -627,6 +772,7 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
                 fill="#3B82F6"
                 content={
                   <TreemapTile
+                    palette={palette}
                     onTileClick={(node: any) => {
                       if (node.children && node.children.length > 0) {
                         setTrail([...trail, node]);
@@ -743,7 +889,7 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
                   <Tooltip formatter={(v: any) => [`${v} GB`, t('common.size')]} />
                   <Bar dataKey="gb" radius={[0, 8, 8, 0]}>
                     {byCat.map((_: any, i: number) => (
-                      <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+                      <Cell key={i} fill={palette[i % palette.length]} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -865,6 +1011,7 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-400"
             />
             <select
+              aria-label={t('common.category')}
               value={catFilter}
               onChange={(e) => setCatFilter(e.target.value)}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
@@ -874,6 +1021,7 @@ export function FileIntelligencePage({ bundle, favorites, onToggleFavorite, onIn
               ))}
             </select>
             <select
+              aria-label={t('duplicates.sortBy')}
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as any)}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
@@ -972,6 +1120,12 @@ export function DuplicateFinderPage({
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
+  const [activeTab, setActiveTab] = useState<'files' | 'folders'>('files');
+  const [selectedDupFolders, setSelectedDupFolders] = useState<Record<string, boolean>>({});
+  const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
+  const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
+
+  const dupFolderGroups: DuplicateFolderGroup[] = dups.duplicate_folders || [];
 
   const ignoredSet = useMemo(
     () => new Set((settings?.ignored_duplicate_groups || []).map((h) => h.toLowerCase())),
@@ -1042,6 +1196,42 @@ export function DuplicateFinderPage({
   };
 
   const selectedList = Object.entries(selectedCopies).filter(([, v]) => v).map(([k]) => k);
+  const selectedFolderList = Object.entries(selectedDupFolders).filter(([, v]) => v).map(([k]) => k);
+
+  const applySmartPreset = (rule: SmartDuplicateRule) => {
+    const res = applySmartDuplicateRule(visibleGroups, rule, {
+      preferredFolder: folderPick || undefined,
+      liveExists,
+    });
+    setActiveSmartRule(rule);
+    setSelectedCopies(res.selectedPaths);
+    onToast?.(
+      `Smart rule "${rule.replace(/_/g, ' ')}" selected ${res.totalSelected} redundant copy/copies (~${res.totalRecoverableMb} MB); at least 1 copy kept per group.`
+    );
+  };
+
+  const dupPrecisionItems: PrecisionFilterItem[] = useMemo(() => {
+    const now = Date.now();
+    const list: PrecisionFilterItem[] = [];
+    visibleGroups.forEach((g: any) => {
+      (g.files || []).forEach((f: any) => {
+        if (!f.is_recommended_keep && f.path && liveExists[f.path] !== false) {
+          const mtimeMs = f.mtime ? Date.parse(f.mtime) : NaN;
+          const ageDays = Number.isFinite(mtimeMs) ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : null;
+          list.push({
+            id: f.path,
+            path: f.path,
+            name: f.name,
+            sizeBytes: Number(f.size_bytes ?? Math.round(((g.recoverable_mb || 0) / Math.max(1, (g.copies || 2) - 1)) * 1_048_576)),
+            ageDays,
+          });
+        }
+      });
+    });
+    return list;
+  }, [visibleGroups, liveExists]);
+
+  const selectedCopiesSet = useMemo(() => new Set(selectedList), [selectedList]);
 
   const verifyAllVisible = async () => {
     setVerifying(true);
@@ -1103,6 +1293,191 @@ export function DuplicateFinderPage({
           </div>
         )}
       </div>
+
+      {/* #25 Tabs: Duplicate Files vs Duplicate Folders */}
+      <div role="tablist" aria-label="Duplicate view mode" className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'files'}
+          onClick={() => setActiveTab('files')}
+          className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+            activeTab === 'files'
+              ? 'bg-blue-600 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          Duplicate Files ({visibleGroups.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'folders'}
+          onClick={() => setActiveTab('folders')}
+          className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+            activeTab === 'folders'
+              ? 'bg-blue-600 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          Duplicate Folders ({dupFolderGroups.length})
+        </button>
+      </div>
+
+      {activeTab === 'folders' ? (
+        <div className="space-y-3">
+          {selectedFolderList.length > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => onRequestRecycle(selectedFolderList)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Move {selectedFolderList.length} Duplicate Folder(s) to Recycle Bin
+              </button>
+            </div>
+          )}
+          {dupFolderGroups.length === 0 ? (
+            <BentoCard>
+              <p className="text-xs text-slate-500 py-4 text-center">
+                No identical Merkle-verified duplicate folders detected in the latest storage scan.
+              </p>
+            </BentoCard>
+          ) : (
+            dupFolderGroups.map((fg) => (
+              <BentoCard key={fg.merkle_hash} className="p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">
+                      {fg.folders.length} identical folder trees · {fg.file_count.toLocaleString()} files each
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500" dir="ltr">
+                      Merkle BLAKE3: {fg.merkle_hash.slice(0, 16)}…
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge tone="blue">{fmtGB(fg.total_bytes / 1_073_741_824)} each</Badge>
+                    <Badge tone="coral">Save {fmtGB(fg.recoverable_bytes / 1_073_741_824)}</Badge>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  {fg.folders.map((dirPath, idx) => {
+                    const checked = !!selectedDupFolders[dirPath];
+                    const canCheck = canToggleDuplicateFolder(fg, dirPath, selectedDupFolders, true);
+                    return (
+                      <div
+                        key={dirPath}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!checked && !canCheck}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
+                              if (!canToggleDuplicateFolder(fg, dirPath, selectedDupFolders, nextChecked)) {
+                                return;
+                              }
+                              setSelectedDupFolders({ ...selectedDupFolders, [dirPath]: nextChecked });
+                            }}
+                            aria-label={`Select duplicate folder ${dirPath}`}
+                            className="h-4 w-4 rounded accent-rose-600 cursor-pointer shrink-0"
+                          />
+                          <Badge tone={idx === 0 ? 'blue' : 'amber'}>
+                            {idx === 0 ? 'Primary Copy' : 'Duplicate Tree'}
+                          </Badge>
+                          <span className="font-mono text-[11px] text-slate-800 truncate" dir="ltr">
+                            {dirPath}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onInspectPath(dirPath)}
+                          aria-label={`Inspect ${dirPath}`}
+                          className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer shrink-0"
+                        >
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </BentoCard>
+            ))
+          )}
+        </div>
+      ) : (
+      <>
+      {/* #53 Smart Auto-Select Presets Toolbar */}
+      <div className="bento-card p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700">
+            <Wand2 className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" /> Smart Auto-Select:
+          </span>
+          {(
+            [
+              { id: 'keep_newest', label: 'Keep Newest' },
+              { id: 'keep_oldest', label: 'Keep Oldest' },
+              { id: 'keep_shortest_path', label: 'Keep Shortest Path' },
+              { id: 'keep_highest_resolution', label: 'Keep Highest Resolution' },
+              { id: 'prefer_folder', label: 'Prefer Folder Priority' },
+            ] as const
+          ).map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              aria-pressed={activeSmartRule === preset.id}
+              disabled={preset.id === 'prefer_folder' && !folderPick}
+              onClick={() => applySmartPreset(preset.id)}
+              className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                activeSmartRule === preset.id
+                  ? 'bg-violet-600 text-white'
+                  : 'border border-violet-200 bg-violet-50/70 text-violet-800 hover:bg-violet-100'
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+          {selectedList.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCopies({});
+                setActiveSmartRule(null);
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              Clear Selection
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* #65 Precision Filter for Duplicate Copies */}
+      {dupPrecisionItems.length > 0 && (
+        <PrecisionFilterBar
+          title="Precision Duplicate Filter"
+          items={dupPrecisionItems}
+          selectedIds={selectedCopiesSet}
+          filter={precisionFilter}
+          onChangeFilter={setPrecisionFilter}
+          onSelectMatching={(ids) => {
+            const next = { ...selectedCopies };
+            ids.forEach((id) => {
+              next[id] = true;
+            });
+            setSelectedCopies(next);
+          }}
+          onDeselectMatching={(ids) => {
+            const next = { ...selectedCopies };
+            ids.forEach((id) => {
+              delete next[id];
+            });
+            setSelectedCopies(next);
+          }}
+        />
+      )}
 
       {/* WS12 #5: Sort + Select-by-Folder Toolbar */}
       <div className="bento-card p-3.5 space-y-3">
@@ -1306,13 +1681,16 @@ export function DuplicateFinderPage({
           );
         })}
       </div>
+      </>
+      )}
     </div>
   );
 }
 
 /* ==================== 05. FORGOTTEN FILES ==================== */
-export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle }: CommonProps) {
+export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInspectPath, onRequestRecycle, settings }: CommonProps) {
   const { t } = useI18n();
+  const palette = getChartPalette(settings?.chart_palette);
   const [ageChartView, setAgeChartView] = useState<'chart' | 'table'>('chart');
   const fg = bundle.forgotten_files || {};
   const buckets = fg.age_buckets || {};
@@ -1340,7 +1718,7 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
                 <Tooltip formatter={(v: any) => [`${v} GB`, t('common.storage')]} />
                 <Bar dataKey="gb" radius={[8, 8, 0, 0]}>
                   {chartData.map((_, i) => (
-                    <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+                    <Cell key={i} fill={palette[i % palette.length]} />
                   ))}
                 </Bar>
               </BarChart>

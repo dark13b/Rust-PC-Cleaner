@@ -2,11 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { Download, RefreshCw, ShieldCheck, Sparkles, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
 import {
-  AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
+  AtlasBundle, AtlasSettings, ChartPaletteId, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
   exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
 } from '../types';
 import { useI18n } from '../i18n';
-import { Badge, BentoCard, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
+import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
+import { exportAuditReport } from '../utils/exportReport';
 import { fireConfettiBurst } from '../components/DesignSpells';
 import { LanguageSelector } from '../components/LanguageSelector';
 
@@ -595,6 +596,65 @@ export function SettingsPage({
                 </span>
               </label>
             </div>
+
+            {/* #58 WCAG AAA High-Contrast Theme & Color-Blind Palettes */}
+            <div className="pt-2 border-t border-slate-100 space-y-3">
+              <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  checked={!!settings.high_contrast}
+                  onChange={(e) =>
+                    commitSettings({ ...settings, high_contrast: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
+                />
+                <span>
+                  <span className="font-semibold text-slate-800 block">High-Contrast Theme (WCAG AAA ≥ 7:1)</span>
+                  <span className="text-[11px] text-slate-500">
+                    High-contrast surfaces, borders, and focus rings; respects OS prefers-contrast: more by default.
+                  </span>
+                </span>
+              </label>
+
+              <div>
+                <label htmlFor="atlas-chart-palette" className="block text-xs font-semibold text-slate-800 mb-1.5">
+                  Treemap &amp; Chart Color-Blind Palette
+                </label>
+                <div id="atlas-chart-palette" role="radiogroup" aria-label="Treemap and chart color palette" className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'default', label: 'Default' },
+                      { id: 'okabe-ito', label: 'Okabe-Ito' },
+                      { id: 'viridis', label: 'Viridis' },
+                      { id: 'cividis', label: 'Cividis' },
+                    ] as { id: ChartPaletteId; label: string }[]
+                  ).map((p) => {
+                    const active = (settings.chart_palette || 'default') === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => commitSettings({ ...settings, chart_palette: p.id })}
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span>{p.label}</span>
+                        <span className="inline-flex gap-0.5" aria-hidden="true">
+                          {CHART_PALETTES[p.id].slice(0, 4).map((hex) => (
+                            <span key={hex} className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: hex }} />
+                          ))}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           </div>
         </BentoCard>
 
@@ -671,6 +731,20 @@ export function SettingsPage({
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.exportCsv')}
+            </button>
+            <button
+              type="button"
+              onClick={() => exportAuditReport(bundle, 'csv', settings.chart_palette)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> WizTree CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => exportAuditReport(bundle, 'html', settings.chart_palette)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> Standalone HTML Report
             </button>
           </div>
         </BentoCard>

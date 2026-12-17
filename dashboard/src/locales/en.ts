@@ -651,6 +651,9 @@ export const en = {
   'settings.unignoreBtn': 'Restore',
   'settings.savedToast': 'Settings saved to settings.json',
   'settings.saveBtn': 'Save Settings',
+  'nav.cleaners': 'Cleaners & Compress',
+  'preset.cleaners.0': 'Scan safe Windows & package caches',
+  'preset.cleaners.1': 'Preview LZX compression on cold archive folders',
 } as const;
 
 export type TranslationKey = keyof typeof en;

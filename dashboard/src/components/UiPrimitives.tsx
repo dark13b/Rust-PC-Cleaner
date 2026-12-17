@@ -1,11 +1,28 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Copy, FolderOpen, Star, Clock, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
-import { RiskTier, copyToClipboard, fmtTime, normalizeRiskTier, openLocalFolder } from '../types';
+import { ChartPaletteId, RiskTier, copyToClipboard, fmtTime, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
 import { AnimatedNumber } from './DesignSpells';
 
-export const CHART_COLORS = ['#3B82F6', '#7C3AED', '#F43F5E', '#F59E0B', '#0EA5E9', '#6366F1', '#FB7185', '#94A3B8'];
+export const CHART_PALETTES: Record<ChartPaletteId, readonly string[]> = {
+  default: ['#3B82F6', '#7C3AED', '#F43F5E', '#F59E0B', '#0EA5E9', '#6366F1', '#FB7185', '#94A3B8'],
+  // Okabe-Ito colorblind-safe qualitative palette
+  'okabe-ito': ['#0072B2', '#E69F00', '#009E73', '#D55E00', '#CC79A7', '#56B4E9', '#F0E442', '#332288'],
+  // Viridis perceptually uniform sequential palette
+  viridis: ['#440154', '#46327E', '#365C8D', '#277F8E', '#1FA187', '#4AC16D', '#A0DA39', '#FDE725'],
+  // Cividis colorblind-optimized sequential palette
+  cividis: ['#00224E', '#123570', '#3B496C', '#575D6D', '#707173', '#8A8678', '#A59C74', '#FDEA45'],
+};
+
+export const CHART_COLORS = CHART_PALETTES.default;
+
+export function getChartPalette(palette?: ChartPaletteId): readonly string[] {
+  if (palette && palette in CHART_PALETTES) {
+    return CHART_PALETTES[palette];
+  }
+  return CHART_PALETTES.default;
+}
 
 export function BentoCard({
   title,
