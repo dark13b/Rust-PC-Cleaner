@@ -17,9 +17,15 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
 use windows::Win32::Storage::FileSystem::{
-    GetCompressedFileSizeW, GetDriveTypeW, GetVolumeInformationW, FILE_ATTRIBUTE_REPARSE_POINT,
+    GetCompressedFileSizeW, GetDriveTypeW, GetVolumeInformationW, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_REPARSE_POINT,
 };
+
+const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+const COMPACT_BATCH_SIZE: usize = 48;
 
 pub const DEFAULT_COMPRESS_MIN_AGE_DAYS: u64 = 90;
 const DRIVE_FIXED: u32 = 3;
@@ -50,6 +56,8 @@ pub struct CompressPreview {
     pub command_preview: String,
     pub undo_command_preview: String,
     pub eligible_by_age: bool,
+    #[serde(default)]
+    pub skipped_cloud_placeholders: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +71,8 @@ pub struct CompressExecutionResult {
     pub measured_saved_bytes: u64,
     pub measured_saved_mb: f64,
     pub volume_free_delta_bytes: u64,
+    #[serde(default)]
+    pub skipped_cloud_placeholders: usize,
     pub message: String,
 }
 
@@ -200,27 +210,59 @@ pub fn validate_compress_target(
     Ok((canonical, volume_root, verified_fs))
 }
 
-/// Queries actual on-disk allocated bytes for a single file via `GetCompressedFileSizeW`.
-fn file_allocated_bytes(path: &Path, logical_len: u64) -> u64 {
-    let wide = to_wide_null(path.as_os_str());
-    let mut high: u32 = 0;
-    let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
-    if low == u32::MAX {
+/// Returns true if file attributes indicate a cloud placeholder or offline file
+/// (OneDrive / iCloud / Dropbox) that must not be hydrated during compression.
+pub fn is_cloud_placeholder_attr(attrs: u32) -> bool {
+    (attrs
+        & (FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG))
+        != 0
+}
+
+/// Pure 64-bit size combiner for `GetCompressedFileSizeW`, disambiguating a valid
+/// `u32::MAX` low dword (>= 4 GiB boundary) from an actual Win32 error via `GetLastError`.
+pub fn combine_compressed_file_size(low: u32, high: u32, last_error: u32, logical_len: u64) -> u64 {
+    if low == u32::MAX && last_error != NO_ERROR.0 {
         logical_len
     } else {
         ((high as u64) << 32) | (low as u64)
     }
 }
 
-/// Walks a directory (without crossing reparse points) to compute:
-/// `(file_count, logical_bytes, allocated_bytes, estimated_saved_bytes, newest_mtime_secs)`.
-fn measure_folder_compression_stats(dir: &Path) -> (usize, u64, u64, u64, Option<u64>) {
+/// Queries actual on-disk allocated bytes for a single file via `GetCompressedFileSizeW`.
+fn file_allocated_bytes(path: &Path, logical_len: u64) -> u64 {
+    let wide = to_wide_null(path.as_os_str());
+    let mut high: u32 = 0;
+    let (low, last_err) = unsafe {
+        SetLastError(NO_ERROR);
+        let lo = GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high));
+        let err = if lo == u32::MAX {
+            GetLastError().0
+        } else {
+            NO_ERROR.0
+        };
+        (lo, err)
+    };
+    combine_compressed_file_size(low, high, last_err, logical_len)
+}
+
+#[derive(Default)]
+struct FolderCompressionStats {
+    file_count: usize,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    estimated_saved_bytes: u64,
+    newest_mtime: Option<u64>,
+    skipped_cloud_placeholders: usize,
+    compressible_files: Vec<PathBuf>,
+}
+
+/// Walks a directory (without crossing reparse points or hydrating cloud placeholders)
+/// to measure compression stats and optionally collect eligible non-placeholder files.
+fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCompressionStats {
     let mut stack = vec![dir.to_path_buf()];
-    let mut file_count = 0usize;
-    let mut logical_bytes = 0u64;
-    let mut allocated_bytes = 0u64;
-    let mut estimated_saved_bytes = 0u64;
-    let mut newest_file_mtime: Option<u64> = None;
+    let mut stats = FolderCompressionStats::default();
     let mut seen = 0usize;
 
     while let Some(cur) = stack.pop() {
@@ -236,7 +278,12 @@ fn measure_folder_compression_stats(dir: &Path) -> (usize, u64, u64, u64, Option
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                continue;
+            }
+            if is_cloud_placeholder_attr(attrs) {
+                stats.skipped_cloud_placeholders += 1;
                 continue;
             }
             if meta.is_dir() {
@@ -244,14 +291,18 @@ fn measure_folder_compression_stats(dir: &Path) -> (usize, u64, u64, u64, Option
                 continue;
             }
             if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
-                newest_file_mtime = Some(newest_file_mtime.map_or(mt, |prev| prev.max(mt)));
+                stats.newest_mtime = Some(stats.newest_mtime.map_or(mt, |prev| prev.max(mt)));
             }
 
-            file_count += 1;
+            stats.file_count += 1;
             let lsz = meta.len();
             let asz = file_allocated_bytes(&p, lsz);
-            logical_bytes = logical_bytes.saturating_add(lsz);
-            allocated_bytes = allocated_bytes.saturating_add(asz);
+            stats.logical_bytes = stats.logical_bytes.saturating_add(lsz);
+            stats.allocated_bytes = stats.allocated_bytes.saturating_add(asz);
+
+            if collect_files {
+                stats.compressible_files.push(p.clone());
+            }
 
             // Estimate additional LZX savings only for files not already compressed on disk
             // and not already in a compressed container format.
@@ -262,26 +313,21 @@ fn measure_folder_compression_stats(dir: &Path) -> (usize, u64, u64, u64, Option
                     .unwrap_or_default();
                 if !ALREADY_COMPRESSED_EXTS.contains(&ext.as_str()) {
                     // Conservative 35% estimate for source/JS/JSON/text/binary code assets
-                    estimated_saved_bytes = estimated_saved_bytes.saturating_add((lsz * 35) / 100);
+                    stats.estimated_saved_bytes =
+                        stats.estimated_saved_bytes.saturating_add((lsz * 35) / 100);
                 }
             }
         }
     }
 
-    let newest_mtime = newest_file_mtime.or_else(|| {
-        fs::symlink_metadata(dir)
+    if stats.newest_mtime.is_none() {
+        stats.newest_mtime = fs::symlink_metadata(dir)
             .ok()
             .and_then(|m| m.modified().ok())
-            .and_then(system_time_to_unix_secs)
-    });
+            .and_then(system_time_to_unix_secs);
+    }
 
-    (
-        file_count,
-        logical_bytes,
-        allocated_bytes,
-        estimated_saved_bytes,
-        newest_mtime,
-    )
+    stats
 }
 
 pub fn format_compress_command(canonical_path: &Path) -> String {
@@ -305,10 +351,11 @@ pub fn preview_compress(
     data_dir: Option<&Path>,
 ) -> Result<CompressPreview, BlockReason> {
     let (canonical, volume_root, filesystem) = validate_compress_target(path, data_dir)?;
-    let (file_count, logical_bytes, allocated_bytes, estimated_saved_bytes, newest_mt) =
-        measure_folder_compression_stats(&canonical);
+    let stats = measure_folder_compression_stats(&canonical, false);
     let now_secs = now_unix_secs();
-    let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+    let age_days = stats
+        .newest_mtime
+        .map(|m| age_days_from_unix_secs(m, now_secs));
     let eligible_by_age = age_days.unwrap_or(0) >= min_age_days;
 
     Ok(CompressPreview {
@@ -318,16 +365,53 @@ pub fn preview_compress(
         filesystem,
         min_age_days,
         age_days,
-        last_used: newest_mt.and_then(unix_secs_to_rfc3339),
-        file_count,
-        logical_bytes,
-        allocated_bytes,
-        estimated_saved_bytes,
-        estimated_saved_mb: bytes_to_mb(estimated_saved_bytes),
+        last_used: stats.newest_mtime.and_then(unix_secs_to_rfc3339),
+        file_count: stats.file_count,
+        logical_bytes: stats.logical_bytes,
+        allocated_bytes: stats.allocated_bytes,
+        estimated_saved_bytes: stats.estimated_saved_bytes,
+        estimated_saved_mb: bytes_to_mb(stats.estimated_saved_bytes),
         command_preview: format_compress_command(&canonical),
         undo_command_preview: format_decompress_command(&canonical),
         eligible_by_age,
+        skipped_cloud_placeholders: stats.skipped_cloud_placeholders,
     })
+}
+
+/// Runs `compact.exe` either on the whole directory (when no cloud placeholders exist)
+/// or on explicit non-placeholder file batches (so OneDrive/iCloud placeholders are never hydrated).
+fn run_compact_compress(
+    canonical: &Path,
+    stats: &FolderCompressionStats,
+) -> Result<std::process::Output, std::io::Error> {
+    if stats.skipped_cloud_placeholders == 0 {
+        let s_arg = format!("/S:{}", canonical.to_string_lossy());
+        return Command::new("compact.exe")
+            .args(["/C", &s_arg, "/EXE:LZX", "/I", "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    if stats.compressible_files.is_empty() {
+        return Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    let mut last_out = None;
+    for chunk in stats.compressible_files.chunks(COMPACT_BATCH_SIZE) {
+        let mut cmd = Command::new("compact.exe");
+        cmd.args(["/C", "/EXE:LZX", "/I", "/Q"])
+            .args(chunk)
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Ok(out);
+        }
+        last_out = Some(out);
+    }
+    Ok(last_out.expect("non-empty compressible_files"))
 }
 
 /// Executes `compact.exe /C /S:<path> /EXE:LZX /I /Q` after re-validating safety & NTFS,
@@ -341,18 +425,17 @@ pub fn execute_compress(
     let session_id = journal::new_session_id();
     let cmd_preview = format_compress_command(&canonical);
 
-    let (_, _, allocated_before, _, _) = measure_folder_compression_stats(&canonical);
+    let before_stats = measure_folder_compression_stats(&canonical, true);
+    let allocated_before = before_stats.allocated_bytes;
+    let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
-    let s_arg = format!("/S:{}", canonical.to_string_lossy());
-    let out = Command::new("compact.exe")
-        .args(["/C", &s_arg, "/EXE:LZX", "/I", "/Q"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let out = run_compact_compress(&canonical, &before_stats);
 
     match out {
         Ok(o) if o.status.success() => {
-            let (_, _, allocated_after, _, _) = measure_folder_compression_stats(&canonical);
+            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
             let measured_saved_bytes = allocated_before.saturating_sub(allocated_after);
             let volume_free_delta_bytes = vol_free_after.saturating_sub(vol_free_before);
@@ -377,6 +460,12 @@ pub fn execute_compress(
                 );
             }
 
+            let cloud_note = if skipped_cloud > 0 {
+                format!("; skipped {} cloud placeholder(s)", skipped_cloud)
+            } else {
+                String::new()
+            };
+
             Ok(CompressExecutionResult {
                 ok: true,
                 session_id,
@@ -387,9 +476,11 @@ pub fn execute_compress(
                 measured_saved_bytes,
                 measured_saved_mb: bytes_to_mb(measured_saved_bytes),
                 volume_free_delta_bytes,
+                skipped_cloud_placeholders: skipped_cloud,
                 message: format!(
-                    "Compressed with NTFS LZX (saved {:.2} MB on disk, zero files deleted)",
-                    bytes_to_mb(measured_saved_bytes)
+                    "Compressed with NTFS LZX (saved {:.2} MB on disk, zero files deleted{})",
+                    bytes_to_mb(measured_saved_bytes),
+                    cloud_note
                 ),
             })
         }
@@ -434,6 +525,7 @@ pub fn execute_compress(
                 measured_saved_bytes: 0,
                 measured_saved_mb: 0.0,
                 volume_free_delta_bytes: 0,
+                skipped_cloud_placeholders: skipped_cloud,
                 message: err_msg,
             })
         }
@@ -453,7 +545,9 @@ pub fn undo_compress(
     let session_id = journal::new_session_id();
     let cmd_preview = format_decompress_command(&canonical);
 
-    let (_, _, allocated_before, _, _) = measure_folder_compression_stats(&canonical);
+    let before_stats = measure_folder_compression_stats(&canonical, false);
+    let allocated_before = before_stats.allocated_bytes;
+    let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
     let s_arg = format!("/S:{}", canonical.to_string_lossy());
@@ -464,7 +558,8 @@ pub fn undo_compress(
 
     match out {
         Ok(o) if o.status.success() => {
-            let (_, _, allocated_after, _, _) = measure_folder_compression_stats(&canonical);
+            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
 
             if let Some(dir) = data_dir {
@@ -497,6 +592,7 @@ pub fn undo_compress(
                 measured_saved_bytes: 0,
                 measured_saved_mb: 0.0,
                 volume_free_delta_bytes: vol_free_after.saturating_sub(vol_free_before),
+                skipped_cloud_placeholders: skipped_cloud,
                 message: "Decompressed folder via compact.exe /U successfully".to_string(),
             })
         }
@@ -533,6 +629,7 @@ pub fn undo_compress(
                 measured_saved_bytes: 0,
                 measured_saved_mb: 0.0,
                 volume_free_delta_bytes: 0,
+                skipped_cloud_placeholders: skipped_cloud,
                 message: err_msg,
             })
         }
@@ -639,5 +736,44 @@ pub fn scan_cold_folders(opts: &CleanerOptions) -> CleanerScanReport {
             "Reclaim space with zero data loss: NTFS LZX compression (compact.exe /C /S /EXE:LZX) is fully reversible via compact.exe /U.".to_string(),
             "Refuses protected system/profile roots and non-NTFS volumes.".to_string(),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_file_size_disambiguates_4gib_boundary_from_errors() {
+        // Exactly 0x1_FFFF_FFFF (~8 GiB - 1): low == u32::MAX, high == 1, NO_ERROR -> valid 64-bit size
+        let size = combine_compressed_file_size(u32::MAX, 1, NO_ERROR.0, 12345);
+        assert_eq!(size, 0x0000_0001_FFFF_FFFFu64);
+
+        // Exactly 4 GiB - 1: low == u32::MAX, high == 0, NO_ERROR -> u32::MAX
+        let size_4g = combine_compressed_file_size(u32::MAX, 0, NO_ERROR.0, 12345);
+        assert_eq!(size_4g, u32::MAX as u64);
+
+        // Error case: low == u32::MAX with non-zero GetLastError -> falls back to logical_len
+        let fallback = combine_compressed_file_size(u32::MAX, 0, 5, 98765);
+        assert_eq!(fallback, 98765);
+
+        // Normal file: low < u32::MAX -> combines high and low
+        let normal = combine_compressed_file_size(4096, 2, 0, 1);
+        assert_eq!(normal, (2u64 << 32) | 4096);
+    }
+
+    #[test]
+    fn cloud_placeholder_attribute_filtering_detects_all_placeholder_flags() {
+        assert!(!is_cloud_placeholder_attr(0x20)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(is_cloud_placeholder_attr(FILE_ATTRIBUTE_OFFLINE.0));
+        assert!(is_cloud_placeholder_attr(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
+        ));
+        assert!(is_cloud_placeholder_attr(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
+        assert!(is_cloud_placeholder_attr(
+            0x20 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
     }
 }

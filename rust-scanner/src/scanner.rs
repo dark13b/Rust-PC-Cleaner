@@ -1595,6 +1595,13 @@ pub fn run_storage_scan_with_summary(
         }
     }
 
+    // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count) buckets
+    on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
+    let dup_folder_groups =
+        find_duplicate_folders_from_stats(&folder_bytes, &folder_files, 1_048_576, 2, 200);
+    let dup_folder_groups_count = dup_folder_groups.len();
+    let dup_folder_rec_bytes: u64 = dup_folder_groups.iter().map(|g| g.recoverable_bytes).sum();
+
     let verified_dup_groups_count = verified_dups.len();
     let dups_out = serde_json::json!({
         "generated_at": now_iso,
@@ -1605,12 +1612,14 @@ pub fn run_storage_scan_with_summary(
             "total_recoverable_bytes": total_dup_rec,
             "total_recoverable_gb": fmt_gb(total_dup_rec),
             "near_duplicate_groups_count": 0,
-            "duplicate_folder_groups_count": 0,
+            "duplicate_folder_groups_count": dup_folder_groups_count,
+            "duplicate_folders_recoverable_bytes": dup_folder_rec_bytes,
+            "duplicate_folders_recoverable_gb": fmt_gb(dup_folder_rec_bytes),
             "similar_folder_pairs_count": 0,
         },
         "verified_groups": verified_dups.into_iter().take(250).collect::<Vec<_>>(),
         "near_duplicates": [],
-        "duplicate_folders": [],
+        "duplicate_folders": dup_folder_groups.into_iter().take(100).collect::<Vec<_>>(),
         "similar_folders": [],
     });
     atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
@@ -2061,6 +2070,114 @@ fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {
         format!("{}\\", bl)
     };
     al == bl || bl.starts_with(&a_pref) || al.starts_with(&b_pref)
+}
+
+/// Given folder `(bytes, file_count)` maps from a full storage scan, groups candidate
+/// directories that share identical `(total_bytes, file_count)` and verifies exact identity
+/// in parallel using `compute_dir_merkle` (BLAKE3 Merkle tree).
+pub fn find_duplicate_folders_from_stats(
+    folder_bytes: &DashMap<String, u64>,
+    folder_files: &DashMap<String, u64>,
+    min_bytes: u64,
+    min_files: u64,
+    max_candidate_buckets: usize,
+) -> Vec<DuplicateFolderGroup> {
+    let mut by_sig: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+    for entry in folder_bytes.iter() {
+        let path = entry.key();
+        let bytes = *entry.value();
+        if bytes < min_bytes || path.len() <= 3 {
+            continue;
+        }
+        let files = folder_files.get(path).map(|v| *v).unwrap_or(0);
+        if files < min_files {
+            continue;
+        }
+        let lower = path.to_lowercase();
+        if lower.contains("\\windows\\")
+            || lower.contains("\\program files")
+            || lower.contains("\\programdata\\")
+            || lower.contains("\\$recycle.bin")
+            || lower.contains("\\.git")
+            || lower.contains("\\node_modules")
+        {
+            continue;
+        }
+        by_sig.entry((bytes, files)).or_default().push(path.clone());
+    }
+
+    let mut candidate_buckets: Vec<((u64, u64), Vec<String>)> = by_sig
+        .into_iter()
+        .filter(|(_, dirs)| dirs.len() >= 2)
+        .collect();
+    candidate_buckets.sort_by_key(|((bytes, _), dirs)| {
+        std::cmp::Reverse(bytes.saturating_mul(dirs.len() as u64 - 1))
+    });
+    candidate_buckets.truncate(max_candidate_buckets);
+
+    let candidate_dirs: Vec<String> = candidate_buckets
+        .into_iter()
+        .flat_map(|(_, dirs)| dirs.into_iter().take(16))
+        .collect();
+
+    let nodes: Vec<DirMerkleNode> = candidate_dirs
+        .into_par_iter()
+        .filter_map(|dir_str| {
+            let p = Path::new(&dir_str);
+            if !p.is_dir() {
+                return None;
+            }
+            let mut seen_hardlinks = HashSet::new();
+            let mut ignored_children = Vec::new();
+            compute_dir_merkle(p, &mut seen_hardlinks, &mut ignored_children)
+        })
+        .filter(|n| (n.total_files as u64) >= min_files && n.total_bytes >= min_bytes)
+        .collect();
+
+    let mut by_merkle: HashMap<String, Vec<&DirMerkleNode>> = HashMap::new();
+    for node in &nodes {
+        by_merkle
+            .entry(node.merkle_hash.clone())
+            .or_default()
+            .push(node);
+    }
+
+    let mut duplicate_folders: Vec<DuplicateFolderGroup> = Vec::new();
+    for (merkle_hash, mut group) in by_merkle {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let folders: Vec<String> = group.iter().map(|n| n.path.clone()).collect();
+        let total_bytes = group[0].total_bytes;
+        let file_count = group[0].total_files;
+        let recoverable_bytes = total_bytes.saturating_mul((group.len() - 1) as u64);
+        duplicate_folders.push(DuplicateFolderGroup {
+            merkle_hash,
+            file_count,
+            total_bytes,
+            total_mb: fmt_mb(total_bytes),
+            recoverable_bytes,
+            recoverable_mb: fmt_mb(recoverable_bytes),
+            folders,
+        });
+    }
+
+    // Prune child duplicate groups whose parents are already reported as identical duplicates
+    let exact_roots: Vec<String> = duplicate_folders
+        .iter()
+        .flat_map(|g| g.folders.iter().map(|f| f.to_lowercase()))
+        .collect();
+    duplicate_folders.retain(|g| {
+        !g.folders.iter().all(|f| {
+            let fl = f.to_lowercase();
+            exact_roots
+                .iter()
+                .any(|parent| parent != &fl && fl.starts_with(&format!("{}\\", parent)))
+        })
+    });
+    duplicate_folders.sort_by_key(|a| std::cmp::Reverse(a.recoverable_bytes));
+    duplicate_folders
 }
 
 /// Builds a Merkle tree of every subdirectory under `root` from child file BLAKE3 hashes.

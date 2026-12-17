@@ -2,18 +2,23 @@ use crate::action::{
     build_section_plan_with_store, execute_plan_items_with_journal, PlannedItem, StoredPlan,
     PLAN_TTL,
 };
+use crate::cleaners::{build_cleaner_plan, scan_cleaners, CleanerOptions};
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry,
 };
 use crate::journal;
 use crate::mft;
-use crate::paths::{atomic_write_json, ensure_data_dirs, resolve_data_dir, safe_read_json};
+use crate::paths::{
+    atomic_write_json, ensure_data_dirs, ensure_writable_data_dir, is_portable_mode,
+    resolve_data_dir_path, safe_read_json, set_portable_mode,
+};
 use crate::safety::{
     check_ai_agent_protection, check_deletable, check_deletable_with_context, check_path_syntactic,
     SafetyContext,
 };
 use crate::scanner::run_storage_scan;
+use crate::snapshots::{compute_snapshot_diff, DiffBaseline};
 use crate::sync::sync_after_recycle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,7 +47,11 @@ pub const MCP_READONLY_TOOLS: &[&str] = &[
     "duplicates",
     "plan_cleanup",
     "history",
+    "cleaners_scan",
+    "what_grew",
 ];
+pub const MCP_READONLY_RESOURCES: &[&str] =
+    &["atlas://summary", "atlas://storage", "atlas://history"];
 
 // ============================================================================
 // JSON Envelope
@@ -351,12 +360,24 @@ pub enum CliCommand {
     Plan {
         section: String,
         filter: String,
+        min_age_days: Option<u64>,
     },
     Clean {
         plan_id: String,
         item_ids: Vec<String>,
         apply: bool,
         dry_run_explicit: bool,
+    },
+    CleanersScan {
+        category: Option<String>,
+        min_age_days: Option<u64>,
+    },
+    CleanersPlan {
+        category: Option<String>,
+        min_age_days: Option<u64>,
+    },
+    Completions {
+        shell: String,
     },
     History {
         limit: Option<usize>,
@@ -393,8 +414,10 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
             "--data-dir" => {
                 i += 2;
             }
-            "scan" | "plan" | "clean" | "history" | "restore" | "status" | "selftest" | "mcp"
-            | "help" | "-h" | "--help" | "-V" | "--version" => return true,
+            "scan" | "plan" | "clean" | "cleaners" | "completions" | "history" | "restore"
+            | "status" | "selftest" | "mcp" | "help" | "-h" | "--help" | "-V" | "--version" => {
+                return true
+            }
             _ => return false,
         }
     }
@@ -526,16 +549,49 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
             CliCommand::Scan { category }
         }
         "plan" => {
-            if sub_args.len() < 2 {
+            let mut min_age_days: Option<u64> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--min-age" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --min-age requires a non-negative integer number of days"
+                                    .to_string(),
+                                json_flag,
+                            ));
+                        };
+                        let days = val.parse::<u64>().map_err(|_| {
+                            (
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                format!("Invalid --min-age value '{}'", val),
+                                json_flag,
+                            )
+                        })?;
+                        min_age_days = Some(days);
+                        j += 2;
+                    }
+                    other => {
+                        positional.push(other.to_string());
+                        j += 1;
+                    }
+                }
+            }
+            if positional.len() < 2 {
                 return Err((
                     EXIT_USAGE,
                     "INVALID_ARGS",
-                    "Usage: atlas plan <section> \"<filter>\" [--json]".to_string(),
+                    "Usage: atlas plan <section> \"<filter>\" [--min-age <days>] [--json]"
+                        .to_string(),
                     json_flag,
                 ));
             }
-            let section = sub_args[0].trim().to_lowercase();
-            let filter = sub_args[1..].join(" ");
+            let section = positional[0].trim().to_lowercase();
+            let filter = positional[1..].join(" ");
             if section.is_empty() || filter.trim().is_empty() {
                 return Err((
                     EXIT_USAGE,
@@ -544,7 +600,113 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                     json_flag,
                 ));
             }
-            CliCommand::Plan { section, filter }
+            CliCommand::Plan {
+                section,
+                filter,
+                min_age_days,
+            }
+        }
+        "cleaners" => {
+            let Some(action) = sub_args.first().map(|s| s.to_lowercase()) else {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]".to_string(),
+                    json_flag,
+                ));
+            };
+            let mut category: Option<String> = None;
+            let mut min_age_days: Option<u64> = None;
+            let mut j = 1usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--category" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --category requires a cleaner category name".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        category = Some(val.trim().to_lowercase());
+                        j += 2;
+                    }
+                    "--min-age" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --min-age requires a non-negative integer number of days"
+                                    .to_string(),
+                                json_flag,
+                            ));
+                        };
+                        let days = val.parse::<u64>().map_err(|_| {
+                            (
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                format!("Invalid --min-age value '{}'", val),
+                                json_flag,
+                            )
+                        })?;
+                        min_age_days = Some(days);
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas cleaners`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            match action.as_str() {
+                "scan" => CliCommand::CleanersScan {
+                    category,
+                    min_age_days,
+                },
+                "plan" => CliCommand::CleanersPlan {
+                    category,
+                    min_age_days,
+                },
+                other => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!(
+                            "Unknown cleaners subcommand '{}'. Expected: scan, plan",
+                            other
+                        ),
+                        json_flag,
+                    ));
+                }
+            }
+        }
+        "completions" => {
+            if sub_args.len() != 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas completions <powershell|bash|zsh|fish>".to_string(),
+                    json_flag,
+                ));
+            }
+            let shell = sub_args[0].trim().to_lowercase();
+            if !matches!(shell.as_str(), "powershell" | "bash" | "zsh" | "fish") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported shell '{}'. Expected: powershell, bash, zsh, fish",
+                        shell
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Completions { shell }
         }
         "clean" => {
             let mut plan_id: Option<String> = None;
@@ -755,9 +917,11 @@ SERVER MODE (default when no subcommand is given):\n\
 \n\
 CLI SUBCOMMANDS:\n\
   atlas scan [--category <storage|system|git|software|classify|all>] [--json]\n\
-  atlas plan <section> \"<filter>\" [--json]\n\
+  atlas plan <section> \"<filter>\" [--min-age <days>] [--json]\n\
   atlas clean --plan <id> --items <id1,id2> [--dry-run | --apply] [--json]\n\
       (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
+  atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
+  atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
   atlas restore (--last | --session <id>) [--json]\n\
   atlas status [--json]\n\
@@ -795,12 +959,34 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
         }
     };
 
+    if parsed.portable || is_portable_mode() {
+        set_portable_mode(true);
+    }
+
     let data_dir = match parsed.data_dir_override {
         Some(dir) => {
             let _ = ensure_data_dirs(&dir);
             dir
         }
-        None => resolve_data_dir(parsed.portable),
+        None => {
+            let dir = resolve_data_dir_path(parsed.portable);
+            if !matches!(
+                parsed.command,
+                CliCommand::Help | CliCommand::Version | CliCommand::Completions { .. }
+            ) {
+                if let Err(e) = ensure_writable_data_dir(&dir) {
+                    let outcome = CliOutcome::err(
+                        EXIT_ERROR,
+                        "DATA_DIR_NOT_WRITABLE",
+                        e.to_string(),
+                        parsed.json,
+                    );
+                    outcome.print();
+                    return outcome.exit_code;
+                }
+            }
+            dir
+        }
     };
 
     if matches!(parsed.command, CliCommand::Mcp) {
@@ -827,13 +1013,26 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             CliOutcome::ok(json!({ "version": v }), format!("atlas {}", v), json_mode)
         }
         CliCommand::Scan { category } => cmd_scan(data_dir, category, json_mode),
-        CliCommand::Plan { section, filter } => cmd_plan(data_dir, section, filter, json_mode),
+        CliCommand::Plan {
+            section,
+            filter,
+            min_age_days,
+        } => cmd_plan(data_dir, section, filter, *min_age_days, json_mode),
         CliCommand::Clean {
             plan_id,
             item_ids,
             apply,
             ..
         } => cmd_clean(data_dir, plan_id, item_ids, *apply, json_mode),
+        CliCommand::CleanersScan {
+            category,
+            min_age_days,
+        } => cmd_cleaners_scan(category.as_deref(), *min_age_days, json_mode),
+        CliCommand::CleanersPlan {
+            category,
+            min_age_days,
+        } => cmd_cleaners_plan(data_dir, category.as_deref(), *min_age_days, json_mode),
+        CliCommand::Completions { shell } => cmd_completions(shell, json_mode),
         CliCommand::History { limit } => cmd_history(data_dir, *limit, json_mode),
         CliCommand::Restore { last, session_id } => {
             cmd_restore(data_dir, *last, session_id.as_deref(), json_mode)
@@ -902,8 +1101,53 @@ fn cmd_scan(data_dir: &Path, category: &str, json_mode: bool) -> CliOutcome {
     CliOutcome::ok(data, human, json_mode)
 }
 
-fn cmd_plan(data_dir: &Path, section: &str, filter: &str, json_mode: bool) -> CliOutcome {
-    let (stored, mut response) = build_section_plan_with_store(data_dir, section, filter);
+fn filter_plan_items_by_min_age(items: &mut Vec<PlannedItem>, min_age_days: u64) {
+    if min_age_days == 0 {
+        return;
+    }
+    let cutoff = unix_now_secs().saturating_sub(min_age_days.saturating_mul(86_400));
+    items.retain(|it| {
+        let mtime = it.snapshot_mtime_secs.or_else(|| {
+            fs::symlink_metadata(Path::new(&it.target))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        });
+        match mtime {
+            Some(mt) => mt <= cutoff,
+            None => false,
+        }
+    });
+}
+
+fn cmd_plan(
+    data_dir: &Path,
+    section: &str,
+    filter: &str,
+    min_age_days: Option<u64>,
+    json_mode: bool,
+) -> CliOutcome {
+    let effective_filter = match min_age_days {
+        Some(days) if !filter.to_lowercase().contains("day") => {
+            format!("{} older than {} days", filter, days)
+        }
+        _ => filter.to_string(),
+    };
+    let (mut stored, mut response) =
+        build_section_plan_with_store(data_dir, section, &effective_filter);
+    if let Some(days) = min_age_days {
+        filter_plan_items_by_min_age(&mut stored.items, days);
+        let kept_ids: HashSet<String> = stored.items.iter().map(|i| i.id.clone()).collect();
+        if let Some(arr) = response.get_mut("items").and_then(|v| v.as_array_mut()) {
+            arr.retain(|item| {
+                item.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| kept_ids.contains(id))
+                    .unwrap_or(false)
+            });
+        }
+    }
     if let Err(e) = save_persisted_plan(data_dir, &stored) {
         return CliOutcome::err(EXIT_ERROR, "PLAN_PERSIST_FAILED", e, json_mode);
     }
@@ -922,6 +1166,9 @@ fn cmd_plan(data_dir: &Path, section: &str, filter: &str, json_mode: bool) -> Cl
 
     if let Some(obj) = response.as_object_mut() {
         obj.insert("expires_in_secs".to_string(), json!(PLAN_TTL.as_secs()));
+        if let Some(days) = min_age_days {
+            obj.insert("min_age_days".to_string(), json!(days));
+        }
         obj.insert(
             "next_step".to_string(),
             json!(format!(
@@ -934,7 +1181,7 @@ fn cmd_plan(data_dir: &Path, section: &str, filter: &str, json_mode: bool) -> Cl
     let mut lines = vec![
         format!("Plan ID   : {}", stored.plan_id),
         format!("Section   : {}", section),
-        format!("Filter    : {}", filter),
+        format!("Filter    : {}", effective_filter),
         format!(
             "Items     : {} total ({} actionable, {} blocked)",
             item_count, actionable_count, blocked_count
@@ -967,6 +1214,283 @@ fn cmd_plan(data_dir: &Path, section: &str, filter: &str, json_mode: bool) -> Cl
     ));
 
     CliOutcome::ok(response, lines.join("\n"), json_mode)
+}
+
+fn cmd_cleaners_scan(
+    category: Option<&str>,
+    min_age_days: Option<u64>,
+    json_mode: bool,
+) -> CliOutcome {
+    let opts = CleanerOptions {
+        min_age_days,
+        scan_roots: Vec::new(),
+    };
+    let report = scan_cleaners(category, &opts);
+    let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+
+    let mut lines = vec![format!(
+        "Cleaners scan: {} items across {} categories ({:.2} MB cleanable)",
+        report.total_items,
+        report.reports.len(),
+        report.total_cleanable_mb
+    )];
+    for rep in &report.reports {
+        lines.push(format!(
+            "  - {:<14} {:>4} items | {:>8.2} MB (min_age={}d)",
+            rep.cleaner, rep.item_count, rep.total_cleanable_mb, rep.min_age_days
+        ));
+    }
+    lines.push("Dry-run only. Use `atlas cleaners plan [--category ...] [--min-age ...]` to generate a confirmable plan.".to_string());
+
+    CliOutcome::ok(data, lines.join("\n"), json_mode)
+}
+
+fn cmd_cleaners_plan(
+    data_dir: &Path,
+    category: Option<&str>,
+    min_age_days: Option<u64>,
+    json_mode: bool,
+) -> CliOutcome {
+    let opts = CleanerOptions {
+        min_age_days,
+        scan_roots: Vec::new(),
+    };
+    let (stored, mut response) = build_cleaner_plan(category, &opts, Some(data_dir));
+    if let Err(e) = save_persisted_plan(data_dir, &stored) {
+        return CliOutcome::err(EXIT_ERROR, "PLAN_PERSIST_FAILED", e, json_mode);
+    }
+
+    let actionable = stored
+        .items
+        .iter()
+        .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+        .count();
+    let blocked = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_some())
+        .count();
+
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("dry_run".to_string(), json!(true));
+        obj.insert("expires_in_secs".to_string(), json!(PLAN_TTL.as_secs()));
+        obj.insert(
+            "next_step".to_string(),
+            json!(format!(
+                "Review items, then run: atlas clean --plan {} --items <id1,id2> --apply",
+                stored.plan_id
+            )),
+        );
+    }
+
+    let mut lines = vec![
+        format!("Plan ID   : {}", stored.plan_id),
+        format!("Category  : {}", category.unwrap_or("all")),
+        format!(
+            "Items     : {} total ({} actionable, {} blocked)",
+            stored.items.len(),
+            actionable,
+            blocked
+        ),
+        format!("Expires   : {}s", PLAN_TTL.as_secs()),
+    ];
+    for it in stored.items.iter().take(25) {
+        let status = match &it.blocked_reason {
+            Some(r) => format!("BLOCKED ({})", r),
+            None => format!("{} | {:.2} MB", it.risk, it.size_mb),
+        };
+        lines.push(format!(
+            "  - [{}] {} -> {} ({})",
+            it.id, it.kind, it.target, status
+        ));
+    }
+    lines.push(format!(
+        "Dry-run preview: atlas clean --plan {} --items <id1,id2>",
+        stored.plan_id
+    ));
+    lines.push(format!(
+        "Apply (human confirm): atlas clean --plan {} --items <id1,id2> --apply",
+        stored.plan_id
+    ));
+
+    CliOutcome::ok(response, lines.join("\n"), json_mode)
+}
+
+/// Generates shell completion scripts for PowerShell, Bash, Zsh, or Fish covering all
+/// current ATLAS subcommands and flags.
+pub fn generate_completions(shell: &str) -> Result<String, String> {
+    match shell.trim().to_lowercase().as_str() {
+        "powershell" => Ok(r#"# ATLAS PowerShell completion — add to $PROFILE:
+# atlas completions powershell | Out-String | Invoke-Expression
+Register-ArgumentCompleter -Native -CommandName 'atlas' -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $subcommands = @('scan', 'plan', 'clean', 'cleaners', 'completions', 'history', 'restore', 'status', 'selftest', 'mcp', 'help')
+    $globalFlags = @('--json', '--portable', '--data-dir', '--port', '--no-browser', '--bench', '--help', '--version')
+    $tokens = $commandAst.ToString().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+    $candidates = if ($tokens.Count -le 2 -and -not $wordToComplete.StartsWith('-')) {
+        $subcommands
+    } else {
+        switch ($tokens[1]) {
+            'scan' { @('--category', 'storage', 'system', 'git', 'software', 'classify', 'all') + $globalFlags }
+            'plan' { @('--min-age', 'duplicates', 'storage', 'forgotten_files', 'unnecessary_files', 'projects', 'git_repos', 'worktrees') + $globalFlags }
+            'clean' { @('--plan', '--items', '--dry-run', '--apply') + $globalFlags }
+            'cleaners' { @('scan', 'plan', '--category', '--min-age', 'windows', 'packages', 'ai_models', 'pro_apps', 'compress') + $globalFlags }
+            'completions' { @('powershell', 'bash', 'zsh', 'fish') }
+            'history' { @('--limit') + $globalFlags }
+            'restore' { @('--last', '--session') + $globalFlags }
+            default { $subcommands + $globalFlags }
+        }
+    }
+    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#
+        .to_string()),
+        "bash" => Ok(r#"# ATLAS Bash completion — add to ~/.bashrc:
+# eval "$(atlas completions bash)"
+_atlas_completions() {
+    local cur prev subcmd
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    subcmd="${COMP_WORDS[1]}"
+    local subcommands="scan plan clean cleaners completions history restore status selftest mcp help"
+    local global_flags="--json --portable --data-dir --port --no-browser --bench --help --version"
+
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${subcommands} ${global_flags}" -- "${cur}") )
+        return 0
+    fi
+
+    case "${subcmd}" in
+        scan)
+            COMPREPLY=( $(compgen -W "--category storage system git software classify all ${global_flags}" -- "${cur}") )
+            ;;
+        plan)
+            COMPREPLY=( $(compgen -W "--min-age duplicates storage forgotten_files unnecessary_files projects git_repos worktrees ${global_flags}" -- "${cur}") )
+            ;;
+        clean)
+            COMPREPLY=( $(compgen -W "--plan --items --dry-run --apply ${global_flags}" -- "${cur}") )
+            ;;
+        cleaners)
+            COMPREPLY=( $(compgen -W "scan plan --category --min-age windows packages ai_models pro_apps compress ${global_flags}" -- "${cur}") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "powershell bash zsh fish" -- "${cur}") )
+            ;;
+        history)
+            COMPREPLY=( $(compgen -W "--limit ${global_flags}" -- "${cur}") )
+            ;;
+        restore)
+            COMPREPLY=( $(compgen -W "--last --session ${global_flags}" -- "${cur}") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "${global_flags}" -- "${cur}") )
+            ;;
+    esac
+}
+complete -F _atlas_completions atlas
+"#
+        .to_string()),
+        "zsh" => Ok(r#"#compdef atlas
+# ATLAS Zsh completion — add to ~/.zshrc:
+# eval "$(atlas completions zsh)"
+_atlas() {
+    local -a subcommands
+    subcommands=(
+        'scan:Run an ATLAS audit scan'
+        'plan:Build a dry-run cleanup plan'
+        'clean:Preview or apply a cleanup plan'
+        'cleaners:Scan or plan specialized cleaners'
+        'completions:Generate shell completion scripts'
+        'history:Show cleanup and restore journal history'
+        'restore:Restore recycled items from a session'
+        'status:Show ATLAS status and dataset freshness'
+        'selftest:Run isolated safety self-checks'
+        'mcp:Start read-only JSON-RPC MCP server over stdio'
+        'help:Show usage information'
+    )
+    _arguments -C \
+        '--json[Emit structured JSON envelope]' \
+        '--portable[Store data next to atlas.exe]' \
+        '--data-dir[Override data directory]:dir:_files -/' \
+        '--port[Server port]:port:' \
+        '--no-browser[Do not auto-open browser]' \
+        '1:command:->cmds' \
+        '*::arg:->args'
+
+    case "$state" in
+        cmds)
+            _describe 'command' subcommands
+            ;;
+        args)
+            case "$words[1]" in
+                scan) _arguments '--category[Scan category]:cat:(storage system git software classify all)' ;;
+                plan) _arguments '--min-age[Minimum file age in days]:days:' ;;
+                clean) _arguments '--plan[Plan ID]:id:' '--items[Comma-separated item IDs]:ids:' '--dry-run[Preview only]' '--apply[Move confirmed items to Recycle Bin]' ;;
+                cleaners) _arguments '1:action:(scan plan)' '--category[Cleaner category]:cat:(windows packages ai_models pro_apps compress)' '--min-age[Minimum age in days]:days:' ;;
+                completions) _arguments '1:shell:(powershell bash zsh fish)' ;;
+                history) _arguments '--limit[Maximum sessions]:n:' ;;
+                restore) _arguments '--last[Restore last session]' '--session[Session ID]:id:' ;;
+            esac
+            ;;
+    esac
+}
+compdef _atlas atlas
+"#
+        .to_string()),
+        "fish" => Ok(r#"# ATLAS Fish completion — save to ~/.config/fish/completions/atlas.fish:
+# atlas completions fish > ~/.config/fish/completions/atlas.fish
+set -l atlas_cmds scan plan clean cleaners completions history restore status selftest mcp help
+complete -c atlas -f
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "scan" -d "Run an ATLAS audit scan"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "plan" -d "Build a dry-run cleanup plan"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "clean" -d "Preview or apply a cleanup plan"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "cleaners" -d "Scan or plan specialized cleaners"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "completions" -d "Generate shell completion scripts"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "history" -d "Show cleanup journal history"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "restore" -d "Restore recycled items"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "status" -d "Show ATLAS status"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "selftest" -d "Run safety self-checks"
+complete -c atlas -n "not __fish_seen_subcommand_from $atlas_cmds" -a "mcp" -d "Start read-only MCP server"
+complete -c atlas -l json -d "Emit structured JSON envelope"
+complete -c atlas -l portable -d "Use portable data directory next to atlas.exe"
+complete -c atlas -l data-dir -r -d "Override ATLAS data directory"
+complete -c atlas -n "__fish_seen_subcommand_from scan" -l category -xa "storage system git software classify all"
+complete -c atlas -n "__fish_seen_subcommand_from plan" -l min-age -r -d "Minimum age in days"
+complete -c atlas -n "__fish_seen_subcommand_from clean" -l plan -r -d "Plan ID"
+complete -c atlas -n "__fish_seen_subcommand_from clean" -l items -r -d "Comma-separated item IDs"
+complete -c atlas -n "__fish_seen_subcommand_from clean" -l dry-run -d "Preview only"
+complete -c atlas -n "__fish_seen_subcommand_from clean" -l apply -d "Apply confirmed plan to Recycle Bin"
+complete -c atlas -n "__fish_seen_subcommand_from cleaners" -a "scan plan"
+complete -c atlas -n "__fish_seen_subcommand_from cleaners" -l category -xa "windows packages ai_models pro_apps compress"
+complete -c atlas -n "__fish_seen_subcommand_from cleaners" -l min-age -r -d "Minimum age in days"
+complete -c atlas -n "__fish_seen_subcommand_from completions" -a "powershell bash zsh fish"
+complete -c atlas -n "__fish_seen_subcommand_from history" -l limit -r -d "Maximum sessions"
+complete -c atlas -n "__fish_seen_subcommand_from restore" -l last -d "Restore last restorable session"
+complete -c atlas -n "__fish_seen_subcommand_from restore" -l session -r -d "Restore specific session ID"
+"#
+        .to_string()),
+        other => Err(format!(
+            "Unsupported shell '{}'. Expected: powershell, bash, zsh, fish",
+            other
+        )),
+    }
+}
+
+fn cmd_completions(shell: &str, json_mode: bool) -> CliOutcome {
+    match generate_completions(shell) {
+        Ok(script) => CliOutcome::ok(
+            json!({
+                "shell": shell,
+                "script": script,
+            }),
+            script,
+            json_mode,
+        ),
+        Err(msg) => CliOutcome::err(EXIT_USAGE, "INVALID_SHELL", msg, json_mode),
+    }
 }
 
 fn cmd_clean(
@@ -1626,6 +2150,67 @@ pub fn mcp_tools_schema() -> Value {
                 "additionalProperties": false
             },
             "annotations": ro_annotations
+        },
+        {
+            "name": "cleaners_scan",
+            "description": "Read-only scan of ATLAS specialized cleaners (windows, packages, ai_models, pro_apps, compress) without modifying any files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional cleaner category (windows, packages, ai_models, pro_apps, compress). Omit to scan all."
+                    },
+                    "min_age_days": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3650,
+                        "description": "Optional minimum unmodified age in days"
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro_annotations
+        },
+        {
+            "name": "what_grew",
+            "description": "Read-only folder growth diff comparing the latest ATLAS storage snapshot against the previous scan or last week.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "baseline": {
+                        "type": "string",
+                        "enum": ["last_scan", "last_week"],
+                        "default": "last_scan",
+                        "description": "Snapshot baseline to compare against"
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro_annotations
+        }
+    ])
+}
+
+pub fn mcp_resources_schema() -> Value {
+    json!([
+        {
+            "uri": "atlas://summary",
+            "name": "ATLAS Summary",
+            "description": "Read-only JSON summary of the latest ATLAS PC audit and KPIs.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "atlas://storage",
+            "name": "ATLAS Storage",
+            "description": "Read-only JSON storage breakdown, drives, and largest folders from the latest scan.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "atlas://history",
+            "name": "ATLAS History",
+            "description": "Read-only JSON history of past ATLAS cleanup and restore journal sessions.",
+            "mimeType": "application/json"
         }
     ])
 }
@@ -1683,6 +2268,10 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                 "capabilities": {
                     "tools": {
                         "listChanged": false
+                    },
+                    "resources": {
+                        "subscribe": false,
+                        "listChanged": false
                     }
                 },
                 "serverInfo": {
@@ -1693,6 +2282,56 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
             }),
         )),
         "ping" => Some(jsonrpc_ok(resp_id, json!({}))),
+        "resources/list" => Some(jsonrpc_ok(
+            resp_id,
+            json!({
+                "resources": mcp_resources_schema()
+            }),
+        )),
+        "resources/read" => {
+            let uri = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .trim();
+            let payload = match uri {
+                "atlas://summary" => {
+                    safe_read_json(&data_dir.join("summary.json")).unwrap_or_else(|| json!({}))
+                }
+                "atlas://storage" => {
+                    safe_read_json(&data_dir.join("storage.json")).unwrap_or_else(|| json!({}))
+                }
+                "atlas://history" => {
+                    let hist = journal::read_history(data_dir, Some(50));
+                    serde_json::to_value(&hist).unwrap_or_else(|_| json!({}))
+                }
+                _ => {
+                    return Some(jsonrpc_err(
+                        resp_id,
+                        -32602,
+                        format!(
+                            "Unknown MCP resource URI '{}'. Available: {}",
+                            uri,
+                            MCP_READONLY_RESOURCES.join(", ")
+                        ),
+                    ));
+                }
+            };
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+            Some(jsonrpc_ok(
+                resp_id,
+                json!({
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }
+                    ]
+                }),
+            ))
+        }
         "tools/list" => Some(jsonrpc_ok(
             resp_id,
             json!({
@@ -1808,6 +2447,31 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                         .map(|n| (n as usize).clamp(1, 100));
                     let hist = journal::read_history(data_dir, limit);
                     let payload = serde_json::to_value(&hist).unwrap_or_else(|_| json!({}));
+                    Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
+                }
+                "cleaners_scan" => {
+                    let category = arguments
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let min_age_days = arguments.get("min_age_days").and_then(|v| v.as_u64());
+                    let opts = CleanerOptions {
+                        min_age_days,
+                        scan_roots: Vec::new(),
+                    };
+                    let report = scan_cleaners(category, &opts);
+                    let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+                    Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
+                }
+                "what_grew" => {
+                    let baseline_raw = arguments.get("baseline").and_then(|v| v.as_str());
+                    let baseline = match DiffBaseline::parse(baseline_raw) {
+                        Ok(b) => b,
+                        Err(e) => return Some(jsonrpc_err(resp_id, -32602, e)),
+                    };
+                    let diff = compute_snapshot_diff(data_dir, baseline);
+                    let payload = serde_json::to_value(&diff).unwrap_or_else(|_| json!({}));
                     Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
                 }
                 unknown => Some(jsonrpc_err(
@@ -1927,9 +2591,58 @@ mod tests {
             CliCommand::Plan {
                 section: "duplicates".to_string(),
                 filter: "older than 30 days".to_string(),
+                min_age_days: None,
             }
         );
         assert!(plan.json);
+
+        let plan_age = parse_cli_args(&s(&["plan", "storage", "large files", "--min-age", "45"]))
+            .expect("parse plan --min-age");
+        assert_eq!(
+            plan_age.command,
+            CliCommand::Plan {
+                section: "storage".to_string(),
+                filter: "large files".to_string(),
+                min_age_days: Some(45),
+            }
+        );
+
+        let cleaners_scan = parse_cli_args(&s(&[
+            "cleaners",
+            "scan",
+            "--category",
+            "packages",
+            "--min-age",
+            "14",
+            "--json",
+        ]))
+        .expect("parse cleaners scan");
+        assert_eq!(
+            cleaners_scan.command,
+            CliCommand::CleanersScan {
+                category: Some("packages".to_string()),
+                min_age_days: Some(14),
+            }
+        );
+        assert!(cleaners_scan.json);
+
+        let cleaners_plan = parse_cli_args(&s(&["cleaners", "plan", "--category", "pro_apps"]))
+            .expect("parse cleaners plan");
+        assert_eq!(
+            cleaners_plan.command,
+            CliCommand::CleanersPlan {
+                category: Some("pro_apps".to_string()),
+                min_age_days: None,
+            }
+        );
+
+        let comp = parse_cli_args(&s(&["completions", "powershell"])).expect("parse completions");
+        assert_eq!(
+            comp.command,
+            CliCommand::Completions {
+                shell: "powershell".to_string()
+            }
+        );
 
         let clean_dry = parse_cli_args(&s(&[
             "clean",
@@ -2102,14 +2815,14 @@ mod tests {
             json!(MCP_PROTOCOL_VERSION)
         );
 
-        // tools/list must return EXACTLY the 5 read-only tools
+        // tools/list must return EXACTLY the 7 read-only tools
         let list = handle_mcp_request(
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
             &data_dir,
         )
         .expect("list reply");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 7);
         let names: Vec<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap_or(""))
@@ -2121,7 +2834,9 @@ mod tests {
                 "top_folders",
                 "duplicates",
                 "plan_cleanup",
-                "history"
+                "history",
+                "cleaners_scan",
+                "what_grew"
             ]
         );
         for t in tools {
@@ -2189,5 +2904,196 @@ mod tests {
         assert!(passed, "selftest failed: {}", report);
         assert_eq!(report["all_passed"], json!(true));
         assert!(report["total_checks"].as_u64().unwrap_or(0) >= 7);
+    }
+
+    #[test]
+    fn completions_smoke_test_all_four_shells() {
+        let data_dir = make_temp_dir("atlas_completions_smoke");
+        for shell in ["powershell", "bash", "zsh", "fish"] {
+            let outcome = execute_cli_command(
+                &CliCommand::Completions {
+                    shell: shell.to_string(),
+                },
+                &data_dir,
+                false,
+            );
+            assert_eq!(outcome.exit_code, EXIT_OK, "shell {} failed", shell);
+            assert!(
+                !outcome.human_text.trim().is_empty(),
+                "shell {} produced empty output",
+                shell
+            );
+            assert!(
+                outcome.human_text.contains("cleaners")
+                    && outcome.human_text.contains("completions")
+                    && outcome.human_text.contains("min-age"),
+                "shell {} missing expected subcommands/flags",
+                shell
+            );
+        }
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
+        let base = make_temp_dir("atlas_plan_min_age");
+        let data_dir = base.join("data");
+        ensure_data_dirs(&data_dir).unwrap();
+
+        let fresh = base.join("fresh.log");
+        let old = base.join("old.log");
+        fs::write(&fresh, b"fresh").unwrap();
+        fs::write(&old, b"old").unwrap();
+
+        // Set `old.log` mtime to 60 days ago
+        let sixty_days_ago = SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(sixty_days_ago)
+            .unwrap();
+
+        let mut items = vec![
+            PlannedItem {
+                id: "F1".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "fresh.log".to_string(),
+                target: fresh.to_string_lossy().to_string(),
+                size_mb: 0.1,
+                reason: "test".to_string(),
+                risk: "safe".to_string(),
+                category: "temp".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: Some(5),
+                snapshot_mtime_secs: None,
+            },
+            PlannedItem {
+                id: "O1".to_string(),
+                kind: "recycle_file".to_string(),
+                label: "old.log".to_string(),
+                target: old.to_string_lossy().to_string(),
+                size_mb: 0.1,
+                reason: "test".to_string(),
+                risk: "safe".to_string(),
+                category: "temp".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: Some(3),
+                snapshot_mtime_secs: None,
+            },
+        ];
+
+        filter_plan_items_by_min_age(&mut items, 30);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "O1");
+
+        // `atlas cleaners plan` must produce a dry-run persisted plan
+        let cplan = execute_cli_command(
+            &CliCommand::CleanersPlan {
+                category: Some("pro_apps".to_string()),
+                min_age_days: Some(30),
+            },
+            &data_dir,
+            true,
+        );
+        assert_eq!(cplan.exit_code, EXIT_OK);
+        assert_eq!(cplan.envelope.data["dry_run"], json!(true));
+        assert!(cplan.envelope.data["plan_id"].as_str().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_resources_and_cleaners_what_grew_tools_are_readonly() {
+        let base = make_temp_dir("atlas_mcp_resources");
+        let data_dir = base.join("data");
+        ensure_data_dirs(&data_dir).unwrap();
+        atomic_write_json(&data_dir.join("summary.json"), &json!({"score": 95})).unwrap();
+        atomic_write_json(&data_dir.join("storage.json"), &json!({"drives": []})).unwrap();
+
+        // resources/list
+        let rlist = handle_mcp_request(
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"}),
+            &data_dir,
+        )
+        .expect("resources/list");
+        let uris: Vec<&str> = rlist["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert_eq!(
+            uris,
+            vec!["atlas://summary", "atlas://storage", "atlas://history"]
+        );
+
+        // resources/read for all 3 URIs
+        for uri in ["atlas://summary", "atlas://storage", "atlas://history"] {
+            let rread = handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "resources/read",
+                    "params": { "uri": uri }
+                }),
+                &data_dir,
+            )
+            .expect("resources/read");
+            assert!(rread.get("error").is_none(), "error reading {}", uri);
+            let contents = rread["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents[0]["uri"], json!(uri));
+            assert_eq!(contents[0]["mimeType"], json!("application/json"));
+        }
+
+        // Unknown resource URI -> JSON-RPC error
+        let bad_uri = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": "atlas://secret" }
+            }),
+            &data_dir,
+        )
+        .expect("bad uri error");
+        assert!(bad_uri.get("error").is_some());
+
+        // tools/call what_grew
+        let wg = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "what_grew", "arguments": { "baseline": "last_scan" } }
+            }),
+            &data_dir,
+        )
+        .expect("what_grew");
+        assert!(wg.get("error").is_none());
+        assert_eq!(
+            wg["result"]["structuredContent"]["baseline"],
+            json!("last_scan")
+        );
+
+        // tools/call cleaners_scan
+        let cs = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "cleaners_scan", "arguments": { "category": "pro_apps", "min_age_days": 30 } }
+            }),
+            &data_dir,
+        )
+        .expect("cleaners_scan");
+        assert!(cs.get("error").is_none());
+        assert!(cs["result"]["structuredContent"]["reports"].is_array());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

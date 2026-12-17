@@ -12,7 +12,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const INDEX_MAGIC: &[u8; 4] = b"ATLX";
 const INDEX_VERSION: u32 = 1;
+/// Hard upper bound on decompressed LZ4 index size (512 MiB) to prevent OOM on
+/// corrupted or maliciously crafted index headers.
+pub const MAX_INDEX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Decompresses a size-prepended LZ4 index payload while strictly enforcing `max_bytes`.
+pub fn decompress_index_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    if compressed.len() < 4 {
+        return Err("corrupted LZ4 index: payload shorter than 4-byte size header".to_string());
+    }
+    let declared_size =
+        u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]) as usize;
+    if declared_size > max_bytes {
+        return Err(format!(
+            "LZ4 index declared decompressed size ({} bytes) exceeds safety cap ({} bytes)",
+            declared_size, max_bytes
+        ));
+    }
+    lz4_flex::decompress(&compressed[4..], declared_size)
+        .map_err(|e| format!("failed to decompress LZ4 index: {}", e))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedEntry {
@@ -217,17 +237,9 @@ impl VolumeIndex {
             return Err(format!("failed to write temp index: {}", e));
         }
 
-        if let Err(e) = fs::rename(&tmp, &target) {
-            if target.exists() {
-                let _ = fs::remove_file(&target);
-                if let Err(e2) = fs::rename(&tmp, &target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("failed to commit index file: {}", e2));
-                }
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("failed to rename index file: {}", e));
-            }
+        if let Err(e) = crate::paths::atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to commit index file atomically: {}", e));
         }
 
         Ok(target)
@@ -246,8 +258,7 @@ impl VolumeIndex {
         }
         let compressed =
             fs::read(&target).map_err(|e| format!("failed to read index file: {}", e))?;
-        let raw = lz4_flex::decompress_size_prepended(&compressed)
-            .map_err(|e| format!("failed to decompress LZ4 index: {}", e))?;
+        let raw = decompress_index_bounded(&compressed, MAX_INDEX_DECOMPRESSED_BYTES)?;
         let idx = Self::decode_binary(&raw)?;
         if idx.volume_serial != volume_serial || idx.journal_id != journal_id {
             return Ok(None);
@@ -640,5 +651,24 @@ mod tests {
         assert_eq!(summary2.folder_deltas[0].delta_bytes, -2048);
         assert_eq!(summary2.folder_deltas[0].new_total_bytes, 10000);
         assert_eq!(summary2.folder_deltas[0].files_delta, -1);
+    }
+
+    #[test]
+    fn decompress_index_bounded_rejects_oversized_and_corrupt_payloads() {
+        // Too short (< 4 bytes)
+        let err_short = decompress_index_bounded(&[1, 2], 1024).unwrap_err();
+        assert!(err_short.contains("shorter than 4-byte"));
+
+        // Crafted header claiming 1 GiB when cap is 1 MiB -> must fail before allocating
+        let mut oversized = (1024u32 * 1024 * 1024).to_le_bytes().to_vec();
+        oversized.extend_from_slice(&[0u8; 16]);
+        let err_cap = decompress_index_bounded(&oversized, 1024 * 1024).unwrap_err();
+        assert!(err_cap.contains("exceeds safety cap"));
+
+        // Corrupt LZ4 body with small declared size -> clean error
+        let mut corrupt = 64u32.to_le_bytes().to_vec();
+        corrupt.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let err_corrupt = decompress_index_bounded(&corrupt, 1024).unwrap_err();
+        assert!(err_corrupt.contains("failed to decompress LZ4 index"));
     }
 }

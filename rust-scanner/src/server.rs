@@ -1,13 +1,14 @@
 use crate::action::{
     build_recycle_plan_for_paths_with_data_dir, build_section_plan_with_store,
-    execute_plan_items_with_journal, recycle_paths_with_journal, validate_duplicate_group_recycle,
-    PlanStore,
+    execute_plan_items_with_journal, expected_danger_confirmation_phrase,
+    permanent_delete_paths_with_journal, recycle_paths_with_journal,
+    validate_duplicate_group_recycle, verify_danger_confirmation_phrase, PlanStore,
 };
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry, query_nvidia_smi_live,
 };
-use crate::index::FolderSizeDelta;
+use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::mft;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
@@ -83,7 +84,112 @@ pub struct ScanState {
 struct LiveTelemetryState {
     sys: System,
     networks: Networks,
+    last_disk_io: Option<(u64, u64)>,
     last_tick: Instant,
+}
+
+/// Samples cumulative Windows physical-disk `(bytes_read, bytes_written)` via
+/// `IOCTL_DISK_PERFORMANCE` across `\\.\PhysicalDrive0..15` (unprivileged, WMI-free).
+#[cfg(windows)]
+fn sample_windows_disk_io_bytes() -> Option<(u64, u64)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let mut total_read: u64 = 0;
+    let mut total_written: u64 = 0;
+    let mut any_ok = false;
+    let mut consecutive_misses = 0u8;
+
+    for idx in 0..16u32 {
+        let dev = format!(r"\\.\PhysicalDrive{}", idx);
+        let wide: Vec<u16> = OsStr::new(&dev)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0, // metadata/IOCTL query without requiring admin write access
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            consecutive_misses += 1;
+            if consecutive_misses >= 4 {
+                break;
+            }
+            continue;
+        }
+        consecutive_misses = 0;
+
+        let mut perf: DISK_PERFORMANCE = unsafe { std::mem::zeroed() };
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_PERFORMANCE,
+                std::ptr::null(),
+                0,
+                (&mut perf as *mut DISK_PERFORMANCE).cast(),
+                std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+
+        if ok != 0 {
+            any_ok = true;
+            if perf.BytesRead > 0 {
+                total_read = total_read.saturating_add(perf.BytesRead as u64);
+            }
+            if perf.BytesWritten > 0 {
+                total_written = total_written.saturating_add(perf.BytesWritten as u64);
+            }
+        }
+    }
+
+    if any_ok {
+        Some((total_read, total_written))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn sample_windows_disk_io_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+/// Computes `(disk_read_mb_s, disk_write_mb_s)` from consecutive cumulative byte counters.
+/// Safely returns `(0.0, 0.0)` on initial sample, missing counters, non-positive interval,
+/// or counter wraparound/reset (`curr < prev`).
+pub fn compute_disk_throughput_mb_s(
+    prev: Option<(u64, u64)>,
+    curr: Option<(u64, u64)>,
+    dt_secs: f64,
+) -> (f64, f64) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (Some((pr, pw)), Some((cr, cw))) = (prev, curr) else {
+        return (0.0, 0.0);
+    };
+    let dr = cr.saturating_sub(pr);
+    let dw = cw.saturating_sub(pw);
+    let read_mb_s = round_dp((dr as f64) / 1_048_576.0 / dt_secs, 3).max(0.0);
+    let write_mb_s = round_dp((dw as f64) / 1_048_576.0 / dt_secs, 3).max(0.0);
+    (read_mb_s, write_mb_s)
 }
 
 pub struct AppState {
@@ -126,6 +232,7 @@ impl AppState {
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
+                last_disk_io: sample_windows_disk_io_bytes(),
                 last_tick: Instant::now(),
             }),
         })
@@ -237,6 +344,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
+        .route("/api/danger/delete", post(api_danger_delete))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))
         .route(
             "/api/section-prompt/execute",
@@ -316,6 +424,140 @@ impl Stream for MpscSseStream {
     }
 }
 
+/// Broadcasts incremental folder deltas to all subscribed `/api/storage/stream` SSE clients.
+pub fn broadcast_folder_deltas(
+    tx: &broadcast::Sender<FolderSizeDelta>,
+    deltas: Vec<FolderSizeDelta>,
+) -> usize {
+    let mut sent = 0usize;
+    for delta in deltas {
+        if tx.send(delta).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// Spawns a background NTFS USN Journal delta producer that polls fixed NTFS volumes
+/// and broadcasts live `FolderSizeDelta` updates to `/api/storage/stream`.
+/// Returns `None` (graceful degradation) when not running elevated.
+pub fn spawn_usn_delta_producer(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
+    if !mft::is_elevated() {
+        return None;
+    }
+
+    Some(tokio::spawn(async move {
+        struct WatchedVolume {
+            drive: String,
+            index: VolumeIndex,
+        }
+
+        let data_dir = state.data_dir.clone();
+        let mut watched: Vec<WatchedVolume> = tokio::task::spawn_blocking(move || {
+            let mut vols = Vec::new();
+            for letter in b'C'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                let Ok(vol) = mft::query_volume_info(&drive) else {
+                    continue;
+                };
+                if !vol.is_ntfs {
+                    continue;
+                }
+                let Ok(journal) = mft::query_usn_journal(&drive) else {
+                    continue;
+                };
+                let index = VolumeIndex::load(&data_dir, vol.volume_serial, journal.journal_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| VolumeIndex {
+                        version: 1,
+                        volume_serial: vol.volume_serial,
+                        journal_id: journal.journal_id,
+                        last_usn: journal.next_usn,
+                        drive_root: vol.root_path.clone(),
+                        updated_at_unix: mft::unix_now_secs(),
+                        entries: std::collections::HashMap::new(),
+                    });
+                vols.push(WatchedVolume { drive, index });
+            }
+            vols
+        })
+        .await
+        .unwrap_or_default();
+
+        if watched.is_empty() {
+            return;
+        }
+
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            ticker.tick().await;
+            if state.storage_delta_tx.receiver_count() == 0 {
+                continue;
+            }
+
+            let polled = tokio::task::spawn_blocking(move || {
+                let mut out_deltas: Vec<FolderSizeDelta> = Vec::new();
+                let mut surviving = Vec::with_capacity(watched.len());
+                for mut w in watched {
+                    match mft::read_usn_deltas(
+                        &w.drive,
+                        w.index.journal_id,
+                        w.index.last_usn,
+                        mft::DEFAULT_MAX_USN_DELTAS,
+                    ) {
+                        Ok((deltas, new_usn)) => {
+                            if !deltas.is_empty() {
+                                let summary = w.index.apply_deltas(
+                                    &deltas,
+                                    new_usn,
+                                    mft::resolve_file_metadata,
+                                );
+                                out_deltas.extend(summary.folder_deltas);
+                            } else if new_usn > w.index.last_usn {
+                                w.index.last_usn = new_usn;
+                            }
+                            surviving.push(w);
+                        }
+                        Err(mft::MftError::JournalChanged | mft::MftError::DeltasTooLarge(_)) => {
+                            if let Ok(j) = mft::query_usn_journal(&w.drive) {
+                                w.index.journal_id = j.journal_id;
+                                w.index.last_usn = j.next_usn;
+                                surviving.push(w);
+                            }
+                        }
+                        Err(
+                            mft::MftError::NotElevated
+                            | mft::MftError::NotNtfs(_)
+                            | mft::MftError::JournalNotActive,
+                        ) => {
+                            // Gracefully drop volume if USN is unavailable
+                        }
+                        Err(_) => {
+                            surviving.push(w);
+                        }
+                    }
+                }
+                (surviving, out_deltas)
+            })
+            .await;
+
+            match polled {
+                Ok((surviving, deltas)) => {
+                    watched = surviving;
+                    if !deltas.is_empty() {
+                        broadcast_folder_deltas(&state.storage_delta_tx, deltas);
+                    }
+                    if watched.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
 /// WS12 #9: Live treemap SSE stream (`/api/storage/stream`), protected by WS1
 /// token, Host, and Origin/Sec-Fetch-Site middleware.
 async fn api_storage_stream(
@@ -378,6 +620,11 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             0.0
         };
 
+        let curr_disk_io = sample_windows_disk_io_bytes();
+        let (disk_read_mb_s, disk_write_mb_s) =
+            compute_disk_throughput_mb_s(tel.last_disk_io, curr_disk_io, dt);
+        tel.last_disk_io = curr_disk_io;
+
         let (net_rx, net_tx): (u64, u64) =
             tel.networks.iter().fold((0u64, 0u64), |(rx, tx), (_, d)| {
                 (rx + d.received(), tx + d.transmitted())
@@ -396,8 +643,8 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             "ram_used_gb": round_dp((ram_used as f64) / 1_073_741_824.0, 2),
             "ram_total_gb": round_dp((ram_total as f64) / 1_073_741_824.0, 2),
             "swap_percent": swap_pct,
-            "disk_read_mb_s": 0.0,
-            "disk_write_mb_s": 0.0,
+            "disk_read_mb_s": disk_read_mb_s,
+            "disk_write_mb_s": disk_write_mb_s,
             "net_recv_mb_s": recv_mb_s,
             "net_sent_mb_s": sent_mb_s,
             "gpu": gpu,
@@ -783,6 +1030,110 @@ fn resolve_plan_items_from_store(
         ));
     }
     Ok(selected)
+}
+
+#[derive(Deserialize)]
+struct DangerDeleteRequest {
+    confirmed: Option<bool>,
+    confirmation_phrase: Option<String>,
+    paths: Option<Vec<String>>,
+    plan_id: Option<String>,
+    item_ids: Option<Vec<String>>,
+    reason: Option<String>,
+}
+
+/// Issue #60: Strictly opt-in Danger Mode permanent deletion endpoint.
+/// Disabled by default; requires explicit Settings unlock (`danger_mode_enabled: true`),
+/// `confirmed: true`, and exact typed confirmation phrase `PERMANENT DELETE <count> FILES`.
+/// Core OS/system/profile/Git-dirty protections remain enforced on every path.
+async fn api_danger_delete(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DangerDeleteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let settings = load_settings(&state.data_dir);
+    if !settings.danger_mode_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Danger Mode is disabled. Enable it explicitly in Settings before using permanent delete.",
+                "code": "DANGER_MODE_DISABLED"
+            })),
+        );
+    }
+
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+
+    let plan_id_opt = req.plan_id.clone();
+    let targets: Vec<String> = if let Some(ref pid) = req.plan_id {
+        let item_ids = req.item_ids.unwrap_or_default();
+        let items = match resolve_plan_items_from_store(&state, pid, &item_ids) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        items.into_iter().map(|i| i.target).collect()
+    } else {
+        req.paths
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No target paths provided for permanent deletion"})),
+        );
+    }
+
+    let typed = req.confirmation_phrase.as_deref().unwrap_or("");
+    if !verify_danger_confirmation_phrase(typed, targets.len()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Invalid confirmation phrase. Type exactly: {}",
+                    expected_danger_confirmation_phrase(targets.len())
+                ),
+                "expected_phrase": expected_danger_confirmation_phrase(targets.len()),
+                "code": "INVALID_CONFIRMATION_PHRASE"
+            })),
+        );
+    }
+
+    let data_dir = state.data_dir.clone();
+    let reason = req.reason;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut out = permanent_delete_paths_with_journal(
+            &targets,
+            &data_dir,
+            reason.as_deref(),
+            plan_id_opt.as_deref(),
+        );
+        let deleted_ok: Vec<String> = out["results"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| e["ok"].as_bool() == Some(true))
+                    .filter_map(|e| e["path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !deleted_ok.is_empty() {
+            out["sync"] = sync_after_recycle(&deleted_ok, &data_dir);
+        }
+        out
+    })
+    .await
+    .unwrap_or_else(|_| json!({"ok": false, "error": "Permanent delete task failed"}));
+
+    (StatusCode::OK, Json(res))
 }
 
 async fn api_recycle(
@@ -2393,5 +2744,157 @@ mod tests {
         assert_eq!(unconf_resp.status(), StatusCode::BAD_REQUEST);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn disk_throughput_delta_handles_normal_initial_zero_and_wraparound() {
+        let mb = 1_048_576u64;
+        // Initial sample (prev = None) -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(None, Some((10 * mb, 5 * mb)), 1.0),
+            (0.0, 0.0)
+        );
+        // Unavailable counter (curr = None) -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((10 * mb, 5 * mb)), None, 1.0),
+            (0.0, 0.0)
+        );
+        // Zero / negative dt -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((0, 0)), Some((10 * mb, 5 * mb)), 0.0),
+            (0.0, 0.0)
+        );
+        // Normal delta: 20 MB read, 10 MB write over 2.0s -> (10.0, 5.0) MB/s
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((100 * mb, 50 * mb)), Some((120 * mb, 60 * mb)), 2.0),
+            (10.0, 5.0)
+        );
+        // Counter wraparound / reset (curr < prev) -> safely clamps to 0.0
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((500 * mb, 300 * mb)), Some((10 * mb, 5 * mb)), 1.0),
+            (0.0, 0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_stream_broadcasts_folder_deltas_with_token_auth() {
+        let data_dir =
+            std::env::temp_dir().join(format!("atlas_sse_delta_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let mut rx = state.storage_delta_tx.subscribe();
+        let sent = broadcast_folder_deltas(
+            &state.storage_delta_tx,
+            vec![FolderSizeDelta {
+                folder: r"C:\Work".to_string(),
+                delta_bytes: 4096,
+                new_total_bytes: 8192,
+                files_delta: 1,
+                timestamp: Utc::now().to_rfc3339(),
+            }],
+        );
+        assert_eq!(sent, 1);
+        let received = rx.recv().await.expect("delta received");
+        assert_eq!(received.folder, r"C:\Work");
+        assert_eq!(received.delta_bytes, 4096);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
+        let work_dir =
+            std::env::temp_dir().join(format!("atlas_danger_mode_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        let data_dir = work_dir.join("atlas_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let victim = work_dir.join("oversized_temp.bin");
+        fs::write(&victim, b"danger mode test payload").unwrap();
+
+        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Disabled by default -> 403 FORBIDDEN
+        let disabled_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "PERMANENT DELETE 1 FILES",
+                    "paths": [victim.to_string_lossy().to_string()]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp1 = app.clone().oneshot(disabled_req).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+        assert!(victim.exists());
+
+        // 2. Enable Danger Mode explicitly in Settings
+        let mut s = load_settings(&data_dir);
+        s.danger_mode_enabled = true;
+        save_settings(&data_dir, &s).unwrap();
+
+        // 3. Wrong typed phrase -> 400 BAD_REQUEST
+        let bad_phrase_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "delete it",
+                    "paths": [victim.to_string_lossy().to_string()]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp2 = app.clone().oneshot(bad_phrase_req).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+        assert!(victim.exists());
+
+        // 4. Exact phrase with C:\Windows + temp file: C:\Windows MUST still be blocked,
+        //    temp file deleted, and both logged in journal.jsonl with irreversible=true!
+        let ok_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "PERMANENT DELETE 2 FILES",
+                    "paths": [r"C:\Windows", victim.to_string_lossy().to_string()],
+                    "reason": "Exceeds Recycle Bin quota"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp3 = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let bytes3 = resp3.into_body().collect().await.unwrap().to_bytes();
+        let json3: Value = serde_json::from_slice(&bytes3).unwrap();
+        assert_eq!(json3["deleted_count"], 1);
+        assert_eq!(json3["failed_count"], 1);
+        assert_eq!(json3["irreversible"], true);
+        assert!(!victim.exists());
+
+        // Verify journal.jsonl contains irreversible audit marker and reason
+        let j_raw = fs::read_to_string(data_dir.join("journal.jsonl")).unwrap();
+        assert!(j_raw.contains("\"action_kind\":\"permanent_delete\""));
+        assert!(j_raw.contains("\"irreversible\":true"));
+        assert!(j_raw.contains("Exceeds Recycle Bin quota"));
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

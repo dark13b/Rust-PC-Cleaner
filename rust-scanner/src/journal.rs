@@ -185,6 +185,36 @@ pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result
     Ok(())
 }
 
+/// Appends an irreversible Danger Mode permanent-deletion audit record to `journal.jsonl`,
+/// tagging it with `"irreversible": true` and an optional user-supplied `reason`.
+pub fn append_permanent_delete_audit(
+    data_dir: &Path,
+    record: &JournalRecord,
+    reason: Option<&str>,
+) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = journal_path(data_dir);
+
+    let mut val = serde_json::to_value(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("irreversible".to_string(), serde_json::json!(true));
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("reason".to_string(), serde_json::json!(r));
+        }
+    }
+    let mut line = serde_json::to_vec(&val)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(&line)?;
+    file.flush()?;
+    let _ = file.sync_data();
+    Ok(())
+}
+
 /// Reads all valid records from `<data_dir>/journal.jsonl` in chronological append order.
 /// Missing journal files return an empty list; corrupted/partial lines are skipped safely.
 pub fn read_all_records(data_dir: &Path) -> Vec<JournalRecord> {
