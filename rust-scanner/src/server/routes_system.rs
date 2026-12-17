@@ -227,8 +227,116 @@ pub(super) async fn api_apps_leftovers_reg_remove(
     }
 }
 
+/// Normalizes a filesystem path for Windows Explorer / Shell APIs:
+/// - converts `/` to `\`
+/// - strips `\\?\UNC\` (to `\\`) and `\\?\` extended-length prefixes
+/// - trims surrounding quotes/whitespace while preserving drive roots (`C:\`)
+pub(crate) fn normalize_explorer_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let mut s = trimmed.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{}", rest);
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    // Strip trailing backslashes except on drive roots like `C:\`
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// Builds the properly quoted raw argument string for `explorer.exe /select,"<path>"`.
+/// Using `CommandExt::raw_arg` prevents Rust from quoting the entire `/select,...` token,
+/// which causes Explorer to silently fall back to opening the Documents folder on paths with spaces.
+pub(crate) fn build_explorer_select_raw_arg(normalized_path: &str) -> String {
+    format!("/select,\"{}\"", normalized_path)
+}
+
+#[cfg(windows)]
+fn open_in_windows_explorer(normalized: &str, is_file: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    if is_file {
+        // Primary path: native Win32 Shell API `SHOpenFolderAndSelectItems`
+        // Handles spaces, commas, parentheses, and Arabic/Unicode with zero CLI-quoting bugs.
+        let shell_ok = (|| -> Result<(), String> {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            use windows::Win32::UI::Shell::{
+                ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+            };
+
+            let wide: Vec<u16> = OsStr::new(normalized)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            unsafe {
+                let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let did_init = hr_init.is_ok();
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                let res = if pidl.is_null() {
+                    Err("ILCreateFromPathW returned null".to_string())
+                } else {
+                    let hr = SHOpenFolderAndSelectItems(pidl, None, 0);
+                    ILFree(Some(pidl));
+                    hr.map_err(|e| e.to_string())
+                };
+                if did_init {
+                    CoUninitialize();
+                }
+                res
+            }
+        })();
+
+        if shell_ok.is_ok() {
+            return Ok(());
+        }
+
+        // Fallback: `explorer.exe /select,"<normalized>"` via raw_arg (never quote `/select,`)
+        Command::new("explorer.exe")
+            .raw_arg(build_explorer_select_raw_arg(normalized))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        Command::new("explorer.exe")
+            .raw_arg(format!("\"{}\"", normalized))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn open_in_windows_explorer(normalized: &str, is_file: bool) -> Result<(), String> {
+    let target = if is_file {
+        Path::new(normalized)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| normalized.to_string())
+    } else {
+        normalized.to_string()
+    };
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd = "xdg-open";
+    Command::new(cmd)
+        .arg(&target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub(super) async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, Json<Value>) {
-    let target = payload["path"].as_str().unwrap_or("").trim().to_string();
+    let raw = payload["path"].as_str().unwrap_or("");
+    let target = normalize_explorer_path(raw);
     let p = Path::new(&target);
     if target.is_empty() || !p.exists() {
         return (
@@ -236,17 +344,18 @@ pub(super) async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, 
             Json(json!({"error": "Path does not exist"})),
         );
     }
-    let spawn_res = if p.is_file() {
-        Command::new("explorer.exe")
-            .arg(format!("/select,{}", target))
-            .spawn()
-    } else {
-        Command::new("explorer.exe").arg(&target).spawn()
-    };
-    match spawn_res {
-        Ok(_) => (
+    let is_file = p.is_file();
+    let open_target = target.clone();
+    let res = tokio::task::spawn_blocking(move || open_in_windows_explorer(&open_target, is_file))
+        .await;
+    match res {
+        Ok(Ok(())) => (
             StatusCode::OK,
             Json(json!({"opened": true, "path": target})),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e})),
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -740,3 +740,26 @@ async fn cleaners_routes_enforce_auth_and_two_step_compress_flow() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn explorer_path_normalization_handles_spaces_slashes_and_verbatim_prefixes() {
+    use super::routes_system::{build_explorer_select_raw_arg, normalize_explorer_path};
+
+    assert_eq!(
+        normalize_explorer_path(r"\\?\C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"),
+        r"C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"
+    );
+    assert_eq!(
+        normalize_explorer_path("E:/Random IDEA/Rust-PC-Cleaner/dist/"),
+        r"E:\Random IDEA\Rust-PC-Cleaner\dist"
+    );
+    assert_eq!(normalize_explorer_path(r"C:\"), r"C:\");
+    assert_eq!(
+        normalize_explorer_path(r"\\?\UNC\server\share\file.txt"),
+        r"\\server\share\file.txt"
+    );
+    assert_eq!(
+        build_explorer_select_raw_arg(r"C:\Program Files\My App\file, 1.txt"),
+        r#"/select,"C:\Program Files\My App\file, 1.txt""#
+    );
+}
