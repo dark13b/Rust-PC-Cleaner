@@ -1,7 +1,8 @@
 use crate::action::{
     build_recycle_plan_for_paths_with_data_dir, build_section_plan_with_store,
-    execute_plan_items_with_journal, recycle_paths_with_journal, validate_duplicate_group_recycle,
-    PlanStore,
+    execute_plan_items_with_journal, expected_danger_confirmation_phrase,
+    permanent_delete_paths_with_journal, recycle_paths_with_journal,
+    validate_duplicate_group_recycle, verify_danger_confirmation_phrase, PlanStore,
 };
 use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
@@ -343,6 +344,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
+        .route("/api/danger/delete", post(api_danger_delete))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))
         .route(
             "/api/section-prompt/execute",
@@ -1028,6 +1030,110 @@ fn resolve_plan_items_from_store(
         ));
     }
     Ok(selected)
+}
+
+#[derive(Deserialize)]
+struct DangerDeleteRequest {
+    confirmed: Option<bool>,
+    confirmation_phrase: Option<String>,
+    paths: Option<Vec<String>>,
+    plan_id: Option<String>,
+    item_ids: Option<Vec<String>>,
+    reason: Option<String>,
+}
+
+/// Issue #60: Strictly opt-in Danger Mode permanent deletion endpoint.
+/// Disabled by default; requires explicit Settings unlock (`danger_mode_enabled: true`),
+/// `confirmed: true`, and exact typed confirmation phrase `PERMANENT DELETE <count> FILES`.
+/// Core OS/system/profile/Git-dirty protections remain enforced on every path.
+async fn api_danger_delete(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DangerDeleteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let settings = load_settings(&state.data_dir);
+    if !settings.danger_mode_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Danger Mode is disabled. Enable it explicitly in Settings before using permanent delete.",
+                "code": "DANGER_MODE_DISABLED"
+            })),
+        );
+    }
+
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+
+    let plan_id_opt = req.plan_id.clone();
+    let targets: Vec<String> = if let Some(ref pid) = req.plan_id {
+        let item_ids = req.item_ids.unwrap_or_default();
+        let items = match resolve_plan_items_from_store(&state, pid, &item_ids) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        items.into_iter().map(|i| i.target).collect()
+    } else {
+        req.paths
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No target paths provided for permanent deletion"})),
+        );
+    }
+
+    let typed = req.confirmation_phrase.as_deref().unwrap_or("");
+    if !verify_danger_confirmation_phrase(typed, targets.len()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Invalid confirmation phrase. Type exactly: {}",
+                    expected_danger_confirmation_phrase(targets.len())
+                ),
+                "expected_phrase": expected_danger_confirmation_phrase(targets.len()),
+                "code": "INVALID_CONFIRMATION_PHRASE"
+            })),
+        );
+    }
+
+    let data_dir = state.data_dir.clone();
+    let reason = req.reason;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut out = permanent_delete_paths_with_journal(
+            &targets,
+            &data_dir,
+            reason.as_deref(),
+            plan_id_opt.as_deref(),
+        );
+        let deleted_ok: Vec<String> = out["results"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| e["ok"].as_bool() == Some(true))
+                    .filter_map(|e| e["path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !deleted_ok.is_empty() {
+            out["sync"] = sync_after_recycle(&deleted_ok, &data_dir);
+        }
+        out
+    })
+    .await
+    .unwrap_or_else(|_| json!({"ok": false, "error": "Permanent delete task failed"}));
+
+    (StatusCode::OK, Json(res))
 }
 
 async fn api_recycle(
@@ -2703,5 +2809,100 @@ mod tests {
         assert_eq!(received.delta_bytes, 4096);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
+        let work_dir =
+            std::env::temp_dir().join(format!("atlas_danger_mode_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        let data_dir = work_dir.join("atlas_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let victim = work_dir.join("oversized_temp.bin");
+        fs::write(&victim, b"danger mode test payload").unwrap();
+
+        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Disabled by default -> 403 FORBIDDEN
+        let disabled_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "PERMANENT DELETE 1 FILES",
+                    "paths": [victim.to_string_lossy().to_string()]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp1 = app.clone().oneshot(disabled_req).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+        assert!(victim.exists());
+
+        // 2. Enable Danger Mode explicitly in Settings
+        let mut s = load_settings(&data_dir);
+        s.danger_mode_enabled = true;
+        save_settings(&data_dir, &s).unwrap();
+
+        // 3. Wrong typed phrase -> 400 BAD_REQUEST
+        let bad_phrase_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "delete it",
+                    "paths": [victim.to_string_lossy().to_string()]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp2 = app.clone().oneshot(bad_phrase_req).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+        assert!(victim.exists());
+
+        // 4. Exact phrase with C:\Windows + temp file: C:\Windows MUST still be blocked,
+        //    temp file deleted, and both logged in journal.jsonl with irreversible=true!
+        let ok_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/danger/delete")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "confirmed": true,
+                    "confirmation_phrase": "PERMANENT DELETE 2 FILES",
+                    "paths": [r"C:\Windows", victim.to_string_lossy().to_string()],
+                    "reason": "Exceeds Recycle Bin quota"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp3 = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let bytes3 = resp3.into_body().collect().await.unwrap().to_bytes();
+        let json3: Value = serde_json::from_slice(&bytes3).unwrap();
+        assert_eq!(json3["deleted_count"], 1);
+        assert_eq!(json3["failed_count"], 1);
+        assert_eq!(json3["irreversible"], true);
+        assert!(!victim.exists());
+
+        // Verify journal.jsonl contains irreversible audit marker and reason
+        let j_raw = fs::read_to_string(data_dir.join("journal.jsonl")).unwrap();
+        assert!(j_raw.contains("\"action_kind\":\"permanent_delete\""));
+        assert!(j_raw.contains("\"irreversible\":true"));
+        assert!(j_raw.contains("Exceeds Recycle Bin quota"));
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

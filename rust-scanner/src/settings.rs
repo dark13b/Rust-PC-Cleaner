@@ -35,6 +35,10 @@ pub struct AtlasSettings {
     /// User preference to reduce motion in addition to OS `prefers-reduced-motion` (WS12 #6).
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Opt-in Danger Mode for permanent deletion (strictly disabled by default; requires
+    /// explicit unlock + per-batch typed confirmation phrase).
+    #[serde(default)]
+    pub danger_mode_enabled: bool,
 }
 
 impl Default for AtlasSettings {
@@ -45,6 +49,7 @@ impl Default for AtlasSettings {
             ignored_duplicate_groups: Vec::new(),
             font_scale: DEFAULT_FONT_SCALE,
             reduced_motion: false,
+            danger_mode_enabled: false,
         }
     }
 }
@@ -279,6 +284,7 @@ mod tests {
             ignored_duplicate_groups: vec!["abc123".to_string(), "ABC123".to_string()],
             font_scale: 200, // should clamp to 150
             reduced_motion: true,
+            danger_mode_enabled: false,
         };
         let saved = save_settings(&dir, &input).expect("save settings");
         assert_eq!(saved.font_scale, 150);
