@@ -740,9 +740,19 @@ async fn api_rescan_status(State(state): State<Arc<AppState>>) -> Json<ScanState
     Json(snapshot)
 }
 
+#[derive(Deserialize, Default)]
+struct RescanTriggerQuery {
+    full: Option<bool>,
+}
+
+fn should_run_full_rescan_all(advanced_mode: bool, full_override: Option<bool>) -> bool {
+    full_override.unwrap_or(false) || advanced_mode
+}
+
 async fn api_rescan_trigger(
     State(state): State<Arc<AppState>>,
     AxumPath(category): AxumPath<String>,
+    Query(query): Query<RescanTriggerQuery>,
 ) -> (StatusCode, Json<Value>) {
     let cat = category.trim_matches('/').to_string();
     let allowed = [
@@ -754,6 +764,14 @@ async fn api_rescan_trigger(
             Json(json!({"error": format!("Invalid category: {}", cat)})),
         );
     }
+
+    let settings = load_settings(&state.data_dir);
+    let run_full_all = should_run_full_rescan_all(settings.advanced_mode, query.full);
+    let scope = if cat == "all" && !run_full_all {
+        "simple"
+    } else {
+        "full"
+    };
 
     {
         let mut st = state.scan_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -771,7 +789,10 @@ async fn api_rescan_trigger(
         st.started_at = Some(unix_now_f64());
         st.finished_at = None;
         st.last_exit_code = None;
-        st.log_tail = vec![format!("Starting native Rust read-only rescan: {}...", cat)];
+        st.log_tail = vec![format!(
+            "Starting native Rust read-only rescan: {} ({} scope)...",
+            cat, scope
+        )];
     }
 
     let bg_state = Arc::clone(&state);
@@ -801,12 +822,23 @@ async fn api_rescan_trigger(
             "software" => collect_software_and_security(&data_dir, &push_log)
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
-            "all" => collect_tools_registry(&data_dir, &push_log)
-                .and_then(|_| collect_system_full(&data_dir, &push_log))
-                .and_then(|_| run_storage_scan(&data_dir, push_log))
-                .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
-                .and_then(|_| collect_software_and_security(&data_dir, &push_log))
-                .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
+            "all" => {
+                if run_full_all {
+                    collect_tools_registry(&data_dir, &push_log)
+                        .and_then(|_| collect_system_full(&data_dir, &push_log))
+                        .and_then(|_| run_storage_scan(&data_dir, push_log))
+                        .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
+                        .and_then(|_| collect_software_and_security(&data_dir, &push_log))
+                        .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
+                } else {
+                    push_log(
+                        "[RUST] Simple Mode rescan: running storage + classification (pass ?full=true or enable Advanced Mode for full telemetry)"
+                            .to_string(),
+                    );
+                    run_storage_scan(&data_dir, push_log)
+                        .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
+                }
+            }
             _ => Err("Invalid category".to_string()),
         };
 
@@ -832,7 +864,7 @@ async fn api_rescan_trigger(
 
     (
         StatusCode::OK,
-        Json(json!({"started": true, "category": cat})),
+        Json(json!({"started": true, "category": cat, "scope": scope})),
     )
 }
 
@@ -3105,5 +3137,15 @@ mod tests {
         assert!(j_raw.contains("Exceeds Recycle Bin quota"));
 
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn rescan_all_gating_respects_advanced_mode_and_full_override() {
+        assert!(!should_run_full_rescan_all(false, None));
+        assert!(!should_run_full_rescan_all(false, Some(false)));
+        assert!(should_run_full_rescan_all(false, Some(true)));
+        assert!(should_run_full_rescan_all(true, None));
+        assert!(should_run_full_rescan_all(true, Some(false)));
+        assert!(should_run_full_rescan_all(true, Some(true)));
     }
 }

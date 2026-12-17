@@ -136,8 +136,8 @@ async fn main() {
         set_portable_mode(true);
     }
     let tray_mode = args.iter().any(|a| a == "--tray");
-    let desktop_mode = args.iter().any(|a| a == "--desktop" || a == "--app")
-        && !args.iter().any(|a| a == "--browser");
+    let prefer_gpui = args.iter().any(|a| a == "--gpui");
+    let desktop_mode = !args.iter().any(|a| a == "--browser");
     let focus_path: Option<String> = args
         .windows(2)
         .find(|w| w[0] == "--focus-path")
@@ -176,6 +176,8 @@ async fn main() {
                         let _ = atlas_scanner::platform::desktop::launch_desktop_window(
                             &existing_url,
                             &dd,
+                            prefer_gpui,
+                            focus_path.as_deref(),
                         );
                     } else {
                         open_url_in_browser(&existing_url);
@@ -284,6 +286,8 @@ async fn main() {
                             let _ = atlas_scanner::platform::desktop::launch_desktop_window(
                                 &tray_url,
                                 &tray_data_dir,
+                                prefer_gpui,
+                                None,
                             );
                         } else {
                             open_url_in_browser(&tray_url);
@@ -325,10 +329,16 @@ async fn main() {
     if !no_browser && !tray_mode {
         let open_url = launch_url;
         let dd = data_dir.clone();
+        let fp = focus_path.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if desktop_mode {
-                let _ = atlas_scanner::platform::desktop::launch_desktop_window(&open_url, &dd);
+                let _ = atlas_scanner::platform::desktop::launch_desktop_window(
+                    &open_url,
+                    &dd,
+                    prefer_gpui,
+                    fp.as_deref(),
+                );
             } else {
                 open_url_in_browser(&open_url);
             }

@@ -56,6 +56,10 @@ pub struct AtlasSettings {
     /// Scheduled read-only check interval in hours when `--tray` mode is running (#54).
     #[serde(default = "default_tray_alert_interval_hours")]
     pub tray_alert_interval_hours: u32,
+    /// Opt-in Advanced Mode exposing all telemetry/dev/system views and full rescans
+    /// (defaults to `false` for calm Simple Mode).
+    #[serde(default)]
+    pub advanced_mode: bool,
 }
 
 impl Default for AtlasSettings {
@@ -70,6 +74,7 @@ impl Default for AtlasSettings {
             tray_alerts_enabled: false,
             tray_alert_threshold_gb: crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB,
             tray_alert_interval_hours: crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS,
+            advanced_mode: false,
         }
     }
 }
@@ -356,6 +361,48 @@ mod tests {
         assert_eq!(s2.ignored_duplicate_groups.len(), 1);
         let s3 = unignore_duplicate_group(&dir, "deadbeef").expect("unignore");
         assert!(s3.ignored_duplicate_groups.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_without_advanced_mode_defaults_to_false() {
+        let dir = make_temp_dir("legacy_advanced_mode");
+        let legacy_json = r#"{
+            "exclusions": ["D:\\Keep"],
+            "min_project_age_days": 21,
+            "font_scale": 110,
+            "reduced_motion": true
+        }"#;
+        fs::write(settings_path(&dir), legacy_json).unwrap();
+
+        let loaded = load_settings(&dir);
+        assert!(!loaded.advanced_mode);
+        assert_eq!(loaded.min_project_age_days, 21);
+        assert_eq!(loaded.font_scale, 110);
+        assert!(loaded.reduced_motion);
+        assert_eq!(loaded.exclusions, vec!["D:\\Keep".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_mode_roundtrip_true() {
+        let dir = make_temp_dir("advanced_mode_true");
+        let input = AtlasSettings {
+            advanced_mode: true,
+            ..AtlasSettings::default()
+        };
+        let saved = save_settings(&dir, &input).expect("save settings");
+        assert!(saved.advanced_mode);
+
+        let loaded = load_settings(&dir);
+        assert!(loaded.advanced_mode);
+        assert_eq!(loaded, saved);
+
+        let raw = fs::read_to_string(settings_path(&dir)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["advanced_mode"], serde_json::json!(true));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

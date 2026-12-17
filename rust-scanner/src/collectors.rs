@@ -971,7 +971,12 @@ fn collect_system_impl(
 /// machine specs, drives, RAM/CPU telemetry, and initial health scores before the first deep scan.
 pub fn collect_system_bootstrap(data_dir: &Path, on_log: &impl Fn(String)) -> Result<(), String> {
     let _ = ensure_data_dirs(data_dir);
-    collect_tools_registry(data_dir, on_log)?;
+    let settings = crate::settings::load_settings(data_dir);
+    if settings.advanced_mode {
+        collect_tools_registry(data_dir, on_log)?;
+    } else {
+        on_log("[RUST] Simple Mode bootstrap: skipping tools registry scan".to_string());
+    }
     collect_system_impl(data_dir, 1, 150, true, on_log)?;
     if !data_dir.join("summary.json").exists() {
         collect_classify_and_plan(data_dir, on_log)?;
@@ -2946,6 +2951,32 @@ mod tests {
         assert!(wsl_list.iter().any(|v| v["path"].as_str()
             == Some(wsl_disk.to_string_lossy().as_ref())
             && v["size_bytes"].as_u64() == Some(8192)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_skips_tools_registry_in_simple_mode() {
+        let dir = env::temp_dir().join(format!(
+            "atlas_bootstrap_simple_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut logs = Vec::new();
+        let logs_ref = std::cell::RefCell::new(&mut logs);
+        collect_system_bootstrap(&dir, &|line| {
+            logs_ref.borrow_mut().push(line);
+        })
+        .expect("simple mode bootstrap should succeed");
+
+        assert!(
+            !dir.join("tools.json").exists(),
+            "tools.json should not be generated during Simple Mode bootstrap"
+        );
+        assert!(dir.join("summary.json").exists());
+        assert!(dir.join("system_inventory.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
