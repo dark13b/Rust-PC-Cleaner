@@ -56,12 +56,31 @@ impl NavTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            NavTab::Overview => "Overview",
-            NavTab::Storage => "Storage & Treemap",
-            NavTab::Duplicates => "Duplicates",
-            NavTab::Cleaners => "Cleaners",
-            NavTab::History => "History / Undo",
+            NavTab::Overview => "Command Center",
+            NavTab::Storage => "Storage Explorer",
+            NavTab::Duplicates => "Duplicate Finder",
+            NavTab::Cleaners => "Cleaners & Organizer",
+            NavTab::History => "History & Undo",
             NavTab::Settings => "Settings & AI",
+        }
+    }
+
+    pub fn section_group(self) -> &'static str {
+        match self {
+            NavTab::Overview | NavTab::Storage | NavTab::Duplicates => "DISCOVERY & STORAGE",
+            NavTab::Cleaners | NavTab::History => "CLEANUP & SAFETY",
+            NavTab::Settings => "SYSTEM",
+        }
+    }
+
+    pub fn icon_glyph(self) -> &'static str {
+        match self {
+            NavTab::Overview => "◉",
+            NavTab::Storage => "◫",
+            NavTab::Duplicates => "⧉",
+            NavTab::Cleaners => "✦",
+            NavTab::History => "↺",
+            NavTab::Settings => "⚙",
         }
     }
 
@@ -144,9 +163,9 @@ impl AtlasDesktopApp {
     pub fn toggle_high_contrast(&mut self, cx: &mut Context<Self>) {
         self.high_contrast = !self.high_contrast;
         let mode = if self.high_contrast {
-            "High-Contrast mode enabled"
+            "WCAG AAA High-Contrast mode enabled"
         } else {
-            "ATLAS Dark theme restored"
+            "ATLAS Warm Light theme restored"
         };
         self.set_notice(false, mode);
         cx.notify();
@@ -612,7 +631,7 @@ impl Render for AtlasDesktopApp {
                             .id("atlas-main-scroll")
                             .flex_1()
                             .overflow_y_scroll()
-                            .p(px(20.0))
+                            .p(px(24.0))
                             .child(views::render_active_view(self, palette, cx)),
                     ),
             )
@@ -646,7 +665,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("ATLAS — Native Desktop (GPUI)".into()),
+                    title: Some("ATLAS — System Intelligence".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

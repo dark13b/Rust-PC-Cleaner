@@ -1,83 +1,152 @@
-use gpui::{rgb, Rgba};
+use gpui::{rgb, rgba, Rgba};
 
 /// Color palette for ATLAS native GPUI desktop UI.
-/// Supports both the signature ATLAS Dark theme and a WCAG AAA High-Contrast mode.
+/// Matches the original ATLAS web dashboard (`dashboard/src/index.css` & `UiPrimitives.tsx`)
+/// in both its signature Warm Light Bento theme and WCAG AAA High-Contrast mode (`Ctrl+H`).
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub high_contrast: bool,
     pub bg_app: Rgba,
     pub bg_sidebar: Rgba,
+    pub bg_topbar: Rgba,
     pub bg_surface: Rgba,
     pub bg_surface_alt: Rgba,
     pub bg_hover: Rgba,
     pub border: Rgba,
+    pub border_subtle: Rgba,
+    pub border_input: Rgba,
     pub border_strong: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
     pub accent: Rgba,
+    pub accent_text: Rgba,
     pub accent_soft: Rgba,
+    pub accent_fg: Rgba,
+    pub violet: Rgba,
+    pub violet_soft: Rgba,
+    pub violet_border: Rgba,
     pub success: Rgba,
+    pub success_soft: Rgba,
+    pub success_border: Rgba,
     pub warning: Rgba,
+    pub warning_text: Rgba,
+    pub warning_soft: Rgba,
+    pub warning_border: Rgba,
     pub danger: Rgba,
-    pub treemap_bars: [Rgba; 6],
+    pub danger_text: Rgba,
+    pub danger_soft: Rgba,
+    pub danger_border: Rgba,
+    pub track_bg: Rgba,
+    pub brand_bg: Rgba,
+    pub brand_fg: Rgba,
+    pub modal_backdrop: Rgba,
+    pub treemap_bars: [Rgba; 8],
 }
 
 impl ThemePalette {
-    pub fn dark() -> Self {
+    /// Signature ATLAS Warm Light Bento palette (`--atlas-bg: #FAF9F6`, `--atlas-surface: #FFFFFF`,
+    /// `--atlas-border: #ECEAE4`, `--atlas-accent: #1D4ED8`, `CHART_PALETTES.default`).
+    pub fn atlas_light() -> Self {
         Self {
             high_contrast: false,
-            bg_app: rgb(0x0b0f17),
-            bg_sidebar: rgb(0x0f1623),
-            bg_surface: rgb(0x141c2b),
-            bg_surface_alt: rgb(0x1a2436),
-            bg_hover: rgb(0x223049),
-            border: rgb(0x25334a),
-            border_strong: rgb(0x38bdf8),
-            text_primary: rgb(0xf1f5f9),
-            text_secondary: rgb(0xcbd5e1),
-            text_muted: rgb(0x94a3b8),
-            accent: rgb(0x38bdf8),
-            accent_soft: rgb(0x132c42),
-            success: rgb(0x22c55e),
+            bg_app: rgb(0xfaf9f6),
+            bg_sidebar: rgb(0xffffff),
+            bg_topbar: rgb(0xfaf9f6),
+            bg_surface: rgb(0xffffff),
+            bg_surface_alt: rgb(0xf8fafc),
+            bg_hover: rgb(0xf1f5f9),
+            border: rgb(0xeceae4),
+            border_subtle: rgb(0xf1efea),
+            border_input: rgb(0xe5e2dc),
+            border_strong: rgb(0xbfdbfe),
+            text_primary: rgb(0x0f172a),
+            text_secondary: rgb(0x475569),
+            text_muted: rgb(0x64748b),
+            accent: rgb(0x2563eb),
+            accent_text: rgb(0x1d4ed8),
+            accent_soft: rgb(0xeff6ff),
+            accent_fg: rgb(0xffffff),
+            violet: rgb(0x7c3aed),
+            violet_soft: rgb(0xf5f3ff),
+            violet_border: rgb(0xddd6fe),
+            success: rgb(0x059669),
+            success_soft: rgb(0xecfdf5),
+            success_border: rgb(0xa7f3d0),
             warning: rgb(0xf59e0b),
-            danger: rgb(0xef4444),
+            warning_text: rgb(0x92400e),
+            warning_soft: rgb(0xfffbeb),
+            warning_border: rgb(0xfde68a),
+            danger: rgb(0xe11d48),
+            danger_text: rgb(0xbe123c),
+            danger_soft: rgb(0xfff1f2),
+            danger_border: rgb(0xfecdd3),
+            track_bg: rgb(0xf1efea),
+            brand_bg: rgb(0x4f46e5),
+            brand_fg: rgb(0xffffff),
+            modal_backdrop: rgba(0x0f172a4d),
             treemap_bars: [
-                rgb(0x38bdf8),
-                rgb(0x818cf8),
-                rgb(0x34d399),
-                rgb(0xfbbf24),
-                rgb(0xf472b6),
-                rgb(0x60a5fa),
+                rgb(0x3b82f6), // blue-500
+                rgb(0x7c3aed), // violet-600
+                rgb(0xf43f5e), // rose-500
+                rgb(0xf59e0b), // amber-500
+                rgb(0x0ea5e9), // sky-500
+                rgb(0x6366f1), // indigo-500
+                rgb(0xfb7185), // rose-400
+                rgb(0x94a3b8), // slate-400
             ],
         }
     }
 
+    /// WCAG AAA High-Contrast palette matching `.high-contrast` in `dashboard/src/index.css`:
+    /// `#000000` background, `#0A0A0A` surfaces, `#FFFFFF` borders & text, `#FFFF00` primary accent.
     pub fn high_contrast() -> Self {
         Self {
             high_contrast: true,
             bg_app: rgb(0x000000),
-            bg_sidebar: rgb(0x050505),
+            bg_sidebar: rgb(0x0a0a0a),
+            bg_topbar: rgb(0x0a0a0a),
             bg_surface: rgb(0x0a0a0a),
-            bg_surface_alt: rgb(0x141414),
+            bg_surface_alt: rgb(0x111827),
             bg_hover: rgb(0x1f2937),
             border: rgb(0xffffff),
-            border_strong: rgb(0x00ffff),
+            border_subtle: rgb(0xffffff),
+            border_input: rgb(0xffffff),
+            border_strong: rgb(0xffff00),
             text_primary: rgb(0xffffff),
-            text_secondary: rgb(0xf8fafc),
-            text_muted: rgb(0xe2e8f0),
-            accent: rgb(0x00ffff),
-            accent_soft: rgb(0x003344),
+            text_secondary: rgb(0xe5e7eb),
+            text_muted: rgb(0xe5e7eb),
+            accent: rgb(0xffff00),
+            accent_text: rgb(0x7dd3fc),
+            accent_soft: rgb(0x111827),
+            accent_fg: rgb(0x000000),
+            violet: rgb(0x7dd3fc),
+            violet_soft: rgb(0x111827),
+            violet_border: rgb(0xffffff),
             success: rgb(0x4ade80),
-            warning: rgb(0xfacc15),
-            danger: rgb(0xff5555),
+            success_soft: rgb(0x111827),
+            success_border: rgb(0xffffff),
+            warning: rgb(0xfde047),
+            warning_text: rgb(0xfde047),
+            warning_soft: rgb(0x111827),
+            warning_border: rgb(0xffffff),
+            danger: rgb(0xfca5a5),
+            danger_text: rgb(0xfca5a5),
+            danger_soft: rgb(0x111827),
+            danger_border: rgb(0xffffff),
+            track_bg: rgb(0x1f2937),
+            brand_bg: rgb(0xffff00),
+            brand_fg: rgb(0x000000),
+            modal_backdrop: rgba(0x000000cc),
             treemap_bars: [
-                rgb(0x00ffff),
-                rgb(0xfacc15),
-                rgb(0x4ade80),
-                rgb(0xff77ff),
-                rgb(0x60a5fa),
-                rgb(0xff8844),
+                rgb(0x0072b2),
+                rgb(0xe69f00),
+                rgb(0x009e73),
+                rgb(0xd55e00),
+                rgb(0xcc79a7),
+                rgb(0x56b4e9),
+                rgb(0xf0e442),
+                rgb(0x332288),
             ],
         }
     }
@@ -86,7 +155,7 @@ impl ThemePalette {
         if high_contrast {
             Self::high_contrast()
         } else {
-            Self::dark()
+            Self::atlas_light()
         }
     }
 }
@@ -133,12 +202,26 @@ mod tests {
     }
 
     #[test]
-    fn high_contrast_palette_differs_from_dark() {
-        let dark = ThemePalette::dark();
+    fn atlas_light_matches_dashboard_css_tokens() {
+        let light = ThemePalette::atlas_light();
+        assert!(!light.high_contrast);
+        assert_eq!(light.bg_app, rgb(0xfaf9f6));
+        assert_eq!(light.bg_surface, rgb(0xffffff));
+        assert_eq!(light.border, rgb(0xeceae4));
+        assert_eq!(light.accent_text, rgb(0x1d4ed8));
+        assert_eq!(light.treemap_bars[0], rgb(0x3b82f6));
+    }
+
+    #[test]
+    fn high_contrast_palette_matches_dashboard_wcag_tokens() {
+        let light = ThemePalette::atlas_light();
         let hc = ThemePalette::high_contrast();
-        assert!(!dark.high_contrast);
         assert!(hc.high_contrast);
-        assert_ne!(dark.bg_app, hc.bg_app);
-        assert_ne!(dark.border, hc.border);
+        assert_eq!(hc.bg_app, rgb(0x000000));
+        assert_eq!(hc.bg_surface, rgb(0x0a0a0a));
+        assert_eq!(hc.border, rgb(0xffffff));
+        assert_eq!(hc.accent, rgb(0xffff00));
+        assert_ne!(light.bg_app, hc.bg_app);
+        assert_ne!(light.border, hc.border);
     }
 }

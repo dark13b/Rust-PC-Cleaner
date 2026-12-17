@@ -2,67 +2,501 @@ use crate::backend::RecyclePreview;
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use crate::{AtlasDesktopApp, NavTab};
 use atlas_scanner::ai_advisor::LlmProvider;
-use gpui::{div, prelude::*, px, Context, Div, FontWeight, Rgba, SharedString};
+use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, Rgba, SharedString};
 
-fn section_card(p: ThemePalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .p(px(16.0))
-        .rounded(px(8.0))
-        .bg(p.bg_surface)
-        .border_1()
-        .border_color(p.border)
+#[derive(Clone, Copy)]
+enum BadgeTone {
+    Blue,
+    Violet,
+    Coral,
+    Amber,
+    Neutral,
 }
 
-fn kpi_card(title: &str, value: String, subtitle: String, accent: Rgba, p: ThemePalette) -> Div {
+fn badge_colors(tone: BadgeTone, p: ThemePalette) -> (Rgba, Rgba, Rgba) {
+    match tone {
+        BadgeTone::Blue => (p.accent_soft, p.accent_text, p.border_strong),
+        BadgeTone::Violet => (p.violet_soft, p.violet, p.violet_border),
+        BadgeTone::Coral => (p.danger_soft, p.danger_text, p.danger_border),
+        BadgeTone::Amber => (p.warning_soft, p.warning_text, p.warning_border),
+        BadgeTone::Neutral => (p.bg_hover, p.text_secondary, p.border),
+    }
+}
+
+fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, p: ThemePalette) -> Div {
+    let (bg, fg, border) = badge_colors(tone, p);
     div()
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(999.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.into())
+}
+
+/// `.bento-card` equivalent: white surface, subtle `#ECEAE4` border (2px `#FFFFFF` in HC), 20px radius.
+fn bento_card(p: ThemePalette) -> Div {
+    let base = div()
         .flex()
         .flex_col()
-        .flex_1()
-        .min_w(px(180.0))
-        .gap(px(4.0))
-        .p(px(14.0))
-        .rounded(px(8.0))
+        .gap(px(14.0))
+        .p(px(20.0))
+        .rounded(px(20.0))
         .bg(p.bg_surface)
-        .border_1()
-        .border_color(p.border)
-        .child(
+        .border_color(p.border);
+    if p.high_contrast {
+        base.border_2()
+    } else {
+        base.border_1()
+    }
+}
+
+fn card_header(title: &str, subtitle: Option<&str>, right: Option<Div>, p: ThemePalette) -> Div {
+    let mut left = div().flex().flex_col().gap(px(2.0)).child(
+        div()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text_primary)
+            .child(title.to_string()),
+    );
+    if let Some(sub) = subtitle {
+        left = left.child(
             div()
                 .text_xs()
                 .text_color(p.text_muted)
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(accent)
-                .child(value),
-        )
-        .child(div().text_xs().text_color(p.text_secondary).child(subtitle))
+                .child(sub.to_string()),
+        );
+    }
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .child(left);
+    if let Some(action_el) = right {
+        row = row.child(action_el);
+    }
+    row
 }
 
-fn action_button(
+fn primary_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
-    bg: Rgba,
-    fg: Rgba,
-    border: Rgba,
+    p: ThemePalette,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded(px(12.0))
+        .bg(p.accent)
+        .text_color(p.accent_fg)
+        .border_1()
+        .border_color(if p.high_contrast { p.border } else { p.accent })
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn secondary_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: ThemePalette,
 ) -> gpui::Stateful<Div> {
     div()
         .id(id.into())
         .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
+        .py(px(8.0))
+        .rounded(px(12.0))
+        .bg(p.bg_surface)
+        .text_color(p.text_primary)
+        .border_1()
+        .border_color(p.border_input)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.bg_hover))
+        .child(label.into())
+}
+
+fn danger_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: ThemePalette,
+) -> gpui::Stateful<Div> {
+    let (bg, fg, border) = if p.high_contrast {
+        (p.accent, p.accent_fg, p.border)
+    } else {
+        (p.danger, rgb(0xffffff), p.danger)
+    };
+    div()
+        .id(id.into())
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded(px(12.0))
         .bg(bg)
         .text_color(fg)
         .border_1()
         .border_color(border)
-        .text_sm()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .child(label.into())
+}
+
+fn subtle_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    tone: BadgeTone,
+    p: ThemePalette,
+) -> gpui::Stateful<Div> {
+    let (bg, fg, border) = badge_colors(tone, p);
+    div()
+        .id(id.into())
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(10.0))
+        .bg(bg)
+        .text_color(fg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn score_color(score: f64, p: ThemePalette) -> Rgba {
+    if p.high_contrast {
+        if score >= 60.0 {
+            p.accent_text
+        } else if score >= 45.0 {
+            p.warning
+        } else {
+            p.danger
+        }
+    } else if score >= 80.0 {
+        rgb(0x3b82f6)
+    } else if score >= 60.0 {
+        rgb(0x7c3aed)
+    } else if score >= 45.0 {
+        rgb(0xf59e0b)
+    } else {
+        rgb(0xf43f5e)
+    }
+}
+
+/// Visual ring indicator matching `ScoreRing` from `dashboard/src/components/UiPrimitives.tsx`.
+fn score_ring_widget(score: f64, label: &str, p: ThemePalette) -> Div {
+    let clamped = score.clamp(0.0, 100.0);
+    let ring_col = score_color(clamped, p);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(116.0))
+                .h(px(116.0))
+                .rounded(px(999.0))
+                .bg(p.track_bg)
+                .p(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(999.0))
+                        .bg(p.bg_surface)
+                        .border_2()
+                        .border_color(ring_col)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(format!("{:.0}", clamped)),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child("/100")),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(label.to_string()),
+        )
+}
+
+fn kpi_tile(
+    id: impl Into<SharedString>,
+    label: &str,
+    value: String,
+    sub: String,
+    accent: Rgba,
+    p: ThemePalette,
+) -> gpui::Stateful<Div> {
+    let card = div()
+        .id(id.into())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(200.0))
+        .gap(px(6.0))
+        .p(px(16.0))
+        .rounded(px(20.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(p.border_strong))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child(label.to_uppercase()),
+                )
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(999.0)).bg(accent)),
+        )
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(accent)
+                .child(value),
+        )
+        .child(div().text_xs().text_color(p.text_muted).child(sub));
+
+    if p.high_contrast {
+        card.border_2()
+    } else {
+        card.border_1()
+    }
+}
+
+fn render_freshness_bar(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
+    let s = &app.snapshot.summary;
+    let machine_note = if s.machine_model.is_empty() {
+        format!("{} · {}", s.machine_name, s.os_caption)
+    } else {
+        format!(
+            "{} · {} · {}",
+            s.machine_name, s.machine_model, s.os_caption
+        )
+    };
+
+    let bar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(9.0))
+        .rounded(px(12.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(p.accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!("Snapshot measured: {}", s.generated_at)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(machine_note),
+        );
+
+    if p.high_contrast {
+        bar.border_2()
+    } else {
+        bar.border_1()
+    }
+}
+
+/// Real 2D Squarified Treemap rectangle matching `dashboard/src/components/Charts.tsx`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreemapRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub name: String,
+    pub path: String,
+    pub gb: f64,
+    pub color_idx: usize,
+}
+
+fn worst_aspect(areas: &[f64], short_side: f64) -> f64 {
+    let sum: f64 = areas.iter().sum();
+    if sum <= 0.0 || short_side <= 0.0 {
+        return f64::INFINITY;
+    }
+    let s2 = short_side * short_side;
+    let mut max_a = 0.0_f64;
+    let mut min_a = f64::INFINITY;
+    for &a in areas {
+        if a > max_a {
+            max_a = a;
+        }
+        if a < min_a {
+            min_a = a;
+        }
+    }
+    ((s2 * max_a) / (sum * sum)).max((sum * sum) / (s2 * min_a))
+}
+
+/// Bruls-Huizing-van Wijk Squarified Treemap layout (1-to-1 with `layoutTreemap` in `Charts.tsx`).
+pub fn layout_squarified_treemap(
+    items: &[(String, String, u64, f64)],
+    width: f32,
+    height: f32,
+) -> Vec<TreemapRect> {
+    if width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    let mut positive: Vec<(usize, &str, &str, u64, f64)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, bytes, _))| *bytes > 0)
+        .map(|(idx, (name, path, bytes, gb))| (idx, name.as_str(), path.as_str(), *bytes, *gb))
+        .collect();
+    positive.sort_by_key(|a| std::cmp::Reverse(a.3));
+
+    let total: f64 = positive.iter().map(|d| d.3 as f64).sum();
+    if positive.is_empty() || total <= 0.0 {
+        return Vec::new();
+    }
+
+    let area_scale = (width as f64 * height as f64) / total;
+    let scaled: Vec<(usize, &str, &str, f64, f64)> = positive
+        .into_iter()
+        .map(|(idx, name, path, bytes, gb)| (idx, name, path, bytes as f64 * area_scale, gb))
+        .collect();
+
+    let mut out = Vec::with_capacity(scaled.len());
+    let mut rx = 0.0_f64;
+    let mut ry = 0.0_f64;
+    let mut rw = width as f64;
+    let mut rh = height as f64;
+    let mut i = 0;
+
+    while i < scaled.len() {
+        let horizontal = rw >= rh;
+        let short_side = (if horizontal { rh } else { rw }).max(1.0);
+        let mut row = vec![scaled[i]];
+        let mut row_areas = vec![scaled[i].3];
+        i += 1;
+
+        while i < scaled.len() {
+            let mut next_areas = row_areas.clone();
+            next_areas.push(scaled[i].3);
+            if worst_aspect(&next_areas, short_side) <= worst_aspect(&row_areas, short_side) {
+                row.push(scaled[i]);
+                row_areas.push(scaled[i].3);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        let row_area: f64 = row_areas.iter().sum();
+        if horizontal {
+            let strip_w = (row_area / short_side).min(rw).max(0.0);
+            let mut cy = ry;
+            for r in &row {
+                let h = (r.3 / strip_w.max(1e-6)).min((ry + rh) - cy).max(0.0);
+                out.push(TreemapRect {
+                    x: rx as f32,
+                    y: cy as f32,
+                    w: strip_w as f32,
+                    h: h as f32,
+                    name: r.1.to_string(),
+                    path: r.2.to_string(),
+                    gb: r.4,
+                    color_idx: r.0,
+                });
+                cy += h;
+            }
+            rx += strip_w;
+            rw = (rw - strip_w).max(0.0);
+        } else {
+            let strip_h = (row_area / short_side).min(rh).max(0.0);
+            let mut cx = rx;
+            for r in &row {
+                let w = (r.3 / strip_h.max(1e-6)).min((rx + rw) - cx).max(0.0);
+                out.push(TreemapRect {
+                    x: cx as f32,
+                    y: ry as f32,
+                    w: w as f32,
+                    h: strip_h as f32,
+                    name: r.1.to_string(),
+                    path: r.2.to_string(),
+                    gb: r.4,
+                    color_idx: r.0,
+                });
+                cx += w;
+            }
+            ry += strip_h;
+            rh = (rh - strip_h).max(0.0);
+        }
+    }
+
+    out
+}
+
+fn short_folder_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else if max_chars > 1 {
+        let mut out: String = chars[..max_chars - 1].iter().collect();
+        out.push('…');
+        out
+    } else {
+        chars.first().map(|c| c.to_string()).unwrap_or_default()
+    }
 }
 
 pub fn render_sidebar(
@@ -70,16 +504,46 @@ pub fn render_sidebar(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
-    let mut nav_list = div().flex().flex_col().gap(px(6.0));
+    let mut nav_list = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(12.0));
+    let mut last_group: Option<&str> = None;
+
     for tab in NavTab::ALL {
+        let group = tab.section_group();
+        if last_group != Some(group) {
+            if last_group.is_some() {
+                nav_list = nav_list.child(div().h(px(6.0)));
+            }
+            nav_list = nav_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(group),
+            );
+            last_group = Some(group);
+        }
+
         let active = app.active_tab == tab;
         let bg = if active { p.accent_soft } else { p.bg_sidebar };
-        let fg = if active { p.accent } else { p.text_secondary };
+        let fg = if active {
+            p.accent_text
+        } else {
+            p.text_secondary
+        };
         let border = if active {
             p.border_strong
         } else {
             p.bg_sidebar
         };
+        let icon_color = if active { p.accent } else { p.text_muted };
+
         nav_list = nav_list.child(
             div()
                 .id(SharedString::from(format!("nav-{:?}", tab)))
@@ -87,18 +551,52 @@ pub fn render_sidebar(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
                 .text_color(fg)
                 .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(p.bg_hover).text_color(p.text_primary)
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_tab(tab, cx);
                 }))
-                .child(div().text_sm().child(tab.label()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
+                            p.accent
+                        } else {
+                            p.bg_sidebar
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(icon_color)
+                                .child(tab.icon_glyph()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .child(tab.label()),
+                        ),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -108,72 +606,179 @@ pub fn render_sidebar(
         );
     }
 
-    let conn_label = if app.snapshot.server_connected {
-        format!(
-            "API Connected ({})",
-            app.config.server_url.as_deref().unwrap_or("127.0.0.1")
+    let c_used_pct = app
+        .snapshot
+        .drives
+        .iter()
+        .find(|d| d.root.to_uppercase().starts_with('C'))
+        .or_else(|| app.snapshot.drives.first())
+        .map(|d| d.used_pct)
+        .unwrap_or(0.0);
+    let score = app.snapshot.summary.overall_score;
+
+    let companion_card = div()
+        .mx(px(12.0))
+        .mb(px(10.0))
+        .p(px(12.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface_alt)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(score_color(score, p)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("ATLAS Companion"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.accent_text)
+                        .child(format!("{:.0}/100", score)),
+                ),
         )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(format!("Drive C: {:.0}%", c_used_pct))
+                .child(format!(
+                    "Safe: {}",
+                    format_gb(app.snapshot.summary.low_risk_recoverable_gb)
+                )),
+        );
+
+    let conn_label = if app.snapshot.server_connected {
+        "API Live"
     } else {
-        "Local Rust Engine".to_string()
+        "Rust Read-Only"
     };
-    let conn_color = if app.snapshot.server_connected {
+    let conn_dot = if app.snapshot.server_connected {
         p.success
     } else {
         p.accent
     };
 
-    div()
+    let sidebar = div()
         .flex()
         .flex_col()
         .justify_between()
-        .w(px(236.0))
+        .w(px(256.0))
         .h_full()
-        .p(px(16.0))
         .bg(p.bg_sidebar)
-        .border_r_1()
         .border_color(p.border)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(18.0))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(20.0))
+                        .py(px(16.0))
+                        .border_b_1()
+                        .border_color(p.border_subtle)
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.accent)
-                                .child("ATLAS"),
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded(px(14.0))
+                                .bg(p.brand_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_base()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(p.brand_fg)
+                                .child("✦"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child("Native GPUI Desktop"),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(p.text_primary)
+                                        .child("ATLAS"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("System Intelligence"),
+                                ),
                         ),
                 )
                 .child(nav_list),
         )
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .pt(px(12.0))
-                .border_t_1()
-                .border_color(p.border)
-                .child(div().text_xs().text_color(conn_color).child(conn_label))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Dry-run + Recycle Bin first"),
-                ),
-        )
+            div().flex().flex_col().child(companion_card).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(conn_dot))
+                            .child(div().text_xs().text_color(p.text_muted).child("Local-only")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent_text)
+                            .child(conn_label),
+                    ),
+            ),
+        );
+
+    if p.high_contrast {
+        sidebar.border_r_2()
+    } else {
+        sidebar.border_r_1()
+    }
 }
 
 pub fn render_topbar(
@@ -182,74 +787,84 @@ pub fn render_topbar(
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let contrast_label = if app.high_contrast {
-        "High Contrast: ON (Ctrl+H)"
+        "High Contrast: ON"
     } else {
-        "High Contrast: OFF (Ctrl+H)"
+        "Contrast (Ctrl+H)"
+    };
+    let status_pill = if app.snapshot.server_connected {
+        pill_badge("API Connected", BadgeTone::Blue, p)
+    } else {
+        pill_badge("Read-Only Safe", BadgeTone::Blue, p)
     };
 
-    div()
+    let bar = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(20.0))
-        .py(px(12.0))
-        .bg(p.bg_surface)
-        .border_b_1()
+        .gap(px(12.0))
+        .px(px(24.0))
+        .py(px(14.0))
+        .bg(p.bg_topbar)
         .border_color(p.border)
         .child(
             div()
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_primary)
-                        .child(app.active_tab.label()),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(app.active_tab.label()),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(format!(
+                            "{} · {}",
+                            app.snapshot.summary.machine_name,
+                            app.config.data_dir.display()
+                        ))),
                 )
-                .child(div().text_xs().text_color(p.text_muted).child(format!(
-                    "{} · Data: {}",
-                    app.snapshot.summary.machine_name,
-                    app.config.data_dir.display()
-                ))),
+                .child(status_pill),
         )
         .child(
             div()
                 .flex()
                 .flex_row()
+                .items_center()
                 .gap(px(8.0))
                 .child(
-                    action_button(
-                        "btn-hc",
-                        contrast_label,
-                        p.bg_surface_alt,
-                        p.text_primary,
-                        p.border,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_high_contrast(cx))),
+                    secondary_button("btn-hc", contrast_label, p)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_high_contrast(cx))),
                 )
                 .child(
-                    action_button(
-                        "btn-reload",
-                        "Reload (Ctrl+R)",
-                        p.bg_surface_alt,
-                        p.text_primary,
-                        p.border,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_snapshot(cx))),
+                    secondary_button("btn-reload", "Reload (Ctrl+R)", p)
+                        .on_click(cx.listener(|this, _, _, cx| this.reload_snapshot(cx))),
                 )
                 .child(
-                    action_button(
+                    primary_button(
                         "btn-scan",
-                        "Run Storage Scan",
-                        p.accent_soft,
-                        p.accent,
-                        p.border_strong,
+                        if app.busy_label.is_some() {
+                            "Scanning..."
+                        } else {
+                            "Refresh Audit"
+                        },
+                        p,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.trigger_storage_scan(cx))),
                 ),
-        )
+        );
+
+    if p.high_contrast {
+        bar.border_b_2()
+    } else {
+        bar.border_b_1()
+    }
 }
 
 pub fn render_status_banners(
@@ -262,41 +877,57 @@ pub fn render_status_banners(
     if let Some(busy) = &app.busy_label {
         wrap = wrap.child(
             div()
-                .px(px(20.0))
-                .py(px(8.0))
+                .mx(px(24.0))
+                .mt(px(12.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(12.0))
                 .bg(p.accent_soft)
-                .border_b_1()
+                .border_1()
                 .border_color(p.border_strong)
-                .text_sm()
-                .text_color(p.accent)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.accent_text)
                 .child(busy.clone()),
         );
     }
 
     if let Some(notice) = &app.notice {
-        let color = if notice.is_error { p.danger } else { p.success };
+        let (bg, fg, border) = if notice.is_error {
+            (p.danger_soft, p.danger_text, p.danger_border)
+        } else {
+            (p.success_soft, p.success, p.success_border)
+        };
         wrap = wrap.child(
             div()
+                .mx(px(24.0))
+                .mt(px(10.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(20.0))
-                .py(px(8.0))
-                .bg(p.bg_surface_alt)
-                .border_b_1()
-                .border_color(color)
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(12.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(color)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
                         .child(notice.message.clone()),
                 )
                 .child(
                     div()
                         .id("dismiss-notice")
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(8.0))
                         .text_xs()
-                        .text_color(p.text_muted)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice = None;
@@ -325,58 +956,145 @@ pub fn render_active_view(
     }
 }
 
+fn render_category_bars(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
+    let mut rows = div().flex().flex_col().gap(px(10.0));
+    if app.snapshot.categories.is_empty() {
+        return rows.child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child("No category breakdown yet. Click 'Refresh Audit' to scan local drives."),
+        );
+    }
+
+    let max_bytes = app
+        .snapshot
+        .categories
+        .iter()
+        .map(|c| c.bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    for (idx, c) in app.snapshot.categories.iter().take(7).enumerate() {
+        let color = p.treemap_bars[idx % p.treemap_bars.len()];
+        let bar_w = ((c.bytes as f64 / max_bytes as f64) * 360.0).max(8.0) as f32;
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(999.0)).bg(color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child(truncate_str(&c.category, 14)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(360.0))
+                        .h(px(10.0))
+                        .rounded(px(999.0))
+                        .bg(p.track_bg)
+                        .overflow_hidden()
+                        .child(div().w(px(bar_w)).h_full().rounded(px(999.0)).bg(color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(format!("{} ({} files)", format_gb(c.gb), c.count)),
+                ),
+        );
+    }
+    rows
+}
+
 fn render_overview(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let s = &app.snapshot.summary;
-    let mut drives_list = div().flex().flex_col().gap(px(10.0));
+
+    let mut drives_list = div().flex().flex_col().gap(px(12.0));
     if app.snapshot.drives.is_empty() {
-        drives_list = drives_list.child(div().text_sm().text_color(p.text_muted).child(
-            "No drive telemetry loaded yet. Click 'Run Storage Scan' to index your drives.",
-        ));
+        drives_list =
+            drives_list.child(div().py(px(16.0)).text_xs().text_color(p.text_muted).child(
+                "No drive telemetry loaded yet. Click 'Refresh Audit' to index your drives.",
+            ));
     } else {
         for d in &app.snapshot.drives {
-            let fill_px = ((d.used_pct.clamp(0.0, 100.0) / 100.0) * 420.0) as f32;
-            let bar_color = if d.used_pct >= 90.0 {
-                p.danger
+            let fill_px = ((d.used_pct.clamp(0.0, 100.0) / 100.0) * 440.0) as f32;
+            let (bar_color, tone) = if d.used_pct >= 90.0 {
+                (p.danger, BadgeTone::Coral)
             } else if d.used_pct >= 75.0 {
-                p.warning
+                (p.warning, BadgeTone::Amber)
             } else {
-                p.accent
+                (p.treemap_bars[0], BadgeTone::Blue)
             };
             drives_list = drives_list.child(
                 div()
+                    .p(px(12.0))
+                    .rounded(px(14.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .justify_between()
-                            .text_sm()
-                            .child(div().font_weight(FontWeight::BOLD).child(d.root.clone()))
-                            .child(div().text_color(p.text_secondary).child(format!(
-                                "{} used / {} total ({} free · {:.0}%)",
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .child(d.root.clone()),
+                                    )
+                                    .child(pill_badge(format!("{:.0}% used", d.used_pct), tone, p)),
+                            )
+                            .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                                "{} / {} ({} free)",
                                 format_gb(d.used_gb),
                                 format_gb(d.total_gb),
                                 format_gb(d.free_gb),
-                                d.used_pct
                             ))),
                     )
                     .child(
                         div()
-                            .w(px(420.0))
+                            .w(px(440.0))
                             .h(px(10.0))
-                            .rounded(px(5.0))
-                            .bg(p.bg_surface_alt)
+                            .rounded(px(999.0))
+                            .bg(p.track_bg)
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .w(px(fill_px))
-                                    .h(px(10.0))
-                                    .rounded(px(5.0))
+                                    .h_full()
+                                    .rounded(px(999.0))
                                     .bg(bar_color),
                             ),
                     ),
@@ -384,130 +1102,302 @@ fn render_overview(
         }
     }
 
-    div()
+    let hero_health_card = bento_card(p)
+        .flex_1()
+        .min_w(px(400.0))
+        .child(card_header(
+            "Overall System Health",
+            Some("Weighted score across storage, safety, and duplicates"),
+            Some(pill_badge("Read-Only Audit", BadgeTone::Blue, p)),
+            p,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(24.0))
+                .child(score_ring_widget(s.overall_score, "Health Index", p))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap(px(8.0))
+                        .child(metric_row(
+                            "Recoverable Storage",
+                            format_gb(s.estimated_recoverable_gb),
+                            p.accent_text,
+                            p,
+                        ))
+                        .child(metric_row(
+                            "Critical Issues",
+                            format!("{}", s.critical_issues_total),
+                            p.danger_text,
+                            p,
+                        ))
+                        .child(metric_row(
+                            "Files Inspected",
+                            format!("{}", s.files_inspected),
+                            p.text_primary,
+                            p,
+                        ))
+                        .child(metric_row(
+                            "Drives Scanned",
+                            format!("{} local drive(s)", s.drives_scanned),
+                            p.text_primary,
+                            p,
+                        )),
+                ),
+        );
+
+    let hero_drives_card = bento_card(p)
+        .flex_1()
+        .min_w(px(440.0))
+        .child(card_header(
+            "Drives & Capacity",
+            Some("Live local volume utilization and headroom"),
+            Some(
+                div().child(
+                    subtle_button("ov-open-storage", "Explore Treemap →", BadgeTone::Blue, p)
+                        .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Storage, cx))),
+                ),
+            ),
+            p,
+        ))
+        .child(drives_list);
+
+    let kpi_strip = div()
         .flex()
-        .flex_col()
-        .gap(px(16.0))
+        .flex_row()
+        .flex_wrap()
+        .gap(px(14.0))
+        .child(
+            kpi_tile(
+                "kpi-recoverable",
+                "Reclaimable Space",
+                format_gb(s.estimated_recoverable_gb),
+                format!("Safe tier: {}", format_gb(s.low_risk_recoverable_gb)),
+                p.accent_text,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Cleaners, cx))),
+        )
+        .child(
+            kpi_tile(
+                "kpi-duplicates",
+                "Verified Duplicates",
+                format!("{}", s.verified_duplicate_files),
+                format!("{} BLAKE3 groups", s.verified_duplicate_groups),
+                p.violet,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Duplicates, cx))),
+        )
+        .child(
+            kpi_tile(
+                "kpi-used",
+                "Storage Used",
+                format_gb(s.total_used_gb),
+                format!(
+                    "{} free of {}",
+                    format_gb(s.total_free_gb),
+                    format_gb(s.total_capacity_gb)
+                ),
+                p.warning,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Storage, cx))),
+        )
+        .child(
+            kpi_tile(
+                "kpi-history",
+                "Undo Journal",
+                format!("{} sessions", app.snapshot.history.total_sessions),
+                format!(
+                    "Last batch: {} ({})",
+                    app.snapshot.history.last_restorable_item_count,
+                    format_bytes(app.snapshot.history.last_restorable_bytes)
+                ),
+                p.danger_text,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::History, cx))),
+        );
+
+    let roadmap_card = bento_card(p)
+        .child(card_header(
+            "Guided Action Roadmap",
+            Some("Safe, reversible steps — dry-run preview before every Recycle Bin action"),
+            Some(pill_badge("4 Steps", BadgeTone::Blue, p)),
+            p,
+        ))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .gap(px(12.0))
-                .child(kpi_card(
-                    "ATLAS Health Score",
-                    format!("{:.0} / 100", s.overall_score),
-                    s.os_caption.clone(),
-                    p.accent,
-                    p,
-                ))
-                .child(kpi_card(
-                    "Storage Used",
-                    format_gb(s.total_used_gb),
-                    format!(
-                        "{} free of {}",
-                        format_gb(s.total_free_gb),
-                        format_gb(s.total_capacity_gb)
-                    ),
-                    p.warning,
-                    p,
-                ))
-                .child(kpi_card(
-                    "Estimated Reclaimable",
-                    format_gb(s.estimated_recoverable_gb),
-                    format!("Safe tier: {}", format_gb(s.low_risk_recoverable_gb)),
-                    p.success,
-                    p,
-                ))
-                .child(kpi_card(
-                    "Verified Duplicates",
-                    format!("{} groups", s.verified_duplicate_groups),
-                    format!("{} redundant files", s.verified_duplicate_files),
-                    p.accent,
-                    p,
-                )),
+                .child(
+                    roadmap_tile(
+                        "rm-storage",
+                        "STEP 01",
+                        "Explore Storage Treemap",
+                        "Inspect proportional folder usage and top space consumers",
+                        "Visual Map",
+                        BadgeTone::Blue,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Storage, cx))),
+                )
+                .child(
+                    roadmap_tile(
+                        "rm-dups",
+                        "STEP 02",
+                        "Review Exact Duplicates",
+                        "BLAKE3 verified groups with strict keep-at-least-1 guard",
+                        format!("{} groups", s.verified_duplicate_groups),
+                        BadgeTone::Violet,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::Duplicates, cx))),
+                )
+                .child(
+                    roadmap_tile(
+                        "rm-cleaners",
+                        "STEP 03",
+                        "Scan Safe Cleaners",
+                        "Inspect reproducible caches, temp files, and dev build outputs",
+                        format!("Safe {}", format_gb(s.low_risk_recoverable_gb)),
+                        BadgeTone::Amber,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_tab(NavTab::Cleaners, cx);
+                        this.trigger_cleaners_scan(cx);
+                    })),
+                )
+                .child(
+                    roadmap_tile(
+                        "rm-undo",
+                        "STEP 04",
+                        "History & 1-Click Undo",
+                        "Every recycle action is journaled for instant restoration",
+                        format!("{} sessions", app.snapshot.history.total_sessions),
+                        BadgeTone::Coral,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(NavTab::History, cx))),
+                ),
+        );
+
+    let category_card = bento_card(p)
+        .child(card_header(
+            "Storage by Category",
+            Some("File type distribution across indexed local drives"),
+            Some(pill_badge(
+                format!("{} categories", app.snapshot.categories.len()),
+                BadgeTone::Violet,
+                p,
+            )),
+            p,
+        ))
+        .child(render_category_bars(app, p));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(render_freshness_bar(app, p))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(18.0))
+                .child(hero_health_card)
+                .child(hero_drives_card),
+        )
+        .child(kpi_strip)
+        .child(roadmap_card)
+        .child(category_card)
+}
+
+fn metric_row(label: &str, value: String, val_color: Rgba, p: ThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pb(px(6.0))
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(label.to_string()),
         )
         .child(
-            section_card(p)
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(val_color)
+                .child(value),
+        )
+}
+
+fn roadmap_tile(
+    id: impl Into<SharedString>,
+    step: &str,
+    title: &str,
+    desc: &str,
+    impact: impl Into<SharedString>,
+    tone: BadgeTone,
+    p: ThemePalette,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(210.0))
+        .gap(px(6.0))
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface_alt)
+        .border_1()
+        .border_color(p.border)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(p.border_strong).bg(p.accent_soft))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Drives & Capacity"),
+                        .text_xs()
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(p.accent_text)
+                        .child(step.to_string()),
                 )
-                .child(drives_list),
+                .child(pill_badge(impact, tone, p)),
         )
         .child(
-            section_card(p)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Quick Actions"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(10.0))
-                        .child(
-                            action_button(
-                                "ov-storage",
-                                "Explore Storage & Treemap",
-                                p.bg_surface_alt,
-                                p.text_primary,
-                                p.border,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_tab(NavTab::Storage, cx)),
-                            ),
-                        )
-                        .child(
-                            action_button(
-                                "ov-dups",
-                                "Review Verified Duplicates",
-                                p.bg_surface_alt,
-                                p.text_primary,
-                                p.border,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_tab(NavTab::Duplicates, cx)),
-                            ),
-                        )
-                        .child(
-                            action_button(
-                                "ov-cleaners",
-                                "Scan Safe Cleaners",
-                                p.accent_soft,
-                                p.accent,
-                                p.border_strong,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_tab(NavTab::Cleaners, cx);
-                                this.trigger_cleaners_scan(cx);
-                            })),
-                        )
-                        .child(
-                            action_button(
-                                "ov-history",
-                                format!(
-                                    "History / 1-Click Undo ({} sessions)",
-                                    app.snapshot.history.total_sessions
-                                ),
-                                p.bg_surface_alt,
-                                p.text_primary,
-                                p.border,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_tab(NavTab::History, cx)),
-                            ),
-                        ),
-                )
-                .child(div().text_xs().text_color(p.text_muted).child(format!(
-                    "Last updated: {} · {} files inspected · {} critical findings",
-                    s.generated_at, s.files_inspected, s.critical_issues_total
-                ))),
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(desc.to_string()),
         )
 }
 
@@ -523,48 +1413,90 @@ fn render_storage(
         .map(|d| d.bytes.max(1))
         .unwrap_or(1);
 
-    let mut treemap_strip = div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .h(px(34.0))
-        .rounded(px(6.0))
-        .overflow_hidden()
-        .gap(px(2.0));
-
-    let total_top_bytes: u64 = app
+    let treemap_w = 960.0_f32;
+    let treemap_h = 288.0_f32;
+    let treemap_input: Vec<(String, String, u64, f64)> = app
         .snapshot
         .largest_dirs
         .iter()
-        .take(6)
-        .map(|d| d.bytes)
-        .sum::<u64>()
-        .max(1);
+        .take(18)
+        .map(|d| (short_folder_name(&d.path), d.path.clone(), d.bytes, d.gb))
+        .collect();
+    let rects = layout_squarified_treemap(&treemap_input, treemap_w, treemap_h);
 
-    for (idx, folder) in app.snapshot.largest_dirs.iter().take(6).enumerate() {
-        let frac = (folder.bytes as f64 / total_top_bytes as f64).max(0.06);
-        let width_px = (frac * 920.0) as f32;
-        let color = p.treemap_bars[idx % p.treemap_bars.len()];
-        treemap_strip = treemap_strip.child(
-            div()
-                .w(px(width_px))
-                .h_full()
-                .bg(color)
-                .px(px(6.0))
-                .flex()
-                .items_center()
+    let mut treemap_canvas = div()
+        .relative()
+        .w(px(treemap_w))
+        .h(px(treemap_h))
+        .rounded(px(14.0))
+        .bg(p.bg_surface_alt)
+        .overflow_hidden();
+
+    if rects.is_empty() {
+        treemap_canvas = treemap_canvas
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("No folder breakdown available yet. Click 'Refresh Audit' to populate the Squarified Treemap."),
+            );
+    } else {
+        for (idx, r) in rects.iter().enumerate() {
+            if r.w < 24.0 || r.h < 22.0 {
+                continue;
+            }
+            let fill = p.treemap_bars[r.color_idx % p.treemap_bars.len()];
+            let path_for_click = r.path.clone();
+            let max_chars = ((r.w - 14.0) / 7.2).max(4.0) as usize;
+            let show_size = r.h >= 44.0 && r.w >= 58.0;
+
+            let mut tile = div()
+                .id(SharedString::from(format!("tm-tile-{}", idx)))
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .rounded(px(8.0))
+                .bg(fill)
+                .border_2()
+                .border_color(p.bg_surface)
+                .p(px(7.0))
                 .overflow_hidden()
-                .text_xs()
-                .text_color(p.bg_app)
-                .font_weight(FontWeight::BOLD)
-                .child(format!("{:.1}G", folder.gb)),
-        );
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_dry_run_preview(vec![path_for_click.clone()], "Treemap Folder", cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(truncate_str(&r.name, max_chars)),
+                );
+
+            if show_size {
+                tile = tile.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xf8fafc))
+                        .child(format_gb(r.gb)),
+                );
+            }
+            treemap_canvas = treemap_canvas.child(tile);
+        }
     }
 
     let mut folder_rows = div().flex().flex_col().gap(px(8.0));
     if app.snapshot.largest_dirs.is_empty() {
-        folder_rows = folder_rows.child(div().text_sm().text_color(p.text_muted).child(
-            "No folder breakdown available yet. Run a storage scan to populate the treemap.",
+        folder_rows = folder_rows.child(div().text_xs().text_color(p.text_muted).child(
+            "No folder breakdown available yet. Run a storage scan to populate top folders.",
         ));
     } else {
         for (idx, folder) in app.snapshot.largest_dirs.iter().take(15).enumerate() {
@@ -578,21 +1510,17 @@ fn render_storage(
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
                     .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.text_primary)
-                                    .child(folder.path.clone()),
-                            )
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .flex()
@@ -601,27 +1529,60 @@ fn render_storage(
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .w(px(bar_w))
-                                            .h(px(6.0))
-                                            .rounded(px(3.0))
-                                            .bg(bar_color),
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(short_folder_name(&folder.path)),
                                     )
-                                    .child(div().text_xs().text_color(p.text_muted).child(
-                                        format!(
-                                            "{} · {} files",
-                                            format_bytes(folder.bytes),
-                                            folder.files
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(folder.path.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(260.0))
+                                            .h(px(7.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.track_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(bar_w))
+                                                    .h_full()
+                                                    .rounded(px(999.0))
+                                                    .bg(bar_color),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(format_bytes(folder.bytes)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(format!("{} files", folder.files)),
+                                    ),
                             ),
                     )
                     .child(
-                        action_button(
+                        subtle_button(
                             format!("prev-dir-{}", idx),
                             "Dry-Run Recycle",
-                            p.bg_surface,
-                            p.warning,
-                            p.border,
+                            BadgeTone::Amber,
+                            p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_dry_run_preview(vec![path_for_btn.clone()], "Top Folder", cx);
@@ -631,115 +1592,153 @@ fn render_storage(
         }
     }
 
-    let mut file_rows = div().flex().flex_col().gap(px(6.0));
-    for (idx, f) in app.snapshot.largest_files.iter().take(12).enumerate() {
-        let path_for_btn = f.path.clone();
+    let mut file_rows = div().flex().flex_col().gap(px(8.0));
+    if app.snapshot.largest_files.is_empty() {
         file_rows = file_rows.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(p.bg_surface_alt)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.text_primary)
-                                .child(f.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(format!("{} · {:.1} MB · {}", f.category, f.mb, f.path)),
-                        ),
-                )
-                .child(
-                    action_button(
-                        format!("prev-file-{}", idx),
-                        "Dry-Run Recycle",
-                        p.bg_surface,
-                        p.warning,
-                        p.border,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_dry_run_preview(vec![path_for_btn.clone()], "Largest File", cx);
-                    })),
-                ),
-        );
-    }
-
-    let mut cat_pills = div().flex().flex_row().flex_wrap().gap(px(8.0));
-    for c in &app.snapshot.categories {
-        cat_pills = cat_pills.child(
-            div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(p.bg_surface_alt)
-                .border_1()
-                .border_color(p.border)
                 .text_xs()
-                .child(format!(
-                    "{}: {} ({} files)",
-                    c.category,
-                    format_gb(c.gb),
-                    c.count
-                )),
+                .text_color(p.text_muted)
+                .child("No largest files indexed yet."),
         );
+    } else {
+        for (idx, f) in app.snapshot.largest_files.iter().take(12).enumerate() {
+            let path_for_btn = f.path.clone();
+            file_rows = file_rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(f.name.clone()),
+                                    )
+                                    .child(pill_badge(f.category.clone(), BadgeTone::Neutral, p))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.accent_text)
+                                            .child(format!("{:.1} MB", f.mb)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(f.path.clone()),
+                            ),
+                    )
+                    .child(
+                        subtle_button(
+                            format!("prev-file-{}", idx),
+                            "Dry-Run Recycle",
+                            BadgeTone::Amber,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_dry_run_preview(
+                                vec![path_for_btn.clone()],
+                                "Largest File",
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        }
     }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(18.0))
+        .child(render_freshness_bar(app, p))
         .when_some(app.config.focus_path.clone(), |el, fp| {
             el.child(
-                section_card(p).child(
+                bento_card(p).child(
                     div()
-                        .text_sm()
-                        .text_color(p.accent)
-                        .child(format!("Focused path from Explorer: {}", fp)),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pill_badge("Explorer Focus", BadgeTone::Blue, p))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(fp),
+                        ),
                 ),
             )
         })
         .child(
-            section_card(p)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Proportional Treemap Strip (Top Folders)"),
-                )
-                .child(treemap_strip)
-                .child(cat_pills),
+            bento_card(p)
+                .child(card_header(
+                    "Interactive Storage Treemap",
+                    Some("Proportional 2D squarified layout — click any tile for Dry-Run Recycle preview"),
+                    Some(pill_badge("All Local Drives", BadgeTone::Blue, p)),
+                    p,
+                ))
+                .child(treemap_canvas),
         )
         .child(
-            section_card(p)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Top Folders"),
-                )
+            bento_card(p)
+                .child(card_header(
+                    "Storage by Category",
+                    Some("File category breakdown across scanned volumes"),
+                    None,
+                    p,
+                ))
+                .child(render_category_bars(app, p)),
+        )
+        .child(
+            bento_card(p)
+                .child(card_header(
+                    "Top Space-Consuming Folders",
+                    Some("Sorted by total recursive size"),
+                    Some(pill_badge(
+                        format!("Top {}", app.snapshot.largest_dirs.len().min(15)),
+                        BadgeTone::Neutral,
+                        p,
+                    )),
+                    p,
+                ))
                 .child(folder_rows),
         )
         .child(
-            section_card(p)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Largest Files"),
-                )
+            bento_card(p)
+                .child(card_header(
+                    "Largest Files",
+                    Some("Individual heavy files detected on disk"),
+                    Some(pill_badge(
+                        format!("Top {}", app.snapshot.largest_files.len().min(12)),
+                        BadgeTone::Neutral,
+                        p,
+                    )),
+                    p,
+                ))
                 .child(file_rows),
         )
 }
@@ -749,13 +1748,13 @@ fn render_duplicates(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
-    let mut list = div().flex().flex_col().gap(px(12.0));
+    let mut list = div().flex().flex_col().gap(px(14.0));
 
     if app.snapshot.duplicate_groups.is_empty() {
         list = list.child(
-            section_card(p).child(
+            bento_card(p).child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(p.text_muted)
                     .child("No verified BLAKE3 duplicate groups found (or all groups ignored)."),
             ),
@@ -780,11 +1779,6 @@ fn render_duplicates(
                 } else {
                     "[ ] Keep"
                 };
-                let checkbox_color = if is_selected {
-                    p.warning
-                } else {
-                    p.text_secondary
-                };
 
                 file_rows = file_rows.child(
                     div()
@@ -794,12 +1788,18 @@ fn render_duplicates(
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
                         .bg(if is_selected {
                             p.accent_soft
                         } else {
                             p.bg_surface_alt
+                        })
+                        .border_1()
+                        .border_color(if is_selected {
+                            p.border_strong
+                        } else {
+                            p.border
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -816,13 +1816,15 @@ fn render_duplicates(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(checkbox_color)
-                                        .child(checkbox_label),
-                                )
+                                .child(pill_badge(
+                                    checkbox_label,
+                                    if is_selected {
+                                        BadgeTone::Amber
+                                    } else {
+                                        BadgeTone::Neutral
+                                    },
+                                    p,
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
@@ -831,50 +1833,66 @@ fn render_duplicates(
                                 ),
                         )
                         .when(f.is_recommended_keep, |el| {
-                            el.child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.bg_surface)
-                                    .text_xs()
-                                    .text_color(p.success)
-                                    .child("Recommended Keep"),
-                            )
+                            el.child(pill_badge("Recommended Keep", BadgeTone::Blue, p))
                         }),
                 );
             }
 
             list = list.child(
-                section_card(p)
+                bento_card(p)
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!(
-                                        "{} ({} copies · {} each · {} reclaimable)",
-                                        group
-                                            .files
-                                            .first()
-                                            .map(|f| f.name.as_str())
-                                            .unwrap_or("Duplicate"),
-                                        group.copies,
-                                        format_bytes(group.file_size_bytes),
-                                        format_bytes(group.recoverable_bytes)
-                                    )))
-                                    .child(div().text_xs().text_color(p.text_muted).child(format!(
-                                        "BLAKE3 {} · Category: {} · Selected: {}/{} (keep-at-least-1 enforced)",
-                                        group.hash,
-                                        group.category,
-                                        selected_count,
-                                        group.copies.saturating_sub(1)
-                                    ))),
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(
+                                                        group
+                                                            .files
+                                                            .first()
+                                                            .map(|f| f.name.as_str())
+                                                            .unwrap_or("Duplicate")
+                                                            .to_string(),
+                                                    ),
+                                            )
+                                            .child(pill_badge(
+                                                format!(
+                                                    "{} copies · {} reclaimable",
+                                                    group.copies,
+                                                    format_bytes(group.recoverable_bytes)
+                                                ),
+                                                BadgeTone::Violet,
+                                                p,
+                                            )),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_muted).child(
+                                        format!(
+                                            "BLAKE3 {} · {} each · {} · Selected: {}/{} (keep-at-least-1 enforced)",
+                                            group.hash,
+                                            format_bytes(group.file_size_bytes),
+                                            group.category,
+                                            selected_count,
+                                            group.copies.saturating_sub(1)
+                                        ),
+                                    )),
                             )
                             .child(
                                 div()
@@ -882,36 +1900,30 @@ fn render_duplicates(
                                     .flex_row()
                                     .gap(px(8.0))
                                     .child(
-                                        action_button(
+                                        secondary_button(
                                             format!("dup-auto-{}", g_idx),
                                             "Select Redundant",
-                                            p.bg_surface_alt,
-                                            p.text_primary,
-                                            p.border,
+                                            p,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_redundant_duplicates(&hash_select_red, cx);
                                         })),
                                     )
                                     .child(
-                                        action_button(
+                                        primary_button(
                                             format!("dup-prev-{}", g_idx),
                                             "Dry-Run Recycle",
-                                            p.accent_soft,
-                                            p.accent,
-                                            p.border_strong,
+                                            p,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_duplicate_dry_run(&hash_preview, cx);
                                         })),
                                     )
                                     .child(
-                                        action_button(
+                                        secondary_button(
                                             format!("dup-ign-{}", g_idx),
                                             "Ignore",
-                                            p.bg_surface_alt,
-                                            p.text_muted,
-                                            p.border,
+                                            p,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.ignore_duplicate_group(&hash_ignore, cx);
@@ -927,14 +1939,14 @@ fn render_duplicates(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .child(
-            section_card(p).child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_secondary)
-                    .child("Keep-at-least-one guard is strictly enforced in both UI selection and atlas_scanner::action::validate_duplicate_group_recycle."),
-            ),
+            bento_card(p).child(card_header(
+                "Verified Exact Duplicates (BLAKE3)",
+                Some("Keep-at-least-one guard is strictly enforced in both UI selection and atlas_scanner::action::validate_duplicate_group_recycle."),
+                Some(pill_badge("Safety Guard Active", BadgeTone::Blue, p)),
+                p,
+            )),
         )
         .child(list)
 }
@@ -945,17 +1957,26 @@ fn render_cleaners(
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let selected_count = app.selected_cleaner_paths.len();
-    let header = section_card(p).child(
+    let header = bento_card(p).child(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Specialized Cleaners"))
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Specialized Cleaners"),
+                    )
                     .child(div().text_xs().text_color(p.text_muted).child(
                         "Only safe, non-admin recycle items are preselected. Every cleanup goes through dry-run preview.",
                     )),
@@ -966,16 +1987,14 @@ fn render_cleaners(
                     .flex_row()
                     .gap(px(8.0))
                     .child(
-                        action_button("cln-scan", "Scan Cleaners", p.bg_surface_alt, p.text_primary, p.border)
+                        secondary_button("cln-scan", "Scan Cleaners", p)
                             .on_click(cx.listener(|this, _, _, cx| this.trigger_cleaners_scan(cx))),
                     )
                     .child(
-                        action_button(
+                        primary_button(
                             "cln-preview",
                             format!("Dry-Run Preview ({})", selected_count),
-                            p.accent_soft,
-                            p.accent,
-                            p.border_strong,
+                            p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let paths: Vec<String> =
@@ -986,13 +2005,13 @@ fn render_cleaners(
             ),
     );
 
-    let mut body = div().flex().flex_col().gap(px(12.0));
+    let mut body = div().flex().flex_col().gap(px(14.0));
     match &app.cleaners_report {
         None => {
             body = body.child(
-                section_card(p).child(
+                bento_card(p).child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(p.text_muted)
                         .child("Click 'Scan Cleaners' to inspect caches, dev build artifacts, Steam, Windows temp, and more."),
                 ),
@@ -1010,10 +2029,10 @@ fn render_cleaners(
                         && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
                     let is_sel = app.selected_cleaner_paths.contains(&item.path);
                     let path_clone = item.path.clone();
-                    let risk_color = match item.risk.as_str() {
-                        "safe" => p.success,
-                        "moderate" => p.warning,
-                        _ => p.danger,
+                    let risk_tone = match item.risk.as_str() {
+                        "safe" => BadgeTone::Blue,
+                        "moderate" => BadgeTone::Amber,
+                        _ => BadgeTone::Coral,
                     };
 
                     let mut row = div()
@@ -1023,41 +2042,44 @@ fn render_cleaners(
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
                         .bg(if is_sel {
                             p.accent_soft
                         } else {
                             p.bg_surface_alt
                         })
+                        .border_1()
+                        .border_color(if is_sel { p.border_strong } else { p.border })
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
-                                .child(div().text_sm().text_color(p.text_primary).child(format!(
-                                    "{} {}",
-                                    if !can_recycle {
-                                        "[info]"
-                                    } else if is_sel {
-                                        "[x]"
-                                    } else {
-                                        "[ ]"
-                                    },
-                                    item.label
-                                )))
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!(
+                                            "{} {}",
+                                            if !can_recycle {
+                                                "[info]"
+                                            } else if is_sel {
+                                                "[x]"
+                                            } else {
+                                                "[ ]"
+                                            },
+                                            item.label
+                                        )),
+                                )
                                 .child(div().text_xs().text_color(p.text_muted).child(format!(
                                     "{} · {:.1} MB · {}",
                                     item.path, item.size_mb, item.reason
                                 ))),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(risk_color)
-                                .child(item.risk.to_uppercase()),
-                        );
+                        .child(pill_badge(item.risk.to_uppercase(), risk_tone, p));
 
                     if can_recycle {
                         row = row
@@ -1070,11 +2092,20 @@ fn render_cleaners(
                 }
 
                 body = body.child(
-                    section_card(p)
-                        .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!(
-                            "{} — {} items ({:.1} MB)",
-                            cat.cleaner, cat.item_count, cat.total_cleanable_mb
-                        )))
+                    bento_card(p)
+                        .child(card_header(
+                            &cat.cleaner,
+                            Some(&format!(
+                                "{} items · {:.1} MB reclaimable",
+                                cat.item_count, cat.total_cleanable_mb
+                            )),
+                            Some(pill_badge(
+                                format!("{:.1} MB", cat.total_cleanable_mb),
+                                BadgeTone::Blue,
+                                p,
+                            )),
+                            p,
+                        ))
                         .child(rows),
                 );
             }
@@ -1084,7 +2115,7 @@ fn render_cleaners(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .child(header)
         .child(body)
 }
@@ -1095,13 +2126,13 @@ fn render_history(
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let h = &app.snapshot.history;
-    let mut sessions_list = div().flex().flex_col().gap(px(12.0));
+    let mut sessions_list = div().flex().flex_col().gap(px(14.0));
 
     if h.sessions.is_empty() {
         sessions_list = sessions_list.child(
-            section_card(p).child(
+            bento_card(p).child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(p.text_muted)
                     .child("No cleanup sessions recorded in journal.jsonl yet."),
             ),
@@ -1119,17 +2150,21 @@ fn render_history(
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
                         .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
+                                .gap(px(2.0))
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_primary)
                                         .child(item.original_path.clone()),
                                 )
@@ -1146,12 +2181,11 @@ fn render_history(
                         )
                         .when(item.restorable && !item.already_restored, |el| {
                             el.child(
-                                action_button(
+                                subtle_button(
                                     format!("undo-item-{}-{}", s_idx, i_idx),
                                     "Undo Item",
-                                    p.bg_surface,
-                                    p.success,
-                                    p.border,
+                                    BadgeTone::Blue,
+                                    p,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -1164,23 +2198,29 @@ fn render_history(
             }
 
             sessions_list = sessions_list.child(
-                section_card(p)
+                bento_card(p)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(
-                                        format!(
-                                            "Session {} ({})",
-                                            session.session_id, session.started_at
-                                        ),
-                                    ))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .child(format!(
+                                                "Session {} ({})",
+                                                session.session_id, session.started_at
+                                            )),
+                                    )
                                     .child(div().text_xs().text_color(p.text_muted).child(
                                         format!(
                                             "{} items · {} · {} restorable · {} restored",
@@ -1193,12 +2233,10 @@ fn render_history(
                             )
                             .when(session.restorable_count > 0, |el| {
                                 el.child(
-                                    action_button(
+                                    primary_button(
                                         format!("undo-sess-{}", s_idx),
                                         "1-Click Undo Session",
-                                        p.accent_soft,
-                                        p.success,
-                                        p.border_strong,
+                                        p,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -1216,15 +2254,18 @@ fn render_history(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .child(
-            section_card(p).child(div().text_sm().text_color(p.text_secondary).child(format!(
+        .gap(px(16.0))
+        .child(bento_card(p).child(card_header(
+            "Cleanup Journal & 1-Click Undo",
+            Some(&format!(
                 "Journal records {} sessions. Last restorable batch: {} items ({}).",
                 h.total_sessions,
                 h.last_restorable_item_count,
                 format_bytes(h.last_restorable_bytes)
-            ))),
-        )
+            )),
+            Some(pill_badge("Recycle Bin Journal", BadgeTone::Blue, p)),
+            p,
+        )))
         .child(sessions_list)
 }
 
@@ -1249,33 +2290,36 @@ fn render_settings(
     for (idx, (prov, label)) in providers.iter().enumerate() {
         let active = ai.provider == *prov;
         let prov_val = *prov;
-        provider_row = provider_row.child(
-            action_button(
-                format!("ai-prov-{}", idx),
-                *label,
-                if active {
-                    p.accent_soft
-                } else {
-                    p.bg_surface_alt
-                },
-                if active { p.accent } else { p.text_secondary },
-                if active { p.border_strong } else { p.border },
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.update_ai_advisor(ai_enabled, prov_val, cx);
-            })),
-        );
+        let btn = if active {
+            primary_button(format!("ai-prov-{}", idx), *label, p)
+        } else {
+            secondary_button(format!("ai-prov-{}", idx), *label, p)
+        };
+        provider_row = provider_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+            this.update_ai_advisor(ai_enabled, prov_val, cx);
+        })));
     }
 
     let mut preview_box = div().flex().flex_col().gap(px(4.0));
     if let Some(prev) = &app.ai_metadata_preview {
         preview_box = preview_box
-            .child(div().text_xs().text_color(p.success).child(format!(
-                "Metadata-only payload preview ({} items, zero file contents):",
-                prev.items.len()
-            )))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(p.bg_surface_alt)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.success)
+                    .child(format!(
+                        "Metadata-only payload preview ({} items, zero file contents):",
+                        prev.items.len()
+                    )),
+            )
             .children(prev.items.iter().take(6).map(|it| {
-                div().text_xs().text_color(p.text_muted).child(format!(
+                div().text_xs().text_color(p.text_secondary).child(format!(
                     "• {} ({}, {} days old)",
                     it.name,
                     format_bytes(it.size_bytes),
@@ -1287,29 +2331,51 @@ fn render_settings(
     div()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(18.0))
         .child(
-            section_card(p)
-                .child(div().text_base().font_weight(FontWeight::BOLD).child("Accessibility & Safety Preferences"))
+            bento_card(p)
+                .child(card_header(
+                    "Accessibility & Safety Preferences",
+                    Some("Persisted locally in settings.json alongside the ATLAS web dashboard"),
+                    Some(pill_badge("WCAG AAA Ready", BadgeTone::Blue, p)),
+                    p,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_sm().child(format!("UI Font Scale: {}%", st.font_scale)))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!("UI Font Scale: {}%", st.font_scale)),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.0))
                                 .child(
-                                    action_button("font-dec", "-10%", p.bg_surface_alt, p.text_primary, p.border)
-                                        .on_click(cx.listener(|this, _, _, cx| this.adjust_font_scale(-10, cx))),
+                                    secondary_button("font-dec", "-10%", p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_scale(-10, cx)
+                                        }),
+                                    ),
                                 )
                                 .child(
-                                    action_button("font-inc", "+10%", p.bg_surface_alt, p.text_primary, p.border)
-                                        .on_click(cx.listener(|this, _, _, cx| this.adjust_font_scale(10, cx))),
+                                    secondary_button("font-inc", "+10%", p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_scale(10, cx)
+                                        }),
+                                    ),
                                 ),
                         ),
                 )
@@ -1319,13 +2385,25 @@ fn render_settings(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "Reduced Motion: {}",
-                            if st.reduced_motion { "ON" } else { "OFF" }
-                        )))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
                         .child(
-                            action_button("toggle-rm", "Toggle Reduced Motion", p.bg_surface_alt, p.text_primary, p.border)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_reduced_motion(cx))),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "Reduced Motion: {}",
+                                    if st.reduced_motion { "ON" } else { "OFF" }
+                                )),
+                        )
+                        .child(
+                            secondary_button("toggle-rm", "Toggle Reduced Motion", p).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_reduced_motion(cx)),
+                            ),
                         ),
                 )
                 .child(
@@ -1334,15 +2412,27 @@ fn render_settings(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "Read-Only Tray Growth Alerts: {} ({} GB threshold / {}h)",
-                            if st.tray_alerts_enabled { "ON" } else { "OFF" },
-                            st.tray_alert_threshold_gb,
-                            st.tray_alert_interval_hours
-                        )))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
                         .child(
-                            action_button("toggle-tray", "Toggle Tray Alerts", p.bg_surface_alt, p.text_primary, p.border)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_tray_alerts(cx))),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "Read-Only Tray Growth Alerts: {} ({} GB / {}h)",
+                                    if st.tray_alerts_enabled { "ON" } else { "OFF" },
+                                    st.tray_alert_threshold_gb,
+                                    st.tray_alert_interval_hours
+                                )),
+                        )
+                        .child(
+                            secondary_button("toggle-tray", "Toggle Tray Alerts", p).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_tray_alerts(cx)),
+                            ),
                         ),
                 )
                 .child(div().text_xs().text_color(p.text_muted).child(format!(
@@ -1357,10 +2447,20 @@ fn render_settings(
                 ))),
         )
         .child(
-            section_card(p)
-                .child(div().text_base().font_weight(FontWeight::BOLD).child("Optional BYO-LLM AI Advisor (Read-Only)"))
-                .child(div().text_xs().text_color(p.text_muted).child(
-                    "Strictly opt-in and disabled by default. API keys are encrypted with Windows DPAPI and never written to settings.json.",
+            bento_card(p)
+                .child(card_header(
+                    "Optional BYO-LLM AI Advisor (Read-Only)",
+                    Some("Strictly opt-in and disabled by default. API keys are encrypted with Windows DPAPI and never written to settings.json."),
+                    Some(pill_badge(
+                        if ai.enabled { "Enabled" } else { "Opt-In Off" },
+                        if ai.enabled {
+                            BadgeTone::Violet
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                        p,
+                    )),
+                    p,
                 ))
                 .child(
                     div()
@@ -1368,19 +2468,26 @@ fn render_settings(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "Status: {} · Endpoint: {} · Model: {}",
-                            if ai.enabled { "Enabled" } else { "Disabled (Default)" },
-                            ai.endpoint,
-                            ai.model
-                        )))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
                         .child(
-                            action_button(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(format!("Endpoint: {} · Model: {}", ai.endpoint, ai.model)),
+                        )
+                        .child(
+                            secondary_button(
                                 "toggle-ai",
-                                if ai.enabled { "Disable AI Advisor" } else { "Enable AI Advisor" },
-                                p.bg_surface_alt,
-                                p.text_primary,
-                                p.border,
+                                if ai.enabled {
+                                    "Disable AI Advisor"
+                                } else {
+                                    "Enable AI Advisor"
+                                },
+                                p,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_ai_advisor(!ai_enabled, ai_provider, cx);
@@ -1389,12 +2496,10 @@ fn render_settings(
                 )
                 .child(provider_row)
                 .child(
-                    action_button(
+                    primary_button(
                         "build-ai-preview",
                         "Preview Exact Metadata Payload (Local Only)",
-                        p.accent_soft,
-                        p.accent,
-                        p.border_strong,
+                        p,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.build_ai_preview(cx))),
                 )
@@ -1408,84 +2513,172 @@ pub fn render_dry_run_modal(
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let can_confirm = preview.allowed_count > 0;
+    let modal_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w(px(580.0))
+        .p(px(24.0))
+        .rounded(px(20.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded(px(12.0))
+                        .bg(p.danger_soft)
+                        .border_1()
+                        .border_color(p.danger_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.danger_text)
+                        .child("!"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(format!("Dry-Run Safety Preview — {}", preview.source_label)),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                            "Eligible for Recycle Bin: {} item(s) ({}) · Blocked by safety rules: {}",
+                            preview.allowed_count,
+                            format_bytes(preview.total_bytes),
+                            preview.blocked_count
+                        ))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(p.bg_surface_alt)
+                .border_1()
+                .border_color(p.border)
+                .children(preview.preview_paths.iter().map(|path| {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .child(format!("• {}", path))
+                }))
+                .children(preview.blocked_reasons.iter().map(|reason| {
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.danger_text)
+                        .child(format!("BLOCKED: {}", reason))
+                })),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.border_strong)
+                .text_xs()
+                .text_color(p.accent_text)
+                .child("Files are moved to the Windows Recycle Bin (never permanently deleted) and logged in journal.jsonl for 1-click Undo."),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(10.0))
+                .pt(px(4.0))
+                .child(
+                    secondary_button("modal-cancel", "Cancel (Esc)", p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.pending_preview = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .when(can_confirm, |el| {
+                    el.child(
+                        danger_button(
+                            "modal-confirm",
+                            format!("Move {} Item(s) to Recycle Bin", preview.allowed_count),
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_pending_recycle(cx);
+                        })),
+                    )
+                }),
+        );
+
     div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
-        .bg(gpui::rgba(0x000000aa))
+        .bg(p.modal_backdrop)
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .w(px(620.0))
-                .p(px(20.0))
-                .rounded(px(10.0))
-                .bg(p.bg_surface)
-                .border_2()
-                .border_color(p.border_strong)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.accent)
-                        .child(format!("Dry-Run Safety Preview — {}", preview.source_label)),
-                )
-                .child(div().text_sm().text_color(p.text_secondary).child(format!(
-                    "Eligible for Recycle Bin: {} item(s) ({}) · Blocked by safety rules: {}",
-                    preview.allowed_count,
-                    format_bytes(preview.total_bytes),
-                    preview.blocked_count
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(p.bg_surface_alt)
-                        .children(preview.preview_paths.iter().map(|path| {
-                            div().text_xs().text_color(p.text_primary).child(format!("• {}", path))
-                        }))
-                        .children(preview.blocked_reasons.iter().map(|reason| {
-                            div().text_xs().text_color(p.danger).child(format!("BLOCKED: {}", reason))
-                        })),
-                )
-                .child(div().text_xs().text_color(p.text_muted).child(
-                    "Files are moved to the Windows Recycle Bin (never permanently deleted) and logged in journal.jsonl for 1-click Undo.",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(10.0))
-                        .child(
-                            action_button("modal-cancel", "Cancel (Esc)", p.bg_surface_alt, p.text_primary, p.border)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_preview = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(can_confirm, |el| {
-                            el.child(
-                                action_button(
-                                    "modal-confirm",
-                                    "Confirm Move to Recycle Bin",
-                                    p.accent_soft,
-                                    p.success,
-                                    p.border_strong,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending_recycle(cx);
-                                })),
-                            )
-                        }),
-                ),
-        )
+        .child(if p.high_contrast {
+            modal_card.border_2()
+        } else {
+            modal_card.border_1()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squarified_treemap_preserves_area_and_bounds() {
+        let items = vec![
+            ("Users".into(), r"C:\Users".into(), 600, 60.0),
+            ("Windows".into(), r"C:\Windows".into(), 250, 25.0),
+            ("Games".into(), r"C:\Games".into(), 100, 10.0),
+            ("Tools".into(), r"C:\Tools".into(), 50, 5.0),
+        ];
+        let rects = layout_squarified_treemap(&items, 800.0, 300.0);
+        assert_eq!(rects.len(), 4);
+
+        let total_area: f32 = rects.iter().map(|r| r.w * r.h).sum();
+        let expected_area = 800.0 * 300.0;
+        assert!(
+            (total_area - expected_area).abs() < 1.0,
+            "expected area ~{}, got {}",
+            expected_area,
+            total_area
+        );
+
+        for r in &rects {
+            assert!(r.x >= -0.01 && r.y >= -0.01);
+            assert!(r.x + r.w <= 800.5 && r.y + r.h <= 300.5);
+            assert!(r.w > 0.0 && r.h > 0.0);
+        }
+    }
+
+    #[test]
+    fn squarified_treemap_handles_empty_or_zero_inputs() {
+        assert!(layout_squarified_treemap(&[], 800.0, 300.0).is_empty());
+        let zeros = vec![("Empty".into(), r"C:\Empty".into(), 0, 0.0)];
+        assert!(layout_squarified_treemap(&zeros, 800.0, 300.0).is_empty());
+    }
 }
