@@ -18,6 +18,9 @@ pub use windows_sys::Win32::System::Registry::{
     REG_SZ, REG_VALUE_TYPE,
 };
 
+const MAX_REG_NAME_UTF16: usize = 32_768;
+const MAX_MORE_DATA_RETRIES: usize = 16;
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -231,7 +234,7 @@ impl RegKey {
         }
 
         let mut buf = vec![0u8; len as usize];
-        loop {
+        for _ in 0..MAX_MORE_DATA_RETRIES {
             let mut cur_len = buf.len() as u32;
             let status = unsafe {
                 RegQueryValueExW(
@@ -247,11 +250,13 @@ impl RegKey {
                 buf.truncate(cur_len as usize);
                 return Ok(RegValue { bytes: buf, vtype });
             } else if status == ERROR_MORE_DATA {
-                buf.resize(cur_len as usize, 0);
+                let next_len = (cur_len as usize).max(buf.len().saturating_mul(2).max(256));
+                buf.resize(next_len, 0);
             } else {
                 return Err(win32_err(status));
             }
         }
+        Err(win32_err(ERROR_MORE_DATA))
     }
 
     /// Reads and decodes a typed registry value (`String` or `u32`).
@@ -294,7 +299,14 @@ impl RegKey {
     }
 
     /// Recursively deletes `subkey` and all of its descendant subkeys/values.
+    /// Refuses empty `subkey` to prevent wiping the parent hive/key itself.
     pub fn delete_subkey_all(&self, subkey: &str) -> io::Result<()> {
+        if subkey.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to recursively delete empty registry subkey",
+            ));
+        }
         let wide = to_wide_null(subkey);
         let status = unsafe { RegDeleteTreeW(self.hkey, wide.as_ptr()) };
         if status == ERROR_SUCCESS {
@@ -331,6 +343,7 @@ impl RegKey {
         let mut results = Vec::new();
         let mut buf = vec![0u16; max_subkey_len as usize];
         let mut index: u32 = 0;
+        let mut retries: usize = 0;
         loop {
             let mut name_len = buf.len() as u32;
             let status = unsafe {
@@ -348,10 +361,17 @@ impl RegKey {
             if status == ERROR_SUCCESS {
                 results.push(Ok(String::from_utf16_lossy(&buf[..name_len as usize])));
                 index += 1;
+                retries = 0;
             } else if status == ERROR_NO_MORE_ITEMS {
                 break;
             } else if status == ERROR_MORE_DATA {
-                buf.resize(buf.len().saturating_mul(2), 0);
+                retries += 1;
+                if retries > MAX_MORE_DATA_RETRIES || buf.len() >= MAX_REG_NAME_UTF16 {
+                    results.push(Err(win32_err(ERROR_MORE_DATA)));
+                    break;
+                }
+                let next_len = buf.len().saturating_mul(2).min(MAX_REG_NAME_UTF16);
+                buf.resize(next_len, 0);
             } else {
                 results.push(Err(win32_err(status)));
                 break;
@@ -391,6 +411,7 @@ impl RegKey {
         let mut name_buf = vec![0u16; max_name_len as usize];
         let mut data_buf = vec![0u8; max_data_len as usize];
         let mut index: u32 = 0;
+        let mut retries: usize = 0;
         loop {
             let mut name_len = name_buf.len() as u32;
             let mut data_len = data_buf.len() as u32;
@@ -412,16 +433,29 @@ impl RegKey {
                 let bytes = data_buf[..data_len as usize].to_vec();
                 results.push(Ok((name, RegValue { bytes, vtype })));
                 index += 1;
+                retries = 0;
             } else if status == ERROR_NO_MORE_ITEMS {
                 break;
             } else if status == ERROR_MORE_DATA {
-                if name_len as usize >= name_buf.len() {
-                    name_buf.resize(name_buf.len().saturating_mul(2), 0);
+                retries += 1;
+                if retries > MAX_MORE_DATA_RETRIES {
+                    results.push(Err(win32_err(ERROR_MORE_DATA)));
+                    break;
+                }
+                let mut grew_name = false;
+                if ((name_len as usize).saturating_add(1) >= name_buf.len()
+                    || data_len as usize <= data_buf.len())
+                    && name_buf.len() < MAX_REG_NAME_UTF16
+                {
+                    let next_name = name_buf.len().saturating_mul(2).min(MAX_REG_NAME_UTF16);
+                    name_buf.resize(next_name, 0);
+                    grew_name = true;
                 }
                 if data_len as usize > data_buf.len() {
                     data_buf.resize(data_len as usize, 0);
-                } else {
-                    data_buf.resize(data_buf.len().saturating_mul(2), 0);
+                } else if !grew_name {
+                    results.push(Err(win32_err(ERROR_MORE_DATA)));
+                    break;
                 }
             } else {
                 results.push(Err(win32_err(status)));
@@ -437,6 +471,14 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    struct HkcuCleanupGuard(String);
+    impl Drop for HkcuCleanupGuard {
+        fn drop(&mut self) {
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            let _ = hkcu.delete_subkey_all(&self.0);
+        }
+    }
+
     #[test]
     fn hkcu_roundtrip_read_write_enum_and_delete() {
         let nanos = SystemTime::now()
@@ -450,6 +492,11 @@ mod tests {
         );
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        assert_eq!(
+            hkcu.delete_subkey_all("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _cleanup = HkcuCleanupGuard(root_path.clone());
         let (key, _) = hkcu.create_subkey(&root_path).expect("create test key");
 
         key.set_value("", "Default Label").expect("set default");
