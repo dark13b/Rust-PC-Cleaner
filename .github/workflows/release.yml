@@ -235,18 +235,25 @@ jobs:
           RELEASE_VERSION: ${{ steps.packaging.outputs.version }}
         run: |
           $bucketDir = Join-Path $env:RUNNER_TEMP "scoop-bucket"
-          git clone "https://x-access-token:$($env:SCOOP_BUCKET_TOKEN)@github.com/$($env:SCOOP_BUCKET_REPO).git" $bucketDir
-          New-Item -ItemType Directory -Force -Path (Join-Path $bucketDir "bucket") | Out-Null
-          Copy-Item -Force dist/packaging/scoop/atlas.json (Join-Path $bucketDir "bucket/atlas.json")
-          Push-Location $bucketDir
           try {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add bucket/atlas.json
-            if ((git status --porcelain).Length -gt 0) {
-              git commit -m "atlas: update to $($env:RELEASE_VERSION)"
-              git push
+            git clone "https://x-access-token:$($env:SCOOP_BUCKET_TOKEN)@github.com/$($env:SCOOP_BUCKET_REPO).git" $bucketDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
+            New-Item -ItemType Directory -Force -Path (Join-Path $bucketDir "bucket") | Out-Null
+            Copy-Item -Force dist/packaging/scoop/atlas.json (Join-Path $bucketDir "bucket/atlas.json")
+            Push-Location $bucketDir
+            try {
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add bucket/atlas.json
+              if ((git status --porcelain).Length -gt 0) {
+                git commit -m "atlas: update to $($env:RELEASE_VERSION)"
+                if ($LASTEXITCODE -ne 0) { throw "git commit failed with exit code $LASTEXITCODE" }
+                git push
+                if ($LASTEXITCODE -ne 0) { throw "git push failed with exit code $LASTEXITCODE" }
+              }
+            } finally {
+              Pop-Location
             }
           } finally {
-            Pop-Location
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $bucketDir
           }
