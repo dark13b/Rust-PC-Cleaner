@@ -82,7 +82,9 @@ Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCe
 Manifests follow the official WinGet 1.6.0 multi-file schema under:
 `packaging/winget/manifests/d/dark13b/ATLAS/<version>/`
 
-After publishing a GitHub Release:
+After publishing a GitHub Release, `.github/workflows/release.yml` automatically prepares validated WinGet and Scoop manifests as the `packaging-manifests-<version>` workflow artifact. If `secrets.WINGET_TOKEN` is configured, it submits the WinGet update via `vedantmgoyal9/winget-releaser@v2`; if `secrets.SCOOP_BUCKET_TOKEN` and `vars.SCOOP_BUCKET_REPO` are configured, it pushes the updated `bucket/atlas.json` automatically.
+
+For manual validation or submission:
 1. Copy the SHA-256 hash from the release's `SHA256SUMS.txt` into `dark13b.ATLAS.installer.yaml` (`InstallerSha256`, uppercase or lowercase 64-hex).
 2. Validate locally with WinGet:
    ```powershell

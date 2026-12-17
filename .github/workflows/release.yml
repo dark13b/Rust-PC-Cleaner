@@ -138,11 +138,13 @@ jobs:
           }
 
       - name: Generate SHA256SUMS.txt
+        id: checksum
         shell: pwsh
         run: |
           $hash = (Get-FileHash -Path dist/atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
           $line = "$hash  atlas-windows-x64.exe`n"
           [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $line, (New-Object System.Text.UTF8Encoding($false)))
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Content dist/SHA256SUMS.txt
 
       - name: Attest SLSA build provenance
@@ -158,3 +160,93 @@ jobs:
           files: |
             dist/atlas-windows-x64.exe
             dist/SHA256SUMS.txt
+
+      - name: Prepare WinGet & Scoop manifests for release
+        id: packaging
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_SHA256: ${{ steps.checksum.outputs.sha256 }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $shaLower = $env:RELEASE_SHA256.ToLower()
+          $shaUpper = $env:RELEASE_SHA256.ToUpper()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/atlas-windows-x64.exe"
+
+          # Generate updated Scoop manifest
+          $scoopOutDir = "dist/packaging/scoop"
+          New-Item -ItemType Directory -Force -Path $scoopOutDir | Out-Null
+          $scoop = Get-Content packaging/scoop/atlas.json -Raw | ConvertFrom-Json
+          $scoop.version = $version
+          $scoop.architecture.'64bit'.url = $url
+          $scoop.architecture.'64bit'.hash = $shaLower
+          $scoop | ConvertTo-Json -Depth 10 | Set-Content -Path "$scoopOutDir/atlas.json" -Encoding utf8
+
+          # Generate updated WinGet manifests from latest template in repo
+          $templateDir = Get-ChildItem packaging/winget/manifests/d/dark13b/ATLAS -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $wingetOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS/$version"
+          New-Item -ItemType Directory -Force -Path $wingetOutDir | Out-Null
+          foreach ($file in Get-ChildItem $templateDir -Filter '*.yaml') {
+            $content = Get-Content $file.FullName -Raw
+            $content = $content -replace 'PackageVersion:\s*\S+', "PackageVersion: $version"
+            $content = $content -replace 'InstallerUrl:\s*\S+', "InstallerUrl: $url"
+            $content = $content -replace 'InstallerSha256:\s*[0-9a-fA-F]{64}', "InstallerSha256: $shaUpper"
+            $content = $content -replace 'ReleaseNotesUrl:\s*\S+', "ReleaseNotesUrl: https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$($env:RELEASE_TAG)"
+            $content = $content -replace '# Created for ATLAS \(Rust-PC-Cleaner\) v\S+', "# Created for ATLAS (Rust-PC-Cleaner) $($env:RELEASE_TAG)"
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $wingetOutDir).Path $file.Name), $content, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $wingetOutDir
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed with exit code $LASTEXITCODE" }
+          }
+
+          $wingetEnabled = -not [string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)
+          $scoopEnabled = (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_REPO))
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "winget_enabled=$($wingetEnabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "scoop_enabled=$($scoopEnabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload prepared WinGet & Scoop manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-manifests-${{ steps.packaging.outputs.version }}
+          path: dist/packaging
+          if-no-files-found: error
+
+      - name: Publish updated manifest to winget-pkgs
+        if: steps.packaging.outputs.winget_enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: dark13b.ATLAS
+          version: ${{ steps.packaging.outputs.version }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Push updated manifest to Scoop bucket
+        if: steps.packaging.outputs.scoop_enabled == 'true'
+        shell: pwsh
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+          RELEASE_VERSION: ${{ steps.packaging.outputs.version }}
+        run: |
+          $bucketDir = Join-Path $env:RUNNER_TEMP "scoop-bucket"
+          git clone "https://x-access-token:$($env:SCOOP_BUCKET_TOKEN)@github.com/$($env:SCOOP_BUCKET_REPO).git" $bucketDir
+          New-Item -ItemType Directory -Force -Path (Join-Path $bucketDir "bucket") | Out-Null
+          Copy-Item -Force dist/packaging/scoop/atlas.json (Join-Path $bucketDir "bucket/atlas.json")
+          Push-Location $bucketDir
+          try {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add bucket/atlas.json
+            if ((git status --porcelain).Length -gt 0) {
+              git commit -m "atlas: update to $($env:RELEASE_VERSION)"
+              git push
+            }
+          } finally {
+            Pop-Location
+          }
