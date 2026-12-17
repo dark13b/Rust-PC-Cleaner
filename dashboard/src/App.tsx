@@ -9,6 +9,7 @@ import {
 import { CommandPalette } from './components/CommandPalette';
 import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
+import { PageExportMenu } from './components/PageExportMenu';
 import {
   apiFetch, fetchDataset, fetchOverview, invalidateDatasetCache, mergeOverviewIntoBundle,
 } from './api';
@@ -788,6 +789,13 @@ function AtlasShell() {
 
             {/* Right controls */}
             <div className="flex items-center gap-2 shrink-0">
+              <PageExportMenu
+                page={page}
+                title={currentHeading}
+                bundle={bundle}
+                settings={settings}
+                onToast={showToast}
+              />
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}

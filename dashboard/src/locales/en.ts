@@ -696,6 +696,18 @@ export const en = {
   'quickClean.ctaRescan': 'Scan Again',
   'quickClean.cleanersSimpleTitle': 'Safe Junk Cleaners',
   'quickClean.cleanersSimpleSub': 'Temporary files, update caches, and app caches that Windows can safely rebuild. Everything goes to Recycle Bin.',
+  'export.buttonLabel': 'Export Report',
+  'export.menuLabel': 'Export current section report',
+  'export.sectionHeader': 'Export: {title}',
+  'export.pdfTitle': 'PDF Report',
+  'export.pdfSub': 'Print or Save as PDF (offline)',
+  'export.csvTitle': 'Excel / CSV',
+  'export.csvSub': 'UTF-8 spreadsheet (.csv)',
+  'export.mdTitle': 'Markdown (.md)',
+  'export.mdSub': 'Clean GitHub-flavored report',
+  'export.toastPdf': 'Opened PDF print dialog for {title}',
+  'export.toastCsv': 'Exported Excel/CSV report for {title}',
+  'export.toastMd': 'Exported Markdown (.md) report for {title}',
 } as const;
 
 export type TranslationKey = keyof typeof en;

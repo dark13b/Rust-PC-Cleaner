@@ -13,7 +13,13 @@ import { buildWizTreeCsvRows, buildStandaloneHtmlReport } from './utils/exportRe
 import { buildOrganizerMovePlan } from './utils/organizerPlan';
 import { compileSafePattern, EMPTY_PRECISION_FILTER, filterPrecisionItems } from './components/PrecisionFilterBar';
 import { parseSseBuffer, subscribeStorageStream } from './utils/storageStream';
-import { AtlasBundle } from './types';
+import {
+  buildPageReport,
+  renderReportCsv,
+  renderReportMarkdown,
+  renderReportPrintableHtml,
+} from './utils/pageReport';
+import { AtlasBundle, DEFAULT_ATLAS_SETTINGS, PageId } from './types';
 
 const SAMPLE_BUNDLE: AtlasBundle = {
   summary: { machine_name: 'WORKSTATION-1', health_scores: { overall: 88 }, kpis: { estimated_recoverable_gb: 14.2 } },
@@ -629,5 +635,36 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     expect(cleanView.getByText('Your PC looks clean!')).toBeTruthy();
     fireEvent.click(cleanView.getByRole('button', { name: /Scan Again/i }));
     expect(onRescan).toHaveBeenCalledWith('storage');
+  });
+
+  it('Universal per-page report exporter generates UTF-8 BOM Excel CSV, Markdown, and RTL PDF HTML for all 20 views', () => {
+    const ALL_PAGES: PageId[] = [
+      'command', 'storage', 'files', 'duplicates', 'forgotten',
+      'projects', 'git', 'worktrees', 'ai_workspaces', 'applications',
+      'hardware', 'os_health', 'performance', 'security', 'cleanup',
+      'cleaners', 'tools', 'history', 'undo', 'settings',
+    ];
+    for (const p of ALL_PAGES) {
+      const model = buildPageReport(p, SAMPLE_BUNDLE, {
+        title: `Section ${p}`,
+        lang: 'ar',
+        settings: DEFAULT_ATLAS_SETTINGS,
+        journalSessions: [],
+      });
+      expect(model.page).toBe(p);
+      expect(model.sections.length).toBeGreaterThan(0);
+
+      const csv = renderReportCsv(model);
+      expect(csv.startsWith('\uFEFF')).toBe(true);
+      expect(csv).toContain(`Section ${p}`);
+
+      const md = renderReportMarkdown(model);
+      expect(md).toContain(`# ATLAS — Section ${p}`);
+      expect(md).toContain('## ');
+
+      const html = renderReportPrintableHtml(model, 'ar');
+      expect(html).toContain('dir="rtl"');
+      expect(html).not.toContain('<script');
+    }
   });
 });
