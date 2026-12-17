@@ -1114,10 +1114,8 @@ mod tests {
         let err_parent = check_deletable(&root).expect_err("Parent of junction must be blocked");
         assert_eq!(err_parent.code, "embedded_reparse_point");
 
-        // Clean up junction safely using rmdir (does not delete target)
-        let _ = Command::new("cmd")
-            .args(["/c", "rmdir", &link.to_string_lossy()])
-            .status();
+        // Clean up junction safely via RemoveDirectoryW (does not delete target)
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&root);
     }
 
