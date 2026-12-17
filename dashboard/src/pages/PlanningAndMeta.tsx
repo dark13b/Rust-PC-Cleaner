@@ -2,31 +2,13 @@ import React, { useMemo, useState } from 'react';
 import { HorizontalBarChart } from '../components/Charts';
 import { Download, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
 import {
-  AtlasBundle, AtlasSettings, ChartPaletteId, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
+  AtlasSettings, ChartPaletteId, CommonProps, DEFAULT_ATLAS_SETTINGS, RiskTier,
   exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
 } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
 import { exportAuditReport } from '../utils/exportReport';
 import { LanguageSelector } from '../components/LanguageSelector';
-
-interface CommonProps {
-  bundle: AtlasBundle;
-  favorites: string[];
-  onToggleFavorite: (p: string) => void;
-  onNavigate: (p: PageId) => void;
-  onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
-  lang: Lang;
-  onSetLang: (l: Lang) => void;
-  onTriggerRescan: (cat: string) => void;
-  scanStatus: any;
-  settings?: AtlasSettings;
-  onSaveSettings?: (next: AtlasSettings) => Promise<void>;
-  onIgnoreDuplicate?: (hash: string) => Promise<void>;
-  onUnignoreDuplicate?: (hash: string) => Promise<void>;
-  onToast?: (msg: string) => void;
-}
 
 /* ==================== 15. CLEANUP PLANNER ==================== */
 export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
@@ -382,7 +364,7 @@ export function AuditHistoryPage({ bundle, onTriggerRescan, scanStatus }: Common
             <button
               key={c.id}
               disabled={scanStatus?.running}
-              onClick={() => onTriggerRescan(c.id)}
+              onClick={() => onTriggerRescan?.(c.id)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${scanStatus?.running ? 'animate-spin' : ''}`} /> {c.label}

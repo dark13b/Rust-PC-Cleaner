@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Archive, ChevronDown, ChevronRight, RefreshCw, Sparkles } from 'lucide-react';
-import { AtlasBundle, AtlasSettings, PageId } from '../types';
+import { CommonProps } from '../types';
 import { useI18n } from '../i18n';
 import { BentoCard, FreshnessBar } from '../components/UiPrimitives';
 import { DriveUsageCard } from '../components/DriveUsageCard';
@@ -16,17 +16,7 @@ export function QuickCleanPage({
   onRefreshBundle,
   scanStatus,
   onToast,
-}: {
-  bundle: AtlasBundle;
-  onNavigate: (p: PageId) => void;
-  onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
-  onTriggerRescan?: (cat: string) => void;
-  onRefreshBundle?: () => void;
-  scanStatus?: any;
-  settings?: AtlasSettings;
-  onToast?: (msg: string) => void;
-}) {
+}: CommonProps) {
   const { t } = useI18n();
   const [showCompression, setShowCompression] = useState(false);
 

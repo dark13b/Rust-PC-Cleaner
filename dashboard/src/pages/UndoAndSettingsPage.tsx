@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Settings } from 'lucide-react';
-import { AtlasBundle, AtlasSettings, Lang, PageId } from '../types';
+import { CommonProps } from '../types';
 import { useI18n } from '../i18n';
 import { HistoryAndUndoPage } from './HistoryAndUndo';
 import { SettingsPage } from './PlanningAndMeta';
@@ -22,23 +22,9 @@ export function UndoAndSettingsPage({
   onUnignoreDuplicate,
   onRestored,
   onToast,
-}: {
+}: CommonProps & {
   initialTab?: 'undo' | 'settings';
-  bundle: AtlasBundle;
-  favorites: string[];
-  onToggleFavorite: (p: string) => void;
-  onNavigate: (p: PageId) => void;
-  onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
-  lang: Lang;
-  onSetLang: (l: Lang) => void;
-  onTriggerRescan: (cat: string) => void;
-  scanStatus: any;
-  settings: AtlasSettings;
-  onSaveSettings: (next: AtlasSettings) => Promise<void>;
-  onUnignoreDuplicate: (hash: string) => Promise<void>;
   onRestored: () => void;
-  onToast: (msg: string) => void;
 }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<'undo' | 'settings'>(initialTab);

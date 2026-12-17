@@ -1,17 +1,8 @@
 import React, { useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
-import { AtlasBundle, PageId, fmtGB, fmtTime } from '../types';
+import { CommonProps, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, PathActions, severityTone } from '../components/UiPrimitives';
-
-interface CommonProps {
-  bundle: AtlasBundle;
-  favorites: string[];
-  onToggleFavorite: (p: string) => void;
-  onNavigate: (p: PageId) => void;
-  onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
-}
 
 /* ==================== 06. PROJECT OBSERVATORY ==================== */
 export function ProjectObservatoryPage({ bundle, favorites, onToggleFavorite }: CommonProps) {

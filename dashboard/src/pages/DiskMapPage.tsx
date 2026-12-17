@@ -1,0 +1,589 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HorizontalBarChart, SquarifiedTreemap } from '../components/Charts';
+import {
+  FolderTree, ChevronRight, ArrowLeft, Download, Trash2, Eye,
+  Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2,
+} from 'lucide-react';
+import { IndexChildEntry, fetchIndexChildren } from '../api';
+import { CommonProps, StorageDeltaEvent, fmtGB } from '../types';
+import { useI18n } from '../i18n';
+import {
+  Badge, BentoCard, ChartTableToggle, FreshnessBar, PathActions, getChartPalette,
+} from '../components/UiPrimitives';
+import {
+  EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
+} from '../components/PrecisionFilterBar';
+import { exportAuditReport } from '../utils/exportReport';
+import { StreamConnectionState, subscribeStorageStream } from '../utils/storageStream';
+
+export function DiskMapPage({
+  bundle,
+  favorites,
+  onToggleFavorite,
+  onInspectPath,
+  onRequestRecycle,
+  settings,
+  onToast,
+}: CommonProps) {
+  const { t } = useI18n();
+  const palette = getChartPalette(settings?.chart_palette);
+  const isAdvanced = !!settings?.advanced_mode;
+  const st = bundle.storage || {};
+  const hierarchy = st.hierarchy || [];
+  const largestDirs = (st.largest_dirs || []).slice(0, 10);
+
+  const defaultDriveNode = useMemo(() => {
+    const populated = hierarchy.filter((n: any) => Array.isArray(n.children) && n.children.length > 0);
+    if (populated.length === 0) return null;
+    return [...populated].sort((a: any, b: any) => (Number(b.gb) || 0) - (Number(a.gb) || 0))[0];
+  }, [hierarchy]);
+
+  const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
+  const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
+  const [showFilterExport, setShowFilterExport] = useState(false);
+  const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
+  const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
+  const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
+  const [liveDeltas, setLiveDeltas] = useState<Record<string, number>>({});
+  const [deltaCount, setDeltaCount] = useState(0);
+  const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
+  const [selectedStorageFiles, setSelectedStorageFiles] = useState<Set<string>>(new Set());
+  const [drillingPath, setDrillingPath] = useState<string | null>(null);
+  const deepChildrenCacheRef = useRef<Map<string, IndexChildEntry[]>>(new Map());
+  const drillAbortRef = useRef<AbortController | null>(null);
+
+  // Reset cached deep children when underlying storage snapshot refreshes
+  useEffect(() => {
+    deepChildrenCacheRef.current.clear();
+  }, [st.generated_at]);
+
+  useEffect(() => {
+    return () => {
+      drillAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Auto-drill into largest populated drive once hierarchy loads if user has not navigated
+  useEffect(() => {
+    if (!userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
+      setTrail([defaultDriveNode]);
+    }
+  }, [defaultDriveNode, trail.length, userNavigatedRoot]);
+
+  // #26: Token-safe SSE live storage delta stream via fetch() + ReadableStream
+  useEffect(() => {
+    const unsubscribe = subscribeStorageStream({
+      onStateChange: setStreamState,
+      onDelta: (ev: StorageDeltaEvent) => {
+        const target = (ev.folder_path || ev.path || '').toLowerCase();
+        const deltaBytes = Number(ev.delta_bytes || 0);
+        if (target && deltaBytes !== 0) {
+          setLiveDeltas((prev) => ({ ...prev, [target]: (prev[target] || 0) + deltaBytes }));
+          setDeltaCount((c) => c + 1);
+        }
+      },
+    });
+    return unsubscribe;
+  }, []);
+
+  /**
+   * Deep folder drilldown:
+   * 1. Uses in-memory `node.children` immediately when available.
+   * 2. Otherwise queries `GET /api/index/children?path=...&limit=100` (VolumeIndex / live fallback).
+   * 3. Gracefully falls back to the Live Inspector Drawer (`/api/inspect`) if the node is a file
+   *    or has no drillable children.
+   */
+  const drillIntoNode = useCallback(
+    async (node: any) => {
+      if (!node) return;
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        setUserNavigatedRoot(false);
+        setTrail((prev) => [...prev, node]);
+        return;
+      }
+      const targetPath = String(node.path || '');
+      if (!targetPath) return;
+
+      // Explicit leaf file -> inspect directly
+      if (node.is_dir === false) {
+        onInspectPath(targetPath);
+        return;
+      }
+
+      const cacheKey = targetPath.toLowerCase();
+      const cached = deepChildrenCacheRef.current.get(cacheKey);
+      if (cached && cached.length > 0) {
+        setUserNavigatedRoot(false);
+        setTrail((prev) => [...prev, { ...node, children: cached }]);
+        return;
+      }
+
+      drillAbortRef.current?.abort();
+      const controller = new AbortController();
+      drillAbortRef.current = controller;
+      setDrillingPath(targetPath);
+
+      try {
+        const res = await fetchIndexChildren(targetPath, 100, controller.signal);
+        if (controller.signal.aborted) return;
+        if (res && res.children.length > 0) {
+          deepChildrenCacheRef.current.set(cacheKey, res.children);
+          setUserNavigatedRoot(false);
+          setTrail((prev) => [...prev, { ...node, children: res.children }]);
+          return;
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setDrillingPath((cur) => (cur === targetPath ? null : cur));
+        }
+      }
+
+      // Graceful fallback when /api/index/children is unavailable or folder has no sub-entries
+      onInspectPath(targetPath);
+    },
+    [onInspectPath]
+  );
+
+  const activeRoot = trail.length > 0 ? trail[trail.length - 1] : null;
+  const currentNodes = activeRoot ? (activeRoot.children || []) : hierarchy;
+
+  const treemapData = useMemo(() => {
+    return currentNodes
+      .filter((n: any) => (n.gb || 0) > 0.05)
+      .slice(0, 20)
+      .map((n: any, idx: number) => {
+        const key = String(n.path || '').toLowerCase();
+        const extraGb = (liveDeltas[key] || 0) / 1_073_741_824;
+        const effectiveGb = Math.max(0.01, (n.gb || 0) + extraGb);
+        return {
+          name: n.name,
+          size: Number(effectiveGb.toFixed(2)),
+          path: n.path,
+          fill: palette[idx % palette.length],
+          node: n,
+        };
+      });
+  }, [currentNodes, liveDeltas, palette]);
+
+  const byCat = (st.by_category || []).slice(0, 10);
+
+  const storagePrecisionItems: PrecisionFilterItem[] = useMemo(() => {
+    const now = Date.now();
+    return (st.largest_files || []).map((f: any) => {
+      const mtimeMs = f.mtime ? Date.parse(f.mtime) : NaN;
+      const ageDays = Number.isFinite(mtimeMs) ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : null;
+      return {
+        id: String(f.path),
+        path: String(f.path),
+        name: f.name,
+        sizeBytes: Number(f.bytes ?? Math.round((f.gb || 0) * 1_073_741_824)),
+        ageDays,
+      };
+    });
+  }, [st.largest_files]);
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex-1 min-w-[240px]">
+          <FreshnessBar
+            timestamp={st.generated_at}
+            note={t('storage.freshnessNote', {
+              hardlinks: (st.summary?.hardlinks_deduplicated || 0).toLocaleString(),
+              cloud: (st.summary?.cloud_only_files_skipped || 0).toLocaleString(),
+              reparse: (st.summary?.reparse_points_skipped || 0).toLocaleString(),
+            })}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          <Badge tone={streamState === 'live' ? 'blue' : streamState === 'reconnecting' ? 'amber' : 'neutral'}>
+            <Radio className={`h-3 w-3 ${streamState === 'live' ? 'animate-pulse' : ''}`} aria-hidden="true" />
+            {streamState === 'live'
+              ? `Live USN (${deltaCount} deltas)`
+              : streamState === 'reconnecting'
+              ? 'Reconnecting stream...'
+              : 'Manual refresh mode'}
+          </Badge>
+          {!isAdvanced && (
+            <button
+              type="button"
+              aria-expanded={showFilterExport}
+              onClick={() => setShowFilterExport((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+              {t('mode.filterAndExport')}
+            </button>
+          )}
+          {(isAdvanced || showFilterExport) && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'csv', settings?.chart_palette);
+                  onToast?.('Exported WizTree-compatible CSV audit report');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" /> CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'json', settings?.chart_palette);
+                  onToast?.('Exported JSON storage audit snapshot');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" /> JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'html', settings?.chart_palette);
+                  onToast?.('Exported standalone offline HTML audit report');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> HTML Report
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* #65 Precision Filter & Selection Builder for Storage */}
+      {storagePrecisionItems.length > 0 && (isAdvanced || showFilterExport) && (
+        <div className="space-y-2">
+          <PrecisionFilterBar
+            title="Storage Precision Filter & Selection Builder"
+            items={storagePrecisionItems}
+            selectedIds={selectedStorageFiles}
+            filter={precisionFilter}
+            onChangeFilter={setPrecisionFilter}
+            onSelectMatching={(ids) => {
+              const next = new Set(selectedStorageFiles);
+              ids.forEach((id) => next.add(id));
+              setSelectedStorageFiles(next);
+            }}
+            onDeselectMatching={(ids) => {
+              const next = new Set(selectedStorageFiles);
+              ids.forEach((id) => next.delete(id));
+              setSelectedStorageFiles(next);
+            }}
+          />
+          {selectedStorageFiles.size > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => onRequestRecycle(Array.from(selectedStorageFiles))}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Move {selectedStorageFiles.size} Selected to Recycle Bin
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Interactive Treemap + Drill-down */}
+      <BentoCard
+        title={t('storage.treemapTitle')}
+        subtitle={t('storage.treemapSub')}
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            {drillingPath && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              </span>
+            )}
+            <ChartTableToggle mode={treemapView} onChange={setTreemapView} />
+            {trail.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setTrail(trail.slice(0, -1))}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" /> {t('storage.upOneLevel')}
+              </button>
+            ) : (
+              <Badge tone="blue">{t('storage.allLocalDrives')}</Badge>
+            )}
+          </div>
+        }
+      >
+        {/* Drive Selector Pill Bar */}
+        {hierarchy.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5" role="group" aria-label={t('storage.allLocalDrives')}>
+            {hierarchy.map((drv: any) => {
+              const isSelected = trail.length > 0 && trail[0]?.path === drv.path;
+              return (
+                <button
+                  key={drv.path || drv.name}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    setUserNavigatedRoot(false);
+                    setTrail(drv.children?.length ? [drv] : []);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <HardDrive className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span dir="ltr">{drv.name}</span>
+                  <span className={`font-mono text-[11px] ${isSelected ? 'text-blue-100' : 'text-slate-500'}`} dir="ltr">
+                    {fmtGB(drv.gb)}
+                  </span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              aria-pressed={trail.length === 0}
+              onClick={() => {
+                setUserNavigatedRoot(true);
+                setTrail([]);
+              }}
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                trail.length === 0
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {t('storage.allLocalDrives')}
+            </button>
+          </div>
+        )}
+
+        <nav aria-label={t('storage.treemapTitle')} className="mb-3 flex flex-wrap items-center gap-1 text-xs text-slate-600">
+          <button
+            type="button"
+            onClick={() => {
+              setUserNavigatedRoot(true);
+              setTrail([]);
+            }}
+            className="font-medium text-blue-600 hover:underline cursor-pointer"
+          >
+            {t('storage.computer')}
+          </button>
+          {trail.map((trItem, i) => (
+            <React.Fragment key={trItem.path}>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400 rtl:rotate-180" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => setTrail(trail.slice(0, i + 1))}
+                className="font-medium text-slate-700 hover:text-blue-600 cursor-pointer"
+                dir="ltr"
+              >
+                {trItem.name}
+              </button>
+            </React.Fragment>
+          ))}
+        </nav>
+
+        {treemapView === 'chart' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('storage.treemapTitle')}>
+            <SquarifiedTreemap
+              data={treemapData}
+              colors={palette}
+              otherLabel={t('storage.otherTail')}
+              onTileClick={(node: any) => {
+                void drillIntoNode(node);
+              }}
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <table className="w-full text-start text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-600">
+                  <th className="py-2 pe-3">{t('common.folder')}</th>
+                  <th className="py-2 pe-3">{t('common.size')}</th>
+                  <th className="py-2 pe-3">{t('common.files', { count: '' }).trim()}</th>
+                  <th className="py-2 text-end">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {currentNodes.map((n: any) => (
+                  <tr key={n.path} className="hover:bg-slate-50/70">
+                    <td className="py-2 pe-3">
+                      {n.is_dir !== false ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void drillIntoNode(n);
+                          }}
+                          className="font-semibold text-blue-700 hover:underline cursor-pointer text-start"
+                          dir="ltr"
+                        >
+                          {n.name}
+                        </button>
+                      ) : (
+                        <span className="font-semibold text-slate-800" dir="ltr">{n.name}</span>
+                      )}
+                      <div className="font-mono text-[10px] text-slate-500 truncate max-w-md" dir="ltr">{n.path}</div>
+                    </td>
+                    <td className="py-2 pe-3 font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(n.gb)}</td>
+                    <td className="py-2 pe-3 font-mono text-slate-600">{(n.files || 0).toLocaleString()}</td>
+                    <td className="py-2 text-end">
+                      <button
+                        type="button"
+                        onClick={() => onInspectPath(n.path)}
+                        aria-label={`${t('common.liveInspect')}: ${n.name}`}
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Drill-down Folder List */}
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {currentNodes.map((n: any) => {
+            const canDrill = n.is_dir !== false;
+            return (
+              <div
+                key={n.path}
+                onClick={() => {
+                  if (canDrill) void drillIntoNode(n);
+                }}
+                className={`flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 ${
+                  canDrill ? 'cursor-pointer hover:border-blue-200 hover:bg-blue-50/30' : ''
+                }`}
+              >
+                <div className="min-w-0 pe-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
+                    <FolderTree className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />
+                    <span className="truncate" dir="ltr">{n.name}</span>
+                    {canDrill && <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0 rtl:rotate-180" aria-hidden="true" />}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate font-mono" dir="ltr">{n.path}</div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="text-end">
+                    <div className="text-xs font-bold text-slate-900" dir="ltr">{fmtGB(n.gb)}</div>
+                    <div className="text-[10px] text-slate-400">{t('common.files', { count: (n.files || 0).toLocaleString() })}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInspectPath(n.path);
+                    }}
+                    title={t('common.liveInspect')}
+                    aria-label={`${t('common.liveInspect')}: ${n.name}`}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <PathActions path={n.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </BentoCard>
+
+      {/* Top 10 Space Hogs across all drives */}
+      {largestDirs.length > 0 && (
+        <BentoCard title={t('storage.topHogsTitle')} subtitle={t('storage.topHogsSub')}>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {largestDirs.map((dir: any, idx: number) => (
+              <div
+                key={dir.path || `${dir.name}-${idx}`}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200 transition"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
+                    <span className="font-mono text-[10px] text-slate-400" dir="ltr">#{idx + 1}</span>
+                    <span className="truncate" dir="ltr">{dir.name}</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 truncate" dir="ltr">{dir.path}</div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-bold text-slate-900 font-mono" dir="ltr">{fmtGB(dir.gb)}</span>
+                  <button
+                    type="button"
+                    onClick={() => onInspectPath(dir.path)}
+                    title={t('common.liveInspect')}
+                    aria-label={`${t('common.liveInspect')}: ${dir.name}`}
+                    className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <PathActions path={dir.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </BentoCard>
+      )}
+
+      {/* Distribution by File Type + Special Buckets */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <BentoCard
+          title={t('storage.byCategoryTitle')}
+          subtitle={t('storage.byCategorySub')}
+          action={<ChartTableToggle mode={catChartView} onChange={setCatChartView} />}
+        >
+          {catChartView === 'chart' ? (
+            <div className="h-72" dir="ltr" role="img" aria-label={t('storage.byCategoryTitle')}>
+              <HorizontalBarChart
+                data={byCat}
+                labelKey="category"
+                valueKey="gb"
+                colors={palette}
+                labelWidth={145}
+                unit="GB"
+                tooltipLabel={t('common.size')}
+              />
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-72 overflow-y-auto">
+              <table className="w-full text-start text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-600">
+                    <th className="py-2 pe-3">{t('common.category')}</th>
+                    <th className="py-2 text-end">{t('common.size')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {byCat.map((c: any) => (
+                    <tr key={c.category}>
+                      <td className="py-2 pe-3 font-medium text-slate-800">{c.category}</td>
+                      <td className="py-2 text-end font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(c.gb)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </BentoCard>
+
+        <BentoCard title={t('storage.specialBucketsTitle')} subtitle={t('storage.specialBucketsSub')}>
+          <div className="space-y-2 max-h-72 overflow-y-auto pe-1">
+            {(st.special_buckets || []).map((b: any) => (
+              <div key={b.bucket} className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-xs">
+                <div>
+                  <div className="font-semibold text-slate-800">{b.bucket}</div>
+                  <div className="text-[11px] text-slate-400">{t('common.files', { count: (b.count || 0).toLocaleString() })}</div>
+                </div>
+                <Badge tone={b.gb >= 20 ? 'coral' : b.gb >= 5 ? 'amber' : 'blue'}><span dir="ltr">{fmtGB(b.gb)}</span></Badge>
+              </div>
+            ))}
+          </div>
+        </BentoCard>
+      </div>
+    </div>
+  );
+}
+
+export const StorageExplorerPage = DiskMapPage;

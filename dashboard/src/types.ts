@@ -1,6 +1,7 @@
 import { apiFetch } from './api';
+import type { Lang } from './i18n';
 
-export type { Lang } from './i18n';
+export type { Lang };
 
 export type PageId =
   | 'command'
@@ -255,6 +256,27 @@ export interface AtlasBundle {
   cleanup_plan: any;
   tools_registry: any;
   audit_history: any;
+}
+
+export type DatasetName = keyof AtlasBundle;
+
+export interface CommonProps {
+  bundle: AtlasBundle;
+  favorites: string[];
+  onToggleFavorite: (p: string) => void;
+  onNavigate: (p: PageId) => void;
+  onInspectPath: (p: string) => void;
+  onRequestRecycle: (paths: string[]) => void;
+  lang?: Lang;
+  onSetLang?: (l: Lang) => void;
+  onTriggerRescan?: (cat: string) => void;
+  onRefreshBundle?: () => void;
+  scanStatus?: any;
+  settings?: AtlasSettings;
+  onSaveSettings?: (next: AtlasSettings) => Promise<void>;
+  onIgnoreDuplicate?: (hash: string) => Promise<void>;
+  onUnignoreDuplicate?: (hash: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 export function fmtTime(iso?: string | null): string {

@@ -4,7 +4,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { I18nProvider } from './i18n';
 import App from './App';
-import { StorageExplorerPage } from './pages/OverviewAndStorage';
+import { DiskMapPage } from './pages/DiskMapPage';
+import { invalidateDatasetCache, useDataset } from './api';
 import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
 import { buildWizTreeCsvRows, buildStandaloneHtmlReport } from './utils/exportReport';
@@ -349,11 +350,11 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     expect(localStorage.getItem('atlas_advanced_mode')).toBe('false');
   });
 
-  it('P0.3 StorageExplorerPage auto-drills into largest populated drive and renders drive pills and Top 10 Space Hogs', () => {
+  it('P0.3 DiskMapPage auto-drills into largest populated drive and renders drive pills and Top 10 Space Hogs', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
     const view = render(
       <I18nProvider>
-        <StorageExplorerPage
+        <DiskMapPage
           bundle={SAMPLE_BUNDLE}
           favorites={[]}
           onToggleFavorite={vi.fn()}
@@ -370,5 +371,141 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     // Top 10 Space Hogs present
     expect(view.getByText('Top 10 Space Hogs')).toBeTruthy();
     expect(view.getByText('Downloads')).toBeTruthy();
+  });
+
+  it('P1.2 useDataset fetches /api/data/{name} with query params, caches, and refetches on invalidation', async () => {
+    invalidateDatasetCache();
+    let callCount = 0;
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      callCount += 1;
+      const url = String(input);
+      return Promise.resolve(
+        new Response(JSON.stringify({ url, callCount }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function Harness() {
+      const { data, loading } = useDataset<{ url: string; callCount: number }>('storage', { offset: 0, limit: 10 });
+      if (loading) return <div>loading</div>;
+      return <div data-testid="ds">{data ? `${data.url}#${data.callCount}` : 'empty'}</div>;
+    }
+
+    const view = render(<Harness />);
+    await waitFor(() =>
+      expect(view.getByTestId('ds').textContent).toBe('/api/data/storage?offset=0&limit=10#1')
+    );
+
+    // Invalidating cache triggers a fresh fetch
+    invalidateDatasetCache('storage');
+    await waitFor(() =>
+      expect(view.getByTestId('ds').textContent).toBe('/api/data/storage?offset=0&limit=10#2')
+    );
+  });
+
+  it('P1.2 App boots from /api/overview and lazily fetches /api/data/storage on Disk Map navigation', async () => {
+    invalidateDatasetCache();
+    localStorage.removeItem('atlas_advanced_mode');
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/api/overview')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              summary: SAMPLE_BUNDLE.summary,
+              storage_summary: { drives: [{ drive: 'C:', used_percent: 42 }], summary: { total_files_inspected: 9000 } },
+              duplicates_summary: { group_count: 3, total_wasted_bytes: 2576980377 },
+              cleanup_summary: { total_recoverable_gb: 14.2 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      if (url.includes('/api/data/storage')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_BUNDLE.storage), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      if (url.includes('/api/settings')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ advanced_mode: false, exclusions: [], min_project_age_days: 14, ignored_duplicate_groups: [], font_scale: 100, reduced_motion: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      if (url.includes('/api/cleaners/scan')) {
+        return Promise.resolve(new Response(JSON.stringify({ generated_at: '2026-04-01T00:00:00Z', total_cleanable_bytes: 0, total_cleanable_mb: 0, total_items: 0, reports: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/history')) {
+        return Promise.resolve(new Response(JSON.stringify({ sessions: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/snapshots/diff')) {
+        return Promise.resolve(new Response(JSON.stringify({ available: false, snapshot_count: 0, entries: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole('heading', { level: 1 }).textContent).toContain('Quick Clean'));
+    // Booted via /api/overview without hitting /api/bundle
+    expect(requestedUrls.some((u) => u.includes('/api/overview'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('/api/bundle'))).toBe(false);
+
+    // Navigating to Disk Map triggers lazy GET /api/data/storage
+    fireEvent.click(view.getByRole('button', { name: /Disk Map/i }));
+    await waitFor(() => expect(requestedUrls.some((u) => u.includes('/api/data/storage'))).toBe(true));
+  });
+
+  it('P1.2 DiskMapPage drills into deep folder via /api/index/children?path=...&limit=100', async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/index/children')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              path: 'C:\\Users',
+              children: [
+                { name: 'Me', path: 'C:\\Users\\Me', bytes: 107374182400, gb: 100, files: 2000, is_dir: true },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onInspect = vi.fn();
+    const view = render(
+      <I18nProvider>
+        <DiskMapPage
+          bundle={SAMPLE_BUNDLE}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={onInspect}
+          onRequestRecycle={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    // Click 'Users' folder card (has no in-memory children) -> fetches /api/index/children
+    const usersLabels = view.getAllByText('Users');
+    fireEvent.click(usersLabels[usersLabels.length - 1]);
+
+    await waitFor(() => expect(view.getAllByText('Me').length).toBeGreaterThan(0));
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/api/index/children?path=C%3A%5CUsers&limit=100'))).toBe(true);
+    expect(onInspect).not.toHaveBeenCalled();
   });
 });

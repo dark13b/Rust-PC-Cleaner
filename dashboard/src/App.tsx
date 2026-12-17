@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LazyMotion, domAnimation, m, AnimatePresence, MotionConfig } from 'framer-motion';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
@@ -9,8 +9,10 @@ import {
 import { CommandPalette } from './components/CommandPalette';
 import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
-import { apiFetch } from './api';
-import { AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, PageId } from './types';
+import {
+  apiFetch, fetchDataset, fetchOverview, invalidateDatasetCache, mergeOverviewIntoBundle,
+} from './api';
+import { AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, DatasetName, PageId } from './types';
 import { I18nProvider, PAGE_GROUPS, getNavLabel, useI18n } from './i18n';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
@@ -18,11 +20,11 @@ import { SectionPromptBar } from './components/SectionPromptBar';
 const QuickCleanPage = lazy(() => import('./pages/QuickCleanPage').then((mod) => ({ default: mod.QuickCleanPage })));
 const UndoAndSettingsPage = lazy(() => import('./pages/UndoAndSettingsPage').then((mod) => ({ default: mod.UndoAndSettingsPage })));
 
-const CommandCenterPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.CommandCenterPage })));
-const StorageExplorerPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.StorageExplorerPage })));
-const FileIntelligencePage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.FileIntelligencePage })));
-const DuplicateFinderPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.DuplicateFinderPage })));
-const ForgottenFilesPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.ForgottenFilesPage })));
+const CommandCenterPage = lazy(() => import('./pages/CommandCenterPage').then((mod) => ({ default: mod.CommandCenterPage })));
+const DiskMapPage = lazy(() => import('./pages/DiskMapPage').then((mod) => ({ default: mod.DiskMapPage })));
+const FileIntelligencePage = lazy(() => import('./pages/FileIntelligencePage').then((mod) => ({ default: mod.FileIntelligencePage })));
+const DuplicatesPage = lazy(() => import('./pages/DuplicatesPage').then((mod) => ({ default: mod.DuplicatesPage })));
+const ForgottenFilesPage = lazy(() => import('./pages/ForgottenFilesPage').then((mod) => ({ default: mod.ForgottenFilesPage })));
 
 const ProjectObservatoryPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.ProjectObservatoryPage })));
 const GitRepositoriesPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.GitRepositoriesPage })));
@@ -47,6 +49,50 @@ const CleanersAndOrganizerPage = lazy(() => import('./pages/CleanersAndOrganizer
 const ADVANCED_MODE_STORAGE_KEY = 'atlas_advanced_mode';
 
 const SIMPLE_PAGES: ReadonlySet<PageId> = new Set(['command', 'storage', 'duplicates', 'undo', 'settings']);
+
+const ALL_DATASET_NAMES: DatasetName[] = [
+  'summary', 'system_inventory', 'hardware_health', 'performance', 'storage',
+  'duplicates', 'forgotten_files', 'projects', 'unnecessary_files', 'git_repos',
+  'worktrees', 'ai_workspaces', 'dev_dependencies', 'applications', 'os_health',
+  'security', 'classification', 'cleanup_plan', 'tools_registry', 'audit_history',
+];
+
+function getRequiredDatasets(page: PageId, isAdvanced: boolean): DatasetName[] {
+  if (!isAdvanced) {
+    switch (page) {
+      case 'command': return [];
+      case 'storage': return ['storage'];
+      case 'duplicates': return ['duplicates'];
+      case 'undo':
+      case 'settings': return ['storage', 'audit_history'];
+      default: return [];
+    }
+  }
+  switch (page) {
+    case 'command':
+      return ['storage', 'duplicates', 'cleanup_plan', 'classification', 'worktrees', 'dev_dependencies', 'hardware_health', 'performance'];
+    case 'storage': return ['storage'];
+    case 'files': return ['storage', 'unnecessary_files'];
+    case 'duplicates': return ['duplicates'];
+    case 'forgotten': return ['forgotten_files'];
+    case 'projects': return ['projects'];
+    case 'git': return ['git_repos'];
+    case 'worktrees': return ['worktrees'];
+    case 'ai_workspaces': return ['ai_workspaces'];
+    case 'applications': return ['applications'];
+    case 'hardware': return ['hardware_health'];
+    case 'os_health': return ['os_health', 'system_inventory'];
+    case 'performance': return ['performance'];
+    case 'security': return ['security'];
+    case 'cleanup': return ['cleanup_plan', 'storage'];
+    case 'cleaners': return ['storage', 'cleanup_plan'];
+    case 'tools': return ['tools_registry'];
+    case 'history': return ['audit_history'];
+    case 'undo': return [];
+    case 'settings': return ['storage', 'audit_history'];
+    default: return [];
+  }
+}
 
 const SIMPLE_NAV_ITEMS: { id: PageId; icon: React.ComponentType<any>; labelKey: 'mode.navQuickClean' | 'mode.navDiskMap' | 'mode.navDuplicates' | 'mode.navUndoSettings' }[] = [
   { id: 'command', icon: Sparkles, labelKey: 'mode.navQuickClean' },
@@ -291,11 +337,31 @@ function AtlasShell() {
     }
   });
 
-  const loadBundle = async () => {
+  const [dataVersion, setDataVersion] = useState(0);
+  const bundleModeRef = useRef<'overview' | 'bundle'>('overview');
+  const loadedDatasetsRef = useRef<Set<DatasetName>>(new Set());
+
+  const loadInitialData = useCallback(async () => {
     try {
+      const overview = await fetchOverview();
+      if (overview) {
+        bundleModeRef.current = 'overview';
+        loadedDatasetsRef.current.clear();
+        setBundle((prev) => mergeOverviewIntoBundle(overview, prev));
+        if (overview.scan_state && typeof overview.scan_state === 'object') {
+          setScanStatus(overview.scan_state);
+        }
+        setError(null);
+        setLoading(false);
+        return;
+      }
+
+      // Graceful fallback when /api/overview is unavailable (legacy server or tests)
       const res = await apiFetch('/api/bundle');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      bundleModeRef.current = 'bundle';
+      loadedDatasetsRef.current = new Set(ALL_DATASET_NAMES);
       setBundle(data);
       setError(null);
     } catch (e: any) {
@@ -303,12 +369,54 @@ function AtlasShell() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [t]);
+
+  const refreshAllData = useCallback(() => {
+    invalidateDatasetCache();
+    loadedDatasetsRef.current.clear();
+    void loadInitialData();
+    setDataVersion((v) => v + 1);
+  }, [loadInitialData]);
 
   useEffect(() => {
-    loadBundle();
-    loadSettings();
+    void loadInitialData();
+    void loadSettings();
   }, []);
+
+  // Lazily fetch only the datasets needed for the active page when booted via /api/overview
+  useEffect(() => {
+    if (loading || bundleModeRef.current !== 'overview') return;
+    const needed = getRequiredDatasets(page, isAdvanced).filter((d) => !loadedDatasetsRef.current.has(d));
+    if (needed.length === 0) return;
+
+    const controller = new AbortController();
+    Promise.all(
+      needed.map(async (name) => {
+        try {
+          const data = await fetchDataset(name, undefined, { signal: controller.signal });
+          return [name, data] as const;
+        } catch {
+          return [name, null] as const;
+        }
+      })
+    ).then((entries) => {
+      if (controller.signal.aborted) return;
+      const patch: Partial<AtlasBundle> = {};
+      for (const [name, data] of entries) {
+        if (data !== null) {
+          patch[name] = data;
+          loadedDatasetsRef.current.add(name);
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        setBundle((prev) => (prev ? { ...prev, ...patch } : prev));
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [page, isAdvanced, dataVersion, loading]);
 
   useEffect(() => {
     if (!scanStatus.running) return;
@@ -318,14 +426,14 @@ function AtlasShell() {
         const st = await r.json();
         setScanStatus(st);
         if (!st.running) {
-          loadBundle();
+          refreshAllData();
         }
       } catch {
         // ignore
       }
     }, 2000);
     return () => clearInterval(id);
-  }, [scanStatus.running]);
+  }, [scanStatus.running, refreshAllData]);
 
   const triggerRescan = async (cat: string) => {
     try {
@@ -425,23 +533,23 @@ function AtlasShell() {
             <>
               <UndoLastCleanupBar
                 onNavigateHistory={() => setPage('undo')}
-                onRestored={loadBundle}
+                onRestored={refreshAllData}
                 onToast={showToast}
               />
-              <QuickCleanPage {...props} onRefreshBundle={loadBundle} />
+              <QuickCleanPage {...props} onRefreshBundle={refreshAllData} />
             </>
           );
         case 'storage':
-          return <StorageExplorerPage {...props} />;
+          return <DiskMapPage {...props} />;
         case 'duplicates':
-          return <DuplicateFinderPage {...props} />;
+          return <DuplicatesPage {...props} />;
         case 'undo':
         case 'settings':
           return (
             <UndoAndSettingsPage
               initialTab={page === 'settings' ? 'settings' : 'undo'}
               {...props}
-              onRestored={loadBundle}
+              onRestored={refreshAllData}
             />
           );
         default:
@@ -449,10 +557,10 @@ function AtlasShell() {
             <>
               <UndoLastCleanupBar
                 onNavigateHistory={() => setPage('undo')}
-                onRestored={loadBundle}
+                onRestored={refreshAllData}
                 onToast={showToast}
               />
-              <QuickCleanPage {...props} onRefreshBundle={loadBundle} />
+              <QuickCleanPage {...props} onRefreshBundle={refreshAllData} />
             </>
           );
       }
@@ -464,15 +572,15 @@ function AtlasShell() {
           <>
             <UndoLastCleanupBar
               onNavigateHistory={() => setPage('undo')}
-              onRestored={loadBundle}
+              onRestored={refreshAllData}
               onToast={showToast}
             />
             <CommandCenterPage {...props} />
           </>
         );
-      case 'storage': return <StorageExplorerPage {...props} />;
+      case 'storage': return <DiskMapPage {...props} />;
       case 'files': return <FileIntelligencePage {...props} />;
-      case 'duplicates': return <DuplicateFinderPage {...props} />;
+      case 'duplicates': return <DuplicatesPage {...props} />;
       case 'forgotten': return <ForgottenFilesPage {...props} />;
       case 'projects': return <ProjectObservatoryPage {...props} />;
       case 'git': return <GitRepositoriesPage {...props} />;
@@ -484,10 +592,10 @@ function AtlasShell() {
       case 'performance': return <PerformancePage {...props} />;
       case 'security': return <SecurityPage {...props} />;
       case 'cleanup': return <CleanupPlannerPage {...props} />;
-      case 'cleaners': return <CleanersAndOrganizerPage bundle={bundle} onRefreshBundle={loadBundle} onToast={showToast} />;
+      case 'cleaners': return <CleanersAndOrganizerPage bundle={bundle} onRefreshBundle={refreshAllData} onToast={showToast} />;
       case 'tools': return <SkillsAndToolsPage {...props} />;
       case 'history': return <AuditHistoryPage {...props} />;
-      case 'undo': return <HistoryAndUndoPage onRestored={loadBundle} onToast={showToast} />;
+      case 'undo': return <HistoryAndUndoPage onRestored={refreshAllData} onToast={showToast} />;
       case 'settings': return <SettingsPage {...props} />;
     }
   };
@@ -720,7 +828,7 @@ function AtlasShell() {
           ) : error ? (
             <div className="bento-card p-8 text-center">
               <p className="text-sm font-semibold text-rose-600">{error}</p>
-              <button type="button" onClick={loadBundle} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
+              <button type="button" onClick={refreshAllData} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
                 {t('app.retry')}
               </button>
             </div>
@@ -737,7 +845,7 @@ function AtlasShell() {
                   <SectionPromptBar
                     section={page}
                     lang={lang}
-                    onExecuted={loadBundle}
+                    onExecuted={refreshAllData}
                     onToast={showToast}
                   />
                 )}
@@ -776,7 +884,7 @@ function AtlasShell() {
         onCancel={() => setRecyclePaths(null)}
         onDone={() => {
           if (inspectPath) setInspectPath(null);
-          loadBundle();
+          refreshAllData();
         }}
       />
     </div>

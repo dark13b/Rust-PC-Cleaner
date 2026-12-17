@@ -6,10 +6,11 @@ import axe from 'axe-core';
 
 import { I18nProvider } from './i18n';
 import { DEFAULT_ATLAS_SETTINGS, AtlasBundle } from './types';
-import {
-  CommandCenterPage, StorageExplorerPage, FileIntelligencePage,
-  DuplicateFinderPage, ForgottenFilesPage,
-} from './pages/OverviewAndStorage';
+import { CommandCenterPage } from './pages/CommandCenterPage';
+import { DiskMapPage } from './pages/DiskMapPage';
+import { FileIntelligencePage } from './pages/FileIntelligencePage';
+import { DuplicatesPage } from './pages/DuplicatesPage';
+import { ForgottenFilesPage } from './pages/ForgottenFilesPage';
 import {
   ProjectObservatoryPage, GitRepositoriesPage, WorktreeManagerPage, AiWorkspacesPage,
 } from './pages/ProjectsAndDev';
@@ -235,11 +236,11 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
     await assertNoSeriousOrCriticalViolations(container);
   });
 
-  it('StorageExplorerPage supports accessible table fallback with zero violations', async () => {
+  it('DiskMapPage supports accessible table fallback with zero violations', async () => {
     const { container, getAllByRole } = render(
       <I18nProvider>
         <main>
-          <StorageExplorerPage {...commonProps} />
+          <DiskMapPage {...commonProps} />
         </main>
       </I18nProvider>
     );
@@ -254,7 +255,7 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
   it.each([
     ['CommandCenterPage', () => <CommandCenterPage {...commonProps} />],
     ['FileIntelligencePage', () => <FileIntelligencePage {...commonProps} />],
-    ['DuplicateFinderPage', () => <DuplicateFinderPage {...commonProps} />],
+    ['DuplicatesPage', () => <DuplicatesPage {...commonProps} />],
     ['ForgottenFilesPage', () => <ForgottenFilesPage {...commonProps} />],
     ['ProjectObservatoryPage', () => <ProjectObservatoryPage {...commonProps} />],
     ['GitRepositoriesPage', () => <GitRepositoriesPage {...commonProps} />],

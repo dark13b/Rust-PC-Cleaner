@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { HorizontalBarChart, MultiLineChart } from '../components/Charts';
 import { Battery, Lock, Play, Pause } from 'lucide-react';
 import { apiFetch } from '../api';
-import { AtlasBundle, PageId, fmtGB } from '../types';
+import { CommonProps, fmtGB } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, LimitationsBox, severityTone } from '../components/UiPrimitives';
 import {
@@ -10,15 +10,6 @@ import {
   StartupManagerPanel,
   UninstallLeftoversModal,
 } from '../components/StartupAndUninstallPanel';
-
-interface CommonProps {
-  bundle: AtlasBundle;
-  favorites: string[];
-  onToggleFavorite: (p: string) => void;
-  onNavigate: (p: PageId) => void;
-  onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
-}
 
 /* ==================== 10. APPLICATIONS ==================== */
 export function ApplicationsPage({ bundle }: CommonProps) {
