@@ -1,8 +1,8 @@
 //! Native Full Desktop App Launcher (#59):
-//! Launches ATLAS in a dedicated, chromeless native desktop window powered by
-//! the system Edge/WebView2 or Chromium app-mode runtime, preserving the exact
-//! `127.0.0.1` loopback + `X-Atlas-Token` security boundary without bundling a
-//! 100+ MB Electron runtime. Browser fallback (`--browser`) remains intact.
+//! Launches ATLAS in a native GPU-accelerated desktop window powered by Zed's GPUI
+//! framework (`atlas-desktop` binary next to `atlas.exe`), with graceful fallback to
+//! system Edge/Chromium app-mode or the default browser (`--browser`). Always enforces
+//! the strict `127.0.0.1` loopback security boundary.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -93,9 +93,52 @@ pub fn is_webview2_installed() -> bool {
     false
 }
 
-/// Finds an installed system app-mode host (Microsoft Edge or Chrome/Chromium) for native window launch.
+/// Expected filename of the native GPUI desktop companion binary.
+#[cfg(target_os = "windows")]
+pub const GPUI_DESKTOP_BIN_NAME: &str = "atlas-desktop.exe";
+#[cfg(not(target_os = "windows"))]
+pub const GPUI_DESKTOP_BIN_NAME: &str = "atlas-desktop";
+
+/// Looks for the native GPUI `atlas-desktop` binary inside `dir`.
+pub fn find_gpui_desktop_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join(GPUI_DESKTOP_BIN_NAME);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Looks for the native GPUI `atlas-desktop` binary next to the running `atlas` executable.
+pub fn find_gpui_desktop_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    find_gpui_desktop_binary_in_dir(dir)
+}
+
+/// Builds CLI arguments for launching the native GPUI `atlas-desktop` binary.
+pub fn build_gpui_desktop_args(url: &str, data_dir: &Path) -> Vec<String> {
+    vec![
+        "--url".to_string(),
+        url.to_string(),
+        "--data-dir".to_string(),
+        data_dir.to_string_lossy().to_string(),
+    ]
+}
+
+/// Finds the preferred desktop runtime: native GPUI `atlas-desktop` binary first,
+/// then system app-mode host (Microsoft Edge or Chrome/Chromium), then browser fallback.
 pub fn detect_desktop_runtime() -> DesktopRuntimeInfo {
     let wv2 = is_webview2_installed();
+
+    if let Some(gpui_bin) = find_gpui_desktop_binary() {
+        return DesktopRuntimeInfo {
+            available: true,
+            runtime_name: "ATLAS Native Desktop (GPUI)".to_string(),
+            executable: Some(gpui_bin.to_string_lossy().to_string()),
+            webview2_installed: wv2,
+        };
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -193,10 +236,30 @@ pub fn build_app_window_args(url: &str, profile_dir: &Path) -> Vec<String> {
     ]
 }
 
-/// Opens `url` in a native chromeless desktop window using an isolated profile under `data_dir`.
-/// Falls back cleanly to the system default browser if no app-mode host is installed.
+/// Opens `url` in the native GPUI `atlas-desktop` window when present next to `atlas.exe`,
+/// falling back gracefully to an isolated system app-mode window or the default browser.
 pub fn launch_desktop_window(url: &str, data_dir: &Path) -> Result<DesktopRuntimeInfo, String> {
     validate_loopback_url(url)?;
+
+    if let Some(gpui_bin) = find_gpui_desktop_binary() {
+        let args = build_gpui_desktop_args(url, data_dir);
+        let mut cmd = Command::new(&gpui_bin);
+        cmd.args(&args);
+        cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn native GPUI desktop app '{}': {}",
+                gpui_bin.display(),
+                e
+            )
+        })?;
+        return Ok(DesktopRuntimeInfo {
+            available: true,
+            runtime_name: "ATLAS Native Desktop (GPUI)".to_string(),
+            executable: Some(gpui_bin.to_string_lossy().to_string()),
+            webview2_installed: is_webview2_installed(),
+        });
+    }
+
     let info = detect_desktop_runtime();
     if let Some(ref exe) = info.executable {
         let profile_dir: PathBuf = data_dir.join("desktop-profile");
@@ -262,5 +325,32 @@ mod tests {
         assert!(args.iter().any(|a| a == "--app=http://127.0.0.1:8742"));
         assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
         assert!(args.iter().any(|a| a == "--disable-extensions"));
+    }
+
+    #[test]
+    fn gpui_desktop_args_pass_loopback_url_and_data_dir() {
+        let args = build_gpui_desktop_args("http://127.0.0.1:8742", Path::new(r"C:\ATLAS\data"));
+        assert_eq!(
+            args,
+            vec![
+                "--url".to_string(),
+                "http://127.0.0.1:8742".to_string(),
+                "--data-dir".to_string(),
+                r"C:\ATLAS\data".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_gpui_desktop_binary_in_dir_detects_companion_exe() {
+        let tmp = std::env::temp_dir().join("atlas_gpui_detect_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(find_gpui_desktop_binary_in_dir(&tmp).is_none());
+
+        let fake_bin = tmp.join(GPUI_DESKTOP_BIN_NAME);
+        std::fs::write(&fake_bin, b"stub").unwrap();
+        assert_eq!(find_gpui_desktop_binary_in_dir(&tmp), Some(fake_bin));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
