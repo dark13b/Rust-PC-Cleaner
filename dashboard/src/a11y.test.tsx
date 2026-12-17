@@ -3,6 +3,27 @@ import React, { useState } from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, cleanup, fireEvent } from '@testing-library/react';
 import axe from 'axe-core';
+
+// Recharts cannot measure layout in jsdom (width/height = 0); stubbing avoids
+// importing hundreds of d3/lodash modules while keeping accessible table fallbacks real.
+vi.mock('recharts', () => {
+  const Container = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>;
+  const Empty = () => null;
+  return {
+    ResponsiveContainer: Container,
+    BarChart: Container,
+    PieChart: Container,
+    Treemap: Container,
+    Bar: Empty,
+    Pie: Empty,
+    Cell: Empty,
+    XAxis: Empty,
+    YAxis: Empty,
+    Tooltip: Empty,
+    Legend: Empty,
+  };
+});
+
 import { I18nProvider } from './i18n';
 import { DEFAULT_ATLAS_SETTINGS, AtlasBundle } from './types';
 import {
@@ -30,6 +51,12 @@ class MockResizeObserver {
   disconnect() {}
 }
 (globalThis as any).ResizeObserver = MockResizeObserver;
+
+// Avoid jsdom "Not implemented: HTMLCanvasElement.prototype.getContext" exceptions inside axe-core
+Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+  writable: true,
+  value: vi.fn().mockReturnValue(null),
+});
 
 Object.defineProperty(window, 'matchMedia', {
   writable: true,
