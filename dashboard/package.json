@@ -7,6 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "test": "vitest run && node scripts/check-locale-parity.mjs",
     "test:a11y": "vitest run src/a11y.test.tsx",
     "test:i18n": "node scripts/check-locale-parity.mjs"
   },

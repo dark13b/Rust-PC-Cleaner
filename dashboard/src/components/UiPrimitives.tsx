@@ -1,9 +1,7 @@
 import React, { useState } from 'react';
-import { m } from 'framer-motion';
 import { Check, Copy, FolderOpen, Star, Clock, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
 import { ChartPaletteId, RiskTier, copyToClipboard, fmtTime, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
-import { AnimatedNumber } from './DesignSpells';
 
 export const CHART_PALETTES: Record<ChartPaletteId, readonly string[]> = {
   default: ['#3B82F6', '#7C3AED', '#F43F5E', '#F59E0B', '#0EA5E9', '#6366F1', '#FB7185', '#94A3B8'],
@@ -37,28 +35,10 @@ export function BentoCard({
   className?: string;
   children: React.ReactNode;
 }) {
-  const [spot, setSpot] = useState<{ x: number; y: number; show: boolean }>({ x: 0, y: 0, show: false });
-
   return (
-    <m.div
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-      onMouseMove={(e) => {
-        const r = e.currentTarget.getBoundingClientRect();
-        setSpot({ x: e.clientX - r.left, y: e.clientY - r.top, show: true });
-      }}
-      onMouseLeave={() => setSpot((s) => ({ ...s, show: false }))}
+    <div
       className={`bento-card relative ${className.includes('overflow-visible') ? '' : 'overflow-hidden'} p-5 ${className}`}
     >
-      {spot.show && (
-        <div
-          className="pointer-events-none absolute -inset-px rounded-[1.25rem] transition-opacity duration-300"
-          style={{
-            background: `radial-gradient(280px circle at ${spot.x}px ${spot.y}px, rgba(59, 130, 246, 0.065), transparent 70%)`,
-          }}
-        />
-      )}
       <div className="relative z-10">
         {(title || action) && (
           <div className="mb-4 flex items-start justify-between gap-3">
@@ -71,7 +51,7 @@ export function BentoCard({
         )}
         {children}
       </div>
-    </m.div>
+    </div>
   );
 }
 
@@ -179,11 +159,11 @@ export function ScoreRing({ score, label, size = 96 }: { score: number; label: s
             style={{ transition: 'stroke-dashoffset 600ms ease' }}
           />
         </svg>
-        <div className="absolute inset-0 flex flex-col items-center justify-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center" dir="ltr">
           <span className="text-xl font-bold tracking-tight text-slate-900">
-            <AnimatedNumber value={pct} />
+            {Math.round(pct)}
           </span>
-          <span className="text-[10px] font-medium text-slate-400">/100</span>
+          <span className="text-[10px] font-medium text-slate-400" dir="ltr">/100</span>
         </div>
       </div>
       <span className="text-xs font-medium text-slate-600 text-center">{label}</span>

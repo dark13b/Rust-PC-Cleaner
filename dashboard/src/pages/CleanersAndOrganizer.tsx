@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Sparkles, RefreshCw, Trash2, ShieldCheck, Archive, RotateCcw,
-  FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen,
+  FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen, Download,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
@@ -628,15 +628,12 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<OrganizerFileInput[]>([]);
-  const [appliedMoves, setAppliedMoves] = useState<OrganizerPlannedMove[] | null>(null);
-  const [executing, setExecuting] = useState(false);
 
   const inspectFolder = async (dirPath: string) => {
     const trimmed = dirPath.trim();
     if (!trimmed) return;
     setLoading(true);
     setError(null);
-    setAppliedMoves(null);
     try {
       const res = await apiFetch('/api/inspect-path', {
         method: 'POST',
@@ -674,52 +671,35 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
     });
   }, [files, targetDir, mode, keywordPrefix, keywordFolder]);
 
-  const executePlan = async () => {
+  const exportMoveScript = () => {
     if (plannedMoves.length === 0) return;
-    setExecuting(true);
-    setError(null);
-    try {
-      const res = await apiFetch('/api/organizer/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, moves: plannedMoves }),
-      });
-      if (res.ok) {
-        setAppliedMoves(plannedMoves);
-        onToast?.(`Organized ${plannedMoves.length} file(s) with 1-click Undo logged to journal.jsonl`);
-      } else {
-        throw new Error(`Organizer backend endpoint returned HTTP ${res.status} — dry-run plan preserved without modifying disk.`);
-      }
-    } catch (e: any) {
-      setError(e?.message || 'Could not execute move plan');
-    } finally {
-      setExecuting(false);
-    }
-  };
-
-  const undoMoves = async () => {
-    setExecuting(true);
-    setError(null);
-    try {
-      const res = await apiFetch('/api/organizer/undo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, moves: appliedMoves }),
-      });
-      if (!res.ok) throw new Error(`Undo returned HTTP ${res.status}`);
-      setAppliedMoves(null);
-      onToast?.('Restored all organized files back to original paths');
-    } catch (e: any) {
-      setError(e?.message || 'Undo failed');
-    } finally {
-      setExecuting(false);
-    }
+    const lines = [
+      '# ATLAS Smart Folder Organizer — Dry-Run PowerShell Move Script',
+      '# Review before running. Uses -WhatIf by default; remove -WhatIf to apply.',
+      '',
+      ...plannedMoves.flatMap((m) => {
+        const destDir = m.destPath.replace(/[\\/][^\\/]+$/, '');
+        return [
+          `New-Item -ItemType Directory -Force -Path '${destDir.replace(/'/g, "''")}' | Out-Null`,
+          `Move-Item -LiteralPath '${m.sourcePath.replace(/'/g, "''")}' -Destination '${m.destPath.replace(/'/g, "''")}' -WhatIf`,
+        ];
+      }),
+    ];
+    const blob = new Blob([lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'atlas_organizer_plan.ps1';
+    a.click();
+    URL.revokeObjectURL(url);
+    onToast?.(`Exported PowerShell dry-run script for ${plannedMoves.length} move(s)`);
   };
 
   return (
     <BentoCard
-      title="Smart Folder Organizer (Dry-Run Auto-Sorting)"
-      subtitle="Tidy messy Downloads or Desktop directories using previewable category, date (YYYY/MM), or keyword rules. Resolves filename collisions safely without ever overwriting existing files."
+      title="Smart Folder Organizer (Dry-Run Preview & Script Export)"
+      subtitle="Preview category, date (YYYY/MM), or keyword sorting plans with collision-safe renaming. Dry-run preview and PowerShell script export only — no disk changes are executed automatically."
+      action={<Badge tone="amber">Dry-Run Preview Only</Badge>}
     >
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
@@ -799,20 +779,6 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           </div>
         )}
 
-        {appliedMoves && (
-          <div role="status" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 flex items-center justify-between gap-2">
-            <span>Applied {appliedMoves.length} move(s) safely via journal.jsonl.</span>
-            <button
-              type="button"
-              disabled={executing}
-              onClick={undoMoves}
-              className="inline-flex items-center gap-1 rounded-lg bg-white border border-blue-200 px-3 py-1 font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" /> 1-Click Undo
-            </button>
-          </div>
-        )}
-
         {plannedMoves.length > 0 && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -829,12 +795,11 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
                 </button>
                 <button
                   type="button"
-                  disabled={executing}
-                  onClick={executePlan}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                  onClick={exportMoveScript}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
                 >
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  {executing ? 'Applying...' : `Apply ${plannedMoves.length} Move(s)`}
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Export PowerShell Script ({plannedMoves.length})
                 </button>
               </div>
             </div>

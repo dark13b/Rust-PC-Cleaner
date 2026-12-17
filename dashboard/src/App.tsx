@@ -4,45 +4,101 @@ import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
   Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
-  Command, Volume2, VolumeX, Archive,
+  Command, Archive,
 } from 'lucide-react';
-import {
-  AmbientAurora, AtlasCompanionOrb, CommandPalette, FloatingMagicDock,
-  MagneticButton, ToastBanner, fireConfettiBurst, playSpellSound, setSoundEnabled,
-} from './components/DesignSpells';
+import { CommandPalette } from './components/CommandPalette';
+import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
 import { apiFetch } from './api';
 import { AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, PageId } from './types';
-import { I18nProvider, getNavLabel, useI18n } from './i18n';
+import { I18nProvider, PAGE_GROUPS, getNavLabel, useI18n } from './i18n';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
 
-// #36: Lazy-load route-level pages for smaller initial JS payload & clean Vite chunks
-const CommandCenterPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.CommandCenterPage })));
-const StorageExplorerPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.StorageExplorerPage })));
-const FileIntelligencePage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.FileIntelligencePage })));
-const DuplicateFinderPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.DuplicateFinderPage })));
-const ForgottenFilesPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.ForgottenFilesPage })));
+const QuickCleanPage = lazy(() => import('./pages/QuickCleanPage').then((mod) => ({ default: mod.QuickCleanPage })));
+const UndoAndSettingsPage = lazy(() => import('./pages/UndoAndSettingsPage').then((mod) => ({ default: mod.UndoAndSettingsPage })));
 
-const ProjectObservatoryPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.ProjectObservatoryPage })));
-const GitRepositoriesPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.GitRepositoriesPage })));
-const WorktreeManagerPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.WorktreeManagerPage })));
-const AiWorkspacesPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.AiWorkspacesPage })));
+const CommandCenterPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.CommandCenterPage })));
+const StorageExplorerPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.StorageExplorerPage })));
+const FileIntelligencePage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.FileIntelligencePage })));
+const DuplicateFinderPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.DuplicateFinderPage })));
+const ForgottenFilesPage = lazy(() => import('./pages/OverviewAndStorage').then((mod) => ({ default: mod.ForgottenFilesPage })));
 
-const ApplicationsPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.ApplicationsPage })));
-const HardwareHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.HardwareHealthPage })));
-const SystemHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.SystemHealthPage })));
-const PerformancePage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.PerformancePage })));
-const SecurityPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.SecurityPage })));
+const ProjectObservatoryPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.ProjectObservatoryPage })));
+const GitRepositoriesPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.GitRepositoriesPage })));
+const WorktreeManagerPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.WorktreeManagerPage })));
+const AiWorkspacesPage = lazy(() => import('./pages/ProjectsAndDev').then((mod) => ({ default: mod.AiWorkspacesPage })));
 
-const CleanupPlannerPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.CleanupPlannerPage })));
-const SkillsAndToolsPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.SkillsAndToolsPage })));
-const AuditHistoryPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.AuditHistoryPage })));
-const SettingsPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.SettingsPage })));
+const ApplicationsPage = lazy(() => import('./pages/SystemAndSecurity').then((mod) => ({ default: mod.ApplicationsPage })));
+const HardwareHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((mod) => ({ default: mod.HardwareHealthPage })));
+const SystemHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((mod) => ({ default: mod.SystemHealthPage })));
+const PerformancePage = lazy(() => import('./pages/SystemAndSecurity').then((mod) => ({ default: mod.PerformancePage })));
+const SecurityPage = lazy(() => import('./pages/SystemAndSecurity').then((mod) => ({ default: mod.SecurityPage })));
 
-const HistoryAndUndoPage = lazy(() => import('./pages/HistoryAndUndo').then((m) => ({ default: m.HistoryAndUndoPage })));
-const UndoLastCleanupBar = lazy(() => import('./pages/HistoryAndUndo').then((m) => ({ default: m.UndoLastCleanupBar })));
-const CleanersAndOrganizerPage = lazy(() => import('./pages/CleanersAndOrganizer').then((m) => ({ default: m.CleanersAndOrganizerPage })));
+const CleanupPlannerPage = lazy(() => import('./pages/PlanningAndMeta').then((mod) => ({ default: mod.CleanupPlannerPage })));
+const SkillsAndToolsPage = lazy(() => import('./pages/PlanningAndMeta').then((mod) => ({ default: mod.SkillsAndToolsPage })));
+const AuditHistoryPage = lazy(() => import('./pages/PlanningAndMeta').then((mod) => ({ default: mod.AuditHistoryPage })));
+const SettingsPage = lazy(() => import('./pages/PlanningAndMeta').then((mod) => ({ default: mod.SettingsPage })));
+
+const HistoryAndUndoPage = lazy(() => import('./pages/HistoryAndUndo').then((mod) => ({ default: mod.HistoryAndUndoPage })));
+const UndoLastCleanupBar = lazy(() => import('./pages/HistoryAndUndo').then((mod) => ({ default: mod.UndoLastCleanupBar })));
+const CleanersAndOrganizerPage = lazy(() => import('./pages/CleanersAndOrganizer').then((mod) => ({ default: mod.CleanersAndOrganizerPage })));
+
+const ADVANCED_MODE_STORAGE_KEY = 'atlas_advanced_mode';
+
+const SIMPLE_PAGES: ReadonlySet<PageId> = new Set(['command', 'storage', 'duplicates', 'undo', 'settings']);
+
+const SIMPLE_NAV_ITEMS: { id: PageId; icon: React.ComponentType<any>; labelKey: 'mode.navQuickClean' | 'mode.navDiskMap' | 'mode.navDuplicates' | 'mode.navUndoSettings' }[] = [
+  { id: 'command', icon: Sparkles, labelKey: 'mode.navQuickClean' },
+  { id: 'storage', icon: HardDrive, labelKey: 'mode.navDiskMap' },
+  { id: 'duplicates', icon: Copy, labelKey: 'mode.navDuplicates' },
+  { id: 'undo', icon: RotateCcw, labelKey: 'mode.navUndoSettings' },
+];
+
+const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
+  { id: 'command', icon: LayoutDashboard },
+  { id: 'cleaners', icon: Archive },
+  { id: 'storage', icon: HardDrive },
+  { id: 'files', icon: FileSearch },
+  { id: 'duplicates', icon: Copy },
+  { id: 'forgotten', icon: Clock },
+  { id: 'projects', icon: Briefcase },
+  { id: 'git', icon: GitBranch },
+  { id: 'worktrees', icon: FolderGit2 },
+  { id: 'ai_workspaces', icon: Sparkles },
+  { id: 'applications', icon: AppWindow },
+  { id: 'hardware', icon: Cpu },
+  { id: 'os_health', icon: Activity },
+  { id: 'performance', icon: Gauge },
+  { id: 'security', icon: Shield },
+  { id: 'cleanup', icon: Trash2 },
+  { id: 'tools', icon: Wrench },
+  { id: 'history', icon: History },
+  { id: 'undo', icon: RotateCcw },
+  { id: 'settings', icon: Settings },
+];
+
+function readInitialAdvancedMode(): boolean {
+  try {
+    return localStorage.getItem(ADVANCED_MODE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function loadLocalA11yPrefs(): Partial<AtlasSettings> {
+  try {
+    const raw = localStorage.getItem('atlas_a11y_prefs');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore
+  }
+  const osHighContrast =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-contrast: more)').matches;
+  return osHighContrast ? { high_contrast: true } : {};
+}
 
 function PageSkeleton() {
   return (
@@ -58,29 +114,6 @@ function PageSkeleton() {
   );
 }
 
-const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
-  { id: 'command', icon: LayoutDashboard },
-  { id: 'storage', icon: HardDrive },
-  { id: 'files', icon: FileSearch },
-  { id: 'duplicates', icon: Copy },
-  { id: 'forgotten', icon: Clock },
-  { id: 'projects', icon: Briefcase },
-  { id: 'git', icon: GitBranch },
-  { id: 'worktrees', icon: FolderGit2 },
-  { id: 'ai_workspaces', icon: Sparkles },
-  { id: 'applications', icon: AppWindow },
-  { id: 'hardware', icon: Cpu },
-  { id: 'os_health', icon: Activity },
-  { id: 'performance', icon: Gauge },
-  { id: 'security', icon: Shield },
-  { id: 'cleanup', icon: Trash2 },
-  { id: 'cleaners', icon: Archive },
-  { id: 'tools', icon: Wrench },
-  { id: 'history', icon: History },
-  { id: 'undo', icon: RotateCcw },
-  { id: 'settings', icon: Settings },
-];
-
 function AtlasShell() {
   const { lang, setLang, t } = useI18n();
   const [bundle, setBundle] = useState<AtlasBundle | null>(null);
@@ -93,53 +126,61 @@ function AtlasShell() {
   const [inspectPath, setInspectPath] = useState<string | null>(null);
   const [recyclePaths, setRecyclePaths] = useState<string[] | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [soundOn, setSoundOn] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
-  const [settings, setSettings] = useState<AtlasSettings>(DEFAULT_ATLAS_SETTINGS);
+  const [settings, setSettings] = useState<AtlasSettings>(() => ({
+    ...DEFAULT_ATLAS_SETTINGS,
+    ...loadLocalA11yPrefs(),
+    advanced_mode: readInitialAdvancedMode(),
+  }));
+
+  const isAdvanced = !!settings.advanced_mode;
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
   };
 
-  // Load persisted settings (exclusions, font scale, reduced motion, high contrast, chart palette, ignored duplicates)
-  const loadLocalA11yPrefs = (): Partial<AtlasSettings> => {
-    try {
-      const raw = localStorage.getItem('atlas_a11y_prefs');
-      if (raw) return JSON.parse(raw);
-    } catch {
-      // ignore
-    }
-    const osHighContrast =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-contrast: more)').matches;
-    return osHighContrast ? { high_contrast: true } : {};
-  };
-
   const loadSettings = async () => {
     const localPrefs = loadLocalA11yPrefs();
+    const cachedAdv = readInitialAdvancedMode();
     try {
       const res = await apiFetch('/api/settings');
       if (res.ok) {
         const data = await res.json();
-        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...localPrefs, ...data });
+        const adv = typeof data.advanced_mode === 'boolean' ? data.advanced_mode : cachedAdv;
+        try {
+          localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(adv));
+        } catch {
+          // ignore
+        }
+        setSettings({
+          ...DEFAULT_ATLAS_SETTINGS,
+          ...localPrefs,
+          ...data,
+          advanced_mode: adv,
+        });
         return;
       }
     } catch {
       // keep defaults + local prefs if unavailable
     }
-    setSettings((prev) => ({ ...prev, ...localPrefs }));
+    setSettings((prev) => ({ ...prev, ...localPrefs, advanced_mode: cachedAdv }));
   };
 
   const saveSettings = async (next: AtlasSettings) => {
-    setSettings(next);
+    const nextAdv = !!next.advanced_mode;
+    const normalized: AtlasSettings = { ...next, advanced_mode: nextAdv };
+    setSettings(normalized);
+    if (!nextAdv && !SIMPLE_PAGES.has(page)) {
+      setPage('command');
+    }
     try {
+      localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
       localStorage.setItem(
         'atlas_a11y_prefs',
         JSON.stringify({
-          high_contrast: !!next.high_contrast,
-          chart_palette: next.chart_palette || 'default',
+          high_contrast: !!normalized.high_contrast,
+          chart_palette: normalized.chart_palette || 'default',
         })
       );
     } catch {
@@ -149,15 +190,16 @@ function AtlasShell() {
       const res = await apiFetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
+        body: JSON.stringify(normalized),
       });
       if (res.ok) {
         const saved = await res.json();
         setSettings({
           ...DEFAULT_ATLAS_SETTINGS,
           ...saved,
-          high_contrast: saved.high_contrast ?? next.high_contrast,
-          chart_palette: saved.chart_palette ?? next.chart_palette,
+          high_contrast: saved.high_contrast ?? normalized.high_contrast,
+          chart_palette: saved.chart_palette ?? normalized.chart_palette,
+          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
         });
         showToast(t('settings.savedToast'));
       }
@@ -165,6 +207,18 @@ function AtlasShell() {
       // ignore network error
     }
   };
+
+  const setAdvancedMode = (nextAdv: boolean) => {
+    if (nextAdv === isAdvanced) return;
+    void saveSettings({ ...settings, advanced_mode: nextAdv });
+  };
+
+  // Redirect to Quick Clean if advanced_mode is turned off while on an Advanced-only route
+  useEffect(() => {
+    if (!isAdvanced && !SIMPLE_PAGES.has(page)) {
+      setPage('command');
+    }
+  }, [isAdvanced, page]);
 
   const ignoreDuplicate = async (hash: string) => {
     try {
@@ -175,7 +229,11 @@ function AtlasShell() {
       });
       if (res.ok) {
         const saved = await res.json();
-        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...saved });
+        setSettings((prev) => ({
+          ...DEFAULT_ATLAS_SETTINGS,
+          ...saved,
+          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : prev.advanced_mode,
+        }));
         showToast(t('duplicates.ignoredToast'));
       }
     } catch {
@@ -192,7 +250,11 @@ function AtlasShell() {
       });
       if (res.ok) {
         const saved = await res.json();
-        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...saved });
+        setSettings((prev) => ({
+          ...DEFAULT_ATLAS_SETTINGS,
+          ...saved,
+          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : prev.advanced_mode,
+        }));
         showToast(t('settings.savedToast'));
       }
     } catch {
@@ -214,21 +276,12 @@ function AtlasShell() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        playSpellSound('pop');
         setPaletteOpen((v) => !v);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-
-  const toggleSound = () => {
-    const next = !soundOn;
-    setSoundOn(next);
-    setSoundEnabled(next);
-    if (next) playSpellSound('pop');
-    showToast(next ? t('app.soundEnabledToast') : t('app.soundMutedToast'));
-  };
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -291,8 +344,9 @@ function AtlasShell() {
     localStorage.setItem('atlas_favorites', JSON.stringify(next));
   };
 
-  // Global search results across files, repos, apps, issues
+  // Global search results (Advanced Mode)
   const searchResults = useMemo(() => {
+    if (!isAdvanced) return [];
     const q = search.trim().toLowerCase();
     if (!q || !bundle) return [];
     const hits: { type: string; title: string; sub: string; target: PageId }[] = [];
@@ -317,7 +371,32 @@ function AtlasShell() {
       }
     });
     return hits.slice(0, 14);
-  }, [search, bundle, lang]);
+  }, [isAdvanced, search, bundle, lang]);
+
+  // Grouped nav items for Advanced Mode sidebar
+  const groupedAdvancedNav = useMemo(() => {
+    const groups: { groupKey: string; items: typeof NAV_ITEMS }[] = [];
+    for (const item of NAV_ITEMS) {
+      const gk = item.id === 'cleaners' ? 'navGroup.overview' : PAGE_GROUPS[item.id];
+      const existing = groups.find((g) => g.groupKey === gk);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        groups.push({ groupKey: gk, items: [item] });
+      }
+    }
+    return groups;
+  }, []);
+
+  const currentHeading = useMemo(() => {
+    if (!isAdvanced) {
+      if (page === 'command') return t('mode.navQuickClean');
+      if (page === 'storage') return t('mode.navDiskMap');
+      if (page === 'duplicates') return t('mode.navDuplicates');
+      if (page === 'undo' || page === 'settings') return t('mode.navUndoSettings');
+    }
+    return getNavLabel(lang, page);
+  }, [isAdvanced, page, lang, t]);
 
   const renderPage = () => {
     if (!bundle) return null;
@@ -338,6 +417,47 @@ function AtlasShell() {
       onUnignoreDuplicate: unignoreDuplicate,
       onToast: showToast,
     };
+
+    if (!isAdvanced) {
+      switch (page) {
+        case 'command':
+          return (
+            <>
+              <UndoLastCleanupBar
+                onNavigateHistory={() => setPage('undo')}
+                onRestored={loadBundle}
+                onToast={showToast}
+              />
+              <QuickCleanPage {...props} onRefreshBundle={loadBundle} />
+            </>
+          );
+        case 'storage':
+          return <StorageExplorerPage {...props} />;
+        case 'duplicates':
+          return <DuplicateFinderPage {...props} />;
+        case 'undo':
+        case 'settings':
+          return (
+            <UndoAndSettingsPage
+              initialTab={page === 'settings' ? 'settings' : 'undo'}
+              {...props}
+              onRestored={loadBundle}
+            />
+          );
+        default:
+          return (
+            <>
+              <UndoLastCleanupBar
+                onNavigateHistory={() => setPage('undo')}
+                onRestored={loadBundle}
+                onToast={showToast}
+              />
+              <QuickCleanPage {...props} onRefreshBundle={loadBundle} />
+            </>
+          );
+      }
+    }
+
     switch (page) {
       case 'command':
         return (
@@ -382,8 +502,8 @@ function AtlasShell() {
       >
         {t('a11y.skipToMain')}
       </a>
-      <AmbientAurora />
       <ToastBanner message={toast} />
+
       {/* Sidebar */}
       <aside
         className={`fixed inset-y-0 start-0 z-40 w-64 shrink-0 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
@@ -410,45 +530,90 @@ function AtlasShell() {
           </button>
         </div>
 
-        <nav aria-label={t('a11y.mainNav')} className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
-          {NAV_ITEMS.map(({ id, icon: Icon }) => {
-            const active = page === id;
-            return (
-              <button
-                type="button"
-                key={id}
-                aria-current={active ? 'page' : undefined}
-                onClick={() => {
-                  playSpellSound('click');
-                  setPage(id);
-                  setMobileNav(false);
-                }}
-                className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition cursor-pointer ${
-                  active ? 'text-blue-700 font-semibold' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-                }`}
-              >
-                {active && (
-                  <m.div
-                    initial={{ opacity: 0, scale: 0.96 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    transition={{ duration: 0.14 }}
-                    className="absolute inset-0 rounded-xl bg-blue-50 border border-blue-200/70 shadow-2xs"
-                  />
-                )}
-                <Icon className={`relative z-10 h-4 w-4 shrink-0 ${active ? 'text-blue-600' : 'text-slate-400'}`} aria-hidden="true" />
-                <span className="relative z-10 truncate">{getNavLabel(lang, id)}</span>
-              </button>
-            );
-          })}
+        <nav aria-label={t('a11y.mainNav')} className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+          {!isAdvanced ? (
+            SIMPLE_NAV_ITEMS.map(({ id, icon: Icon, labelKey }) => {
+              const active = id === 'undo' ? page === 'undo' || page === 'settings' : page === id;
+              return (
+                <button
+                  type="button"
+                  key={id}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => {
+                    setPage(id);
+                    setMobileNav(false);
+                  }}
+                  className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium transition cursor-pointer ${
+                    active ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/70' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
+                  }`}
+                >
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-600' : 'text-slate-400'}`} aria-hidden="true" />
+                  <span className="truncate">{t(labelKey)}</span>
+                </button>
+              );
+            })
+          ) : (
+            <div className="space-y-3">
+              {groupedAdvancedNav.map((group) => (
+                <div key={group.groupKey} className="space-y-0.5">
+                  <div className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    {t(group.groupKey as any)}
+                  </div>
+                  {group.items.map(({ id, icon: Icon }) => {
+                    const active = page === id;
+                    return (
+                      <button
+                        type="button"
+                        key={id}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => {
+                          setPage(id);
+                          setMobileNav(false);
+                        }}
+                        className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                          active ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/70' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
+                        }`}
+                      >
+                        <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-600' : 'text-slate-400'}`} aria-hidden="true" />
+                        <span className="truncate">{getNavLabel(lang, id)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
         </nav>
 
-        <AtlasCompanionOrb
-          healthScore={bundle?.summary?.health_scores?.overall ?? 0}
-          cUsedPct={bundle?.storage?.drives?.find((d: any) => d.drive === 'C:')?.used_percent ?? 0}
-          filesInspected={bundle?.summary?.kpis?.files_inspected ?? bundle?.storage?.summary?.total_files_inspected ?? 0}
-          lowRiskRecoverableGb={bundle?.summary?.kpis?.low_risk_recoverable_gb ?? bundle?.cleanup_plan?.totals?.low_risk_gb ?? 0}
-          protectedProFiles={bundle?.summary?.kpis?.protected_pro_files ?? bundle?.projects?.summary?.total_protected_files ?? 0}
-        />
+        {/* Simple | Advanced Mode Switcher */}
+        <div className="px-3 py-2.5 border-t border-[#F1EFEA]">
+          <div
+            role="group"
+            aria-label={t('mode.toggleAria')}
+            className="grid grid-cols-2 rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              aria-pressed={!isAdvanced}
+              onClick={() => setAdvancedMode(false)}
+              className={`rounded-lg py-1.5 font-semibold transition cursor-pointer ${
+                !isAdvanced ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t('mode.simple')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={isAdvanced}
+              onClick={() => setAdvancedMode(true)}
+              className={`rounded-lg py-1.5 font-semibold transition cursor-pointer ${
+                isAdvanced ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t('mode.advanced')}
+            </button>
+          </div>
+        </div>
 
         <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between gap-2">
           <span className="truncate">{t('app.localOnly')}</span>
@@ -472,73 +637,69 @@ function AtlasShell() {
               </button>
               <div className="min-w-0">
                 <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 truncate">
-                  {getNavLabel(lang, page)}
+                  {currentHeading}
                 </h1>
               </div>
             </div>
 
-            {/* Global Search */}
-            <div className="relative flex-1 max-w-md hidden md:block">
-              <Search className="h-4 w-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-              <input
-                type="search"
-                aria-label={t('a11y.searchLabel')}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={t('app.searchPlaceholder')}
-                className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
-              />
-              {searchResults.length > 0 && (
-                <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
-                  {searchResults.map((h, i) => (
-                    <button
-                      key={i}
-                      onClick={() => {
-                        setPage(h.target);
-                        setSearch('');
-                      }}
-                      className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-slate-900 truncate">{h.title}</span>
-                        <span className="text-[10px] font-medium text-blue-600 shrink-0">{h.type}</span>
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-400 truncate" dir="ltr">{h.sub}</div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            {/* Global Search (Advanced Mode) */}
+            {isAdvanced && (
+              <div className="relative flex-1 max-w-md hidden md:block">
+                <Search className="h-4 w-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label={t('a11y.searchLabel')}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t('app.searchPlaceholder')}
+                  className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+                {searchResults.length > 0 && (
+                  <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                    {searchResults.map((h, i) => (
+                      <button
+                        type="button"
+                        key={i}
+                        onClick={() => {
+                          setPage(h.target);
+                          setSearch('');
+                        }}
+                        className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-900 truncate">{h.title}</span>
+                          <span className="text-[10px] font-medium text-blue-600 shrink-0">{h.type}</span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 truncate" dir="ltr">{h.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Right controls */}
             <div className="flex items-center gap-2 shrink-0">
-              <MagneticButton
-                onClick={() => setPaletteOpen(true)}
-                title={t('app.commandPalette')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
-              >
-                <Command className="h-3.5 w-3.5 text-blue-500" />
-                <span className="hidden sm:inline font-mono text-[11px]" dir="ltr">Ctrl+K</span>
-              </MagneticButton>
               <button
                 type="button"
-                onClick={toggleSound}
-                title={soundOn ? t('app.muteSound') : t('app.enableSound')}
-                aria-label={soundOn ? t('app.muteSound') : t('app.enableSound')}
-                aria-pressed={soundOn}
-                className="inline-flex items-center justify-center rounded-xl border border-[#E5E2DC] bg-white p-2 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                onClick={() => setPaletteOpen(true)}
+                title={t('app.commandPalette')}
+                aria-label={t('app.commandPalette')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
               >
-                {soundOn ? <Volume2 className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" /> : <VolumeX className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />}
+                <Command className="h-3.5 w-3.5 text-blue-500" aria-hidden="true" />
+                <span className="hidden sm:inline font-mono text-[11px]" dir="ltr">Ctrl+K</span>
               </button>
               <LanguageSelector variant="compact" />
-              <MagneticButton
+              <button
+                type="button"
                 disabled={scanStatus.running}
-                onClick={() => triggerRescan('all')}
+                onClick={() => triggerRescan(isAdvanced ? 'all' : 'storage')}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shadow-sm"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} aria-hidden="true" />
                 <span className="hidden sm:inline">{scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}</span>
-              </MagneticButton>
+              </button>
             </div>
           </div>
 
@@ -553,31 +714,33 @@ function AtlasShell() {
         </header>
 
         {/* Page Body */}
-        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-6 pb-24 max-w-[1480px] w-full mx-auto outline-none">
+        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-6 pb-8 max-w-[1480px] w-full mx-auto outline-none">
           {loading ? (
             <div className="bento-card p-10 text-center text-sm text-slate-500">{t('app.loading')}</div>
           ) : error ? (
             <div className="bento-card p-8 text-center">
               <p className="text-sm font-semibold text-rose-600">{error}</p>
-              <button onClick={loadBundle} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
+              <button type="button" onClick={loadBundle} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
                 {t('app.retry')}
               </button>
             </div>
           ) : (
             <AnimatePresence mode="wait">
               <m.div
-                key={page}
-                initial={{ opacity: 0, y: 10 }}
+                key={`${isAdvanced ? 'adv' : 'simple'}-${page}`}
+                initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ type: 'spring', stiffness: 360, damping: 30 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14 }}
               >
-                <SectionPromptBar
-                  section={page}
-                  lang={lang}
-                  onExecuted={loadBundle}
-                  onToast={showToast}
-                />
+                {isAdvanced && (
+                  <SectionPromptBar
+                    section={page}
+                    lang={lang}
+                    onExecuted={loadBundle}
+                    onToast={showToast}
+                  />
+                )}
                 <Suspense fallback={<PageSkeleton />}>
                   {renderPage()}
                 </Suspense>
@@ -587,23 +750,16 @@ function AtlasShell() {
         </main>
       </div>
 
-      {/* Floating macOS-Style Magnification Dock */}
-      <FloatingMagicDock
-        activePage={page}
-        onNavigate={(p) => setPage(p)}
-        onOpenPalette={() => setPaletteOpen(true)}
-      />
-
-      {/* Raycast-Style Command Palette (Ctrl+K) */}
+      {/* Command Palette (Ctrl+K) */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         lang={lang}
+        advancedMode={isAdvanced}
+        onToggleAdvancedMode={() => setAdvancedMode(!isAdvanced)}
         onNavigate={setPage}
         onSetLang={setLang}
         onRescan={triggerRescan}
-        onToggleSound={toggleSound}
-        soundOn={soundOn}
       />
 
       {/* Live Slide-Over Disk Inspector Drawer */}
@@ -618,8 +774,7 @@ function AtlasShell() {
       <RecycleConfirmModal
         paths={recyclePaths}
         onCancel={() => setRecyclePaths(null)}
-        onDone={(res) => {
-          if (res?.moved_count > 0) fireConfettiBurst();
+        onDone={() => {
           if (inspectPath) setInspectPath(null);
           loadBundle();
         }}

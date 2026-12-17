@@ -3,6 +3,8 @@ import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { I18nProvider } from './i18n';
+import App from './App';
+import { StorageExplorerPage } from './pages/OverviewAndStorage';
 import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
 import { buildWizTreeCsvRows, buildStandaloneHtmlReport } from './utils/exportReport';
@@ -302,5 +304,71 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
 
     fireEvent.click(view.getByRole('button', { name: /1-Click Undo/i }));
     await waitFor(() => expect(view.getByText(/restored to uncompressed state/i)).toBeTruthy());
+  });
+
+  it('P0.1 Simple Mode defaults to 4 nav views and toggling Advanced Mode unlocks 20 views and persists settings', async () => {
+    localStorage.removeItem('atlas_advanced_mode');
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/bundle')) {
+        return Promise.resolve(new Response(JSON.stringify(SAMPLE_BUNDLE), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/settings') && init?.method === 'PUT') {
+        return Promise.resolve(new Response(String(init.body || '{}'), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/settings')) {
+        return Promise.resolve(new Response(JSON.stringify({ advanced_mode: false, exclusions: [], min_project_age_days: 14, ignored_duplicate_groups: [], font_scale: 100, reduced_motion: false }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/cleaners/scan')) {
+        return Promise.resolve(new Response(JSON.stringify({ generated_at: '2026-04-01T00:00:00Z', total_cleanable_bytes: 0, total_cleanable_mb: 0, total_items: 0, reports: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/history')) {
+        return Promise.resolve(new Response(JSON.stringify({ sessions: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.includes('/api/snapshots/diff')) {
+        return Promise.resolve(new Response(JSON.stringify({ available: false, snapshot_count: 0, entries: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(<App />);
+    const nav = await waitFor(() => view.getByRole('navigation', { name: /Main navigation/i }));
+    expect(nav.querySelectorAll('button')).toHaveLength(4);
+
+    // Toggle to Advanced Mode
+    fireEvent.click(view.getByRole('button', { name: /^Advanced$/i }));
+    await waitFor(() => expect(nav.querySelectorAll('button')).toHaveLength(20));
+    expect(localStorage.getItem('atlas_advanced_mode')).toBe('true');
+
+    // Navigate to an Advanced-only route (Hardware Health) then toggle back to Simple Mode -> redirects to Quick Clean
+    fireEvent.click(view.getByRole('button', { name: /Hardware Health/i }));
+    fireEvent.click(view.getByRole('button', { name: /^Simple$/i }));
+    await waitFor(() => expect(nav.querySelectorAll('button')).toHaveLength(4));
+    expect(view.getByRole('heading', { level: 1 }).textContent).toContain('Quick Clean');
+    expect(localStorage.getItem('atlas_advanced_mode')).toBe('false');
+  });
+
+  it('P0.3 StorageExplorerPage auto-drills into largest populated drive and renders drive pills and Top 10 Space Hogs', () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
+    const view = render(
+      <I18nProvider>
+        <StorageExplorerPage
+          bundle={SAMPLE_BUNDLE}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    // Auto-drilled into C:\ -> shows its child 'Users' in folder list
+    expect(view.getAllByText('Users').length).toBeGreaterThan(0);
+    // Drive selector pills present
+    expect(view.getByRole('button', { name: /All Local Drives/i })).toBeTruthy();
+    // Top 10 Space Hogs present
+    expect(view.getByText('Top 10 Space Hogs')).toBeTruthy();
+    expect(view.getByText('Downloads')).toBeTruthy();
   });
 });

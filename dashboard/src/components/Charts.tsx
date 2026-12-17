@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { fmtGB } from '../types';
 
 function useContainerSize(defaultWidth = 560, defaultHeight = 240) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -632,50 +633,151 @@ export function SquarifiedTreemap({
   data,
   colors,
   onTileClick,
+  otherLabel = 'Other',
 }: {
   data: TreemapItem[];
   colors: readonly string[];
   onTileClick?: (node: any) => void;
+  otherLabel?: string;
 }) {
   const { ref, width, height } = useContainerSize(800, 288);
-  const rects = layoutTreemap(data, width, height);
+  const [hovered, setHovered] = useState<{
+    name: string;
+    size: number;
+    pct: number;
+    files?: number;
+    hasChildren: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const { aggregated, totalSize } = useMemo(() => {
+    const valid = data.filter((d) => (Number(d.size) || 0) > 0);
+    const total = valid.reduce((s, d) => s + Number(d.size), 0);
+    if (total <= 0) return { aggregated: [] as TreemapItem[], totalSize: 0 };
+
+    const main: TreemapItem[] = [];
+    const tail: TreemapItem[] = [];
+    for (const item of valid) {
+      if (Number(item.size) / total < 0.01) {
+        tail.push(item);
+      } else {
+        main.push(item);
+      }
+    }
+    if (tail.length >= 2) {
+      const tailSize = tail.reduce((s, d) => s + Number(d.size), 0);
+      const tailFiles = tail.reduce((s, d) => s + Number(d.node?.files || 0), 0);
+      main.push({
+        name: `${otherLabel} (${tail.length})`,
+        size: Number(tailSize.toFixed(2)),
+        node: { name: otherLabel, gb: tailSize, files: tailFiles, isOther: true },
+      });
+    } else {
+      main.push(...tail);
+    }
+    return { aggregated: main, totalSize: total };
+  }, [data, otherLabel]);
+
+  const rects = layoutTreemap(aggregated, width, height);
 
   return (
-    <div ref={ref} className="relative h-full w-full select-none">
+    <div
+      ref={ref}
+      className="relative h-full w-full select-none"
+      onMouseLeave={() => setHovered(null)}
+    >
       <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`}>
         {rects.map((r) => {
-          if (r.width < 42 || r.height < 26) return null;
-          const fill = colors[r.index % colors.length];
+          if (r.width < 20 || r.height < 16) return null;
+          const isOther = !!r.node?.isOther;
+          const fill = isOther ? '#64748B' : colors[r.index % colors.length];
+          const pct = totalSize > 0 ? (r.size / totalSize) * 100 : 0;
+          const clickable = !!(r.node && !isOther && onTileClick);
+          const showTitle = r.width >= 44 && r.height >= 24;
+          const showSize = r.width >= 52 && r.height >= 40;
+          const handleActivate = () => {
+            if (clickable) onTileClick!(r.node);
+          };
+          const setTooltipFromRect = () => {
+            setHovered({
+              name: String(r.name || ''),
+              size: r.size,
+              pct,
+              files: r.node?.files,
+              hasChildren: !!(r.node?.children?.length),
+              x: Math.min(Math.max(r.x + r.width / 2, 110), Math.max(110, width - 110)),
+              y: Math.max(8, r.y),
+            });
+          };
+
           return (
             <g
               key={`${r.name}-${r.index}`}
-              onClick={() => r.node && onTileClick && onTileClick(r.node)}
-              style={{ cursor: r.node ? 'pointer' : 'default' }}
+              role={clickable ? 'button' : undefined}
+              tabIndex={clickable ? 0 : undefined}
+              aria-label={`${r.name}: ${fmtGB(r.size)} (${pct.toFixed(1)}%)`}
+              onClick={handleActivate}
+              onKeyDown={(e) => {
+                if (clickable && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  handleActivate();
+                }
+              }}
+              onMouseEnter={setTooltipFromRect}
+              onFocus={setTooltipFromRect}
+              onBlur={() => setHovered(null)}
+              style={{ cursor: clickable ? 'pointer' : 'default', outline: 'none' }}
             >
               <rect
                 x={r.x}
                 y={r.y}
                 width={r.width}
                 height={r.height}
-                rx={8}
-                ry={8}
+                rx={6}
+                ry={6}
                 fill={fill}
-                fillOpacity={0.88}
+                fillOpacity={hovered?.name === r.name ? 1 : 0.88}
                 stroke="#FFFFFF"
                 strokeWidth={2}
               />
-              <text x={r.x + 8} y={r.y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
-                {String(r.name || '').slice(0, Math.floor(r.width / 7))}
-              </text>
-              {r.height > 40 && (
-                <text x={r.x + 8} y={r.y + 34} fill="#FFFFFF" fillOpacity={0.9} fontSize={10}>
-                  {r.size} GB {r.node?.children?.length ? '▸' : ''}
+              {showTitle && (
+                <text x={r.x + 8} y={r.y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
+                  {String(r.name || '').slice(0, Math.max(3, Math.floor((r.width - 12) / 6.8)))}
+                </text>
+              )}
+              {showSize && (
+                <text x={r.x + 8} y={r.y + 34} fill="#FFFFFF" fillOpacity={0.92} fontSize={10}>
+                  {fmtGB(r.size)} {r.node?.children?.length ? '▸' : ''}
                 </text>
               )}
             </g>
           );
         })}
       </svg>
+
+      {hovered && (
+        <div
+          role="tooltip"
+          className="pointer-events-none absolute z-20 -translate-x-1/2 rounded-xl border border-slate-200 bg-slate-900/95 px-3 py-2 text-[11px] text-white shadow-lg max-w-[240px]"
+          style={{ left: hovered.x, top: Math.max(4, hovered.y - 4) }}
+        >
+          <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
+          <div className="mt-0.5 flex items-center gap-2 text-slate-200 font-mono" dir="ltr">
+            <span>{fmtGB(hovered.size)}</span>
+            <span>·</span>
+            <span>{hovered.pct.toFixed(1)}%</span>
+          </div>
+          {hovered.files !== undefined && hovered.files > 0 && (
+            <div className="text-[10px] text-slate-300">
+              {hovered.files.toLocaleString()} files
+            </div>
+          )}
+          {hovered.hasChildren && (
+            <div className="text-[10px] text-blue-300 mt-0.5">Click to drill down</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

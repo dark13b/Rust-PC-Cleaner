@@ -3,7 +3,7 @@ import { DonutChart, HorizontalBarChart, SquarifiedTreemap, VerticalBarChart } f
 import {
   Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
   Trash2, CheckCircle2, RefreshCw, Eye, EyeOff, FolderOpen, ArrowUpDown, CheckSquare,
-  Radio, Wand2, FileCode2,
+  Radio, Wand2, FileCode2, SlidersHorizontal, HardDrive,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
@@ -15,7 +15,7 @@ import {
   Badge, BentoCard, ChartTableToggle, FreshnessBar, LimitationsBox, PathActions, ScoreRing,
   getChartPalette, severityTone,
 } from '../components/UiPrimitives';
-import { LiquidDriveCard, OrbitalDriveSystem, StorageGravityUniverse } from '../components/DesignSpells';
+import { DriveUsageCard } from '../components/DriveUsageCard';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
@@ -54,6 +54,7 @@ export function CommandCenterPage({
   const { t, lang } = useI18n();
   const palette = getChartPalette(settings?.chart_palette);
   const [classMixView, setClassMixView] = useState<'chart' | 'table'>('chart');
+  const [showHealthDetails, setShowHealthDetails] = useState(false);
   const sum = bundle.summary || {};
   const hs = sum.health_scores || {};
   const k = sum.kpis || {};
@@ -261,71 +262,6 @@ export function CommandCenterPage({
         </div>
       )}
 
-      {/* Hero Bento Row: Overall Score + Domain Rings */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <BentoCard
-          className="lg:col-span-5 bg-gradient-to-br from-white via-white to-blue-50/40"
-          title={t('command.overallTitle')}
-          subtitle={t('command.overallSub')}
-          action={<Badge tone="blue">{t('common.readOnlyBadge')}</Badge>}
-        >
-          <div className="flex flex-col sm:flex-row items-center gap-6">
-            <ScoreRing score={hs.overall ?? 0} label={t('command.healthIndex')} size={126} />
-            <div className="flex-1 space-y-2.5 text-xs w-full">
-              <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">{t('command.recoverableStorage')}</span>
-                <span className="font-bold text-blue-600" dir="ltr">{fmtGB(k.estimated_recoverable_gb)}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">{t('command.criticalIssues')}</span>
-                <span className="font-bold text-rose-600">{k.critical_issues_total ?? 0}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-100">
-                <span className="text-slate-500">{t('command.filesInspected')}</span>
-                <span className="font-semibold text-slate-800">{(k.files_inspected || 0).toLocaleString()}</span>
-              </div>
-              <div className="flex justify-between py-1">
-                <span className="text-slate-500">{t('command.auditCoverage')}</span>
-                <span className="font-semibold text-slate-800">
-                  {t('command.drivesCoverage', {
-                    count: k.drives_scanned || 0,
-                    privilege: sum.audit_coverage?.admin_elevated ? t('command.privilegeAdmin') : t('command.privilegeStandard'),
-                  })}
-                </span>
-              </div>
-            </div>
-          </div>
-          {hs.methodology && (
-            <p className="mt-4 rounded-xl bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-500">
-              <strong className="text-slate-700">{t('command.calculation')}</strong> {hs.methodology}
-            </p>
-          )}
-        </BentoCard>
-
-        <BentoCard className="lg:col-span-7" title={t('command.domainTitle')} subtitle={t('command.domainSub')}>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 py-1">
-            <button onClick={() => onNavigate('storage')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.storage ?? 0} label={t('command.domainStorage')} size={82} />
-            </button>
-            <button onClick={() => onNavigate('hardware')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.hardware ?? 0} label={t('command.domainHardware')} size={82} />
-            </button>
-            <button onClick={() => onNavigate('os_health')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.os_software ?? 0} label={t('command.domainOs')} size={82} />
-            </button>
-            <button onClick={() => onNavigate('security')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.security ?? 0} label={t('command.domainSecurity')} size={82} />
-            </button>
-            <button onClick={() => onNavigate('performance')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.performance ?? 0} label={t('command.domainPerf')} size={82} />
-            </button>
-            <button onClick={() => onNavigate('git')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
-              <ScoreRing score={hs.dev_environment ?? 0} label={t('command.domainDev')} size={82} />
-            </button>
-          </div>
-        </BentoCard>
-      </div>
-
       {/* KPI Bento Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
         {[
@@ -356,7 +292,7 @@ export function CommandCenterPage({
           ) : (
             <div className="space-y-3">
               {drives.map((d: any) => (
-                <LiquidDriveCard key={d.drive} drive={d} onClick={() => onNavigate('storage')} />
+                <DriveUsageCard key={d.drive} drive={d} onClick={() => onNavigate('storage')} />
               ))}
             </div>
           )}
@@ -428,30 +364,6 @@ export function CommandCenterPage({
         </BentoCard>
       </div>
 
-      {/* Interactive 2D Physics Storage Gravity Universe + Orbital Drive Solar System */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        <BentoCard
-          className="xl:col-span-7"
-          title={t('command.gravityTitle')}
-          subtitle={t('command.gravitySub')}
-          action={<Badge tone="violet">{t('command.gravityBadge')}</Badge>}
-        >
-          <StorageGravityUniverse
-            folders={(bundle.storage?.largest_dirs || []).slice(0, 14)}
-            onInspectPath={onInspectPath}
-          />
-        </BentoCard>
-
-        <BentoCard
-          className="xl:col-span-5"
-          title={t('command.orbitalTitle')}
-          subtitle={t('command.orbitalSub')}
-          action={<Badge tone="blue">{t('command.orbitalBadge')}</Badge>}
-        >
-          <OrbitalDriveSystem drives={drives} onSelectDrive={onInspectPath} />
-        </BentoCard>
-      </div>
-
       {/* What Grew? Snapshot Diff Panel (WS10) */}
       <WhatGrewPanel
         onInspectPath={onInspectPath}
@@ -516,6 +428,80 @@ export function CommandCenterPage({
         )}
       </BentoCard>
 
+      {/* Demoted Collapsible Health Score Summary (Advanced Mode) */}
+      <div className="rounded-2xl border border-[#ECEAE4] bg-white overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={showHealthDetails}
+          onClick={() => setShowHealthDetails((v) => !v)}
+          className="w-full flex items-center justify-between gap-3 px-5 py-3.5 text-start hover:bg-slate-50/70 transition cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-sm font-semibold text-slate-900">{t('command.overallTitle')}</span>
+            <Badge tone="neutral">
+              <span dir="ltr">{Math.round(hs.overall ?? 0)} / 100</span>
+            </Badge>
+            <span className="hidden sm:inline text-xs text-slate-500 truncate">
+              {t('command.drivesCoverage', {
+                count: k.drives_scanned || 0,
+                privilege: sum.audit_coverage?.admin_elevated ? t('command.privilegeAdmin') : t('command.privilegeStandard'),
+              })}
+            </span>
+          </div>
+          {showHealthDetails ? (
+            <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-4 w-4 text-slate-400 shrink-0 rtl:rotate-180" aria-hidden="true" />
+          )}
+        </button>
+        {showHealthDetails && (
+          <div className="border-t border-slate-100 p-5 space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              <div className="lg:col-span-5 flex flex-col sm:flex-row items-center gap-5">
+                <ScoreRing score={hs.overall ?? 0} label={t('command.healthIndex')} size={110} />
+                <div className="flex-1 space-y-2 text-xs w-full">
+                  <div className="flex justify-between py-1 border-b border-slate-100">
+                    <span className="text-slate-500">{t('command.recoverableStorage')}</span>
+                    <span className="font-bold text-blue-600" dir="ltr">{fmtGB(k.estimated_recoverable_gb)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-100">
+                    <span className="text-slate-500">{t('command.criticalIssues')}</span>
+                    <span className="font-bold text-rose-600">{k.critical_issues_total ?? 0}</span>
+                  </div>
+                  <div className="flex justify-between py-1">
+                    <span className="text-slate-500">{t('command.filesInspected')}</span>
+                    <span className="font-semibold text-slate-800">{(k.files_inspected || 0).toLocaleString()}</span>
+                  </div>
+                </div>
+              </div>
+              <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <button type="button" onClick={() => onNavigate('storage')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.storage ?? 0} label={t('command.domainStorage')} size={76} />
+                </button>
+                <button type="button" onClick={() => onNavigate('hardware')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.hardware ?? 0} label={t('command.domainHardware')} size={76} />
+                </button>
+                <button type="button" onClick={() => onNavigate('os_health')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.os_software ?? 0} label={t('command.domainOs')} size={76} />
+                </button>
+                <button type="button" onClick={() => onNavigate('security')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.security ?? 0} label={t('command.domainSecurity')} size={76} />
+                </button>
+                <button type="button" onClick={() => onNavigate('performance')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.performance ?? 0} label={t('command.domainPerf')} size={76} />
+                </button>
+                <button type="button" onClick={() => onNavigate('git')} className="rounded-2xl p-2 hover:bg-slate-50 transition cursor-pointer">
+                  <ScoreRing score={hs.dev_environment ?? 0} label={t('command.domainDev')} size={76} />
+                </button>
+              </div>
+            </div>
+            <p className="rounded-xl bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-500">
+              <strong className="text-slate-700">{t('command.calculation')}</strong> {t('command.methodologyText')}
+            </p>
+          </div>
+        )}
+      </div>
+
       <LimitationsBox items={hs.missing_data_notes} />
     </div>
   );
@@ -533,9 +519,20 @@ export function StorageExplorerPage({
 }: CommonProps) {
   const { t } = useI18n();
   const palette = getChartPalette(settings?.chart_palette);
+  const isAdvanced = !!settings?.advanced_mode;
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
-  const [trail, setTrail] = useState<any[]>([]);
+  const largestDirs = (st.largest_dirs || []).slice(0, 10);
+
+  const defaultDriveNode = useMemo(() => {
+    const populated = hierarchy.filter((n: any) => Array.isArray(n.children) && n.children.length > 0);
+    if (populated.length === 0) return null;
+    return [...populated].sort((a: any, b: any) => (Number(b.gb) || 0) - (Number(a.gb) || 0))[0];
+  }, [hierarchy]);
+
+  const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
+  const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
+  const [showFilterExport, setShowFilterExport] = useState(false);
   const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
@@ -543,6 +540,13 @@ export function StorageExplorerPage({
   const [deltaCount, setDeltaCount] = useState(0);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [selectedStorageFiles, setSelectedStorageFiles] = useState<Set<string>>(new Set());
+
+  // Auto-drill into largest populated drive once hierarchy loads if user has not navigated
+  useEffect(() => {
+    if (!userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
+      setTrail([defaultDriveNode]);
+    }
+  }, [defaultDriveNode, trail.length, userNavigatedRoot]);
 
   // #26: Token-safe SSE live storage delta stream via fetch() + ReadableStream
   useEffect(() => {
@@ -620,41 +624,56 @@ export function StorageExplorerPage({
               ? 'Reconnecting stream...'
               : 'Manual refresh mode'}
           </Badge>
-          <button
-            type="button"
-            onClick={() => {
-              exportAuditReport(bundle, 'csv', settings?.chart_palette);
-              onToast?.('Exported WizTree-compatible CSV audit report');
-            }}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> CSV
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              exportAuditReport(bundle, 'json', settings?.chart_palette);
-              onToast?.('Exported JSON storage audit snapshot');
-            }}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> JSON
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              exportAuditReport(bundle, 'html', settings?.chart_palette);
-              onToast?.('Exported standalone offline HTML audit report');
-            }}
-            className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
-          >
-            <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> HTML Report
-          </button>
+          {!isAdvanced && (
+            <button
+              type="button"
+              aria-expanded={showFilterExport}
+              onClick={() => setShowFilterExport((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+              {t('mode.filterAndExport')}
+            </button>
+          )}
+          {(isAdvanced || showFilterExport) && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'csv', settings?.chart_palette);
+                  onToast?.('Exported WizTree-compatible CSV audit report');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" /> CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'json', settings?.chart_palette);
+                  onToast?.('Exported JSON storage audit snapshot');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" /> JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exportAuditReport(bundle, 'html', settings?.chart_palette);
+                  onToast?.('Exported standalone offline HTML audit report');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" /> HTML Report
+              </button>
+            </>
+          )}
         </div>
       </div>
 
       {/* #65 Precision Filter & Selection Builder for Storage */}
-      {storagePrecisionItems.length > 0 && (
+      {storagePrecisionItems.length > 0 && (isAdvanced || showFilterExport) && (
         <div className="space-y-2">
           <PrecisionFilterBar
             title="Storage Precision Filter & Selection Builder"
@@ -708,8 +727,61 @@ export function StorageExplorerPage({
           </div>
         }
       >
+        {/* Drive Selector Pill Bar */}
+        {hierarchy.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5" role="group" aria-label={t('storage.allLocalDrives')}>
+            {hierarchy.map((drv: any) => {
+              const isSelected = trail.length > 0 && trail[0]?.path === drv.path;
+              return (
+                <button
+                  key={drv.path || drv.name}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    setUserNavigatedRoot(false);
+                    setTrail(drv.children?.length ? [drv] : []);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <HardDrive className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span dir="ltr">{drv.name}</span>
+                  <span className={`font-mono text-[11px] ${isSelected ? 'text-blue-100' : 'text-slate-500'}`} dir="ltr">
+                    {fmtGB(drv.gb)}
+                  </span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              aria-pressed={trail.length === 0}
+              onClick={() => {
+                setUserNavigatedRoot(true);
+                setTrail([]);
+              }}
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                trail.length === 0
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {t('storage.allLocalDrives')}
+            </button>
+          </div>
+        )}
+
         <nav aria-label={t('storage.treemapTitle')} className="mb-3 flex flex-wrap items-center gap-1 text-xs text-slate-600">
-          <button type="button" onClick={() => setTrail([])} className="font-medium text-blue-600 hover:underline cursor-pointer">
+          <button
+            type="button"
+            onClick={() => {
+              setUserNavigatedRoot(true);
+              setTrail([]);
+            }}
+            className="font-medium text-blue-600 hover:underline cursor-pointer"
+          >
             {t('storage.computer')}
           </button>
           {trail.map((trItem, i) => (
@@ -732,8 +804,10 @@ export function StorageExplorerPage({
             <SquarifiedTreemap
               data={treemapData}
               colors={palette}
+              otherLabel={t('storage.otherTail')}
               onTileClick={(node: any) => {
                 if (node.children && node.children.length > 0) {
+                  setUserNavigatedRoot(false);
                   setTrail([...trail, node]);
                 } else if (node.path) {
                   onInspectPath(node.path);
@@ -828,6 +902,41 @@ export function StorageExplorerPage({
           ))}
         </div>
       </BentoCard>
+
+      {/* Top 10 Space Hogs across all drives */}
+      {largestDirs.length > 0 && (
+        <BentoCard title={t('storage.topHogsTitle')} subtitle={t('storage.topHogsSub')}>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {largestDirs.map((dir: any, idx: number) => (
+              <div
+                key={dir.path || `${dir.name}-${idx}`}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200 transition"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
+                    <span className="font-mono text-[10px] text-slate-400" dir="ltr">#{idx + 1}</span>
+                    <span className="truncate" dir="ltr">{dir.name}</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 truncate" dir="ltr">{dir.path}</div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-bold text-slate-900 font-mono" dir="ltr">{fmtGB(dir.gb)}</span>
+                  <button
+                    type="button"
+                    onClick={() => onInspectPath(dir.path)}
+                    title={t('common.liveInspect')}
+                    aria-label={`${t('common.liveInspect')}: ${dir.name}`}
+                    className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <PathActions path={dir.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </BentoCard>
+      )}
 
       {/* Distribution by File Type + Special Buckets */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -1064,6 +1173,7 @@ export function DuplicateFinderPage({
   onToast,
 }: CommonProps) {
   const { t } = useI18n();
+  const isAdvanced = !!settings?.advanced_mode;
   const dups = bundle.duplicates || {};
   const sum = dups.summary || {};
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -1077,6 +1187,7 @@ export function DuplicateFinderPage({
   const [selectedDupFolders, setSelectedDupFolders] = useState<Record<string, boolean>>({});
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
+  const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
 
   const dupFolderGroups: DuplicateFolderGroup[] = dups.duplicate_folders || [];
 
@@ -1409,27 +1520,44 @@ export function DuplicateFinderPage({
 
       {/* #65 Precision Filter for Duplicate Copies */}
       {dupPrecisionItems.length > 0 && (
-        <PrecisionFilterBar
-          title="Precision Duplicate Filter"
-          items={dupPrecisionItems}
-          selectedIds={selectedCopiesSet}
-          filter={precisionFilter}
-          onChangeFilter={setPrecisionFilter}
-          onSelectMatching={(ids) => {
-            const next = { ...selectedCopies };
-            ids.forEach((id) => {
-              next[id] = true;
-            });
-            setSelectedCopies(next);
-          }}
-          onDeselectMatching={(ids) => {
-            const next = { ...selectedCopies };
-            ids.forEach((id) => {
-              delete next[id];
-            });
-            setSelectedCopies(next);
-          }}
-        />
+        <div className="space-y-2">
+          {!isAdvanced && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                aria-expanded={showAdvancedFilter}
+                onClick={() => setShowAdvancedFilter((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+                {t('mode.advancedFilter')}
+              </button>
+            </div>
+          )}
+          {(isAdvanced || showAdvancedFilter) && (
+            <PrecisionFilterBar
+              title="Precision Duplicate Filter"
+              items={dupPrecisionItems}
+              selectedIds={selectedCopiesSet}
+              filter={precisionFilter}
+              onChangeFilter={setPrecisionFilter}
+              onSelectMatching={(ids) => {
+                const next = { ...selectedCopies };
+                ids.forEach((id) => {
+                  next[id] = true;
+                });
+                setSelectedCopies(next);
+              }}
+              onDeselectMatching={(ids) => {
+                const next = { ...selectedCopies };
+                ids.forEach((id) => {
+                  delete next[id];
+                });
+                setSelectedCopies(next);
+              }}
+            />
+          )}
+        </div>
       )}
 
       {/* WS12 #5: Sort + Select-by-Folder Toolbar */}

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { HorizontalBarChart } from '../components/Charts';
-import { Download, RefreshCw, ShieldCheck, Sparkles, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
+import { Download, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
 import {
   AtlasBundle, AtlasSettings, ChartPaletteId, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
   exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
@@ -8,7 +8,6 @@ import {
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
 import { exportAuditReport } from '../utils/exportReport';
-import { fireConfettiBurst } from '../components/DesignSpells';
 import { LanguageSelector } from '../components/LanguageSelector';
 
 interface CommonProps {
@@ -144,19 +143,11 @@ export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
             <button
               type="button"
               onClick={() => {
-                fireConfettiBurst();
                 exportCSV(actions.filter((a: any) => selected[a.id]), 'atlas_approved_cleanup_queue.csv');
               }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.exportCsv')}
-            </button>
-            <button
-              type="button"
-              onClick={() => fireConfettiBurst()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100 cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.previewCelebration')}
             </button>
           </div>
         </BentoCard>
@@ -491,6 +482,45 @@ export function SettingsPage({
 
   return (
     <div className="space-y-5">
+      {/* Interface Mode: Simple vs Advanced */}
+      <BentoCard title={t('mode.settingsTitle')} subtitle={t('mode.settingsSub')}>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <p className="text-xs text-slate-600 max-w-2xl">{t('mode.settingsHint')}</p>
+          <div
+            role="group"
+            aria-label={t('mode.toggleAria')}
+            className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1 shrink-0"
+          >
+            <button
+              type="button"
+              aria-pressed={!settings.advanced_mode}
+              disabled={saving}
+              onClick={() => commitSettings({ ...settings, advanced_mode: false })}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                !settings.advanced_mode
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t('mode.simple')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={!!settings.advanced_mode}
+              disabled={saving}
+              onClick={() => commitSettings({ ...settings, advanced_mode: true })}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                settings.advanced_mode
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t('mode.advanced')}
+            </button>
+          </div>
+        </div>
+      </BentoCard>
+
       {/* User Exclusions (WS5 + WS12 #3) */}
       <BentoCard title={t('settings.exclusionsTitle')} subtitle={t('settings.exclusionsSub')}>
         <div className="flex flex-col sm:flex-row gap-2">

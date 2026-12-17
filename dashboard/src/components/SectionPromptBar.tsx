@@ -8,7 +8,6 @@ import { apiFetch } from '../api';
 import { Lang, PageId, fmtGB, normalizeRiskTier } from '../types';
 import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge, RiskBadge } from './UiPrimitives';
-import { fireConfettiBurst, playSpellSound } from './DesignSpells';
 
 function fmtMbOrGb(mb: number): string {
   return mb >= 1024 ? fmtGB(mb / 1024) : `${Number(mb.toFixed(2))} MB`;
@@ -46,7 +45,6 @@ export function SectionPromptBar({
   const runPlan = async (customPrompt?: string) => {
     const q = (customPrompt ?? prompt).trim() || (presets[0] || 'Inspect section live');
     if (customPrompt) setPrompt(customPrompt);
-    playSpellSound('pop');
     setPlanning(true);
     setExecResult(null);
     try {
@@ -121,7 +119,6 @@ export function SectionPromptBar({
       const data = await r.json();
       setExecResult(data);
       if (data.succeeded > 0) {
-        fireConfettiBurst();
         onToast(t('prompt.executedToast', { count: data.succeeded, mb: data.freed_mb ?? 0 }));
         onExecuted();
       }

@@ -69,6 +69,7 @@ export interface AtlasSettings {
   reduced_motion: boolean;
   high_contrast?: boolean;
   chart_palette?: ChartPaletteId;
+  advanced_mode?: boolean;
 }
 
 export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
@@ -79,6 +80,7 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   reduced_motion: false,
   high_contrast: false,
   chart_palette: 'default',
+  advanced_mode: false,
 };
 
 export interface CleanerItem {
