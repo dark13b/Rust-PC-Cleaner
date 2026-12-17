@@ -326,6 +326,9 @@ async fn main() {
         drop(tray_shutdown_tx);
     }
 
+    let (window_shutdown_tx, mut window_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let monitor_desktop_window = !no_browser && !tray_mode && desktop_mode;
+
     if !no_browser && !tray_mode {
         let open_url = launch_url;
         let dd = data_dir.clone();
@@ -333,16 +336,33 @@ async fn main() {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if desktop_mode {
-                let _ = atlas_scanner::platform::desktop::launch_desktop_window(
+                match atlas_scanner::platform::desktop::launch_desktop_window_with_child(
                     &open_url,
                     &dd,
                     prefer_gpui,
                     fp.as_deref(),
-                );
+                ) {
+                    Ok((_info, Some(mut child))) => {
+                        let launched_at = std::time::Instant::now();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = child.wait();
+                            if launched_at.elapsed() >= Duration::from_secs(1) {
+                                let _ = window_shutdown_tx.send(());
+                            }
+                        })
+                        .await;
+                    }
+                    _ => {
+                        drop(window_shutdown_tx);
+                    }
+                }
             } else {
+                drop(window_shutdown_tx);
                 open_url_in_browser(&open_url);
             }
         });
+    } else {
+        drop(window_shutdown_tx);
     }
 
     let shutdown = async move {
@@ -350,6 +370,19 @@ async fn main() {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = &mut tray_shutdown_rx => {}
+            }
+        } else if monitor_desktop_window {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                res = &mut window_shutdown_rx => {
+                    if res.is_ok() {
+                        println!("\nATLAS desktop window closed — shutting down cleanly...");
+                    } else {
+                        // Spawned launcher delegated to an existing browser process (<1s) or fell back;
+                        // keep serving until Ctrl+C.
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
             }
         } else {
             let _ = tokio::signal::ctrl_c().await;

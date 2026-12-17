@@ -243,14 +243,14 @@ pub fn build_app_window_args(url: &str, profile_dir: &Path) -> Vec<String> {
 
 /// Opens `url` in an isolated chromeless system app-mode window by default, or in the
 /// opt-in GPUI `atlas-desktop` companion binary when `prefer_gpui == true` and present
-/// next to `atlas.exe`. Falls back gracefully to the default browser when no app-mode
-/// host is installed.
-pub fn launch_desktop_window(
+/// next to `atlas.exe`. Returns the runtime info and the spawned `Child` handle (when
+/// a dedicated window process was launched, `None` for default-browser fallback).
+pub fn launch_desktop_window_with_child(
     url: &str,
     data_dir: &Path,
     prefer_gpui: bool,
     focus_path: Option<&str>,
-) -> Result<DesktopRuntimeInfo, String> {
+) -> Result<(DesktopRuntimeInfo, Option<std::process::Child>), String> {
     validate_loopback_url(url)?;
 
     if prefer_gpui {
@@ -258,19 +258,22 @@ pub fn launch_desktop_window(
             let args = build_gpui_desktop_args(url, data_dir, focus_path);
             let mut cmd = Command::new(&gpui_bin);
             cmd.args(&args);
-            cmd.spawn().map_err(|e| {
+            let child = cmd.spawn().map_err(|e| {
                 format!(
                     "Failed to spawn native GPUI desktop app '{}': {}",
                     gpui_bin.display(),
                     e
                 )
             })?;
-            return Ok(DesktopRuntimeInfo {
-                available: true,
-                runtime_name: "ATLAS Native Desktop (GPUI)".to_string(),
-                executable: Some(gpui_bin.to_string_lossy().to_string()),
-                webview2_installed: is_webview2_installed(),
-            });
+            return Ok((
+                DesktopRuntimeInfo {
+                    available: true,
+                    runtime_name: "ATLAS Native Desktop (GPUI)".to_string(),
+                    executable: Some(gpui_bin.to_string_lossy().to_string()),
+                    webview2_installed: is_webview2_installed(),
+                },
+                Some(child),
+            ));
         }
     }
 
@@ -281,13 +284,27 @@ pub fn launch_desktop_window(
         let args = build_app_window_args(url, &profile_dir);
         let mut cmd = Command::new(exe);
         cmd.args(&args);
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .map_err(|e| format!("Failed to spawn native desktop shell '{}': {}", exe, e))?;
-        Ok(info)
+        Ok((info, Some(child)))
     } else {
         open_browser_fallback(url)?;
-        Ok(info)
+        Ok((info, None))
     }
+}
+
+/// Opens `url` in an isolated chromeless system app-mode window by default, or in the
+/// opt-in GPUI `atlas-desktop` companion binary when `prefer_gpui == true` and present
+/// next to `atlas.exe`. Falls back gracefully to the default browser when no app-mode
+/// host is installed.
+pub fn launch_desktop_window(
+    url: &str,
+    data_dir: &Path,
+    prefer_gpui: bool,
+    focus_path: Option<&str>,
+) -> Result<DesktopRuntimeInfo, String> {
+    launch_desktop_window_with_child(url, data_dir, prefer_gpui, focus_path).map(|(info, _)| info)
 }
 
 fn open_browser_fallback(url: &str) -> Result<(), String> {

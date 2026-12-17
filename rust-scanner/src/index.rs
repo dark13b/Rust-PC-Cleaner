@@ -74,6 +74,16 @@ pub struct FolderSizeDelta {
     pub timestamp: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexChildEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub mtime: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DeltaApplySummary {
     pub applied_deltas: usize,
@@ -416,6 +426,158 @@ impl VolumeIndex {
         }
 
         summary
+    }
+
+    /// Loads an LZ4-compressed binary index directly from a file path.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let compressed =
+            fs::read(path).map_err(|e| format!("failed to read index file: {}", e))?;
+        let raw = decompress_index_bounded(&compressed, MAX_INDEX_DECOMPRESSED_BYTES)?;
+        Self::decode_binary(&raw)
+    }
+
+    /// Lists all `*.idx.lz4` index files in `<data_dir>/indexes`, newest modified first.
+    pub fn list_index_files(data_dir: &Path) -> Vec<PathBuf> {
+        let idx_dir = data_dir.join("indexes");
+        let Ok(rd) = fs::read_dir(&idx_dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_string_lossy();
+                if !name.ends_with(".idx.lz4") {
+                    return None;
+                }
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, path))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Returns true if `target_dir` belongs to this volume's `drive_root` (case-insensitive).
+    pub fn covers_path(&self, target_dir: &str) -> bool {
+        let root_norm = self.drive_root.replace('/', "\\");
+        let root_segs: Vec<String> = root_norm
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        if root_segs.is_empty() {
+            return false;
+        }
+        let target_norm = target_dir.replace('/', "\\");
+        let target_segs: Vec<String> = target_norm
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        target_segs.len() >= root_segs.len()
+            && root_segs
+                .iter()
+                .zip(target_segs.iter())
+                .all(|(r, t)| r == t)
+    }
+
+    /// Queries immediate child folders and files under `target_dir`, aggregating recursive
+    /// allocated sizes and file counts for child folders, sorted by `size_bytes` descending.
+    /// Returns `(total_children, limited_children)`.
+    pub fn list_direct_children(
+        &self,
+        target_dir: &str,
+        limit: usize,
+    ) -> (usize, Vec<IndexChildEntry>) {
+        let target_norm = target_dir.replace('/', "\\");
+        let target_trimmed = target_norm.trim_end_matches('\\');
+        let target_segs: Vec<String> = target_trimmed
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        if target_segs.is_empty() {
+            return (0, Vec::new());
+        }
+
+        let mut buckets: HashMap<String, IndexChildEntry> = HashMap::new();
+
+        for entry in self.entries.values() {
+            if entry.in_recycle_bin {
+                continue;
+            }
+            let entry_norm = entry.path.replace('/', "\\");
+            let entry_segs: Vec<&str> = entry_norm
+                .split('\\')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if entry_segs.len() <= target_segs.len() {
+                continue;
+            }
+            let matches_parent = target_segs
+                .iter()
+                .zip(entry_segs.iter())
+                .all(|(t, e)| *t == e.to_lowercase());
+            if !matches_parent {
+                continue;
+            }
+
+            let child_name = entry_segs[target_segs.len()];
+            let child_key = child_name.to_lowercase();
+            let is_direct = entry_segs.len() == target_segs.len() + 1;
+
+            let bucket = buckets.entry(child_key).or_insert_with(|| {
+                let child_path = format!("{}\\{}", target_trimmed, child_name);
+                IndexChildEntry {
+                    name: child_name.to_string(),
+                    path: child_path,
+                    is_dir: !is_direct || entry.is_dir,
+                    size_bytes: 0,
+                    file_count: 0,
+                    mtime: 0,
+                }
+            });
+
+            if is_direct {
+                bucket.name = child_name.to_string();
+                bucket.path = entry.path.clone();
+                if entry.is_dir {
+                    bucket.is_dir = true;
+                }
+                if entry.mtime > bucket.mtime {
+                    bucket.mtime = entry.mtime;
+                }
+                if !entry.is_dir {
+                    bucket.size_bytes = bucket.size_bytes.saturating_add(entry.allocated_size);
+                    bucket.file_count = bucket.file_count.saturating_add(1);
+                }
+            } else {
+                bucket.is_dir = true;
+                if entry.mtime > bucket.mtime {
+                    bucket.mtime = entry.mtime;
+                }
+                if !entry.is_dir {
+                    bucket.size_bytes = bucket.size_bytes.saturating_add(entry.allocated_size);
+                    bucket.file_count = bucket.file_count.saturating_add(1);
+                }
+            }
+        }
+
+        let mut items: Vec<IndexChildEntry> = buckets.into_values().collect();
+        items.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.is_dir.cmp(&a.is_dir))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        let total = items.len();
+        items.truncate(limit);
+        (total, items)
     }
 }
 

@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use futures_core::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,14 @@ pub const DATASETS: &[&str] = &[
     "classification",
     "cleanup_plan",
     "tools_registry",
+    "audit_history",
+];
+
+pub const SIMPLE_DATASETS: &[&str] = &[
+    "summary",
+    "storage",
+    "duplicates",
+    "cleanup_plan",
     "audit_history",
 ];
 
@@ -200,6 +209,8 @@ pub struct AppState {
     pub scan_state: Mutex<ScanState>,
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
+    pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
+    index_cache: DashMap<PathBuf, (SystemTime, u64, Arc<VolumeIndex>)>,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -229,6 +240,8 @@ impl AppState {
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
+            dataset_cache: DashMap::new(),
+            index_cache: DashMap::new(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -248,6 +261,8 @@ impl AppState {
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
+            dataset_cache: DashMap::new(),
+            index_cache: DashMap::new(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys: System::new(),
                 networks: Networks::new(),
@@ -355,8 +370,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/live-telemetry", get(api_live_telemetry))
         .route("/api/storage/stream", get(api_storage_stream))
+        .route("/api/overview", get(api_overview))
         .route("/api/bundle", get(api_bundle))
         .route("/api/data/{name}", get(api_data))
+        .route("/api/index/children", get(api_index_children))
         .route("/api/rescan/status", get(api_rescan_status))
         .route("/api/rescan/{category}", post(api_rescan_trigger))
         .route("/api/inspect-path", post(api_inspect_path))
@@ -693,13 +710,314 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(res)
 }
 
-async fn api_bundle(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let data_dir = state.data_dir.clone();
+/// Loads `<data_dir>/<name>.json` through `AppState::dataset_cache`, automatically
+/// invalidating and re-parsing whenever the file's `(mtime, size)` changes on disk.
+pub(crate) fn load_dataset_cached(state: &AppState, name: &str) -> Option<Arc<Value>> {
+    let fp = state.data_dir.join(format!("{}.json", name));
+    let Ok(meta) = fs::metadata(&fp) else {
+        state.dataset_cache.remove(name);
+        return None;
+    };
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+    let size = meta.len();
+
+    if let Some(entry) = state.dataset_cache.get(name) {
+        if entry.0 == mtime && entry.1 == size {
+            return Some(Arc::clone(&entry.2));
+        }
+    }
+
+    match safe_read_json(&fp) {
+        Some(val) => {
+            let arc = Arc::new(val);
+            state
+                .dataset_cache
+                .insert(name.to_string(), (mtime, size, Arc::clone(&arc)));
+            Some(arc)
+        }
+        None => {
+            state.dataset_cache.remove(name);
+            None
+        }
+    }
+}
+
+fn load_volume_index_for_path_cached(state: &AppState, target_path: &str) -> Option<Arc<VolumeIndex>> {
+    let files = VolumeIndex::list_index_files(&state.data_dir);
+    for fp in files {
+        let Ok(meta) = fs::metadata(&fp) else {
+            state.index_cache.remove(&fp);
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let size = meta.len();
+
+        let cached = state.index_cache.get(&fp).and_then(|e| {
+            if e.0 == mtime && e.1 == size {
+                Some(Arc::clone(&e.2))
+            } else {
+                None
+            }
+        });
+
+        let idx = match cached {
+            Some(arc) => arc,
+            None => match VolumeIndex::load_from_file(&fp) {
+                Ok(loaded) => {
+                    let arc = Arc::new(loaded);
+                    state
+                        .index_cache
+                        .insert(fp.clone(), (mtime, size, Arc::clone(&arc)));
+                    arc
+                }
+                Err(_) => {
+                    state.index_cache.remove(&fp);
+                    continue;
+                }
+            },
+        };
+
+        if idx.covers_path(target_path) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+async fn api_overview(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let st = Arc::clone(&state);
+    let overview = tokio::task::spawn_blocking(move || {
+        let summary = load_dataset_cached(&st, "summary")
+            .map(|v| (*v).clone())
+            .unwrap_or_else(|| json!({}));
+
+        let storage = load_dataset_cached(&st, "storage");
+        let storage_summary = match storage.as_deref() {
+            Some(s) => {
+                let sum = s.get("summary").cloned().unwrap_or_else(|| json!({}));
+                let drives = s.get("drives").cloned().unwrap_or_else(|| json!([]));
+                let drives_count = drives.as_array().map(|a| a.len()).unwrap_or(0);
+                let largest_files_count = s
+                    .get("largest_files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let largest_dirs_count = s
+                    .get("largest_dirs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                json!({
+                    "generated_at": s.get("generated_at").cloned().unwrap_or(Value::Null),
+                    "summary": sum,
+                    "drives": drives,
+                    "totals": {
+                        "total_capacity_gb": sum.get("total_capacity_gb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        "total_used_gb": sum.get("total_used_gb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        "total_free_gb": sum.get("total_free_gb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        "total_scanned_gb": sum.get("total_scanned_gb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    },
+                    "counts": {
+                        "drives": drives_count,
+                        "files": sum.get("total_files_inspected").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "dirs": sum.get("total_dirs_inspected").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "largest_files": largest_files_count,
+                        "largest_dirs": largest_dirs_count,
+                    },
+                })
+            }
+            None => json!({
+                "generated_at": Value::Null,
+                "summary": {},
+                "drives": [],
+                "totals": {
+                    "total_capacity_gb": 0.0,
+                    "total_used_gb": 0.0,
+                    "total_free_gb": 0.0,
+                    "total_scanned_gb": 0.0,
+                },
+                "counts": {
+                    "drives": 0,
+                    "files": 0,
+                    "dirs": 0,
+                    "largest_files": 0,
+                    "largest_dirs": 0,
+                },
+            }),
+        };
+
+        let duplicates = load_dataset_cached(&st, "duplicates");
+        let duplicates_summary = match duplicates.as_deref() {
+            Some(d) => {
+                let sum = d.get("summary").cloned().unwrap_or_else(|| json!({}));
+                let group_count = sum
+                    .get("verified_groups_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| {
+                        d.get("verified_groups")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len() as u64)
+                            .unwrap_or(0)
+                    });
+                let total_wasted_bytes = sum
+                    .get("total_recoverable_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let folder_groups = sum
+                    .get("duplicate_folder_groups_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                json!({
+                    "generated_at": d.get("generated_at").cloned().unwrap_or(Value::Null),
+                    "summary": sum,
+                    "group_count": group_count,
+                    "total_wasted_bytes": total_wasted_bytes,
+                    "total_wasted_gb": round_dp((total_wasted_bytes as f64) / 1_073_741_824.0, 2),
+                    "duplicate_folder_groups_count": folder_groups,
+                })
+            }
+            None => json!({
+                "generated_at": Value::Null,
+                "summary": {},
+                "group_count": 0,
+                "total_wasted_bytes": 0,
+                "total_wasted_gb": 0.0,
+                "duplicate_folder_groups_count": 0,
+            }),
+        };
+
+        let cleanup_plan = load_dataset_cached(&st, "cleanup_plan");
+        let cleanup_summary = match cleanup_plan.as_deref() {
+            Some(c) => json!({
+                "generated_at": c.get("generated_at").cloned().unwrap_or(Value::Null),
+                "totals": c.get("totals").cloned().unwrap_or_else(|| json!({})),
+                "actions_count": c.get("actions").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            }),
+            None => json!({
+                "generated_at": Value::Null,
+                "totals": {},
+                "actions_count": 0,
+            }),
+        };
+
+        let hardware = load_dataset_cached(&st, "hardware_health");
+        let hardware_summary = match hardware.as_deref() {
+            Some(h) => json!({
+                "generated_at": h.get("generated_at").cloned().unwrap_or(Value::Null),
+                "cpu_temperature_c": h.get("cpu_temperature_c").cloned().unwrap_or(Value::Null),
+                "cpu_temp_status": h.get("cpu_temp_status").cloned().unwrap_or(Value::Null),
+                "whea_errors_30d": h.get("whea_errors_30d").and_then(|v| v.as_u64()).unwrap_or(0),
+                "issues_count": h.get("issues").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "gpus_count": h.get("gpus_nvidia").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "disks_count": h.get("disks_smart").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            }),
+            None => json!({
+                "generated_at": Value::Null,
+                "cpu_temperature_c": Value::Null,
+                "cpu_temp_status": Value::Null,
+                "whea_errors_30d": 0,
+                "issues_count": 0,
+                "gpus_count": 0,
+                "disks_count": 0,
+            }),
+        };
+
+        let os_health = load_dataset_cached(&st, "os_health");
+        let os_summary = match os_health.as_deref() {
+            Some(o) => json!({
+                "generated_at": o.get("generated_at").cloned().unwrap_or(Value::Null),
+                "summary": o.get("summary").cloned().unwrap_or_else(|| json!({})),
+                "issues_count": o.get("issues").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            }),
+            None => json!({
+                "generated_at": Value::Null,
+                "summary": {},
+                "issues_count": 0,
+            }),
+        };
+
+        let security = load_dataset_cached(&st, "security");
+        let security_summary = match security.as_deref() {
+            Some(sec) => json!({
+                "generated_at": sec.get("generated_at").cloned().unwrap_or(Value::Null),
+                "summary": sec.get("summary").cloned().unwrap_or_else(|| json!({})),
+                "issues_count": sec.get("issues").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            }),
+            None => json!({
+                "generated_at": Value::Null,
+                "summary": {},
+                "issues_count": 0,
+            }),
+        };
+
+        let performance = load_dataset_cached(&st, "performance");
+        let performance_summary = match performance.as_deref() {
+            Some(p) => json!({
+                "generated_at": p.get("generated_at").cloned().unwrap_or(Value::Null),
+                "averages": p.get("averages").cloned().unwrap_or_else(|| json!({})),
+                "total_processes": p.get("total_processes").and_then(|v| v.as_u64()).unwrap_or(0),
+                "bottlenecks_count": p.get("bottlenecks").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            }),
+            None => json!({
+                "generated_at": Value::Null,
+                "averages": {},
+                "total_processes": 0,
+                "bottlenecks_count": 0,
+            }),
+        };
+
+        let settings = load_settings(&st.data_dir);
+        let scan_state = st
+            .scan_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        json!({
+            "summary": summary,
+            "storage_summary": storage_summary,
+            "duplicates_summary": duplicates_summary,
+            "cleanup_summary": cleanup_summary,
+            "hardware_summary": hardware_summary,
+            "os_summary": os_summary,
+            "security_summary": security_summary,
+            "performance_summary": performance_summary,
+            "settings": settings,
+            "scan_state": scan_state,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+
+    Json(overview)
+}
+
+#[derive(Deserialize, Default)]
+struct BundleQuery {
+    scope: Option<String>,
+}
+
+async fn api_bundle(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BundleQuery>,
+) -> Json<Value> {
+    let st = Arc::clone(&state);
+    let simple_only = query
+        .scope
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("simple"))
+        .unwrap_or(false);
     let bundle = tokio::task::spawn_blocking(move || {
-        let mut map = serde_json::Map::with_capacity(DATASETS.len());
-        for ds in DATASETS {
-            let fp = data_dir.join(format!("{}.json", ds));
-            let val = safe_read_json(&fp).unwrap_or_else(|| json!({}));
+        let targets: &[&str] = if simple_only {
+            SIMPLE_DATASETS
+        } else {
+            DATASETS
+        };
+        let mut map = serde_json::Map::with_capacity(targets.len());
+        for ds in targets {
+            let val = load_dataset_cached(&st, ds)
+                .map(|arc| (*arc).clone())
+                .unwrap_or_else(|| json!({}));
             map.insert((*ds).to_string(), val);
         }
         Value::Object(map)
@@ -710,23 +1028,443 @@ async fn api_bundle(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(bundle)
 }
 
+#[derive(Deserialize, Default)]
+struct DatasetQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    q: Option<String>,
+    sort: Option<String>,
+    min_mb: Option<f64>,
+    ext: Option<String>,
+    section: Option<String>,
+}
+
+impl DatasetQuery {
+    fn has_query_params(&self) -> bool {
+        self.offset.is_some()
+            || self.limit.is_some()
+            || self.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.sort.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.min_mb.is_some()
+            || self.ext.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .section
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+fn resolve_dataset_array_field<'a>(
+    dataset: &str,
+    data: &'a Value,
+    requested_section: Option<&str>,
+) -> (&'a str, Vec<Value>) {
+    if let Some(sec) = requested_section.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = data.as_object() {
+            if let Some((k, arr)) = obj.get_key_value(sec).and_then(|(k, v)| Some((k, v.as_array()?))) {
+                return (k.as_str(), arr.clone());
+            }
+        }
+    }
+
+    let default_key = match dataset {
+        "storage" => "largest_files",
+        "duplicates" => "verified_groups",
+        "forgotten_files" => "large_forgotten_files",
+        "projects" => "assets_by_type",
+        "applications" => "applications",
+        "git_repos" => "repositories",
+        "worktrees" => "worktrees",
+        "ai_workspaces" => "workspaces",
+        "dev_dependencies" => "environments",
+        "cleanup_plan" => "actions",
+        "classification" => "items",
+        "tools_registry" => "tools",
+        "audit_history" => "snapshots",
+        "security" | "os_health" | "hardware_health" => "issues",
+        "performance" => "top_ram_processes",
+        _ => "",
+    };
+
+    if let Some(obj) = data.as_object() {
+        if !default_key.is_empty() {
+            if let Some((k, arr)) = obj
+                .get_key_value(default_key)
+                .and_then(|(k, v)| Some((k, v.as_array()?)))
+            {
+                return (k.as_str(), arr.clone());
+            }
+        }
+        // Fallback: first array property in the dataset object
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                return (k.as_str(), arr.clone());
+            }
+        }
+    }
+
+    ("items", Vec::new())
+}
+
+fn extract_item_size_mb(item: &Value) -> f64 {
+    for key in [
+        "size_mb",
+        "mb",
+        "total_mb",
+        "recoverable_mb",
+        "wasted_mb",
+        "secondary_storage_mb",
+        "ram_mb",
+    ] {
+        if let Some(v) = item.get(key).and_then(|x| x.as_f64()) {
+            return v;
+        }
+    }
+    for key in [
+        "bytes",
+        "size_bytes",
+        "allocated_size",
+        "recoverable_bytes",
+        "total_bytes",
+        "size",
+    ] {
+        if let Some(v) = item.get(key).and_then(|x| x.as_f64()) {
+            return v / 1_048_576.0;
+        }
+    }
+    for key in ["size_gb", "gb", "total_gb", "recoverable_gb"] {
+        if let Some(v) = item.get(key).and_then(|x| x.as_f64()) {
+            return v * 1024.0;
+        }
+    }
+    0.0
+}
+
+fn extract_item_name(item: &Value) -> String {
+    for key in ["name", "path", "title", "label", "repo", "folder", "ext"] {
+        if let Some(s) = item.get(key).and_then(|x| x.as_str()) {
+            return s.to_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn item_matches_query(item: &Value, q_lower: &str) -> bool {
+    for key in [
+        "path",
+        "name",
+        "title",
+        "label",
+        "publisher",
+        "ext",
+        "category",
+        "repo",
+        "branch",
+        "folder",
+        "hash",
+        "tool",
+        "reason",
+    ] {
+        if let Some(s) = item.get(key).and_then(|x| x.as_str()) {
+            if s.to_lowercase().contains(q_lower) {
+                return true;
+            }
+        }
+    }
+    if let Some(files) = item.get("files").and_then(|x| x.as_array()) {
+        for f in files {
+            if let Some(p) = f.as_str() {
+                if p.to_lowercase().contains(q_lower) {
+                    return true;
+                }
+            } else if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
+                if p.to_lowercase().contains(q_lower) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(folders) = item.get("folders").and_then(|x| x.as_array()) {
+        for f in folders {
+            if let Some(p) = f.as_str() {
+                if p.to_lowercase().contains(q_lower) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn item_matches_ext(item: &Value, ext_norm: &str) -> bool {
+    if let Some(e) = item.get("ext").and_then(|x| x.as_str()) {
+        if e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext_norm) {
+            return true;
+        }
+    }
+    for key in ["path", "name"] {
+        if let Some(s) = item.get(key).and_then(|x| x.as_str()) {
+            if let Some(found_ext) = Path::new(s).extension().and_then(|x| x.to_str()) {
+                if found_ext.eq_ignore_ascii_case(ext_norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn api_data(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<DatasetQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let clean = name.trim_matches('/');
-    if !DATASETS.contains(&clean) {
+    let clean = name.trim_matches('/').to_string();
+    if !DATASETS.contains(&clean.as_str()) {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Unknown dataset"})),
         );
     }
-    let fp = state.data_dir.join(format!("{}.json", clean));
-    match safe_read_json(&fp) {
-        Some(v) => (StatusCode::OK, Json(v)),
-        None => (
+
+    let st = Arc::clone(&state);
+    let clean_for_load = clean.clone();
+    let loaded = tokio::task::spawn_blocking(move || load_dataset_cached(&st, &clean_for_load))
+        .await
+        .ok()
+        .flatten();
+
+    let Some(data) = loaded else {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Dataset not yet generated"})),
+        );
+    };
+
+    if !query.has_query_params() {
+        return (StatusCode::OK, Json((*data).clone()));
+    }
+
+    let (section_name, mut items) =
+        resolve_dataset_array_field(&clean, &data, query.section.as_deref());
+
+    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let q_lower = q.to_lowercase();
+        items.retain(|it| item_matches_query(it, &q_lower));
+    }
+
+    if let Some(min_mb) = query.min_mb.filter(|v| v.is_finite() && *v > 0.0) {
+        items.retain(|it| extract_item_size_mb(it) >= min_mb);
+    }
+
+    if let Some(ext) = query
+        .ext
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('.'))
+        .filter(|s| !s.is_empty())
+    {
+        items.retain(|it| item_matches_ext(it, ext));
+    }
+
+    if let Some(sort) = query
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match sort.to_lowercase().as_str() {
+            "size" | "size_desc" => items.sort_by(|a, b| {
+                extract_item_size_mb(b)
+                    .partial_cmp(&extract_item_size_mb(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            "size_asc" => items.sort_by(|a, b| {
+                extract_item_size_mb(a)
+                    .partial_cmp(&extract_item_size_mb(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            "name" | "name_asc" => items.sort_by(|a, b| extract_item_name(a).cmp(&extract_item_name(b))),
+            "name_desc" => items.sort_by(|a, b| extract_item_name(b).cmp(&extract_item_name(a))),
+            "age" | "age_desc" => items.sort_by(|a, b| {
+                b.get("age_days")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0)
+                    .cmp(&a.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+            }),
+            "age_asc" => items.sort_by(|a, b| {
+                a.get("age_days")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0)
+                    .cmp(&b.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+            }),
+            "mtime_desc" => items.sort_by(|a, b| {
+                b.get("mtime")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .cmp(a.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+            }),
+            "mtime_asc" => items.sort_by(|a, b| {
+                a.get("mtime")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .cmp(b.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+            }),
+            _ => {}
+        }
+    }
+
+    let total = items.len();
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset.saturating_add(page.len()) < total;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "dataset": clean,
+            "section": section_name,
+            "generated_at": data.get("generated_at").cloned().unwrap_or(Value::Null),
+            "summary": data.get("summary").cloned().unwrap_or(Value::Null),
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "items": page,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct IndexChildrenQuery {
+    path: String,
+    limit: Option<usize>,
+}
+
+async fn api_index_children(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<IndexChildrenQuery>,
+) -> (StatusCode, Json<Value>) {
+    let target = query.path.trim().to_string();
+    if target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing path query parameter"})),
+        );
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let st = Arc::clone(&state);
+
+    let result = tokio::task::spawn_blocking(move || {
+        // 1. Try cached VolumeIndex LZ4 index first
+        if let Some(idx) = load_volume_index_for_path_cached(&st, &target) {
+            let (total, entries) = idx.list_direct_children(&target, limit);
+            if total > 0 {
+                let children: Vec<Value> = entries
+                    .into_iter()
+                    .map(|e| {
+                        let mtime_iso = if e.mtime > 0 {
+                            DateTime::<Utc>::from_timestamp(e.mtime as i64, 0)
+                                .map(|dt| dt.to_rfc3339())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "name": e.name,
+                            "path": e.path,
+                            "is_dir": e.is_dir,
+                            "size_bytes": e.size_bytes,
+                            "size_mb": round_dp((e.size_bytes as f64) / 1_048_576.0, 2),
+                            "file_count": e.file_count,
+                            "mtime": mtime_iso,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "path": target,
+                    "source": "volume_index",
+                    "total": total,
+                    "limit": limit,
+                    "children": children,
+                }));
+            }
+        }
+
+        // 2. Fallback to live filesystem directory inspection
+        let p = Path::new(&target);
+        if !p.exists() || !p.is_dir() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({"error": "Directory not found", "path": target}),
+            ));
+        }
+
+        let mut raw_children: Vec<(u64, bool, String, Value)> = Vec::new();
+        let rd = match fs::read_dir(p) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    json!({"error": e.to_string(), "path": target}),
+                ));
+            }
+        };
+
+        for entry in rd.flatten().take(2000) {
+            let Ok(em) = entry.metadata() else {
+                continue;
+            };
+            let is_dir = em.is_dir();
+            let size_bytes = if is_dir { 0 } else { em.len() };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let child_path = entry.path().to_string_lossy().to_string();
+            let mtime = system_time_to_iso(em.modified());
+            let name_lower = name.to_lowercase();
+            raw_children.push((
+                size_bytes,
+                is_dir,
+                name_lower,
+                json!({
+                    "name": name,
+                    "path": child_path,
+                    "is_dir": is_dir,
+                    "size_bytes": size_bytes,
+                    "size_mb": round_dp((size_bytes as f64) / 1_048_576.0, 2),
+                    "file_count": if is_dir { 0 } else { 1 },
+                    "mtime": mtime,
+                }),
+            ));
+        }
+
+        raw_children.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let total = raw_children.len();
+        let children: Vec<Value> = raw_children
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, _, v)| v)
+            .collect();
+
+        Ok(json!({
+            "path": target,
+            "source": "live_fs",
+            "total": total,
+            "limit": limit,
+            "children": children,
+        }))
+    })
+    .await;
+
+    match result {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)),
+        Ok(Err((code, err_val))) => (code, Json(err_val)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to inspect directory children"})),
         ),
     }
 }
@@ -3147,5 +3885,353 @@ mod tests {
         assert!(should_run_full_rescan_all(true, None));
         assert!(should_run_full_rescan_all(true, Some(false)));
         assert!(should_run_full_rescan_all(true, Some(true)));
+    }
+
+    #[tokio::test]
+    async fn api_overview_returns_compact_first_paint_payload() {
+        let (app, state) = test_app();
+        fs::write(
+            state.data_dir.join("summary.json"),
+            json!({
+                "generated_at": "2026-01-01T00:00:00Z",
+                "machine_name": "TEST-PC",
+                "kpis": { "total_capacity_gb": 500.0 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.data_dir.join("storage.json"),
+            json!({
+                "generated_at": "2026-01-01T00:00:00Z",
+                "summary": {
+                    "drives_scanned": 1,
+                    "total_capacity_gb": 500.0,
+                    "total_used_gb": 200.0,
+                    "total_free_gb": 300.0,
+                    "total_scanned_gb": 180.0,
+                    "total_files_inspected": 1234,
+                    "total_dirs_inspected": 56
+                },
+                "drives": [{ "drive": "C:\\", "total_gb": 500.0, "used_gb": 200.0, "free_gb": 300.0 }],
+                "largest_files": [{ "path": "C:\\big.bin", "size_mb": 1024.0 }],
+                "largest_dirs": [{ "path": "C:\\Games", "size_gb": 50.0 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.data_dir.join("duplicates.json"),
+            json!({
+                "generated_at": "2026-01-01T00:00:00Z",
+                "summary": {
+                    "verified_groups_count": 12,
+                    "total_recoverable_bytes": 536_870_912u64,
+                    "duplicate_folder_groups_count": 3
+                },
+                "verified_groups": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/overview")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.len() < 15_360,
+            "overview payload should stay <15 KB, got {} bytes",
+            bytes.len()
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        for key in [
+            "summary",
+            "storage_summary",
+            "duplicates_summary",
+            "cleanup_summary",
+            "hardware_summary",
+            "os_summary",
+            "security_summary",
+            "performance_summary",
+            "settings",
+            "scan_state",
+        ] {
+            assert!(body.get(key).is_some(), "missing overview key '{}'", key);
+        }
+        assert_eq!(body["storage_summary"]["counts"]["drives"], 1);
+        assert_eq!(body["storage_summary"]["counts"]["largest_files"], 1);
+        assert_eq!(body["duplicates_summary"]["group_count"], 12);
+        assert_eq!(
+            body["duplicates_summary"]["total_wasted_bytes"],
+            536_870_912u64
+        );
+        assert_eq!(body["settings"]["advanced_mode"], false);
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn api_data_supports_pagination_filters_and_cache_invalidation() {
+        let (app, state) = test_app();
+        let storage_path = state.data_dir.join("storage.json");
+        fs::write(
+            &storage_path,
+            json!({
+                "generated_at": "2026-01-01T00:00:00Z",
+                "summary": { "drives_scanned": 1 },
+                "largest_files": [
+                    { "path": "C:\\Videos\\movie.mp4", "name": "movie.mp4", "ext": ".mp4", "size_mb": 800.0 },
+                    { "path": "C:\\Logs\\debug.log", "name": "debug.log", "ext": ".log", "size_mb": 50.0 },
+                    { "path": "C:\\Videos\\clip.mp4", "name": "clip.mp4", "ext": ".mp4", "size_mb": 200.0 }
+                ],
+                "largest_dirs": [
+                    { "path": "C:\\Videos", "size_mb": 1000.0 },
+                    { "path": "C:\\Logs", "size_mb": 50.0 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. No query params -> full backward-compatible JSON + populates cache
+        let req_full = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/data/storage")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_full = app.clone().oneshot(req_full).await.unwrap();
+        assert_eq!(resp_full.status(), StatusCode::OK);
+        let full_json: Value =
+            serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(full_json["largest_files"].as_array().unwrap().len(), 3);
+        assert!(state.dataset_cache.contains_key("storage"));
+
+        // 2. Paginated + filtered query (ext=mp4, min_mb=100, sort=size_desc, limit=1, offset=1)
+        let req_page = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/data/storage?ext=mp4&min_mb=100&sort=size_desc&offset=1&limit=1")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_page = app.clone().oneshot(req_page).await.unwrap();
+        assert_eq!(resp_page.status(), StatusCode::OK);
+        let page_json: Value =
+            serde_json::from_slice(&resp_page.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(page_json["total"], 2);
+        assert_eq!(page_json["offset"], 1);
+        assert_eq!(page_json["limit"], 1);
+        assert_eq!(page_json["has_more"], false);
+        assert_eq!(page_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page_json["items"][0]["name"], "clip.mp4");
+
+        // 3. Section switch (largest_dirs) + substring search (q=vid)
+        let req_sec = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/data/storage?section=largest_dirs&q=vid")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_sec = app.clone().oneshot(req_sec).await.unwrap();
+        let sec_json: Value =
+            serde_json::from_slice(&resp_sec.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sec_json["section"], "largest_dirs");
+        assert_eq!(sec_json["total"], 1);
+        assert_eq!(sec_json["items"][0]["path"], "C:\\Videos");
+
+        // 4. Cache invalidation when storage.json changes on disk (e.g. after recycle/rescan)
+        fs::write(
+            &storage_path,
+            json!({
+                "generated_at": "2026-01-02T00:00:00Z",
+                "summary": { "drives_scanned": 1 },
+                "largest_files": [
+                    { "path": "C:\\Videos\\clip.mp4", "name": "clip.mp4", "ext": ".mp4", "size_mb": 200.0 }
+                ],
+                "largest_dirs": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let req_after = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/data/storage?limit=10")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_after = app.oneshot(req_after).await.unwrap();
+        let after_json: Value =
+            serde_json::from_slice(&resp_after.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(after_json["generated_at"], "2026-01-02T00:00:00Z");
+        assert_eq!(after_json["total"], 1);
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
+        let (app, state) = test_app();
+
+        // 1. Live FS fallback when no VolumeIndex exists
+        let live_dir = state.data_dir.join("live_probe");
+        let sub_dir = live_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(live_dir.join("small.txt"), vec![b'a'; 128]).unwrap();
+        fs::write(live_dir.join("large.bin"), vec![b'b'; 4096]).unwrap();
+
+        let encoded_live = live_dir.to_string_lossy().replace('\\', "%5C");
+        let req_live = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(format!("/api/index/children?path={}&limit=10", encoded_live))
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_live = app.clone().oneshot(req_live).await.unwrap();
+        assert_eq!(resp_live.status(), StatusCode::OK);
+        let live_json: Value =
+            serde_json::from_slice(&resp_live.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(live_json["source"], "live_fs");
+        let live_children = live_json["children"].as_array().unwrap();
+        assert_eq!(live_children.len(), 3);
+        assert_eq!(live_children[0]["name"], "large.bin");
+        assert_eq!(live_children[0]["size_bytes"], 4096);
+
+        // 2. VolumeIndex LZ4 index backed query (aggregates subfolder sizes & sorts descending)
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            10u64,
+            crate::index::IndexedEntry {
+                frn: 10,
+                parent_frn: 5,
+                name: "Work".to_string(),
+                path: r"Z:\Work".to_string(),
+                is_dir: true,
+                attributes: 0x10,
+                allocated_size: 0,
+                mtime: 1_700_000_000,
+                ctime: 1_700_000_000,
+                in_recycle_bin: false,
+            },
+        );
+        entries.insert(
+            11u64,
+            crate::index::IndexedEntry {
+                frn: 11,
+                parent_frn: 10,
+                name: "a.bin".to_string(),
+                path: r"Z:\Work\Nested\a.bin".to_string(),
+                is_dir: false,
+                attributes: 0x20,
+                allocated_size: 10_000_000,
+                mtime: 1_700_000_100,
+                ctime: 1_700_000_000,
+                in_recycle_bin: false,
+            },
+        );
+        entries.insert(
+            12u64,
+            crate::index::IndexedEntry {
+                frn: 12,
+                parent_frn: 5,
+                name: "readme.txt".to_string(),
+                path: r"Z:\readme.txt".to_string(),
+                is_dir: false,
+                attributes: 0x20,
+                allocated_size: 2_000,
+                mtime: 1_700_000_050,
+                ctime: 1_700_000_000,
+                in_recycle_bin: false,
+            },
+        );
+        let vol = VolumeIndex {
+            version: 1,
+            volume_serial: 0x1234_5678,
+            journal_id: 99,
+            last_usn: 500,
+            drive_root: r"Z:\".to_string(),
+            updated_at_unix: 1_700_000_100,
+            entries,
+        };
+        vol.save(&state.data_dir).unwrap();
+
+        let req_idx = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/index/children?path=Z:%5C&limit=10")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_idx = app.oneshot(req_idx).await.unwrap();
+        assert_eq!(resp_idx.status(), StatusCode::OK);
+        let idx_json: Value =
+            serde_json::from_slice(&resp_idx.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(idx_json["source"], "volume_index");
+        assert_eq!(idx_json["total"], 2);
+        let idx_children = idx_json["children"].as_array().unwrap();
+        assert_eq!(idx_children[0]["name"], "Work");
+        assert_eq!(idx_children[0]["is_dir"], true);
+        assert_eq!(idx_children[0]["size_bytes"], 10_000_000);
+        assert_eq!(idx_children[0]["file_count"], 1);
+        assert_eq!(idx_children[1]["name"], "readme.txt");
+        assert_eq!(idx_children[1]["size_bytes"], 2_000);
+
+        let _ = fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[tokio::test]
+    async fn api_bundle_scope_simple_returns_only_simple_datasets() {
+        let (app, state) = test_app();
+        let req_simple = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/bundle?scope=simple")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_simple = app.clone().oneshot(req_simple).await.unwrap();
+        assert_eq!(resp_simple.status(), StatusCode::OK);
+        let simple_json: Value =
+            serde_json::from_slice(&resp_simple.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let simple_obj = simple_json.as_object().unwrap();
+        assert_eq!(simple_obj.len(), SIMPLE_DATASETS.len());
+        for ds in SIMPLE_DATASETS {
+            assert!(simple_obj.contains_key(*ds), "missing simple dataset {}", ds);
+        }
+        assert!(!simple_obj.contains_key("git_repos"));
+        assert!(!simple_obj.contains_key("tools_registry"));
+
+        let req_all = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/api/bundle")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp_all = app.oneshot(req_all).await.unwrap();
+        assert_eq!(resp_all.status(), StatusCode::OK);
+        let all_json: Value =
+            serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(all_json.as_object().unwrap().len(), DATASETS.len());
+
+        let _ = fs::remove_dir_all(&state.data_dir);
     }
 }

@@ -12,6 +12,10 @@ name = "atlas"
 path = "src/bin/atlas.rs"
 
 [[bin]]
+name = "atlas-gui"
+path = "src/bin/atlas_gui.rs"
+
+[[bin]]
 name = "atlas-scanner"
 path = "src/main.rs"
 

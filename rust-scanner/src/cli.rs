@@ -356,6 +356,7 @@ pub fn load_persisted_plan(
 pub enum CliCommand {
     Scan {
         category: String,
+        simple: bool,
     },
     Plan {
         section: String,
@@ -509,9 +510,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
         }
         "scan" => {
             let mut category = "storage".to_string();
+            let mut simple = false;
             let mut j = 0usize;
             while j < sub_args.len() {
                 match sub_args[j].as_str() {
+                    "--simple" => {
+                        simple = true;
+                        j += 1;
+                    }
                     "--category" => {
                         let Some(val) = sub_args.get(j + 1) else {
                             return Err((
@@ -548,7 +554,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                     json_flag,
                 ));
             }
-            CliCommand::Scan { category }
+            CliCommand::Scan { category, simple }
         }
         "plan" => {
             let mut min_age_days: Option<u64> = None;
@@ -1051,7 +1057,7 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             let v = env!("CARGO_PKG_VERSION");
             CliOutcome::ok(json!({ "version": v }), format!("atlas {}", v), json_mode)
         }
-        CliCommand::Scan { category } => cmd_scan(data_dir, category, json_mode),
+        CliCommand::Scan { category, simple } => cmd_scan(data_dir, category, *simple, json_mode),
         CliCommand::Plan {
             section,
             filter,
@@ -1087,7 +1093,7 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
     }
 }
 
-fn cmd_scan(data_dir: &Path, category: &str, json_mode: bool) -> CliOutcome {
+fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> CliOutcome {
     let t0 = Instant::now();
     let log_cb = |line: String| {
         if json_mode {
@@ -1097,19 +1103,24 @@ fn cmd_scan(data_dir: &Path, category: &str, json_mode: bool) -> CliOutcome {
         }
     };
 
-    let result: Result<(), String> = match category {
-        "storage" => run_storage_scan(data_dir, log_cb),
-        "system" => collect_system_full(data_dir, &log_cb),
-        "git" => collect_git_and_dev(data_dir, &log_cb),
-        "software" => collect_software_and_security(data_dir, &log_cb),
-        "classify" => collect_classify_and_plan(data_dir, &log_cb),
-        "all" => collect_system_full(data_dir, &log_cb)
-            .and_then(|_| run_storage_scan(data_dir, log_cb))
-            .and_then(|_| collect_git_and_dev(data_dir, &log_cb))
-            .and_then(|_| collect_software_and_security(data_dir, &log_cb))
+    let result: Result<(), String> = if simple {
+        run_storage_scan(data_dir, log_cb)
             .and_then(|_| collect_classify_and_plan(data_dir, &log_cb))
-            .and_then(|_| collect_tools_registry(data_dir, &log_cb)),
-        other => Err(format!("Unknown category '{}'", other)),
+    } else {
+        match category {
+            "storage" => run_storage_scan(data_dir, log_cb),
+            "system" => collect_system_full(data_dir, &log_cb),
+            "git" => collect_git_and_dev(data_dir, &log_cb),
+            "software" => collect_software_and_security(data_dir, &log_cb),
+            "classify" => collect_classify_and_plan(data_dir, &log_cb),
+            "all" => collect_system_full(data_dir, &log_cb)
+                .and_then(|_| run_storage_scan(data_dir, log_cb))
+                .and_then(|_| collect_git_and_dev(data_dir, &log_cb))
+                .and_then(|_| collect_software_and_security(data_dir, &log_cb))
+                .and_then(|_| collect_classify_and_plan(data_dir, &log_cb))
+                .and_then(|_| collect_tools_registry(data_dir, &log_cb)),
+            other => Err(format!("Unknown category '{}'", other)),
+        }
     };
 
     if let Err(e) = result {
@@ -1124,16 +1135,20 @@ fn cmd_scan(data_dir: &Path, category: &str, json_mode: bool) -> CliOutcome {
         .and_then(|v| v.get("summary").cloned())
         .unwrap_or(Value::Null);
 
+    let scope = if simple { "simple" } else { "full" };
     let data = json!({
-        "category": category,
+        "category": if simple { "simple" } else { category },
+        "simple": simple,
+        "scope": scope,
         "elapsed_secs": elapsed_secs,
         "data_dir": data_dir.to_string_lossy(),
         "storage_summary": storage_summary,
         "duplicates_summary": duplicates_summary,
     });
     let human = format!(
-        "Scan complete (category: {}, elapsed: {:.2}s, data_dir: {})",
-        category,
+        "Scan complete (category: {}, scope: {}, elapsed: {:.2}s, data_dir: {})",
+        if simple { "simple" } else { category },
+        scope,
         elapsed_secs,
         data_dir.display()
     );
@@ -1813,6 +1828,7 @@ fn cmd_status(data_dir: &Path, json_mode: bool) -> CliOutcome {
     let dups_json = safe_read_json(&data_dir.join("duplicates.json"));
     let history = journal::read_history(data_dir, Some(5));
     let active_plans = count_active_persisted_plans(data_dir);
+    let settings = crate::settings::load_settings(data_dir);
 
     let storage_generated_at = storage_json
         .as_ref()
@@ -1841,6 +1857,7 @@ fn cmd_status(data_dir: &Path, json_mode: bool) -> CliOutcome {
         "journal_sessions_total": history.total_sessions,
         "last_restorable_session_id": history.last_restorable_session_id,
         "active_plans": active_plans,
+        "advanced_mode": settings.advanced_mode,
         "usn_elevated": mft::is_elevated(),
         "safety_policy": {
             "permanent_delete": false,
@@ -2618,7 +2635,8 @@ mod tests {
         assert_eq!(
             scan.command,
             CliCommand::Scan {
-                category: "storage".to_string()
+                category: "storage".to_string(),
+                simple: false,
             }
         );
         assert!(scan.json);
@@ -3132,6 +3150,40 @@ mod tests {
         .expect("cleaners_scan");
         assert!(cs.get("error").is_none());
         assert!(cs["result"]["structuredContent"]["reports"].is_array());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_scan_simple_flag_and_status_advanced_mode() {
+        let s = |arr: &[&str]| arr.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        let parsed = parse_cli_args(&s(&["scan", "--simple", "--json"])).expect("parse scan --simple");
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            CliCommand::Scan {
+                category: "storage".to_string(),
+                simple: true,
+            }
+        );
+
+        let base = env::temp_dir().join(format!("atlas_cli_status_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Default advanced_mode is false
+        let out_default = execute_cli_command(&CliCommand::Status, &base, true);
+        assert_eq!(out_default.exit_code, EXIT_OK);
+        assert_eq!(out_default.envelope.data["advanced_mode"], json!(false));
+
+        // Persisting advanced_mode = true is reflected in `atlas status --json`
+        let mut settings = crate::settings::load_settings(&base);
+        settings.advanced_mode = true;
+        crate::settings::save_settings(&base, &settings).unwrap();
+        let out_adv = execute_cli_command(&CliCommand::Status, &base, true);
+        assert_eq!(out_adv.exit_code, EXIT_OK);
+        assert_eq!(out_adv.envelope.data["advanced_mode"], json!(true));
 
         let _ = fs::remove_dir_all(&base);
     }
