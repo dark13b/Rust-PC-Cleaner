@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
   Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
-  Command, Volume2, VolumeX,
+  Command, Volume2, VolumeX, Archive,
 } from 'lucide-react';
 import {
   AmbientAurora, AtlasCompanionOrb, CommandPalette, FloatingMagicDock,
@@ -14,21 +14,49 @@ import { LanguageSelector } from './components/LanguageSelector';
 import { apiFetch } from './api';
 import { AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, PageId } from './types';
 import { I18nProvider, getNavLabel, useI18n } from './i18n';
-import {
-  CommandCenterPage, StorageExplorerPage, FileIntelligencePage, DuplicateFinderPage, ForgottenFilesPage,
-} from './pages/OverviewAndStorage';
-import {
-  ProjectObservatoryPage, GitRepositoriesPage, WorktreeManagerPage, AiWorkspacesPage,
-} from './pages/ProjectsAndDev';
-import {
-  ApplicationsPage, HardwareHealthPage, SystemHealthPage, PerformancePage, SecurityPage,
-} from './pages/SystemAndSecurity';
-import {
-  CleanupPlannerPage, SkillsAndToolsPage, AuditHistoryPage, SettingsPage,
-} from './pages/PlanningAndMeta';
-import { HistoryAndUndoPage, UndoLastCleanupBar } from './pages/HistoryAndUndo';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
+
+// #36: Lazy-load route-level pages for smaller initial JS payload & clean Vite chunks
+const CommandCenterPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.CommandCenterPage })));
+const StorageExplorerPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.StorageExplorerPage })));
+const FileIntelligencePage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.FileIntelligencePage })));
+const DuplicateFinderPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.DuplicateFinderPage })));
+const ForgottenFilesPage = lazy(() => import('./pages/OverviewAndStorage').then((m) => ({ default: m.ForgottenFilesPage })));
+
+const ProjectObservatoryPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.ProjectObservatoryPage })));
+const GitRepositoriesPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.GitRepositoriesPage })));
+const WorktreeManagerPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.WorktreeManagerPage })));
+const AiWorkspacesPage = lazy(() => import('./pages/ProjectsAndDev').then((m) => ({ default: m.AiWorkspacesPage })));
+
+const ApplicationsPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.ApplicationsPage })));
+const HardwareHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.HardwareHealthPage })));
+const SystemHealthPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.SystemHealthPage })));
+const PerformancePage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.PerformancePage })));
+const SecurityPage = lazy(() => import('./pages/SystemAndSecurity').then((m) => ({ default: m.SecurityPage })));
+
+const CleanupPlannerPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.CleanupPlannerPage })));
+const SkillsAndToolsPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.SkillsAndToolsPage })));
+const AuditHistoryPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.AuditHistoryPage })));
+const SettingsPage = lazy(() => import('./pages/PlanningAndMeta').then((m) => ({ default: m.SettingsPage })));
+
+const HistoryAndUndoPage = lazy(() => import('./pages/HistoryAndUndo').then((m) => ({ default: m.HistoryAndUndoPage })));
+const UndoLastCleanupBar = lazy(() => import('./pages/HistoryAndUndo').then((m) => ({ default: m.UndoLastCleanupBar })));
+const CleanersAndOrganizerPage = lazy(() => import('./pages/CleanersAndOrganizer').then((m) => ({ default: m.CleanersAndOrganizerPage })));
+
+function PageSkeleton() {
+  return (
+    <div role="status" aria-label="Loading section" className="space-y-4 animate-pulse">
+      <div className="h-10 rounded-xl bg-slate-200/70 w-full" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-36 rounded-2xl bg-slate-200/60" />
+        <div className="h-36 rounded-2xl bg-slate-200/60" />
+        <div className="h-36 rounded-2xl bg-slate-200/60" />
+      </div>
+      <div className="h-64 rounded-2xl bg-slate-200/50" />
+    </div>
+  );
+}
 
 const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
   { id: 'command', icon: LayoutDashboard },
@@ -46,6 +74,7 @@ const NAV_ITEMS: { id: PageId; icon: React.ComponentType<any> }[] = [
   { id: 'performance', icon: Gauge },
   { id: 'security', icon: Shield },
   { id: 'cleanup', icon: Trash2 },
+  { id: 'cleaners', icon: Archive },
   { id: 'tools', icon: Wrench },
   { id: 'history', icon: History },
   { id: 'undo', icon: RotateCcw },
@@ -73,21 +102,49 @@ function AtlasShell() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
   };
 
-  // Load persisted settings (exclusions, font scale, reduced motion, ignored duplicates)
+  // Load persisted settings (exclusions, font scale, reduced motion, high contrast, chart palette, ignored duplicates)
+  const loadLocalA11yPrefs = (): Partial<AtlasSettings> => {
+    try {
+      const raw = localStorage.getItem('atlas_a11y_prefs');
+      if (raw) return JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+    const osHighContrast =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-contrast: more)').matches;
+    return osHighContrast ? { high_contrast: true } : {};
+  };
+
   const loadSettings = async () => {
+    const localPrefs = loadLocalA11yPrefs();
     try {
       const res = await apiFetch('/api/settings');
       if (res.ok) {
         const data = await res.json();
-        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...data });
+        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...localPrefs, ...data });
+        return;
       }
     } catch {
-      // keep defaults if unavailable
+      // keep defaults + local prefs if unavailable
     }
+    setSettings((prev) => ({ ...prev, ...localPrefs }));
   };
 
   const saveSettings = async (next: AtlasSettings) => {
     setSettings(next);
+    try {
+      localStorage.setItem(
+        'atlas_a11y_prefs',
+        JSON.stringify({
+          high_contrast: !!next.high_contrast,
+          chart_palette: next.chart_palette || 'default',
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
     try {
       const res = await apiFetch('/api/settings', {
         method: 'PUT',
@@ -96,7 +153,12 @@ function AtlasShell() {
       });
       if (res.ok) {
         const saved = await res.json();
-        setSettings({ ...DEFAULT_ATLAS_SETTINGS, ...saved });
+        setSettings({
+          ...DEFAULT_ATLAS_SETTINGS,
+          ...saved,
+          high_contrast: saved.high_contrast ?? next.high_contrast,
+          chart_palette: saved.chart_palette ?? next.chart_palette,
+        });
         showToast(t('settings.savedToast'));
       }
     } catch {
@@ -138,13 +200,15 @@ function AtlasShell() {
     }
   };
 
-  // Apply HiDPI font scale (90%–150%) and reduced-motion preference to document root
+  // Apply HiDPI font scale (90%–150%), reduced-motion, and WCAG AAA high-contrast theme (#58)
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const clamped = Math.max(90, Math.min(150, settings.font_scale || 100));
     document.documentElement.style.fontSize = `${clamped}%`;
     document.documentElement.classList.toggle('reduce-motion', !!settings.reduced_motion);
-  }, [settings.font_scale, settings.reduced_motion]);
+    document.documentElement.classList.toggle('high-contrast', !!settings.high_contrast);
+    document.documentElement.classList.toggle('contrast-override-off', settings.high_contrast === false);
+  }, [settings.font_scale, settings.reduced_motion, settings.high_contrast]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -300,6 +364,7 @@ function AtlasShell() {
       case 'performance': return <PerformancePage {...props} />;
       case 'security': return <SecurityPage {...props} />;
       case 'cleanup': return <CleanupPlannerPage {...props} />;
+      case 'cleaners': return <CleanersAndOrganizerPage bundle={bundle} onRefreshBundle={loadBundle} onToast={showToast} />;
       case 'tools': return <SkillsAndToolsPage {...props} />;
       case 'history': return <AuditHistoryPage {...props} />;
       case 'undo': return <HistoryAndUndoPage onRestored={loadBundle} onToast={showToast} />;
@@ -511,7 +576,9 @@ function AtlasShell() {
                   onExecuted={loadBundle}
                   onToast={showToast}
                 />
-                {renderPage()}
+                <Suspense fallback={<PageSkeleton />}>
+                  {renderPage()}
+                </Suspense>
               </motion.div>
             </AnimatePresence>
           )}

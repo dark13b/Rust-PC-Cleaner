@@ -1,0 +1,306 @@
+// @vitest-environment jsdom
+import React from 'react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { I18nProvider } from './i18n';
+import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
+import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
+import { buildWizTreeCsvRows, buildStandaloneHtmlReport } from './utils/exportReport';
+import { buildOrganizerMovePlan } from './utils/organizerPlan';
+import { compileSafePattern, EMPTY_PRECISION_FILTER, filterPrecisionItems } from './components/PrecisionFilterBar';
+import { parseSseBuffer, subscribeStorageStream } from './utils/storageStream';
+import { AtlasBundle } from './types';
+
+const SAMPLE_BUNDLE: AtlasBundle = {
+  summary: { machine_name: 'WORKSTATION-1', health_scores: { overall: 88 }, kpis: { estimated_recoverable_gb: 14.2 } },
+  system_inventory: {},
+  hardware_health: {},
+  performance: {},
+  storage: {
+    generated_at: '2026-04-01T00:00:00Z',
+    summary: { total_used_gb: 420, total_free_gb: 580 },
+    hierarchy: [
+      { name: 'C:', path: 'C:\\', gb: 420, files: 9000, children: [{ name: 'Users', path: 'C:\\Users', gb: 210, files: 4000 }] },
+    ],
+    largest_dirs: [{ name: 'Downloads', path: 'C:\\Users\\Me\\Downloads', gb: 45, files: 120 }],
+    largest_files: [{ name: 'iso.img', path: 'C:\\Users\\Me\\Downloads\\iso.img', bytes: 5368709120, mtime: '2026-03-01T00:00:00Z' }],
+  },
+  duplicates: { summary: { verified_groups_count: 3, total_recoverable_gb: 2.4 }, duplicate_folders: [] },
+  forgotten_files: {},
+  projects: {},
+  unnecessary_files: {},
+  git_repos: {},
+  worktrees: {},
+  ai_workspaces: {},
+  dev_dependencies: {},
+  applications: {},
+  os_health: {},
+  security: {},
+  classification: {},
+  cleanup_plan: {},
+  tools_registry: {},
+  audit_history: { snapshots: [{ kpis: { total_used_gb: 420 } }, { kpis: { total_used_gb: 405 } }] },
+};
+
+describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () => {
+  beforeEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('#53 smart duplicate rules enforce keep-at-least-one and deterministic tie-breaking', () => {
+    const groups = [
+      {
+        hash_sha256: 'g1',
+        recoverable_mb: 100,
+        files: [
+          { name: 'a.jpg', path: 'D:\\Long\\Nested\\Path\\a_1920x1080.jpg', mtime: '2025-01-01T00:00:00Z', width: 1920, height: 1080 },
+          { name: 'a.jpg', path: 'D:\\a_3840x2160.jpg', mtime: '2026-01-01T00:00:00Z', width: 3840, height: 2160 },
+          { name: 'a.jpg', path: 'D:\\Keep\\a.jpg', mtime: '2025-06-01T00:00:00Z', width: 1280, height: 720 },
+        ],
+      },
+    ];
+
+    const newest = applySmartDuplicateRule(groups, 'keep_newest');
+    expect(newest.keptByGroup.g1).toBe('D:\\a_3840x2160.jpg');
+    expect(newest.totalSelected).toBe(2);
+    expect(newest.selectedPaths['D:\\a_3840x2160.jpg']).toBeUndefined();
+
+    const oldest = applySmartDuplicateRule(groups, 'keep_oldest');
+    expect(oldest.keptByGroup.g1).toBe('D:\\Long\\Nested\\Path\\a_1920x1080.jpg');
+    expect(oldest.totalSelected).toBe(2);
+
+    const shortest = applySmartDuplicateRule(groups, 'keep_shortest_path');
+    expect(shortest.keptByGroup.g1).toBe('D:\\Keep\\a.jpg');
+
+    const hiRes = applySmartDuplicateRule(groups, 'keep_highest_resolution');
+    expect(hiRes.keptByGroup.g1).toBe('D:\\a_3840x2160.jpg');
+
+    const prefFolder = applySmartDuplicateRule(groups, 'prefer_folder', { preferredFolder: 'D:\\Keep' });
+    expect(prefFolder.keptByGroup.g1).toBe('D:\\Keep\\a.jpg');
+  });
+
+  it('#25 duplicate folder selection enforces keep-at-least-one invariant', () => {
+    const fg = {
+      merkle_hash: 'm1',
+      file_count: 5,
+      total_bytes: 5000,
+      total_mb: 0.01,
+      recoverable_bytes: 5000,
+      recoverable_mb: 0.01,
+      folders: ['D:\\A', 'D:\\B'],
+    };
+    expect(canToggleDuplicateFolder(fg, 'D:\\B', {}, true)).toBe(true);
+    // Selecting D:\A when D:\B is already selected would select ALL folders -> blocked
+    expect(canToggleDuplicateFolder(fg, 'D:\\A', { 'D:\\B': true }, true)).toBe(false);
+    // Deselecting is always allowed
+    expect(canToggleDuplicateFolder(fg, 'D:\\B', { 'D:\\B': true }, false)).toBe(true);
+  });
+
+  it('#52 generates WizTree-compatible CSV rows and 100% self-contained offline HTML report', () => {
+    const rows = buildWizTreeCsvRows(SAMPLE_BUNDLE);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(Object.keys(rows[0])).toEqual(['Path', 'Size', 'Allocated', 'Files', 'Folders', 'Modified']);
+
+    const html = buildStandaloneHtmlReport(SAMPLE_BUNDLE, 'okabe-ito');
+    expect(html).toContain('<!DOCTYPE html>');
+    expect(html).toContain('<svg ');
+    expect(html).toContain('WORKSTATION-1');
+    expect(html).toContain('+15 GB');
+    // Zero outbound CDN links (ignore xmlns SVG namespace)
+    const withoutXmlns = html.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '');
+    expect(withoutXmlns).not.toMatch(/https?:\/\//i);
+  });
+
+  it('#62 Smart Folder Organizer resolves collisions safely without overwriting existing files', () => {
+    const moves = buildOrganizerMovePlan(
+      [
+        { name: 'report.pdf', path: 'C:\\Downloads\\report.pdf', sizeBytes: 1024, mtime: '2026-02-10T00:00:00Z' },
+        { name: 'photo.png', path: 'C:\\Downloads\\photo.png', sizeBytes: 2048, mtime: '2026-02-10T00:00:00Z' },
+      ],
+      { mode: 'category', targetRoot: 'C:\\Downloads' },
+      ['C:\\Downloads\\Documents\\report.pdf']
+    );
+    expect(moves).toHaveLength(2);
+    expect(moves[0].destPath).toBe('C:\\Downloads\\Documents\\report (1).pdf');
+    expect(moves[0].collisionResolved).toBe(true);
+    expect(moves[1].destPath).toBe('C:\\Downloads\\Images\\photo.png');
+    expect(moves[1].collisionResolved).toBe(false);
+  });
+
+  it('#65 Precision Filter supports extension/size/age/folder/glob/regex and rejects ReDoS patterns', () => {
+    const items = [
+      { id: '1', path: 'C:\\Temp\\debug.log', sizeBytes: 50 * 1_048_576, ageDays: 40 },
+      { id: '2', path: 'C:\\Work\\contract.pdf', sizeBytes: 2 * 1_048_576, ageDays: 5 },
+    ];
+
+    const filtered = filterPrecisionItems(items, {
+      ...EMPTY_PRECISION_FILTER,
+      includeExts: '.log',
+      minSizeMb: '10',
+      minAgeDays: '30',
+      folderScope: 'C:\\Temp',
+    });
+    expect(filtered.error).toBeNull();
+    expect(filtered.matched.map((m) => m.id)).toEqual(['1']);
+
+    // ReDoS nested quantifier rejected
+    const redos = compileSafePattern('(a+)+$', 'regex');
+    expect(redos.matcher).toBeNull();
+    expect(redos.error).toMatch(/ReDoS/i);
+  });
+
+  it('#26 SSE parser and token-safe stream never leak token in URL', async () => {
+    const parsed = parseSseBuffer('event: status\ndata: {"usn_active":true}\n\nevent: delta\ndata: {"path":"C:\\\\Temp","delta_bytes":1024}\n\n');
+    expect(parsed.events).toHaveLength(2);
+    expect(parsed.events[0].event).toBe('status');
+    expect(parsed.events[1].event).toBe('delta');
+
+    const fetchSpy = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const states: string[] = [];
+    const unsub = subscribeStorageStream({
+      onStateChange: (s) => states.push(s),
+      onDelta: vi.fn(),
+    });
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    const [url] = fetchSpy.mock.calls[0];
+    expect(String(url)).toBe('/api/storage/stream');
+    expect(String(url)).not.toContain('token');
+    unsub();
+  });
+
+  it('#23 CleanersPanel renders loading, error, empty, and plan-preview states', async () => {
+    // Error state
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('Backend offline')));
+    const errRender = render(
+      <I18nProvider>
+        <CleanersPanel />
+      </I18nProvider>
+    );
+    await waitFor(() => expect(errRender.getByRole('alert').textContent).toContain('Backend offline'));
+    cleanup();
+
+    // Populated + plan preview state
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            generated_at: '2026-04-01T00:00:00Z',
+            total_cleanable_bytes: 52428800,
+            total_cleanable_mb: 50,
+            total_items: 1,
+            reports: [
+              {
+                cleaner: 'packages',
+                min_age_days: 7,
+                scanned_roots: [],
+                total_cleanable_bytes: 52428800,
+                total_cleanable_mb: 50,
+                item_count: 1,
+                info_items: [],
+                notes: [],
+                items: [
+                  {
+                    id: 'PKG-1',
+                    cleaner: 'packages',
+                    subcategory: 'npm',
+                    label: 'npm cache',
+                    path: 'C:\\Users\\Me\\AppData\\Local\\npm-cache',
+                    size_bytes: 52428800,
+                    size_mb: 50,
+                    risk: 'safe',
+                    preselected: true,
+                    action_kind: 'recycle_dir',
+                    requires_admin: false,
+                    info_only: false,
+                    reason: 'Reproducible package cache',
+                    is_dir: true,
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            plan_id: 'PLAN-CLEAN-1',
+            items: [{ id: 'ITEM-1', target: 'C:\\Users\\Me\\AppData\\Local\\npm-cache', size_mb: 50 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(
+      <I18nProvider>
+        <CleanersPanel />
+      </I18nProvider>
+    );
+    await waitFor(() => expect(view.getByText('npm cache')).toBeTruthy());
+
+    fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan/i }));
+    await waitFor(() => expect(view.getByText(/PLAN-CLEAN-1/)).toBeTruthy());
+  });
+
+  it('#24 FolderCompressionPanel wires preview, execute, and undo endpoints', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            plan_id: 'PLAN-CMP-1',
+            item_id: 'CMP-1',
+            preview: {
+              path: 'D:\\Archives',
+              canonical_path: 'D:\\Archives',
+              volume_root: 'D:\\',
+              filesystem: 'NTFS',
+              min_age_days: 90,
+              file_count: 120,
+              logical_bytes: 2147483648,
+              allocated_bytes: 2147483648,
+              estimated_saved_bytes: 644245094,
+              estimated_saved_mb: 614.4,
+              command_preview: 'compact /C /S:"D:\\Archives" /I /EXE:LZX',
+              undo_command_preview: 'compact /U /S:"D:\\Archives" /I',
+              eligible_by_age: true,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, succeeded: 1, measured_saved_mb: 610 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(
+      <I18nProvider>
+        <FolderCompressionPanel />
+      </I18nProvider>
+    );
+    fireEvent.change(view.getByLabelText('Folder path to compress'), { target: { value: 'D:\\Archives' } });
+    fireEvent.click(view.getByRole('button', { name: /Preview LZX Savings/i }));
+    await waitFor(() => expect(view.getByText(/compact \/C/)).toBeTruthy());
+
+    fireEvent.click(view.getByRole('button', { name: /Execute LZX Compression/i }));
+    await waitFor(() => expect(view.getByText(/Compression executed cleanly/i)).toBeTruthy());
+
+    fireEvent.click(view.getByRole('button', { name: /1-Click Undo/i }));
+    await waitFor(() => expect(view.getByText(/restored to uncompressed state/i)).toBeTruthy());
+  });
+});

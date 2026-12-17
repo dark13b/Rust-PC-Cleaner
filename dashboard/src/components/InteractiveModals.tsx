@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X, FolderOpen, Copy, Check, Trash2, AlertTriangle, CheckCircle2,
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
@@ -6,6 +6,80 @@ import {
 import { apiFetch } from '../api';
 import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+/**
+ * Traps Tab/Shift+Tab keyboard focus inside an open modal/drawer, closes on Escape,
+ * and restores focus to the triggering element on close (#37).
+ */
+export function useModalFocusTrap(
+  active: boolean,
+  containerRef: React.RefObject<HTMLElement | null>,
+  onEscape?: () => void
+) {
+  useEffect(() => {
+    if (!active) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const container = containerRef.current;
+
+    const focusables = () =>
+      container
+        ? Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+            (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true'
+          )
+        : [];
+
+    // Move focus into the dialog on open
+    const initial = focusables();
+    if (initial.length > 0) {
+      initial[0].focus();
+    } else if (container) {
+      container.focus();
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onEscape?.();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const list = focusables();
+      if (list.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !container?.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (document.activeElement === last || !container?.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocus && typeof previousFocus.focus === 'function' && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, [active, containerRef, onEscape]);
+}
 
 export function InspectorDrawer({
   path,
@@ -22,6 +96,7 @@ export function InspectorDrawer({
   const [info, setInfo] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const load = async (target: string) => {
     setLoading(true);
@@ -43,14 +118,7 @@ export function InspectorDrawer({
     if (path) load(path);
   }, [path]);
 
-  useEffect(() => {
-    if (!path) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [path, onClose]);
+  useModalFocusTrap(!!path, dialogRef, onClose);
 
   if (!path) return null;
 
@@ -63,6 +131,8 @@ export function InspectorDrawer({
       aria-labelledby="inspector-drawer-title"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="w-full max-w-lg bg-white h-full shadow-2xl border-s border-slate-200 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -239,15 +309,11 @@ export function RecycleConfirmModal({
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!paths || paths.length === 0) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [paths, busy, onCancel]);
+  useModalFocusTrap(!!paths && paths.length > 0, dialogRef, () => {
+    if (!busy) onCancel();
+  });
 
   if (!paths || paths.length === 0) return null;
 
@@ -304,7 +370,7 @@ export function RecycleConfirmModal({
       aria-modal="true"
       aria-labelledby="recycle-modal-title"
     >
-      <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+      <div ref={dialogRef} tabIndex={-1} className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
         <div className="flex items-start gap-3">
           <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600 shrink-0">
             <ShieldAlert className="h-5 w-5" aria-hidden="true" />

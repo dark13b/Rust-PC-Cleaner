@@ -35,6 +35,125 @@
   scroll-behavior: auto !important;
 }
 
+/* WCAG AAA High-Contrast Theme (#58): >= 7:1 contrast across text, borders, and controls */
+:root {
+  --atlas-bg: #FAF9F6;
+  --atlas-surface: #FFFFFF;
+  --atlas-border: #ECEAE4;
+  --atlas-text: #1E293B;
+  --atlas-muted: #475569;
+  --atlas-accent: #1D4ED8;
+}
+
+.high-contrast {
+  --atlas-bg: #000000;
+  --atlas-surface: #0A0A0A;
+  --atlas-border: #FFFFFF;
+  --atlas-text: #FFFFFF;
+  --atlas-muted: #E5E7EB;
+  --atlas-accent: #FFFF00;
+  color-scheme: dark;
+}
+
+.high-contrast body,
+.high-contrast .min-h-screen {
+  background-color: var(--atlas-bg) !important;
+  color: var(--atlas-text) !important;
+}
+
+.high-contrast aside,
+.high-contrast header,
+.high-contrast .bento-card,
+.high-contrast [role="dialog"] > div {
+  background: var(--atlas-surface) !important;
+  background-color: var(--atlas-surface) !important;
+  border: 2px solid var(--atlas-border) !important;
+  color: var(--atlas-text) !important;
+  box-shadow: none !important;
+}
+
+.high-contrast h1,
+.high-contrast h2,
+.high-contrast h3,
+.high-contrast h4,
+.high-contrast p,
+.high-contrast span,
+.high-contrast td,
+.high-contrast th,
+.high-contrast label,
+.high-contrast div {
+  color: inherit;
+}
+
+.high-contrast .text-slate-400,
+.high-contrast .text-slate-500,
+.high-contrast .text-slate-600,
+.high-contrast .text-slate-700,
+.high-contrast .text-slate-800,
+.high-contrast .text-slate-900 {
+  color: var(--atlas-text) !important;
+}
+
+.high-contrast .text-blue-600,
+.high-contrast .text-blue-700,
+.high-contrast .text-blue-800,
+.high-contrast .text-blue-900,
+.high-contrast .text-violet-600,
+.high-contrast .text-violet-700 {
+  color: #7DD3FC !important;
+}
+
+.high-contrast .text-rose-600,
+.high-contrast .text-rose-700,
+.high-contrast .text-rose-800 {
+  color: #FCA5A5 !important;
+}
+
+.high-contrast .text-amber-600,
+.high-contrast .text-amber-700,
+.high-contrast .text-amber-800 {
+  color: #FDE047 !important;
+}
+
+.high-contrast .bg-white,
+.high-contrast .bg-slate-50,
+.high-contrast .bg-slate-50\/50,
+.high-contrast .bg-slate-50\/60,
+.high-contrast .bg-slate-50\/70,
+.high-contrast .bg-blue-50,
+.high-contrast .bg-blue-50\/50,
+.high-contrast .bg-rose-50,
+.high-contrast .bg-amber-50,
+.high-contrast .bg-violet-50 {
+  background-color: #111827 !important;
+  border-color: #FFFFFF !important;
+}
+
+.high-contrast button,
+.high-contrast input,
+.high-contrast select {
+  border-color: #FFFFFF !important;
+}
+
+.high-contrast .bg-blue-600,
+.high-contrast .bg-rose-600,
+.high-contrast .bg-violet-600 {
+  background-color: #FFFF00 !important;
+  color: #000000 !important;
+  font-weight: 700 !important;
+}
+
+.high-contrast :focus-visible {
+  outline: 3px solid #FFFF00 !important;
+  outline-offset: 2px !important;
+}
+
+@media (prefers-contrast: more) {
+  :root:not(.contrast-override-off) {
+    --atlas-border: #1E293B;
+  }
+}
+
 .bento-card {
   background: #FFFFFF;
   border: 1px solid #ECEAE4;

@@ -653,4 +653,7 @@ export const ar: TranslationDict = {
   'settings.unignoreBtn': 'استعادة',
   'settings.savedToast': 'تم حفظ الإعدادات في settings.json',
   'settings.saveBtn': 'حفظ الإعدادات',
+  'nav.cleaners': 'المنظّفات والضغط',
+  'preset.cleaners.0': 'فحص ذاكرة التخزين المؤقت الآمنة لويندوز والحزم',
+  'preset.cleaners.1': 'معاينة ضغط LZX لمجلدات الأرشيف القديمة',
 };
