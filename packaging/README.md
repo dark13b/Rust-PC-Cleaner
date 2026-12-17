@@ -16,6 +16,14 @@ $actual = (Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower(
 if ($actual -eq $expected) { "OK: $actual" } else { throw "MISMATCH: expected $expected, got $actual" }
 ```
 
+### SLSA Build Provenance Attestation
+
+Tagged releases also generate a cryptographic SLSA build provenance attestation via `actions/attest@v4` bound to the exact workflow run and commit. Verify with the GitHub CLI:
+
+```powershell
+gh attestation verify .\atlas-windows-x64.exe --owner dark13b
+```
+
 ---
 
 ## 2. Windows Authenticode Code Signing
@@ -51,12 +59,21 @@ Signing `atlas-windows-x64.exe` eliminates Windows SmartScreen "Unknown publishe
 
 ### Option B: CI Signing in `.github/workflows/release.yml`
 
-`.github/workflows/release.yml` automatically signs `atlas-windows-x64.exe` before generating `SHA256SUMS.txt` when both repository secrets are configured:
+`.github/workflows/release.yml` signs `atlas-windows-x64.exe` **before** generating `SHA256SUMS.txt` and SLSA attestations, supporting two modes:
 
-- `WINDOWS_CERT_PFX_BASE64`: base64-encoded `.pfx` certificate (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))`)
-- `WINDOWS_CERT_PASSWORD`: password protecting the `.pfx`
+1. **SignPath Foundation (OSS Authenticode — Preferred):**
+   Enabled automatically when `secrets.SIGNPATH_API_TOKEN` and `vars.SIGNPATH_ORGANIZATION_ID` are configured (optional `vars.SIGNPATH_PROJECT_SLUG`, default `atlas`, and `vars.SIGNPATH_POLICY_SLUG`, default `release-signing`). The workflow uploads the unsigned build artifact, submits it via `signpath/github-action-submit-signing-request@v3`, and validates the returned binary with `Get-AuthenticodeSignature`.
+   - **Signing Policy:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Only tagged release builds from this repository's official GitHub Actions workflow are submitted for signing.
+2. **PFX Certificate Fallback:**
+   Used when SignPath is not configured and both `secrets.WINDOWS_CERT_PFX_BASE64` and `secrets.WINDOWS_CERT_PASSWORD` are set.
 
-If those secrets are not set, the workflow skips signing cleanly and still publishes `atlas-windows-x64.exe` + `SHA256SUMS.txt`. For HSM / Azure Trusted Signing / SignPath, replace the signing step with the provider's official GitHub Action.
+If neither signing configuration is present (such as on forks or dry runs), the workflow skips signing cleanly and still publishes `atlas-windows-x64.exe`, `SHA256SUMS.txt`, and SLSA provenance.
+
+Users can verify the Authenticode signature of a signed release in PowerShell:
+
+```powershell
+Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+```
 
 ---
 
@@ -65,7 +82,9 @@ If those secrets are not set, the workflow skips signing cleanly and still publi
 Manifests follow the official WinGet 1.6.0 multi-file schema under:
 `packaging/winget/manifests/d/dark13b/ATLAS/<version>/`
 
-After publishing a GitHub Release:
+After publishing a GitHub Release, `.github/workflows/release.yml` automatically prepares validated WinGet and Scoop manifests as the `packaging-manifests-<version>` workflow artifact. If `secrets.WINGET_TOKEN` is configured, it submits the WinGet update via `vedantmgoyal9/winget-releaser@v2`; if `secrets.SCOOP_BUCKET_TOKEN` and `vars.SCOOP_BUCKET_REPO` are configured, it pushes the updated `bucket/atlas.json` automatically.
+
+For manual validation or submission:
 1. Copy the SHA-256 hash from the release's `SHA256SUMS.txt` into `dark13b.ATLAS.installer.yaml` (`InstallerSha256`, uppercase or lowercase 64-hex).
 2. Validate locally with WinGet:
    ```powershell

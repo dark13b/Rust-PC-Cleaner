@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-windows-x64.exe",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "a9b5ecbae98df55eb5507902ed16373f29a3e7ce4c476481fe0eb935f0b438f7"
         }
     },
     "bin": [

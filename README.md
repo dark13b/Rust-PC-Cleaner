@@ -90,9 +90,11 @@ All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-mo
 No runtime dependencies required. Download and run a single portable executable:
 
 1. Download **`atlas-windows-x64.exe`** and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
-2. Verify the SHA-256 checksum in PowerShell:
+2. Verify the SHA-256 checksum, SLSA build provenance, and Authenticode signature in PowerShell:
    ```powershell
    Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256
+   gh attestation verify .\atlas-windows-x64.exe --owner dark13b
+   Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCertificate
    ```
 3. Double-click **`atlas-windows-x64.exe`** or run it from PowerShell.
    - Binds strictly to `http://127.0.0.1:8742`, runs an instant bootstrap into `%LOCALAPPDATA%\ATLAS\data`, and opens the dashboard in your default browser.
