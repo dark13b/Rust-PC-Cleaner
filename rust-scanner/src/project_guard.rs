@@ -39,10 +39,11 @@ use crate::safety::{
     canonicalize_with_winapi, check_path_syntactic, normalize_path_lower, BlockReason,
 };
 use std::fs;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -57,6 +58,9 @@ pub const MAX_PROJECT_SCAN_ENTRIES: usize = 50_000;
 
 /// Fail-closed timeout when scanning a project's source tree for newest mtime.
 pub const MAX_PROJECT_SCAN_DURATION: Duration = Duration::from_secs(5);
+
+/// Bounded timeout for spawned `git` subprocesses to prevent hangs on huge repos or prompts.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Unambiguous build-artifact directory names (matched case-insensitively on Windows).
 const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
@@ -233,14 +237,77 @@ fn find_nearest_git_root_hint(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Runs a prepared `Command` with a strict timeout, draining stdout/stderr concurrently
+/// to avoid pipe-buffer deadlocks. If the process exceeds `timeout`, it is killed and
+/// `None` is returned (fail-closed).
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(repo_dir)
         .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .creation_flags(CREATE_NO_WINDOW);
+    run_command_with_timeout(&mut cmd, GIT_COMMAND_TIMEOUT)
 }
 
 /// Resolves the canonical git work-tree root for `probe_dir` via `git rev-parse --show-toplevel`.
@@ -806,19 +873,17 @@ pub fn remove_worktree_safely(repo: &str, wt_path: &str) -> Result<(), GuardBloc
     let validated_str = validated_wt.to_string_lossy().to_string();
 
     // Strictly NO `--force` / `-f` flag!
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo.trim())
-        .args(["worktree", "remove", "--", &validated_str])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            GuardBlockReason::new(
-                "git_worktree_remove_failed",
-                format!("Failed to execute `git worktree remove`: {}", e),
-                format!("فشل تنفيذ `git worktree remove`: {}", e),
-            )
-        })?;
+    let out = run_git_output(
+        Path::new(repo.trim()),
+        &["worktree", "remove", "--", &validated_str],
+    )
+    .ok_or_else(|| {
+        GuardBlockReason::new(
+            "git_worktree_remove_failed",
+            "Failed or timed out executing `git worktree remove`",
+            "فشل أو انتهت مهلة تنفيذ `git worktree remove`",
+        )
+    })?;
 
     if out.status.success() {
         Ok(())
@@ -1270,6 +1335,41 @@ mod tests {
         assert_eq!(res["succeeded"].as_u64(), Some(0));
         assert_eq!(res["failed"].as_u64(), Some(2));
         assert!(bogus.exists(), "Unlisted dir must never be touched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_timeout_kills_hanging_process_and_fails_closed() {
+        // Spawn a process that runs longer than the timeout; must be terminated and return None.
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "10", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let start = Instant::now();
+        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(150));
+        assert!(
+            out.is_none(),
+            "Timed-out subprocess must return None (fail-closed)"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "Timed-out subprocess must be killed promptly"
+        );
+    }
+
+    #[test]
+    fn non_zero_git_exit_fails_closed_for_corrupted_git_dir() {
+        // A directory with a broken `.git` file causes git commands to exit non-zero.
+        // Guard must fail-closed (`git_status_unavailable`) and refuse deletion.
+        let base = make_temp_dir("corrupt_git_fail_closed");
+        fs::write(base.join(".git"), "gitdir: /nonexistent/broken/path\n").unwrap();
+        let target = base.join("important.txt");
+        fs::write(&target, "data").unwrap();
+
+        let err = check_deletable(&target)
+            .expect_err("Broken .git must fail-closed and block deletion");
+        assert_eq!(err.code, "git_status_unavailable");
+        assert_has_en_and_ar(&err.message);
 
         let _ = fs::remove_dir_all(&base);
     }

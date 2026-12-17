@@ -1,5 +1,7 @@
 use atlas_scanner::collectors::collect_system_bootstrap;
-use atlas_scanner::paths::resolve_data_dir;
+use atlas_scanner::paths::{
+    ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, set_portable_mode,
+};
 use atlas_scanner::server::{build_router, AppState};
 use std::env;
 use std::io::{ErrorKind, Read, Write};
@@ -52,7 +54,10 @@ async fn main() {
         return;
     }
     let no_browser = args.iter().any(|a| a == "--no-browser");
-    let portable = args.iter().any(|a| a == "--portable");
+    let portable = args.iter().any(|a| a == "--portable") || is_portable_mode();
+    if portable {
+        set_portable_mode(true);
+    }
 
     let requested_port: u16 = args
         .windows(2)
@@ -106,7 +111,11 @@ async fn main() {
         .unwrap_or(requested_port);
     let url = format!("http://{}:{}", DEFAULT_HOST, actual_port);
 
-    let data_dir = resolve_data_dir(portable);
+    let data_dir = resolve_data_dir_path(portable);
+    if let Err(e) = ensure_writable_data_dir(&data_dir) {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
 
     // Instant first-run bootstrap (<500ms) if summary.json is missing
     if !data_dir.join("summary.json").exists() {
