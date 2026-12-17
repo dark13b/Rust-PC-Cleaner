@@ -1,0 +1,1448 @@
+//! Declarative community cleaner rules engine (`rules.d/*.toml`) — Issue #55.
+//!
+//! Zero-dependency TOML rule-pack parser, strict safety validator (`atlas rules verify`),
+//! dry-run evaluator, and built-in declarative packs for:
+//! - #40 IDE & mobile SDK caches (Visual Studio, JetBrains, Gradle, Android SDK)
+//! - #43 Creative/3D/VFX caches (DaVinci Resolve, Cinema 4D, Houdini)
+//! - #44 Safe Electron desktop app caches (Figma, Discord, Slack, Teams, VS Code)
+//! - #47 GPU shader caches & driver installers (NVIDIA, AMD, Intel, DirectX)
+//! - #64 Multi-launcher gaming caches & Xbox/MS Store read-only audit
+
+use crate::cleaners::{
+    age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
+    now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+};
+use crate::paths::resolve_data_dir_path;
+use crate::safety::{
+    check_deletable_with_context, has_path_traversal, normalize_path_lower, SafetyContext,
+    PROTECTED_KEYSTORE_EXTS, PROTECTED_PRO_EXTS, PROTECTED_VIRTUAL_DISK_EXTS,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+const MAX_RULE_WALK_ENTRIES: usize = 50_000;
+
+/// Forbidden path segments that indicate credentials, auth sessions, saves, or system roots.
+const FORBIDDEN_AUTH_SEGMENTS: &[&str] = &[
+    "cookies",
+    "local storage",
+    "session storage",
+    "indexeddb",
+    "login data",
+    "web data",
+    "preferences",
+    "network\\cookies",
+    "keystore",
+    "keystores",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    "credentials",
+    "userdata",
+    "savegames",
+    "saved games",
+    "keymaps",
+    "plugins",
+    "options",
+    "codestyles",
+];
+
+const PROTECTED_SYSTEM_PREFIXES: &[&str] = &[
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
+    "%systemroot%",
+    "%windir%",
+    "%programfiles%",
+    "%programfiles(x86)%",
+    "%programdata%",
+];
+
+const BARE_ENV_ROOTS: &[&str] = &[
+    "%userprofile%",
+    "%appdata%",
+    "%localappdata%",
+    "%temp%",
+    "%tmp%",
+    "%programdata%",
+    "%systemroot%",
+    "%systemdrive%",
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RulePack {
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub rules: Vec<CleanerRule>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CleanerRule {
+    pub id: String,
+    pub app: String,
+    pub subcategory: String,
+    pub paths: Vec<String>,
+    pub globs: Vec<String>,
+    pub min_age_days: u64,
+    pub risk: String,
+    pub action: String,
+    pub requires_admin: bool,
+    pub protected_extensions: Vec<String>,
+    pub exclude_names: Vec<String>,
+    pub reason: String,
+    pub notice: Option<String>,
+    pub command_preview: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleValidationError {
+    pub rule_id: String,
+    pub field: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuleVerifyReport {
+    pub ok: bool,
+    pub pack_name: String,
+    pub category: String,
+    pub rule_count: usize,
+    pub errors: Vec<RuleValidationError>,
+    pub dry_run_report: Option<CleanerScanReport>,
+}
+
+// ============================================================================
+// Minimal zero-dependency TOML subset parser for cleaner rule packs
+// ============================================================================
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Ok(inner.to_string());
+    }
+    let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return Err(format!("Expected quoted string, got: {}", s));
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return Err("Trailing backslash in string".to_string()),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+        return Err(format!("Expected array [...], got: {}", s));
+    };
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+        } else if ch == ',' && !in_double && !in_single {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                items.push(parse_toml_string(trimmed)?);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        items.push(parse_toml_string(trimmed)?);
+    }
+    Ok(items)
+}
+
+/// Parses a declarative TOML rule pack (`[pack]` + one or more `[[rule]]` blocks).
+pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationError>> {
+    let mut pack = RulePack::default();
+    let mut errors = Vec::new();
+    let mut in_pack = false;
+    let mut cur_rule: Option<CleanerRule> = None;
+
+    let lines: Vec<&str> = toml_src.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let raw_line = strip_toml_comment(lines[idx]).trim();
+        idx += 1;
+        if raw_line.is_empty() {
+            continue;
+        }
+        if raw_line == "[pack]" {
+            if let Some(r) = cur_rule.take() {
+                pack.rules.push(r);
+            }
+            in_pack = true;
+            continue;
+        }
+        if raw_line == "[[rule]]" {
+            if let Some(r) = cur_rule.take() {
+                pack.rules.push(r);
+            }
+            in_pack = false;
+            cur_rule = Some(CleanerRule {
+                action: "recycle".to_string(),
+                risk: "safe".to_string(),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        // Accumulate multi-line arrays `[ ... ]`
+        let mut stmt = raw_line.to_string();
+        if let Some((_, rhs)) = stmt.split_once('=') {
+            if rhs.trim_start().starts_with('[') && !rhs.trim_end().ends_with(']') {
+                while idx < lines.len() {
+                    let next = strip_toml_comment(lines[idx]).trim();
+                    idx += 1;
+                    stmt.push(' ');
+                    stmt.push_str(next);
+                    if next.ends_with(']') {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((k, v)) = stmt.split_once('=') else {
+            errors.push(RuleValidationError {
+                rule_id: cur_rule
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .unwrap_or_else(|| "pack".to_string()),
+                field: "syntax".to_string(),
+                message: format!("Invalid TOML line: {}", stmt),
+            });
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+
+        if in_pack {
+            match key {
+                "name" => match parse_toml_string(val) {
+                    Ok(s) => pack.name = s,
+                    Err(e) => errors.push(RuleValidationError {
+                        rule_id: "pack".to_string(),
+                        field: "name".to_string(),
+                        message: e,
+                    }),
+                },
+                "category" => match parse_toml_string(val) {
+                    Ok(s) => pack.category = s,
+                    Err(e) => errors.push(RuleValidationError {
+                        rule_id: "pack".to_string(),
+                        field: "category".to_string(),
+                        message: e,
+                    }),
+                },
+                "description" => match parse_toml_string(val) {
+                    Ok(s) => pack.description = s,
+                    Err(e) => errors.push(RuleValidationError {
+                        rule_id: "pack".to_string(),
+                        field: "description".to_string(),
+                        message: e,
+                    }),
+                },
+                other => errors.push(RuleValidationError {
+                    rule_id: "pack".to_string(),
+                    field: other.to_string(),
+                    message: format!("Unknown [pack] field '{}'", other),
+                }),
+            }
+        } else if let Some(ref mut rule) = cur_rule {
+            let rid = if rule.id.is_empty() {
+                "rule".to_string()
+            } else {
+                rule.id.clone()
+            };
+            let mut push_err = |field: &str, msg: String| {
+                errors.push(RuleValidationError {
+                    rule_id: rid.clone(),
+                    field: field.to_string(),
+                    message: msg,
+                });
+            };
+            match key {
+                "id" => match parse_toml_string(val) {
+                    Ok(s) => rule.id = s,
+                    Err(e) => push_err("id", e),
+                },
+                "app" => match parse_toml_string(val) {
+                    Ok(s) => rule.app = s,
+                    Err(e) => push_err("app", e),
+                },
+                "subcategory" => match parse_toml_string(val) {
+                    Ok(s) => rule.subcategory = s,
+                    Err(e) => push_err("subcategory", e),
+                },
+                "paths" => match parse_toml_string_array(val) {
+                    Ok(a) => rule.paths = a,
+                    Err(e) => push_err("paths", e),
+                },
+                "globs" => match parse_toml_string_array(val) {
+                    Ok(a) => rule.globs = a,
+                    Err(e) => push_err("globs", e),
+                },
+                "protected_extensions" => match parse_toml_string_array(val) {
+                    Ok(a) => rule.protected_extensions = a,
+                    Err(e) => push_err("protected_extensions", e),
+                },
+                "exclude_names" => match parse_toml_string_array(val) {
+                    Ok(a) => rule.exclude_names = a,
+                    Err(e) => push_err("exclude_names", e),
+                },
+                "min_age_days" => match val.parse::<u64>() {
+                    Ok(n) => rule.min_age_days = n,
+                    Err(_) => push_err("min_age_days", format!("Invalid integer: {}", val)),
+                },
+                "risk" => match parse_toml_string(val) {
+                    Ok(s) => rule.risk = s,
+                    Err(e) => push_err("risk", e),
+                },
+                "action" => match parse_toml_string(val) {
+                    Ok(s) => rule.action = s,
+                    Err(e) => push_err("action", e),
+                },
+                "requires_admin" => match val {
+                    "true" => rule.requires_admin = true,
+                    "false" => rule.requires_admin = false,
+                    _ => push_err("requires_admin", format!("Invalid bool: {}", val)),
+                },
+                "reason" => match parse_toml_string(val) {
+                    Ok(s) => rule.reason = s,
+                    Err(e) => push_err("reason", e),
+                },
+                "notice" => match parse_toml_string(val) {
+                    Ok(s) => rule.notice = Some(s),
+                    Err(e) => push_err("notice", e),
+                },
+                "command_preview" => match parse_toml_string(val) {
+                    Ok(s) => rule.command_preview = Some(s),
+                    Err(e) => push_err("command_preview", e),
+                },
+                other => push_err(other, format!("Unknown [[rule]] field '{}'", other)),
+            }
+        } else {
+            errors.push(RuleValidationError {
+                rule_id: "root".to_string(),
+                field: key.to_string(),
+                message: "Key-value pair found outside [pack] or [[rule]]".to_string(),
+            });
+        }
+    }
+
+    if let Some(r) = cur_rule.take() {
+        pack.rules.push(r);
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(pack)
+}
+
+// ============================================================================
+// Strict safety validation (`atlas rules verify`)
+// ============================================================================
+
+fn is_drive_root_template(lower: &str) -> bool {
+    let trimmed = lower.trim_end_matches(['\\', '/']);
+    let b = trimmed.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || trimmed.is_empty()
+        || trimmed == "*"
+}
+
+/// Validates a parsed `RulePack`, rejecting unsafe paths, globs, system directories,
+/// drive roots, auth/cookie paths, and protected extensions.
+pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
+    let mut errors = Vec::new();
+    if pack.name.trim().is_empty() {
+        errors.push(RuleValidationError {
+            rule_id: "pack".to_string(),
+            field: "name".to_string(),
+            message: "Pack name is required".to_string(),
+        });
+    }
+    if pack.category.trim().is_empty() {
+        errors.push(RuleValidationError {
+            rule_id: "pack".to_string(),
+            field: "category".to_string(),
+            message: "Pack category is required".to_string(),
+        });
+    }
+    if pack.rules.is_empty() {
+        errors.push(RuleValidationError {
+            rule_id: "pack".to_string(),
+            field: "rules".to_string(),
+            message: "Rule pack must declare at least one [[rule]]".to_string(),
+        });
+    }
+
+    for rule in &pack.rules {
+        let rid = if rule.id.is_empty() {
+            "<missing-id>".to_string()
+        } else {
+            rule.id.clone()
+        };
+        if rule.id.trim().is_empty() {
+            errors.push(RuleValidationError {
+                rule_id: rid.clone(),
+                field: "id".to_string(),
+                message: "Rule id is required".to_string(),
+            });
+        }
+        if rule.app.trim().is_empty() {
+            errors.push(RuleValidationError {
+                rule_id: rid.clone(),
+                field: "app".to_string(),
+                message: "Rule app name is required".to_string(),
+            });
+        }
+        if !matches!(rule.risk.as_str(), "safe" | "moderate" | "advanced") {
+            errors.push(RuleValidationError {
+                rule_id: rid.clone(),
+                field: "risk".to_string(),
+                message: format!(
+                    "Invalid risk '{}'; must be safe|moderate|advanced",
+                    rule.risk
+                ),
+            });
+        }
+        if !matches!(rule.action.as_str(), "recycle" | "info") {
+            errors.push(RuleValidationError {
+                rule_id: rid.clone(),
+                field: "action".to_string(),
+                message: format!("Invalid action '{}'; must be recycle|info", rule.action),
+            });
+        }
+        if rule.paths.is_empty() {
+            errors.push(RuleValidationError {
+                rule_id: rid.clone(),
+                field: "paths".to_string(),
+                message: "Rule must specify at least one target path".to_string(),
+            });
+        }
+
+        let is_info_only = rule.action == "info";
+
+        for raw_path in &rule.paths {
+            let p_norm = raw_path.trim().replace('/', "\\").to_lowercase();
+            let p_trimmed = p_norm.trim_end_matches('\\');
+
+            if is_drive_root_template(p_trimmed) {
+                errors.push(RuleValidationError {
+                    rule_id: rid.clone(),
+                    field: "paths".to_string(),
+                    message: format!("Drive root or wildcard root is forbidden: '{}'", raw_path),
+                });
+                continue;
+            }
+            if has_path_traversal(raw_path) {
+                errors.push(RuleValidationError {
+                    rule_id: rid.clone(),
+                    field: "paths".to_string(),
+                    message: format!("Path traversal ('..') is forbidden: '{}'", raw_path),
+                });
+            }
+            if BARE_ENV_ROOTS.contains(&p_trimmed) {
+                errors.push(RuleValidationError {
+                    rule_id: rid.clone(),
+                    field: "paths".to_string(),
+                    message: format!(
+                        "Bare environment root '{}' is forbidden; specify a cache subdirectory",
+                        raw_path
+                    ),
+                });
+            }
+            if !is_info_only {
+                for sys in PROTECTED_SYSTEM_PREFIXES {
+                    if p_trimmed == *sys || p_trimmed.starts_with(&format!("{}\\", sys)) {
+                        errors.push(RuleValidationError {
+                            rule_id: rid.clone(),
+                            field: "paths".to_string(),
+                            message: format!(
+                                "System directory '{}' cannot use action='recycle' (use action='info')",
+                                raw_path
+                            ),
+                        });
+                    }
+                }
+            }
+            // Reject auth/session/cookie/credential/save paths
+            let segments: Vec<&str> = p_trimmed.split('\\').collect();
+            for forbidden in FORBIDDEN_AUTH_SEGMENTS {
+                if segments.contains(forbidden) || p_trimmed.contains(forbidden) {
+                    errors.push(RuleValidationError {
+                        rule_id: rid.clone(),
+                        field: "paths".to_string(),
+                        message: format!(
+                            "Protected auth/session/config path segment '{}' is forbidden in '{}'",
+                            forbidden, raw_path
+                        ),
+                    });
+                }
+            }
+        }
+
+        for glob in &rule.globs {
+            let g_lower = glob.trim().to_lowercase();
+            if g_lower.contains("..") {
+                errors.push(RuleValidationError {
+                    rule_id: rid.clone(),
+                    field: "globs".to_string(),
+                    message: format!("Glob traversal is forbidden: '{}'", glob),
+                });
+            }
+            for ext in PROTECTED_PRO_EXTS
+                .iter()
+                .chain(PROTECTED_KEYSTORE_EXTS.iter())
+                .chain(PROTECTED_VIRTUAL_DISK_EXTS.iter())
+            {
+                if g_lower.ends_with(ext) {
+                    errors.push(RuleValidationError {
+                        rule_id: rid.clone(),
+                        field: "globs".to_string(),
+                        message: format!("Glob '{}' targets protected extension '{}'", glob, ext),
+                    });
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+// ============================================================================
+// Path template expansion, wildcard segment matching & dry-run execution
+// ============================================================================
+
+/// Simple glob matcher supporting `*` and `?` (case-insensitive ASCII).
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<u8> = pattern.to_ascii_lowercase().into_bytes();
+    let t: Vec<u8> = text.to_ascii_lowercase().into_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_env_vars(
+    template: &str,
+    env_overrides: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return Some(out);
+        };
+        let var_name = &after[..end];
+        let val = env_overrides
+            .and_then(|m| {
+                m.get(var_name)
+                    .or_else(|| m.get(&var_name.to_uppercase()))
+                    .cloned()
+            })
+            .or_else(|| env::var(var_name).ok())?;
+        if val.trim().is_empty() {
+            return None;
+        }
+        out.push_str(val.trim_end_matches(['\\', '/']));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Expands path templates that may contain `*` in intermediate directory segments.
+fn resolve_wildcard_paths(expanded: &str) -> Vec<PathBuf> {
+    let unified = expanded.replace('/', "\\");
+    if !unified.contains('*') && !unified.contains('?') {
+        let p = PathBuf::from(&unified);
+        return if p.exists() { vec![p] } else { Vec::new() };
+    }
+
+    let parts: Vec<&str> = unified.split('\\').collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut current: Vec<PathBuf> = if parts[0].ends_with(':') {
+        vec![PathBuf::from(format!("{}\\", parts[0]))]
+    } else {
+        vec![PathBuf::from(parts[0])]
+    };
+
+    for seg in &parts[1..] {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut next = Vec::new();
+        if seg.contains('*') || seg.contains('?') {
+            for base in &current {
+                let Ok(rd) = fs::read_dir(base) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if glob_matches(seg, &name) {
+                        next.push(entry.path());
+                    }
+                }
+            }
+        } else {
+            for base in &current {
+                let candidate = base.join(seg);
+                if candidate.exists() {
+                    next.push(candidate);
+                }
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+
+    current
+}
+
+fn is_file_locked(path: &Path) -> bool {
+    // Attempt opening with write access (non-mutating) to detect active locks on Windows.
+    OpenOptions::new().write(true).open(path).is_err()
+        && fs::symlink_metadata(path)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false)
+}
+
+fn is_protected_file(path: &Path, rule: &CleanerRule) -> bool {
+    let name_lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    for ex in &rule.exclude_names {
+        if name_lower == ex.to_lowercase() {
+            return true;
+        }
+    }
+    if let Some(ext) = path.extension() {
+        let dot_ext = format!(".{}", ext.to_string_lossy().to_lowercase());
+        if PROTECTED_PRO_EXTS.contains(&dot_ext.as_str())
+            || PROTECTED_KEYSTORE_EXTS.contains(&dot_ext.as_str())
+            || PROTECTED_VIRTUAL_DISK_EXTS.contains(&dot_ext.as_str())
+            || rule
+                .protected_extensions
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&dot_ext))
+        {
+            return true;
+        }
+    }
+    let norm = normalize_path_lower(&path.to_string_lossy());
+    FORBIDDEN_AUTH_SEGMENTS
+        .iter()
+        .any(|seg| norm.split('\\').any(|s| s == *seg))
+}
+
+/// Evaluates a validated `RulePack` into a `CleanerScanReport`.
+/// Every `action = "recycle"` path is gated by `safety::check_deletable_with_context`.
+pub fn scan_rule_pack(
+    pack: &RulePack,
+    opts: &CleanerOptions,
+    env_overrides: Option<&HashMap<String, String>>,
+) -> CleanerScanReport {
+    let now_secs = now_unix_secs();
+    let safety_ctx = SafetyContext::default();
+    let mut scanned_roots = Vec::new();
+    let mut items = Vec::new();
+    let mut info_items = Vec::new();
+    let mut notes = Vec::new();
+    let mut locked_skipped = 0usize;
+    let mut next_id = 1usize;
+
+    for rule in &pack.rules {
+        if let Some(ref notice) = rule.notice {
+            if !notes.contains(notice) {
+                notes.push(notice.clone());
+            }
+        }
+        let min_age = opts.min_age_days.unwrap_or(rule.min_age_days);
+        let is_info = rule.action == "info";
+
+        for raw_path in &rule.paths {
+            let Some(expanded) = expand_env_vars(raw_path, env_overrides) else {
+                continue;
+            };
+            let resolved = resolve_wildcard_paths(&expanded);
+            for target_dir in resolved {
+                let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+                    continue;
+                };
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    continue;
+                }
+                let dir_str = target_dir.to_string_lossy().to_string();
+                if !scanned_roots.contains(&dir_str) {
+                    scanned_roots.push(dir_str.clone());
+                }
+
+                if is_info {
+                    let (sz, newest_mt, file_count) = if meta.is_dir() {
+                        dir_stats_bounded(&target_dir, MAX_RULE_WALK_ENTRIES)
+                    } else {
+                        let (mt, _, _) = metadata_age_and_last_used(&meta, now_secs);
+                        (meta.len(), mt, 1)
+                    };
+                    if sz == 0 && file_count == 0 {
+                        continue;
+                    }
+                    let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                    info_items.push(CleanerItem {
+                        id: format!("{}-{}", rule.id, next_id),
+                        cleaner: pack.category.clone(),
+                        subcategory: rule.subcategory.clone(),
+                        label: format!("{} ({} files)", rule.app, file_count),
+                        path: dir_str,
+                        size_bytes: sz,
+                        size_mb: bytes_to_mb(sz),
+                        age_days,
+                        last_used: newest_mt.and_then(unix_secs_to_rfc3339),
+                        risk: rule.risk.clone(),
+                        preselected: false,
+                        action_kind: "info".to_string(),
+                        command_preview: rule.command_preview.clone(),
+                        requires_admin: rule.requires_admin,
+                        info_only: true,
+                        reason: rule.reason.clone(),
+                        blocked_reason: Some(
+                            "Read-only audit: use guided command or OS settings".to_string(),
+                        ),
+                        model_name: None,
+                        is_dir: meta.is_dir(),
+                    });
+                    next_id += 1;
+                    continue;
+                }
+
+                if !meta.is_dir() {
+                    continue;
+                }
+
+                // Walk immediate children (or nested files when globs are specified)
+                let Ok(rd) = fs::read_dir(&target_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let Ok(emeta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if (emeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                        continue;
+                    }
+                    if is_protected_file(&p, rule) {
+                        continue;
+                    }
+
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if !rule.globs.is_empty() && !rule.globs.iter().any(|g| glob_matches(g, &fname))
+                    {
+                        continue;
+                    }
+
+                    // Skip locked files gracefully without failing the batch (#44, #47)
+                    if !emeta.is_dir() && is_file_locked(&p) {
+                        locked_skipped += 1;
+                        continue;
+                    }
+
+                    // Mandatory safety::check_deletable gate (#55 AC3)
+                    let blocked = check_deletable_with_context(&p, &safety_ctx)
+                        .err()
+                        .map(|r| r.message);
+
+                    let (sz, age_days, last_used, is_dir) = if emeta.is_dir() {
+                        let (s, newest_mt, fc) = dir_stats_bounded(&p, MAX_RULE_WALK_ENTRIES);
+                        if s == 0 && fc == 0 {
+                            continue;
+                        }
+                        let age = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                        (s, age, newest_mt.and_then(unix_secs_to_rfc3339), true)
+                    } else {
+                        let (_mt, age, lu) = metadata_age_and_last_used(&emeta, now_secs);
+                        (emeta.len(), age, lu, false)
+                    };
+
+                    if age_days.unwrap_or(0) < min_age {
+                        continue;
+                    }
+
+                    items.push(CleanerItem {
+                        id: format!("{}-{}", rule.id, next_id),
+                        cleaner: pack.category.clone(),
+                        subcategory: rule.subcategory.clone(),
+                        label: format!("{} — {}", rule.app, fname),
+                        path: p.to_string_lossy().to_string(),
+                        size_bytes: sz,
+                        size_mb: bytes_to_mb(sz),
+                        age_days,
+                        last_used,
+                        risk: rule.risk.clone(),
+                        preselected: rule.risk == "safe"
+                            && !rule.requires_admin
+                            && blocked.is_none(),
+                        action_kind: if is_dir {
+                            "recycle_dir".to_string()
+                        } else {
+                            "recycle_file".to_string()
+                        },
+                        command_preview: rule.command_preview.clone(),
+                        requires_admin: rule.requires_admin,
+                        info_only: false,
+                        reason: rule.reason.clone(),
+                        blocked_reason: blocked,
+                        model_name: None,
+                        is_dir,
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+    }
+
+    if locked_skipped > 0 {
+        notes.push(format!(
+            "Skipped {} locked/in-use cache file(s) safely without failing the batch.",
+            locked_skipped
+        ));
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only && i.blocked_reason.is_none())
+        .map(|i| i.size_bytes)
+        .sum();
+
+    CleanerScanReport {
+        cleaner: pack.category.clone(),
+        min_age_days: opts.min_age_days.unwrap_or(0),
+        scanned_roots,
+        total_cleanable_bytes,
+        total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
+        item_count: items.len(),
+        info_items,
+        items,
+        notes,
+    }
+}
+
+/// Validates a TOML rule pack string and optionally runs a dry-run preview (`atlas rules verify`).
+pub fn verify_rule_pack_str(
+    toml_src: &str,
+    env_overrides: Option<&HashMap<String, String>>,
+) -> RuleVerifyReport {
+    match parse_rule_pack(toml_src) {
+        Err(errors) => RuleVerifyReport {
+            ok: false,
+            pack_name: String::new(),
+            category: String::new(),
+            rule_count: 0,
+            errors,
+            dry_run_report: None,
+        },
+        Ok(pack) => {
+            let errors = validate_rule_pack(&pack);
+            if !errors.is_empty() {
+                return RuleVerifyReport {
+                    ok: false,
+                    pack_name: pack.name,
+                    category: pack.category,
+                    rule_count: pack.rules.len(),
+                    errors,
+                    dry_run_report: None,
+                };
+            }
+            let dry_run = scan_rule_pack(&pack, &CleanerOptions::default(), env_overrides);
+            RuleVerifyReport {
+                ok: true,
+                pack_name: pack.name,
+                category: pack.category,
+                rule_count: pack.rules.len(),
+                errors: Vec::new(),
+                dry_run_report: Some(dry_run),
+            }
+        }
+    }
+}
+
+/// Validates a `.toml` rule pack file on disk (`atlas rules verify <file.toml>`).
+pub fn verify_rule_file(path: &Path) -> RuleVerifyReport {
+    match fs::read_to_string(path) {
+        Ok(content) => verify_rule_pack_str(&content, None),
+        Err(e) => RuleVerifyReport {
+            ok: false,
+            pack_name: String::new(),
+            category: String::new(),
+            rule_count: 0,
+            errors: vec![RuleValidationError {
+                rule_id: "file".to_string(),
+                field: "path".to_string(),
+                message: format!("Failed to read '{}': {}", path.display(), e),
+            }],
+            dry_run_report: None,
+        },
+    }
+}
+
+/// Loads all valid community rule packs from `<data_dir>/rules.d/*.toml`.
+pub fn load_community_rule_packs(rules_dir: Option<&Path>) -> Vec<RulePack> {
+    let dir = rules_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_data_dir_path(false).join("rules.d"));
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut packs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false)
+        {
+            if let Ok(src) = fs::read_to_string(&p) {
+                if let Ok(pack) = parse_rule_pack(&src) {
+                    if validate_rule_pack(&pack).is_empty() {
+                        packs.push(pack);
+                    }
+                }
+            }
+        }
+    }
+    packs
+}
+
+// ============================================================================
+// Built-in declarative TOML rule packs (#40, #43, #44, #47, #64)
+// ============================================================================
+
+/// Issue #40: IDE & mobile SDK bloat cleaner (Visual Studio, JetBrains, Gradle, Android SDK).
+pub const BUILTIN_IDE_SDK_PACK: &str = r#"
+[pack]
+name = "ide-mobile-sdk"
+category = "ide_sdk"
+description = "Safe IDE and mobile SDK cache cleaner (Visual Studio, JetBrains, Gradle, Android SDK)"
+
+[[rule]]
+id = "IDE-VS-CACHE"
+app = "Visual Studio"
+subcategory = "visual_studio_cache"
+paths = [
+  "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\*\\ComponentModelCache",
+  "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\*\\ImageLibrary",
+  "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\*\\MEFCacheBackup"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Settings", "Extensions"]
+reason = "Visual Studio regenerable MEF/component cache (IDE settings and extensions untouched)"
+
+[[rule]]
+id = "IDE-JETBRAINS-CACHE"
+app = "JetBrains IDEs"
+subcategory = "jetbrains_cache"
+paths = [
+  "%LOCALAPPDATA%\\JetBrains\\*\\caches",
+  "%LOCALAPPDATA%\\JetBrains\\*\\log",
+  "%LOCALAPPDATA%\\JetBrains\\*\\tmp"
+]
+min_age_days = 14
+risk = "safe"
+action = "recycle"
+exclude_names = ["options", "keymaps", "plugins", "codestyles"]
+reason = "JetBrains regenerable index/log cache (configs, keymaps, and plugins untouched)"
+
+[[rule]]
+id = "IDE-GRADLE-WRAPPER"
+app = "Gradle Wrapper"
+subcategory = "gradle_wrapper_dists"
+paths = [
+  "%USERPROFILE%\\.gradle\\wrapper\\dists",
+  "%USERPROFILE%\\.gradle\\daemon"
+]
+min_age_days = 30
+risk = "moderate"
+action = "recycle"
+reason = "Old Gradle wrapper distributions and daemon logs (re-downloaded on demand)"
+
+[[rule]]
+id = "IDE-ANDROID-SDK"
+app = "Android SDK"
+subcategory = "android_sdk_cache"
+paths = [
+  "%LOCALAPPDATA%\\Android\\Sdk\\.temp",
+  "%LOCALAPPDATA%\\Android\\Sdk\\.downloadIntermediates",
+  "%USERPROFILE%\\.android\\cache",
+  "%USERPROFILE%\\.android\\build-cache"
+]
+min_age_days = 14
+risk = "safe"
+action = "recycle"
+protected_extensions = [".jks", ".keystore"]
+exclude_names = ["debug.keystore", "avd"]
+reason = "Android SDK download/build cache (signing keystores and AVDs strictly protected)"
+"#;
+
+/// Issue #43: Cinema 4D, Houdini & DaVinci Resolve render/sim/proxy caches.
+pub const BUILTIN_CREATIVE_3D_PACK: &str = r#"
+[pack]
+name = "creative-3d-vfx"
+category = "creative_caches"
+description = "DaVinci Resolve CacheClip/ProxyMedia and Cinema 4D / Houdini render and sim caches"
+
+[[rule]]
+id = "VFX-DAVINCI"
+app = "DaVinci Resolve"
+subcategory = "davinci_cache"
+paths = [
+  "%APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\CacheClip",
+  "%LOCALAPPDATA%\\Blackmagic Design\\DaVinci Resolve\\CacheClip",
+  "%USERPROFILE%\\Videos\\CacheClip",
+  "%USERPROFILE%\\Videos\\ProxyMedia"
+]
+min_age_days = 14
+risk = "moderate"
+action = "recycle"
+protected_extensions = [".drp", ".mov", ".mp4", ".braw", ".r3d"]
+reason = "DaVinci Resolve regenerable CacheClip/ProxyMedia (project .drp and raw footage protected)"
+
+[[rule]]
+id = "VFX-C4D"
+app = "Cinema 4D"
+subcategory = "cinema4d_cache"
+paths = [
+  "%APPDATA%\\MAXON\\*\\cache",
+  "%LOCALAPPDATA%\\MAXON\\*\\cache",
+  "%APPDATA%\\Maxon\\*\\cache"
+]
+min_age_days = 14
+risk = "moderate"
+action = "recycle"
+protected_extensions = [".c4d"]
+reason = "Cinema 4D render/texture cache (master .c4d projects strictly protected)"
+
+[[rule]]
+id = "VFX-HOUDINI"
+app = "Houdini"
+subcategory = "houdini_cache"
+paths = [
+  "%LOCALAPPDATA%\\Temp\\houdini_temp",
+  "%USERPROFILE%\\Documents\\houdini*\\cache"
+]
+min_age_days = 14
+risk = "moderate"
+action = "recycle"
+protected_extensions = [".hip", ".hiplc", ".hipnc"]
+reason = "Houdini simulation/temp cache (master .hip/.hiplc/.hipnc scenes strictly protected)"
+"#;
+
+/// Issue #44: Safe Electron desktop app cache cleaner (Figma, Discord, Slack, Teams, VS Code).
+pub const BUILTIN_ELECTRON_PACK: &str = r#"
+[pack]
+name = "electron-desktop-apps"
+category = "electron"
+description = "Safe Chromium cache cleaner for Figma, Discord, Slack, Teams, and VS Code (never logs users out)"
+
+[[rule]]
+id = "ELC-FIGMA"
+app = "Figma"
+subcategory = "electron_figma"
+paths = [
+  "%APPDATA%\\Figma\\Cache",
+  "%APPDATA%\\Figma\\Code Cache",
+  "%APPDATA%\\Figma\\GPUCache",
+  "%APPDATA%\\Figma\\DawnCache",
+  "%APPDATA%\\Figma\\Crashpad\\reports"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Cookies", "Local Storage", "Session Storage", "IndexedDB", "Preferences"]
+reason = "Figma regenerable Chromium cache (sessions, cookies, and auth tokens untouched)"
+
+[[rule]]
+id = "ELC-DISCORD"
+app = "Discord"
+subcategory = "electron_discord"
+paths = [
+  "%APPDATA%\\discord\\Cache",
+  "%APPDATA%\\discord\\Code Cache",
+  "%APPDATA%\\discord\\GPUCache",
+  "%APPDATA%\\discord\\DawnCache",
+  "%APPDATA%\\discord\\Crashpad\\reports"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Cookies", "Local Storage", "Session Storage", "IndexedDB", "Preferences"]
+reason = "Discord regenerable Chromium cache (login sessions and tokens untouched)"
+
+[[rule]]
+id = "ELC-SLACK"
+app = "Slack"
+subcategory = "electron_slack"
+paths = [
+  "%APPDATA%\\Slack\\Cache",
+  "%APPDATA%\\Slack\\Code Cache",
+  "%APPDATA%\\Slack\\GPUCache",
+  "%APPDATA%\\Slack\\DawnCache",
+  "%APPDATA%\\Slack\\Crashpad\\reports"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Cookies", "Local Storage", "Session Storage", "IndexedDB", "Preferences"]
+reason = "Slack regenerable Chromium cache (workspace logins untouched)"
+
+[[rule]]
+id = "ELC-TEAMS"
+app = "Microsoft Teams"
+subcategory = "electron_teams"
+paths = [
+  "%APPDATA%\\Microsoft\\Teams\\Cache",
+  "%APPDATA%\\Microsoft\\Teams\\Code Cache",
+  "%APPDATA%\\Microsoft\\Teams\\GPUCache",
+  "%APPDATA%\\Microsoft\\Teams\\DawnCache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\Default\\Cache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\Default\\Code Cache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\Default\\GPUCache"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Cookies", "Local Storage", "Session Storage", "IndexedDB", "Preferences"]
+reason = "Microsoft Teams regenerable cache (sign-in sessions untouched)"
+
+[[rule]]
+id = "ELC-VSCODE"
+app = "VS Code"
+subcategory = "electron_vscode"
+paths = [
+  "%APPDATA%\\Code\\Cache",
+  "%APPDATA%\\Code\\CachedData",
+  "%APPDATA%\\Code\\CachedExtensionVSIXs",
+  "%APPDATA%\\Code\\Code Cache",
+  "%APPDATA%\\Code\\GPUCache",
+  "%APPDATA%\\Code\\DawnCache",
+  "%APPDATA%\\Code\\Crashpad\\reports"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Cookies", "Local Storage", "Session Storage", "IndexedDB", "Preferences", "User"]
+reason = "VS Code regenerable cache (User settings, keybindings, and extensions untouched)"
+"#;
+
+/// Issue #47: GPU shader cache & extracted driver installer cleaner (NVIDIA, AMD, Intel, DirectX).
+pub const BUILTIN_GPU_SHADERS_PACK: &str = r#"
+[pack]
+name = "gpu-shaders-installers"
+category = "gpu_shaders"
+description = "NVIDIA, AMD, Intel, and DirectX shader caches plus extracted GPU driver installers"
+
+[[rule]]
+id = "GPU-NVIDIA-SHADER"
+app = "NVIDIA Shader Cache"
+subcategory = "nvidia_shader_cache"
+paths = [
+  "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+  "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+  "%LOCALAPPDATA%\\NVIDIA Corporation\\NV_Cache"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+notice = "Shader rebuild notice: games will rebuild compiled shaders once on next launch."
+reason = "NVIDIA compiled shader cache (rebuilt automatically on next game launch)"
+
+[[rule]]
+id = "GPU-NVIDIA-INSTALLER"
+app = "NVIDIA Driver Installer"
+subcategory = "nvidia_installer"
+paths = ["C:\\NVIDIA"]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+reason = "Extracted NVIDIA driver installer leftovers (already installed)"
+
+[[rule]]
+id = "GPU-AMD-SHADER"
+app = "AMD Shader Cache"
+subcategory = "amd_shader_cache"
+paths = [
+  "%LOCALAPPDATA%\\AMD\\DxCache",
+  "%LOCALAPPDATA%\\AMD\\GLCache",
+  "%LOCALAPPDATA%\\AMD\\VkCache"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+notice = "Shader rebuild notice: games will rebuild compiled shaders once on next launch."
+reason = "AMD compiled shader cache (rebuilt automatically on next game launch)"
+
+[[rule]]
+id = "GPU-AMD-INSTALLER"
+app = "AMD Driver Installer"
+subcategory = "amd_installer"
+paths = ["C:\\AMD"]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+reason = "Extracted AMD driver installer leftovers (already installed)"
+
+[[rule]]
+id = "GPU-INTEL-SHADER"
+app = "Intel Shader Cache"
+subcategory = "intel_shader_cache"
+paths = ["%LOCALAPPDATA%\\Intel\\ShaderCache"]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+notice = "Shader rebuild notice: games will rebuild compiled shaders once on next launch."
+reason = "Intel GPU shader cache (rebuilt automatically on next launch)"
+
+[[rule]]
+id = "GPU-DX-SHADER"
+app = "DirectX Shader Cache"
+subcategory = "directx_shader_cache"
+paths = ["%LOCALAPPDATA%\\D3DSCache"]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+notice = "Shader rebuild notice: games will rebuild compiled shaders once on next launch."
+reason = "DirectX system shader cache (rebuilt automatically on next launch)"
+"#;
+
+/// Issue #64: Xbox App, Microsoft Store (read-only audit), Epic, Battle.net, Riot, EA & Ubisoft caches.
+pub const BUILTIN_GAMING_LAUNCHERS_PACK: &str = r#"
+[pack]
+name = "gaming-launchers"
+category = "gaming_launchers"
+description = "Read-only Xbox/WindowsApps audit plus user-writable launcher caches for Epic, Battle.net, Riot, EA, Ubisoft"
+
+[[rule]]
+id = "GAME-XBOX-AUDIT"
+app = "Xbox Games / WindowsApps"
+subcategory = "xbox_msstore_audit"
+paths = [
+  "C:\\XboxGames",
+  "C:\\Program Files\\WindowsApps"
+]
+min_age_days = 0
+risk = "advanced"
+action = "info"
+requires_admin = true
+command_preview = "Get-AppxPackage | Where-Object { $_.IsFramework -eq $false } | Select-Object Name, PackageFullName"
+reason = "Permission-protected Xbox/Microsoft Store game packages (read-only audit; uninstall via Settings > Installed Apps or Remove-AppxPackage)"
+
+[[rule]]
+id = "GAME-EPIC-CACHE"
+app = "Epic Games Launcher"
+subcategory = "epic_cache"
+paths = [
+  "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache",
+  "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache_4430",
+  "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\Logs"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Config", "SaveGames"]
+reason = "Epic Games Launcher webcache and logs (installed games and saves untouched)"
+
+[[rule]]
+id = "GAME-BNET-CACHE"
+app = "Battle.net"
+subcategory = "battlenet_cache"
+paths = [
+  "%LOCALAPPDATA%\\Battle.net\\Cache",
+  "%APPDATA%\\Battle.net\\Logs"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+reason = "Battle.net launcher cache and logs (games and sessions untouched)"
+
+[[rule]]
+id = "GAME-RIOT-CACHE"
+app = "Riot Client"
+subcategory = "riot_cache"
+paths = [
+  "%LOCALAPPDATA%\\Riot Games\\Riot Client\\Logs",
+  "%LOCALAPPDATA%\\Riot Games\\Riot Client\\Cache"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["Config", "Data"]
+reason = "Riot Client logs and cache (game installs and login data untouched)"
+
+[[rule]]
+id = "GAME-EA-CACHE"
+app = "EA App"
+subcategory = "ea_cache"
+paths = [
+  "%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\Cache",
+  "%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\Logs"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+reason = "EA App launcher cache and logs (game installs and saves untouched)"
+
+[[rule]]
+id = "GAME-UBISOFT-CACHE"
+app = "Ubisoft Connect"
+subcategory = "ubisoft_cache"
+paths = [
+  "%LOCALAPPDATA%\\Ubisoft Game Launcher\\cache",
+  "%LOCALAPPDATA%\\Ubisoft Game Launcher\\logs"
+]
+min_age_days = 7
+risk = "safe"
+action = "recycle"
+exclude_names = ["savegames"]
+reason = "Ubisoft Connect launcher cache and logs (savegames and installs untouched)"
+"#;
+
+pub fn builtin_rule_packs() -> Vec<RulePack> {
+    [
+        BUILTIN_IDE_SDK_PACK,
+        BUILTIN_CREATIVE_3D_PACK,
+        BUILTIN_ELECTRON_PACK,
+        BUILTIN_GPU_SHADERS_PACK,
+        BUILTIN_GAMING_LAUNCHERS_PACK,
+    ]
+    .iter()
+    .filter_map(|src| parse_rule_pack(src).ok())
+    .collect()
+}
+
+pub fn scan_builtin_pack(pack_src: &str, opts: &CleanerOptions) -> CleanerScanReport {
+    match parse_rule_pack(pack_src) {
+        Ok(pack) => scan_rule_pack(&pack, opts, None),
+        Err(_) => CleanerScanReport {
+            cleaner: "rules".to_string(),
+            min_age_days: opts.min_age_days.unwrap_or(0),
+            scanned_roots: Vec::new(),
+            total_cleanable_bytes: 0,
+            total_cleanable_mb: 0.0,
+            item_count: 0,
+            info_items: Vec::new(),
+            items: Vec::new(),
+            notes: vec!["Failed to parse built-in rule pack".to_string()],
+        },
+    }
+}
+
+pub fn scan_community_rules(opts: &CleanerOptions) -> Vec<CleanerScanReport> {
+    load_community_rule_packs(None)
+        .iter()
+        .map(|pack| scan_rule_pack(pack, opts, None))
+        .collect()
+}
