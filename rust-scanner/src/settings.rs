@@ -18,6 +18,14 @@ fn default_font_scale() -> u16 {
     DEFAULT_FONT_SCALE
 }
 
+fn default_tray_alert_threshold_gb() -> u32 {
+    crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB
+}
+
+fn default_tray_alert_interval_hours() -> u32 {
+    crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AtlasSettings {
     /// User exclusion paths and glob patterns (e.g. `D:\Important`, `*.psd`, `C:\Work\**\secrets`).
@@ -39,6 +47,15 @@ pub struct AtlasSettings {
     /// explicit unlock + per-batch typed confirmation phrase).
     #[serde(default)]
     pub danger_mode_enabled: bool,
+    /// Opt-in Windows System Tray scheduled read-only growth alerts (#54, disabled by default).
+    #[serde(default)]
+    pub tray_alerts_enabled: bool,
+    /// Growth threshold in GB before triggering a read-only Windows Toast alert (#54).
+    #[serde(default = "default_tray_alert_threshold_gb")]
+    pub tray_alert_threshold_gb: u32,
+    /// Scheduled read-only check interval in hours when `--tray` mode is running (#54).
+    #[serde(default = "default_tray_alert_interval_hours")]
+    pub tray_alert_interval_hours: u32,
 }
 
 impl Default for AtlasSettings {
@@ -50,6 +67,9 @@ impl Default for AtlasSettings {
             font_scale: DEFAULT_FONT_SCALE,
             reduced_motion: false,
             danger_mode_enabled: false,
+            tray_alerts_enabled: false,
+            tray_alert_threshold_gb: crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB,
+            tray_alert_interval_hours: crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS,
         }
     }
 }
@@ -59,6 +79,11 @@ impl AtlasSettings {
     pub fn sanitize(mut self) -> Self {
         self.font_scale = self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
         self.min_project_age_days = self.min_project_age_days.clamp(1, 3650);
+        self.tray_alert_threshold_gb = self.tray_alert_threshold_gb.clamp(
+            crate::platform::tray::MIN_GROWTH_ALERT_THRESHOLD_GB,
+            crate::platform::tray::MAX_GROWTH_ALERT_THRESHOLD_GB,
+        );
+        self.tray_alert_interval_hours = self.tray_alert_interval_hours.clamp(1, 168);
 
         let mut seen_ex = HashSet::new();
         self.exclusions = self
@@ -285,6 +310,7 @@ mod tests {
             font_scale: 200, // should clamp to 150
             reduced_motion: true,
             danger_mode_enabled: false,
+            ..AtlasSettings::default()
         };
         let saved = save_settings(&dir, &input).expect("save settings");
         assert_eq!(saved.font_scale, 150);

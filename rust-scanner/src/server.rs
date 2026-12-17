@@ -385,6 +385,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/apps/leftovers/reg-remove",
             post(api_apps_leftovers_reg_remove),
         )
+        .route("/api/platform/info", get(api_platform_info))
+        .route(
+            "/api/platform/context-menu",
+            get(api_platform_context_menu_get).post(api_platform_context_menu_set),
+        )
+        .route(
+            "/api/platform/growth-check",
+            post(api_platform_growth_check),
+        )
+        .route(
+            "/api/ai/config",
+            get(api_ai_config_get).put(api_ai_config_put),
+        )
+        .route("/api/ai/preview", post(api_ai_preview))
+        .route("/api/ai/analyze", post(api_ai_analyze))
+        .route("/api/adb/devices", get(api_adb_devices))
+        .route("/api/adb/scan", post(api_adb_scan))
+        .route("/api/adb/clean", post(api_adb_clean))
         .fallback(serve_embedded_spa)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1999,6 +2017,211 @@ async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: Uri) -> Res
         Json(json!({"message": "ATLAS API running (dashboard assets not embedded)."})),
     )
         .into_response()
+}
+
+// ============================================================================
+// Platform, Desktop Shell, BYO-LLM Advisor, and Android ADB Endpoints
+// (#54, #56, #59, #61, #66, #67, #68)
+// ============================================================================
+
+async fn api_platform_info() -> Json<Value> {
+    let platform = crate::platform::current_platform();
+    let desktop = crate::platform::desktop::detect_desktop_runtime();
+    let context_menu = crate::platform::context_menu::context_menu_status();
+    let native_cleaners = crate::platform::scan_current_platform_cleaners();
+    Json(json!({
+        "platform": platform,
+        "desktop_runtime": desktop,
+        "context_menu": context_menu,
+        "native_cleaners": native_cleaners,
+    }))
+}
+
+async fn api_platform_context_menu_get() -> Json<Value> {
+    Json(
+        serde_json::to_value(crate::platform::context_menu::context_menu_status())
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+struct ContextMenuToggleReq {
+    enabled: bool,
+}
+
+async fn api_platform_context_menu_set(
+    Json(req): Json<ContextMenuToggleReq>,
+) -> (StatusCode, Json<Value>) {
+    let res = if req.enabled {
+        match std::env::current_exe() {
+            Ok(exe) => crate::platform::context_menu::register_context_menu(&exe),
+            Err(e) => Err(format!("Failed to resolve executable path: {}", e)),
+        }
+    } else {
+        crate::platform::context_menu::unregister_context_menu()
+    };
+    match res {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(status).unwrap_or_default()),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GrowthCheckReq {
+    #[serde(default)]
+    threshold_gb: Option<f64>,
+    #[serde(default)]
+    notify: bool,
+}
+
+async fn api_platform_growth_check(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GrowthCheckReq>,
+) -> Json<Value> {
+    let settings = load_settings(&state.data_dir);
+    let threshold = req
+        .threshold_gb
+        .unwrap_or(settings.tray_alert_threshold_gb as f64);
+    let base_url = format!("http://{}:{}", state.host, state.port);
+    let report =
+        crate::platform::tray::evaluate_growth_alert(&state.data_dir, threshold, &base_url);
+    let mut toast_error: Option<String> = None;
+    if req.notify && report.triggered {
+        if let Err(e) = crate::platform::tray::send_growth_toast(&report) {
+            toast_error = Some(e);
+        }
+    }
+    Json(json!({
+        "report": report,
+        "toast_sent": req.notify && report.triggered && toast_error.is_none(),
+        "toast_error": toast_error,
+    }))
+}
+
+async fn api_ai_config_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = crate::ai_advisor::load_ai_config(&state.data_dir);
+    Json(serde_json::to_value(cfg).unwrap_or_default())
+}
+
+async fn api_ai_config_put(
+    State(state): State<Arc<AppState>>,
+    Json(update): Json<crate::ai_advisor::AiConfigUpdate>,
+) -> (StatusCode, Json<Value>) {
+    match crate::ai_advisor::save_ai_config(&state.data_dir, &update) {
+        Ok(cfg) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(cfg).unwrap_or_default()),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiPreviewReq {
+    paths: Vec<String>,
+    #[serde(default)]
+    question: Option<String>,
+}
+
+async fn api_ai_preview(Json(req): Json<AiPreviewReq>) -> Json<Value> {
+    let preview = crate::ai_advisor::build_metadata_preview(&req.paths, req.question.as_deref());
+    Json(serde_json::to_value(preview).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct AiAnalyzeReq {
+    paths: Vec<String>,
+    #[serde(default)]
+    question: Option<String>,
+    #[serde(default)]
+    confirmed_preview: bool,
+}
+
+async fn api_ai_analyze(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AiAnalyzeReq>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::ai_advisor::analyze_with_llm(
+            &data_dir,
+            &req.paths,
+            req.question.as_deref(),
+            req.confirmed_preview,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(reply)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(reply).unwrap_or_default()),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("AI worker failed: {}", e) })),
+        ),
+    }
+}
+
+async fn api_adb_devices() -> (StatusCode, Json<Value>) {
+    match tokio::task::spawn_blocking(crate::adb::list_adb_devices).await {
+        Ok(Ok(devices)) => (StatusCode::OK, Json(json!({ "devices": devices }))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("ADB worker failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdbScanReq {
+    serial: String,
+}
+
+async fn api_adb_scan(Json(req): Json<AdbScanReq>) -> (StatusCode, Json<Value>) {
+    match tokio::task::spawn_blocking(move || crate::adb::scan_android_storage(&req.serial)).await {
+        Ok(Ok(report)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(report).unwrap_or_default()),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("ADB scan worker failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdbCleanReq {
+    serial: String,
+    paths: Vec<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn api_adb_clean(Json(req): Json<AdbCleanReq>) -> (StatusCode, Json<Value>) {
+    match tokio::task::spawn_blocking(move || {
+        crate::adb::clean_android_paths(&req.serial, &req.paths, req.confirm)
+    })
+    .await
+    {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_default()),
+        ),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("ADB clean worker failed: {}", e) })),
+        ),
+    }
 }
 
 #[cfg(test)]
