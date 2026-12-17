@@ -1366,8 +1366,8 @@ mod tests {
         let target = base.join("important.txt");
         fs::write(&target, "data").unwrap();
 
-        let err = check_deletable(&target)
-            .expect_err("Broken .git must fail-closed and block deletion");
+        let err =
+            check_deletable(&target).expect_err("Broken .git must fail-closed and block deletion");
         assert_eq!(err.code, "git_status_unavailable");
         assert_has_en_and_ar(&err.message);
 

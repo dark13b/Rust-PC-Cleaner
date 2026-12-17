@@ -766,7 +766,9 @@ mod tests {
     fn cloud_placeholder_attribute_filtering_detects_all_placeholder_flags() {
         assert!(!is_cloud_placeholder_attr(0x20)); // FILE_ATTRIBUTE_ARCHIVE
         assert!(is_cloud_placeholder_attr(FILE_ATTRIBUTE_OFFLINE.0));
-        assert!(is_cloud_placeholder_attr(FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG));
+        assert!(is_cloud_placeholder_attr(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
+        ));
         assert!(is_cloud_placeholder_attr(
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
         ));

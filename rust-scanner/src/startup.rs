@@ -1014,7 +1014,10 @@ pub fn toggle_startup_entry(
     let root = RegKey::predef(scope.hkey());
     let original_path = match scope {
         StartupScope::StartupFolderUser | StartupScope::StartupFolderCommon => {
-            if trimmed_name.contains('\\') || trimmed_name.contains('/') || trimmed_name.contains("..") {
+            if trimmed_name.contains('\\')
+                || trimmed_name.contains('/')
+                || trimmed_name.contains("..")
+            {
                 return Err("Invalid startup folder shortcut name".to_string());
             }
             let folder = startup_folder_path(scope)

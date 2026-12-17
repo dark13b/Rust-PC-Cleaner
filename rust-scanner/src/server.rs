@@ -2766,20 +2766,12 @@ mod tests {
         );
         // Normal delta: 20 MB read, 10 MB write over 2.0s -> (10.0, 5.0) MB/s
         assert_eq!(
-            compute_disk_throughput_mb_s(
-                Some((100 * mb, 50 * mb)),
-                Some((120 * mb, 60 * mb)),
-                2.0
-            ),
+            compute_disk_throughput_mb_s(Some((100 * mb, 50 * mb)), Some((120 * mb, 60 * mb)), 2.0),
             (10.0, 5.0)
         );
         // Counter wraparound / reset (curr < prev) -> safely clamps to 0.0
         assert_eq!(
-            compute_disk_throughput_mb_s(
-                Some((500 * mb, 300 * mb)),
-                Some((10 * mb, 5 * mb)),
-                1.0
-            ),
+            compute_disk_throughput_mb_s(Some((500 * mb, 300 * mb)), Some((10 * mb, 5 * mb)), 1.0),
             (0.0, 0.0)
         );
     }

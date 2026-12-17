@@ -1620,9 +1620,8 @@ pub fn validate_duplicate_group_recycle(
     }
 
     let dups = load_json(data_dir, "duplicates.json");
-    let group_files: Vec<String> = if let Some(group) = dups["verified_groups"]
-        .as_array()
-        .and_then(|groups| {
+    let group_files: Vec<String> = if let Some(group) =
+        dups["verified_groups"].as_array().and_then(|groups| {
             groups
                 .iter()
                 .find(|g| g["hash_sha256"].as_str() == Some(hash_clean))
@@ -1635,13 +1634,11 @@ pub fn validate_duplicate_group_recycle(
                     .collect()
             })
             .unwrap_or_default()
-    } else if let Some(folder_group) = dups["duplicate_folders"]
-        .as_array()
-        .and_then(|groups| {
-            groups
-                .iter()
-                .find(|g| g["merkle_hash"].as_str() == Some(hash_clean))
-        }) {
+    } else if let Some(folder_group) = dups["duplicate_folders"].as_array().and_then(|groups| {
+        groups
+            .iter()
+            .find(|g| g["merkle_hash"].as_str() == Some(hash_clean))
+    }) {
         folder_group["folders"]
             .as_array()
             .map(|arr| {

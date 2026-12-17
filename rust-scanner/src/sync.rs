@@ -376,14 +376,11 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                             pruned_groups += 1;
                             continue;
                         }
-                        let total_bytes = fg
-                            .get("total_bytes")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
+                        let total_bytes =
+                            fg.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
                         let rec_bytes = total_bytes.saturating_mul((kept_folders.len() - 1) as u64);
                         fg["recoverable_bytes"] = json!(rec_bytes);
-                        fg["recoverable_mb"] =
-                            json!(round_dp((rec_bytes as f64) / 1_048_576.0, 2));
+                        fg["recoverable_mb"] = json!(round_dp((rec_bytes as f64) / 1_048_576.0, 2));
                         fg["folders"] = Value::Array(kept_folders);
                     }
                     new_df.push(fg);
@@ -422,17 +419,20 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .and_then(|v| v.as_array())
                     .map(|a| a.len());
 
-                let df_summary = dups.get("duplicate_folders").and_then(|v| v.as_array()).map(|arr| {
-                    let rec: u64 = arr
-                        .iter()
-                        .map(|g| {
-                            g.get("recoverable_bytes")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                        })
-                        .sum();
-                    (arr.len(), rec)
-                });
+                let df_summary = dups
+                    .get("duplicate_folders")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        let rec: u64 = arr
+                            .iter()
+                            .map(|g| {
+                                g.get("recoverable_bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            })
+                            .sum();
+                        (arr.len(), rec)
+                    });
 
                 if !dups.get("summary").map(|v| v.is_object()).unwrap_or(false) {
                     dups["summary"] = json!({});

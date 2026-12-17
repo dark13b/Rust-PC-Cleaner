@@ -2110,8 +2110,9 @@ pub fn find_duplicate_folders_from_stats(
         .into_iter()
         .filter(|(_, dirs)| dirs.len() >= 2)
         .collect();
-    candidate_buckets
-        .sort_by_key(|((bytes, _), dirs)| std::cmp::Reverse(bytes.saturating_mul(dirs.len() as u64 - 1)));
+    candidate_buckets.sort_by_key(|((bytes, _), dirs)| {
+        std::cmp::Reverse(bytes.saturating_mul(dirs.len() as u64 - 1))
+    });
     candidate_buckets.truncate(max_candidate_buckets);
 
     let candidate_dirs: Vec<String> = candidate_buckets
