@@ -6,11 +6,18 @@ use atlas_scanner::server::{build_router, spawn_usn_delta_producer, AppState};
 use std::env;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
+use std::process::Command;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8742;
+
+fn open_url_in_browser(url: &str) {
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
 
 /// Probe `http://127.0.0.1:<port>/api/health` with a 500ms timeout to detect an existing ATLAS instance.
 async fn is_atlas_already_running(port: u16) -> bool {
@@ -171,7 +178,7 @@ async fn main() {
                             &dd,
                         );
                     } else {
-                        let _ = open::that(&existing_url);
+                        open_url_in_browser(&existing_url);
                     }
                 }
                 return;
@@ -279,7 +286,7 @@ async fn main() {
                                 &tray_data_dir,
                             );
                         } else {
-                            let _ = open::that(&tray_url);
+                            open_url_in_browser(&tray_url);
                         }
                     }
                     atlas_scanner::platform::tray::TrayAction::QuickScan => {
@@ -323,7 +330,7 @@ async fn main() {
             if desktop_mode {
                 let _ = atlas_scanner::platform::desktop::launch_desktop_window(&open_url, &dd);
             } else {
-                let _ = open::that(&open_url);
+                open_url_in_browser(&open_url);
             }
         });
     }

@@ -127,7 +127,7 @@ struct SafeRecycleProgressSink {
     recycled_verified: Arc<AtomicBool>,
 }
 
-impl IFileOperationProgressSink_Impl for SafeRecycleProgressSink_Impl {
+impl IFileOperationProgressSink_Impl for SafeRecycleProgressSink {
     fn StartOperations(&self) -> windows::core::Result<()> {
         Ok(())
     }

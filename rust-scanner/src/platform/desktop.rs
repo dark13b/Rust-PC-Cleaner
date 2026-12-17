@@ -208,9 +208,33 @@ pub fn launch_desktop_window(url: &str, data_dir: &Path) -> Result<DesktopRuntim
             .map_err(|e| format!("Failed to spawn native desktop shell '{}': {}", exe, e))?;
         Ok(info)
     } else {
-        open::that(url).map_err(|e| format!("Failed to open browser fallback: {}", e))?;
+        open_browser_fallback(url)?;
         Ok(info)
     }
+}
+
+fn open_browser_fallback(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.spawn()
+        .map_err(|e| format!("Failed to open browser fallback: {}", e))?;
+    Ok(())
 }
 
 #[cfg(test)]
