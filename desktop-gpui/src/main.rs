@@ -7,8 +7,9 @@ use atlas_scanner::cleaners::AllCleanersReport;
 use backend::{
     can_select_duplicate_copy, execute_recycle_preview, generate_ai_metadata_preview,
     ignore_dup_group, load_snapshot, persist_settings, preview_duplicate_group_recycle,
-    preview_recycle_paths, run_cleaners_scan, run_full_storage_scan, toggle_ai_advisor,
-    undo_session, undo_single_item, AtlasSnapshot, LaunchConfig, RecyclePreview,
+    preview_duplicate_groups_recycle, preview_recycle_paths, prune_cleaners_report,
+    run_cleaners_scan, run_full_storage_scan, toggle_ai_advisor, undo_session, undo_single_item,
+    AtlasSnapshot, LaunchConfig, RecyclePreview,
 };
 use gpui::{
     actions, div, prelude::*, px, size, App, Application, Bounds, Context, FocusHandle, KeyBinding,
@@ -109,6 +110,7 @@ pub struct AtlasDesktopApp {
     pub high_contrast: bool,
     pub snapshot: AtlasSnapshot,
     pub cleaners_report: Option<AllCleanersReport>,
+    pub selected_storage_paths: HashSet<String>,
     pub selected_cleaner_paths: HashSet<String>,
     /// Selected paths per duplicate group hash (strictly enforced to keep >= 1 copy).
     pub selected_dup_paths: HashMap<String, HashSet<String>>,
@@ -135,6 +137,7 @@ impl AtlasDesktopApp {
             high_contrast: false,
             snapshot,
             cleaners_report: None,
+            selected_storage_paths: HashSet::new(),
             selected_cleaner_paths: HashSet::new(),
             selected_dup_paths: HashMap::new(),
             pending_preview: None,
@@ -286,7 +289,26 @@ impl AtlasDesktopApp {
             .get(group_hash)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
+        if selected.is_empty() {
+            self.set_notice(
+                true,
+                "Select at least one duplicate copy first, or click 'Select Redundant'.",
+            );
+            cx.notify();
+            return;
+        }
         match preview_duplicate_group_recycle(&self.config.data_dir, group_hash, &selected) {
+            Ok(preview) => {
+                self.pending_preview = Some(preview);
+                self.notice = None;
+            }
+            Err(e) => self.set_notice(true, e),
+        }
+        cx.notify();
+    }
+
+    pub fn open_all_duplicates_dry_run(&mut self, cx: &mut Context<Self>) {
+        match preview_duplicate_groups_recycle(&self.config.data_dir, &self.selected_dup_paths) {
             Ok(preview) => {
                 self.pending_preview = Some(preview);
                 self.notice = None;
@@ -320,10 +342,28 @@ impl AtlasDesktopApp {
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
                 app.snapshot = outcome.1;
-                app.selected_cleaner_paths.clear();
-                app.selected_dup_paths.clear();
                 match outcome.0 {
-                    Ok(msg) => app.set_notice(false, msg),
+                    Ok(exec) => {
+                        let recycled_lower: HashSet<String> = exec
+                            .succeeded_paths
+                            .iter()
+                            .map(|p| p.trim().to_ascii_lowercase())
+                            .collect();
+                        app.selected_storage_paths
+                            .retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
+                        app.selected_cleaner_paths
+                            .retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
+                        for paths in app.selected_dup_paths.values_mut() {
+                            paths.retain(|p| {
+                                !recycled_lower.contains(&p.trim().to_ascii_lowercase())
+                            });
+                        }
+                        app.selected_dup_paths.retain(|_, paths| !paths.is_empty());
+                        if let Some(report) = app.cleaners_report.as_mut() {
+                            prune_cleaners_report(report, &exec.succeeded_paths);
+                        }
+                        app.set_notice(false, exec.summary_message);
+                    }
                     Err(err) => app.set_notice(true, err),
                 }
                 cx.notify();
@@ -403,6 +443,83 @@ impl AtlasDesktopApp {
             self.selected_cleaner_paths.insert(path.to_string());
         }
         cx.notify();
+    }
+
+    pub fn clear_cleaner_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_cleaner_paths.clear();
+        cx.notify();
+    }
+
+    pub fn select_all_safe_cleaners(&mut self, cx: &mut Context<Self>) {
+        self.selected_cleaner_paths.clear();
+        if let Some(report) = &self.cleaners_report {
+            for cat in &report.reports {
+                for item in &cat.items {
+                    if item.risk == "safe"
+                        && !item.info_only
+                        && !item.requires_admin
+                        && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
+                    {
+                        self.selected_cleaner_paths.insert(item.path.clone());
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_storage_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.selected_storage_paths.remove(path) {
+            self.selected_storage_paths.insert(path.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn clear_storage_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_storage_paths.clear();
+        cx.notify();
+    }
+
+    pub fn select_all_redundant_duplicates(&mut self, cx: &mut Context<Self>) {
+        let mut next: HashMap<String, HashSet<String>> = HashMap::new();
+        for group in &self.snapshot.duplicate_groups {
+            if group.files.len() < 2 {
+                continue;
+            }
+            let keep_idx = group
+                .files
+                .iter()
+                .position(|f| f.is_recommended_keep)
+                .unwrap_or(0);
+            let mut set = HashSet::new();
+            for (idx, file) in group.files.iter().enumerate() {
+                if idx != keep_idx {
+                    set.insert(file.path.clone());
+                }
+            }
+            if !set.is_empty() {
+                next.insert(group.hash.clone(), set);
+            }
+        }
+        self.selected_dup_paths = next;
+        cx.notify();
+    }
+
+    pub fn clear_duplicate_selections(&mut self, cx: &mut Context<Self>) {
+        self.selected_dup_paths.clear();
+        cx.notify();
+    }
+
+    pub fn total_selected_duplicates(&self) -> (usize, usize) {
+        let mut files = 0usize;
+        let mut groups = 0usize;
+        for set in self.selected_dup_paths.values() {
+            if !set.is_empty() {
+                files += set.len();
+                groups += 1;
+            }
+        }
+        (files, groups)
     }
 
     pub fn trigger_undo_session(&mut self, session_id: String, cx: &mut Context<Self>) {
@@ -633,6 +750,10 @@ impl Render for AtlasDesktopApp {
                             .overflow_y_scroll()
                             .p(px(24.0))
                             .child(views::render_active_view(self, palette, cx)),
+                    )
+                    .when_some(
+                        views::render_selection_action_bar(self, palette, cx),
+                        |el, bar| el.child(bar),
                     ),
             )
             .when_some(self.pending_preview.clone(), |el, preview| {

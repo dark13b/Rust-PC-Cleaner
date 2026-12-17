@@ -26,6 +26,7 @@ fn badge_colors(tone: BadgeTone, p: ThemePalette) -> (Rgba, Rgba, Rgba) {
 fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, p: ThemePalette) -> Div {
     let (bg, fg, border) = badge_colors(tone, p);
     div()
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(3.0))
         .rounded(px(999.0))
@@ -92,6 +93,7 @@ fn primary_button(
 ) -> gpui::Stateful<Div> {
     div()
         .id(id.into())
+        .flex_shrink_0()
         .px(px(14.0))
         .py(px(8.0))
         .rounded(px(12.0))
@@ -112,6 +114,7 @@ fn secondary_button(
 ) -> gpui::Stateful<Div> {
     div()
         .id(id.into())
+        .flex_shrink_0()
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(12.0))
@@ -138,6 +141,7 @@ fn danger_button(
     };
     div()
         .id(id.into())
+        .flex_shrink_0()
         .px(px(14.0))
         .py(px(8.0))
         .rounded(px(12.0))
@@ -160,6 +164,7 @@ fn subtle_button(
     let (bg, fg, border) = badge_colors(tone, p);
     div()
         .id(id.into())
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(10.0))
@@ -1502,6 +1507,8 @@ fn render_storage(
         for (idx, folder) in app.snapshot.largest_dirs.iter().take(15).enumerate() {
             let bar_w = ((folder.bytes as f64 / max_dir_bytes as f64) * 260.0).max(8.0) as f32;
             let bar_color = p.treemap_bars[idx % p.treemap_bars.len()];
+            let is_sel = app.selected_storage_paths.contains(&folder.path);
+            let path_for_sel = folder.path.clone();
             let path_for_btn = folder.path.clone();
             folder_rows = folder_rows.child(
                 div()
@@ -1512,81 +1519,114 @@ fn render_storage(
                     .gap(px(12.0))
                     .p(px(12.0))
                     .rounded(px(12.0))
-                    .bg(p.bg_surface_alt)
+                    .bg(if is_sel {
+                        p.accent_soft
+                    } else {
+                        p.bg_surface_alt
+                    })
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(if is_sel { p.border_strong } else { p.border })
                     .child(
                         div()
+                            .id(SharedString::from(format!("st-dir-sel-{}", idx)))
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
                             .flex_1()
-                            .gap(px(5.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_storage_path(&path_for_sel, cx);
+                            }))
+                            .child(pill_badge(
+                                if is_sel { "[x]" } else { "[ ]" },
+                                if is_sel {
+                                    BadgeTone::Amber
+                                } else {
+                                    BadgeTone::Neutral
+                                },
+                                p,
+                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(short_folder_name(&folder.path)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(folder.path.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .w(px(260.0))
-                                            .h(px(7.0))
-                                            .rounded(px(999.0))
-                                            .bg(p.track_bg)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .w(px(bar_w))
-                                                    .h_full()
-                                                    .rounded(px(999.0))
-                                                    .bg(bar_color),
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(short_folder_name(&folder.path)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(folder.path.clone()),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(format_bytes(folder.bytes)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(format!("{} files", folder.files)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(220.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.track_bg)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .w(px(bar_w.min(220.0)))
+                                                            .h_full()
+                                                            .rounded(px(999.0))
+                                                            .bg(bar_color),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(format_bytes(folder.bytes)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("{} files", folder.files)),
+                                            ),
                                     ),
                             ),
                     )
                     .child(
-                        subtle_button(
-                            format!("prev-dir-{}", idx),
-                            "Dry-Run Recycle",
-                            BadgeTone::Amber,
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_dry_run_preview(vec![path_for_btn.clone()], "Top Folder", cx);
-                        })),
+                        subtle_button(format!("prev-dir-{}", idx), "Recycle", BadgeTone::Coral, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_dry_run_preview(
+                                    vec![path_for_btn.clone()],
+                                    "Top Folder",
+                                    cx,
+                                );
+                            })),
                     ),
             );
         }
@@ -1602,6 +1642,8 @@ fn render_storage(
         );
     } else {
         for (idx, f) in app.snapshot.largest_files.iter().take(12).enumerate() {
+            let is_sel = app.selected_storage_paths.contains(&f.path);
+            let path_for_sel = f.path.clone();
             let path_for_btn = f.path.clone();
             file_rows = file_rows.child(
                 div()
@@ -1612,58 +1654,89 @@ fn render_storage(
                     .gap(px(12.0))
                     .p(px(12.0))
                     .rounded(px(12.0))
-                    .bg(p.bg_surface_alt)
+                    .bg(if is_sel {
+                        p.accent_soft
+                    } else {
+                        p.bg_surface_alt
+                    })
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(if is_sel { p.border_strong } else { p.border })
                     .child(
                         div()
+                            .id(SharedString::from(format!("st-file-sel-{}", idx)))
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
                             .flex_1()
-                            .gap(px(3.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_storage_path(&path_for_sel, cx);
+                            }))
+                            .child(pill_badge(
+                                if is_sel { "[x]" } else { "[ ]" },
+                                if is_sel {
+                                    BadgeTone::Amber
+                                } else {
+                                    BadgeTone::Neutral
+                                },
+                                p,
+                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .gap(px(3.0))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(f.name.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(f.name.clone()),
+                                            )
+                                            .child(pill_badge(
+                                                f.category.clone(),
+                                                BadgeTone::Neutral,
+                                                p,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.accent_text)
+                                                    .child(format!("{:.1} MB", f.mb)),
+                                            ),
                                     )
-                                    .child(pill_badge(f.category.clone(), BadgeTone::Neutral, p))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.accent_text)
-                                            .child(format!("{:.1} MB", f.mb)),
+                                            .text_color(p.text_muted)
+                                            .child(f.path.clone()),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(f.path.clone()),
                             ),
                     )
                     .child(
-                        subtle_button(
-                            format!("prev-file-{}", idx),
-                            "Dry-Run Recycle",
-                            BadgeTone::Amber,
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_dry_run_preview(
-                                vec![path_for_btn.clone()],
-                                "Largest File",
-                                cx,
-                            );
-                        })),
+                        subtle_button(format!("prev-file-{}", idx), "Recycle", BadgeTone::Coral, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_dry_run_preview(
+                                    vec![path_for_btn.clone()],
+                                    "Largest File",
+                                    cx,
+                                );
+                            })),
                     ),
             );
         }
@@ -1815,6 +1888,9 @@ fn render_duplicates(
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .gap(px(10.0))
                                 .child(pill_badge(
                                     checkbox_label,
@@ -1827,6 +1903,8 @@ fn render_duplicates(
                                 ))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .text_xs()
                                         .text_color(p.text_primary)
                                         .child(f.path.clone()),
@@ -1909,16 +1987,25 @@ fn render_duplicates(
                                             this.select_redundant_duplicates(&hash_select_red, cx);
                                         })),
                                     )
-                                    .child(
-                                        primary_button(
+                                    .child(if selected_count > 0 {
+                                        danger_button(
                                             format!("dup-prev-{}", g_idx),
-                                            "Dry-Run Recycle",
+                                            format!("Preview Recycle ({})", selected_count),
                                             p,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_duplicate_dry_run(&hash_preview, cx);
-                                        })),
-                                    )
+                                        }))
+                                    } else {
+                                        primary_button(
+                                            format!("dup-prev-{}", g_idx),
+                                            "Preview Recycle",
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_duplicate_dry_run(&hash_preview, cx);
+                                        }))
+                                    })
                                     .child(
                                         secondary_button(
                                             format!("dup-ign-{}", g_idx),
@@ -1936,6 +2023,35 @@ fn render_duplicates(
         }
     }
 
+    let (total_dup_selected, total_dup_groups) = app.total_selected_duplicates();
+    let dup_header_actions = if app.snapshot.duplicate_groups.is_empty() {
+        Some(pill_badge("Safety Guard Active", BadgeTone::Blue, p))
+    } else {
+        let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).child(
+            secondary_button("dup-select-all-red", "Select All Redundant", p).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.select_all_redundant_duplicates(cx);
+                }),
+            ),
+        );
+        if total_dup_selected > 0 {
+            actions = actions.child(
+                danger_button(
+                    "dup-preview-all-top",
+                    format!(
+                        "Preview Recycle ({} in {}g)",
+                        total_dup_selected, total_dup_groups
+                    ),
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_all_duplicates_dry_run(cx);
+                })),
+            );
+        }
+        Some(actions)
+    };
+
     div()
         .flex()
         .flex_col()
@@ -1944,7 +2060,7 @@ fn render_duplicates(
             bento_card(p).child(card_header(
                 "Verified Exact Duplicates (BLAKE3)",
                 Some("Keep-at-least-one guard is strictly enforced in both UI selection and atlas_scanner::action::validate_duplicate_group_recycle."),
-                Some(pill_badge("Safety Guard Active", BadgeTone::Blue, p)),
+                dup_header_actions,
                 p,
             )),
         )
@@ -1985,23 +2101,39 @@ fn render_cleaners(
                 div()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap(px(8.0))
                     .child(
                         secondary_button("cln-scan", "Scan Cleaners", p)
                             .on_click(cx.listener(|this, _, _, cx| this.trigger_cleaners_scan(cx))),
                     )
-                    .child(
-                        primary_button(
+                    .when(app.cleaners_report.is_some(), |el| {
+                        el.child(
+                            secondary_button("cln-select-safe", "Select Safe", p).on_click(
+                                cx.listener(|this, _, _, cx| this.select_all_safe_cleaners(cx)),
+                            ),
+                        )
+                    })
+                    .child(if selected_count > 0 {
+                        danger_button(
                             "cln-preview",
-                            format!("Dry-Run Preview ({})", selected_count),
+                            format!("Preview Recycle ({})", selected_count),
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let paths: Vec<String> =
                                 this.selected_cleaner_paths.iter().cloned().collect();
                             this.open_dry_run_preview(paths, "Cleaners Selection", cx);
-                        })),
-                    ),
+                        }))
+                    } else {
+                        secondary_button("cln-preview", "Preview Recycle (0)", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let paths: Vec<String> =
+                                    this.selected_cleaner_paths.iter().cloned().collect();
+                                this.open_dry_run_preview(paths, "Cleaners Selection", cx);
+                            }),
+                        )
+                    }),
             ),
     );
 
@@ -2056,6 +2188,8 @@ fn render_cleaners(
                                 .flex()
                                 .flex_col()
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .gap(px(2.0))
                                 .child(
                                     div()
@@ -2160,6 +2294,8 @@ fn render_history(
                                 .flex()
                                 .flex_col()
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .gap(px(2.0))
                                 .child(
                                     div()
@@ -2507,17 +2643,156 @@ fn render_settings(
         )
 }
 
+/// Always-visible sticky bottom action bar rendered outside the scroll container
+/// whenever 1+ items are selected on Storage Explorer, Duplicates, or Cleaners.
+pub fn render_selection_action_bar(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<Div> {
+    let (count, summary_line, tab) = match app.active_tab {
+        NavTab::Storage => {
+            let n = app.selected_storage_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                format!(
+                    "{} storage item(s) selected · Dry-run preview before Recycle Bin",
+                    n
+                ),
+                NavTab::Storage,
+            )
+        }
+        NavTab::Duplicates => {
+            let (n, groups) = app.total_selected_duplicates();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                format!(
+                    "{} duplicate copy/copies selected across {} group(s) · Keep-at-least-1 enforced",
+                    n, groups
+                ),
+                NavTab::Duplicates,
+            )
+        }
+        NavTab::Cleaners => {
+            let n = app.selected_cleaner_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                format!(
+                    "{} cleaner item(s) selected · Dry-run preview before Recycle Bin",
+                    n
+                ),
+                NavTab::Cleaners,
+            )
+        }
+        _ => return None,
+    };
+
+    let bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(24.0))
+        .py(px(12.0))
+        .bg(p.bg_surface)
+        .border_color(p.border_strong)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .min_w_0()
+                .child(pill_badge(
+                    format!("{} selected", count),
+                    BadgeTone::Coral,
+                    p,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(summary_line),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    secondary_button("sticky-clear-selection", "Clear", p).on_click(cx.listener(
+                        move |this, _, _, cx| match tab {
+                            NavTab::Storage => this.clear_storage_selection(cx),
+                            NavTab::Duplicates => this.clear_duplicate_selections(cx),
+                            NavTab::Cleaners => this.clear_cleaner_selection(cx),
+                            _ => {}
+                        },
+                    )),
+                )
+                .child(
+                    danger_button(
+                        "sticky-preview-recycle",
+                        format!("Preview Recycle ({})", count),
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| match tab {
+                        NavTab::Storage => {
+                            let paths: Vec<String> =
+                                this.selected_storage_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "Storage Selection", cx);
+                        }
+                        NavTab::Duplicates => {
+                            this.open_all_duplicates_dry_run(cx);
+                        }
+                        NavTab::Cleaners => {
+                            let paths: Vec<String> =
+                                this.selected_cleaner_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "Cleaners Selection", cx);
+                        }
+                        _ => {}
+                    })),
+                ),
+        );
+
+    Some(if p.high_contrast {
+        bar.border_t_2()
+    } else {
+        bar.border_t_1()
+    })
+}
+
 pub fn render_dry_run_modal(
     preview: RecyclePreview,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
-) -> Div {
+) -> gpui::Stateful<Div> {
     let can_confirm = preview.allowed_count > 0;
+    let remaining_allowed = preview
+        .allowed_count
+        .saturating_sub(preview.preview_paths.len());
+    let remaining_blocked = preview
+        .blocked_count
+        .saturating_sub(preview.blocked_reasons.len());
+
     let modal_card = div()
         .flex()
         .flex_col()
         .gap(px(14.0))
-        .w(px(580.0))
+        .w(px(620.0))
+        .max_h(px(680.0))
         .p(px(24.0))
         .rounded(px(20.0))
         .bg(p.bg_surface)
@@ -2530,6 +2805,7 @@ pub fn render_dry_run_modal(
                 .gap(px(12.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .w(px(38.0))
                         .h(px(38.0))
                         .rounded(px(12.0))
@@ -2548,6 +2824,8 @@ pub fn render_dry_run_modal(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(3.0))
                         .child(
                             div()
@@ -2566,9 +2844,12 @@ pub fn render_dry_run_modal(
         )
         .child(
             div()
+                .id("dry-run-preview-list")
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
+                .max_h(px(280.0))
+                .overflow_y_scroll()
                 .p(px(12.0))
                 .rounded(px(12.0))
                 .bg(p.bg_surface_alt)
@@ -2580,13 +2861,37 @@ pub fn render_dry_run_modal(
                         .text_color(p.text_primary)
                         .child(format!("• {}", path))
                 }))
+                .when(remaining_allowed > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "… and {} more eligible item(s)",
+                                remaining_allowed
+                            )),
+                    )
+                })
                 .children(preview.blocked_reasons.iter().map(|reason| {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.danger_text)
                         .child(format!("BLOCKED: {}", reason))
-                })),
+                }))
+                .when(remaining_blocked > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.danger_text)
+                            .child(format!(
+                                "… and {} more blocked item(s)",
+                                remaining_blocked
+                            )),
+                    )
+                }),
         )
         .child(
             div()
@@ -2603,32 +2908,53 @@ pub fn render_dry_run_modal(
             div()
                 .flex()
                 .flex_row()
-                .justify_end()
+                .items_center()
+                .justify_between()
                 .gap(px(10.0))
                 .pt(px(4.0))
-                .child(
-                    secondary_button("modal-cancel", "Cancel (Esc)", p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.pending_preview = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .when(can_confirm, |el| {
-                    el.child(
-                        danger_button(
-                            "modal-confirm",
-                            format!("Move {} Item(s) to Recycle Bin", preview.allowed_count),
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_pending_recycle(cx);
-                        })),
+                .child(if !can_confirm {
+                    pill_badge(
+                        "All selected items blocked by safety rules",
+                        BadgeTone::Coral,
+                        p,
                     )
-                }),
+                } else {
+                    div()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .child(
+                            secondary_button("modal-cancel", "Cancel (Esc)", p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.pending_preview = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .when(can_confirm, |el| {
+                            el.child(
+                                danger_button(
+                                    "modal-confirm",
+                                    format!(
+                                        "Move {} Item(s) to Recycle Bin",
+                                        preview.allowed_count
+                                    ),
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_pending_recycle(cx);
+                                })),
+                            )
+                        }),
+                ),
         );
 
     div()
+        .id("dry-run-modal-backdrop")
+        .occlude()
         .absolute()
         .top_0()
         .left_0()

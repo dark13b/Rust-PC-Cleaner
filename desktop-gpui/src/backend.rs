@@ -20,7 +20,7 @@ use atlas_scanner::settings::{
 };
 use atlas_scanner::sync::sync_after_recycle;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -147,6 +147,12 @@ pub struct RecyclePreview {
     pub total_bytes: u64,
     pub preview_paths: Vec<String>,
     pub blocked_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecycleExecutionOutcome {
+    pub succeeded_paths: Vec<String>,
+    pub summary_message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -451,7 +457,7 @@ pub fn preview_recycle_paths(
         .items
         .iter()
         .filter(|i| is_allowed(i))
-        .take(8)
+        .take(50)
         .map(|i| i.target.clone())
         .collect();
     let _ = plan_json;
@@ -459,7 +465,7 @@ pub fn preview_recycle_paths(
         .items
         .iter()
         .filter(|i| !is_allowed(i))
-        .take(5)
+        .take(20)
         .map(|i| {
             let reason = i.blocked_reason.as_deref().unwrap_or(if !i.exists_live {
                 "File no longer exists"
@@ -498,12 +504,52 @@ pub fn preview_duplicate_group_recycle(
     )
 }
 
+/// Validates the keep-at-least-one duplicate guard across all selected duplicate groups
+/// before creating a combined dry-run recycle preview.
+pub fn preview_duplicate_groups_recycle(
+    data_dir: &Path,
+    selections: &HashMap<String, HashSet<String>>,
+) -> Result<RecyclePreview, String> {
+    let mut all_validated: Vec<String> = Vec::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
+    let mut group_count = 0usize;
+
+    let mut sorted_groups: Vec<(&String, &HashSet<String>)> = selections
+        .iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .collect();
+    sorted_groups.sort_by_key(|(a, _)| *a);
+
+    for (group_hash, paths) in sorted_groups {
+        let mut selected_vec: Vec<String> = paths.iter().cloned().collect();
+        selected_vec.sort();
+        let validated = validate_duplicate_group_recycle(data_dir, group_hash, &selected_vec)?;
+        group_count += 1;
+        for p in validated {
+            if seen_lower.insert(p.to_ascii_lowercase()) {
+                all_validated.push(p);
+            }
+        }
+    }
+
+    if all_validated.is_empty() {
+        return Err("Select at least one duplicate copy to recycle.".to_string());
+    }
+
+    let source_label = if group_count == 1 {
+        "Duplicate Selection (1 group)".to_string()
+    } else {
+        format!("Duplicate Selection ({} groups)", group_count)
+    };
+    preview_recycle_paths(data_dir, &all_validated, &source_label)
+}
+
 /// Executes an approved dry-run plan into the Windows Recycle Bin with full journal recording
 /// and live dataset synchronization.
 pub fn execute_recycle_preview(
     data_dir: &Path,
     preview: &RecyclePreview,
-) -> Result<String, String> {
+) -> Result<RecycleExecutionOutcome, String> {
     let allowed_items: Vec<_> = preview
         .stored_plan
         .items
@@ -516,7 +562,6 @@ pub fn execute_recycle_preview(
             "No eligible items in this plan (all paths blocked by safety rules).".to_string(),
         );
     }
-    let recycled_paths: Vec<String> = allowed_items.iter().map(|i| i.target.clone()).collect();
     let result = execute_plan_items_with_journal(
         allowed_items,
         Some(data_dir),
@@ -526,14 +571,93 @@ pub fn execute_recycle_preview(
     let failed = result["failed"].as_u64().unwrap_or(0);
     let freed_mb = result["freed_mb"].as_f64().unwrap_or(0.0);
 
-    if succeeded > 0 {
-        let _ = sync_after_recycle(&recycled_paths, data_dir);
+    let mut succeeded_paths: Vec<String> = Vec::new();
+    let mut failure_reasons: Vec<String> = Vec::new();
+    if let Some(logs) = result["logs"].as_array() {
+        for entry in logs {
+            let target = entry["target"].as_str().unwrap_or("").to_string();
+            let ok = entry["ok"].as_bool().unwrap_or(false);
+            if ok {
+                if !target.is_empty() {
+                    succeeded_paths.push(target);
+                }
+            } else {
+                let msg = entry["message"]
+                    .as_str()
+                    .unwrap_or("Failed to move item to Recycle Bin");
+                if target.is_empty() {
+                    failure_reasons.push(msg.to_string());
+                } else {
+                    failure_reasons.push(format!("{}: {}", target, msg));
+                }
+            }
+        }
     }
 
-    Ok(format!(
-        "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed, {} failed). Undo is available in History.",
-        succeeded, freed_mb, failed
-    ))
+    if !succeeded_paths.is_empty() {
+        let _ = sync_after_recycle(&succeeded_paths, data_dir);
+    }
+
+    if succeeded == 0 {
+        let detail = failure_reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Windows Recycle Bin rejected the operation.".to_string());
+        return Err(format!(
+            "Could not move items to Recycle Bin ({} failed): {}",
+            failed.max(1),
+            detail
+        ));
+    }
+
+    let summary_message = if failed > 0 {
+        let detail = failure_reasons
+            .first()
+            .map(|r| format!(" First error: {}", r))
+            .unwrap_or_default();
+        format!(
+            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed, {} failed).{} Undo is available in History.",
+            succeeded, freed_mb, failed, detail
+        )
+    } else {
+        format!(
+            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed). Undo is available in History.",
+            succeeded, freed_mb
+        )
+    };
+
+    Ok(RecycleExecutionOutcome {
+        succeeded_paths,
+        summary_message,
+    })
+}
+
+/// Removes already-recycled paths from an in-memory `AllCleanersReport` and updates totals.
+pub fn prune_cleaners_report(report: &mut AllCleanersReport, recycled_paths: &[String]) {
+    if recycled_paths.is_empty() {
+        return;
+    }
+    let recycled_lower: HashSet<String> = recycled_paths
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut grand_items = 0usize;
+    let mut grand_bytes = 0u64;
+    let mut grand_mb = 0.0_f64;
+    for cat in &mut report.reports {
+        cat.items
+            .retain(|it| !recycled_lower.contains(&it.path.trim().to_ascii_lowercase()));
+        cat.item_count = cat.items.len();
+        cat.total_cleanable_bytes = cat.items.iter().map(|it| it.size_bytes).sum();
+        cat.total_cleanable_mb = cat.items.iter().map(|it| it.size_mb).sum();
+        grand_items += cat.item_count;
+        grand_bytes = grand_bytes.saturating_add(cat.total_cleanable_bytes);
+        grand_mb += cat.total_cleanable_mb;
+    }
+    report.total_items = grand_items;
+    report.total_cleanable_bytes = grand_bytes;
+    report.total_cleanable_mb = grand_mb;
 }
 
 pub fn run_cleaners_scan() -> AllCleanersReport {
@@ -648,5 +772,199 @@ mod tests {
         .expect("preview should return plan with blocked item");
         assert_eq!(preview.allowed_count, 0);
         assert_eq!(preview.blocked_count, 1);
+    }
+
+    #[test]
+    fn selection_to_dry_run_to_recycle_execution_moves_temp_file_and_journals() {
+        let unique = format!(
+            "atlas_gpui_recycle_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let data_dir = base.join("data");
+        let target_dir = base.join("files");
+        std::fs::create_dir_all(&data_dir).expect("create temp data_dir");
+        std::fs::create_dir_all(&target_dir).expect("create temp files dir");
+
+        let sample_file = target_dir.join("deletable_sample.txt");
+        std::fs::write(&sample_file, b"atlas gpui recycle verification payload")
+            .expect("write sample file");
+        let sample_path = sample_file.to_string_lossy().to_string();
+
+        // 1. Selection -> Dry-Run Preview
+        let preview = preview_recycle_paths(
+            &data_dir,
+            std::slice::from_ref(&sample_path),
+            "Storage Selection",
+        )
+        .expect("dry-run preview should succeed for safe temp file");
+        assert_eq!(preview.allowed_count, 1);
+        assert_eq!(preview.blocked_count, 0);
+        assert_eq!(preview.preview_paths, vec![sample_path.clone()]);
+
+        // 2. Confirm -> Recycle Bin execution with journal
+        let outcome = execute_recycle_preview(&data_dir, &preview)
+            .expect("recycle execution should succeed for temp file");
+        assert_eq!(outcome.succeeded_paths.len(), 1);
+        assert!(
+            outcome.summary_message.contains("Moved 1 item(s)"),
+            "unexpected summary: {}",
+            outcome.summary_message
+        );
+        assert!(
+            !sample_file.exists(),
+            "recycled file should no longer exist at original path"
+        );
+
+        let history = read_history(&data_dir, Some(10));
+        assert!(
+            history.total_sessions >= 1,
+            "recycle execution must record a session in journal.jsonl"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_duplicate_groups_recycle_enforces_keep_at_least_one() {
+        let unique = format!(
+            "atlas_gpui_dup_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let data_dir = base.join("data");
+        let files_dir = base.join("dups");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+        std::fs::create_dir_all(&files_dir).expect("create dups dir");
+
+        let copy_a = files_dir.join("copy_a.bin");
+        let copy_b = files_dir.join("copy_b.bin");
+        std::fs::write(&copy_a, b"duplicate bytes").expect("write copy_a");
+        std::fs::write(&copy_b, b"duplicate bytes").expect("write copy_b");
+        let path_a = copy_a.to_string_lossy().to_string();
+        let path_b = copy_b.to_string_lossy().to_string();
+
+        let dups_json = serde_json::json!({
+            "verified_groups": [{
+                "hash_sha256": "abc123deadbeef",
+                "file_size_bytes": 15,
+                "recoverable_bytes": 15,
+                "category": "Other",
+                "files": [
+                    {"name": "copy_a.bin", "path": path_a, "is_recommended_keep": true},
+                    {"name": "copy_b.bin", "path": path_b, "is_recommended_keep": false}
+                ]
+            }]
+        });
+        std::fs::write(
+            data_dir.join("duplicates.json"),
+            serde_json::to_string_pretty(&dups_json).unwrap(),
+        )
+        .expect("write duplicates.json");
+
+        // Selecting 1 of 2 copies is allowed
+        let mut one_selected = HashMap::new();
+        one_selected.insert(
+            "abc123deadbeef".to_string(),
+            HashSet::from([path_b.clone()]),
+        );
+        let ok_preview = preview_duplicate_groups_recycle(&data_dir, &one_selected)
+            .expect("1 of 2 duplicate copies must be allowed");
+        assert_eq!(ok_preview.allowed_count, 1);
+
+        // Selecting all copies must be blocked by keep-at-least-one guard
+        let mut both_selected = HashMap::new();
+        both_selected.insert(
+            "abc123deadbeef".to_string(),
+            HashSet::from([path_a.clone(), path_b.clone()]),
+        );
+        let err = preview_duplicate_groups_recycle(&data_dir, &both_selected)
+            .expect_err("selecting all copies in a duplicate group must be rejected");
+        assert!(
+            err.to_ascii_lowercase().contains("last remaining copy")
+                || err.to_ascii_lowercase().contains("at least one"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_recycle_preview_returns_error_when_nothing_eligible() {
+        let temp_dir = std::env::temp_dir().join("atlas_gpui_test_blocked_exec");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let preview = preview_recycle_paths(
+            &temp_dir,
+            &[r"C:\Windows\System32".to_string()],
+            "Blocked Test",
+        )
+        .expect("preview builds");
+        let err = execute_recycle_preview(&temp_dir, &preview)
+            .expect_err("executing a fully blocked plan must return Err");
+        assert!(err.contains("No eligible items"));
+    }
+
+    #[test]
+    fn prune_cleaners_report_removes_recycled_paths_and_recalculates_totals() {
+        use atlas_scanner::cleaners::{CleanerItem, CleanerScanReport};
+
+        let make_item = |id: &str, path: &str, bytes: u64, mb: f64| CleanerItem {
+            id: id.to_string(),
+            cleaner: "Temp".to_string(),
+            subcategory: "User".to_string(),
+            label: id.to_string(),
+            path: path.to_string(),
+            size_bytes: bytes,
+            size_mb: mb,
+            age_days: Some(30),
+            last_used: None,
+            risk: "safe".to_string(),
+            preselected: true,
+            action_kind: "recycle_file".to_string(),
+            command_preview: None,
+            requires_admin: false,
+            info_only: false,
+            reason: "Temp file".to_string(),
+            blocked_reason: None,
+            model_name: None,
+            is_dir: false,
+        };
+
+        let mut report = AllCleanersReport {
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            total_cleanable_bytes: 3_000_000,
+            total_cleanable_mb: 3.0,
+            total_items: 2,
+            reports: vec![CleanerScanReport {
+                cleaner: "Temp".to_string(),
+                min_age_days: 7,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 3_000_000,
+                total_cleanable_mb: 3.0,
+                item_count: 2,
+                info_items: vec![],
+                items: vec![
+                    make_item("1", r"C:\Temp\OldA.tmp", 1_000_000, 1.0),
+                    make_item("2", r"C:\Temp\OldB.tmp", 2_000_000, 2.0),
+                ],
+                notes: vec![],
+            }],
+        };
+
+        prune_cleaners_report(&mut report, &[r"c:\temp\olda.tmp".to_string()]);
+        assert_eq!(report.total_items, 1);
+        assert_eq!(report.total_cleanable_bytes, 2_000_000);
+        assert!((report.total_cleanable_mb - 2.0).abs() < 1e-6);
+        assert_eq!(report.reports[0].item_count, 1);
+        assert_eq!(report.reports[0].items[0].path, r"C:\Temp\OldB.tmp");
     }
 }
