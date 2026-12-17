@@ -59,12 +59,15 @@ jobs:
           Copy-Item rust-scanner/target/release/atlas.exe dist/atlas-windows-x64.exe
 
       - name: Optional Authenticode code signing
-        if: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
         shell: pwsh
         env:
           CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64) -or [string]::IsNullOrWhiteSpace($env:CERT_PASS)) {
+            Write-Host "Skipping local PFX Authenticode signing (signing secrets not configured)."
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "atlas-signing.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_B64))
           try {
