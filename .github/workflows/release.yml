@@ -60,7 +60,53 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item rust-scanner/target/release/atlas.exe dist/atlas-windows-x64.exe
 
-      - name: Optional Authenticode code signing
+      - name: Check SignPath configuration
+        id: signpath-config
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $enabled = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID))
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload unsigned binary for SignPath
+        id: upload-unsigned
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-unsigned-windows-x64
+          path: dist/atlas-windows-x64.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign binary via SignPath Foundation (OSS Authenticode)
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'atlas' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Install and verify SignPath-signed binary
+        if: steps.signpath-config.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path dist-signed -Filter '*.exe' -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "No signed .exe found in dist-signed" }
+          Copy-Item -Force $signed.FullName dist/atlas-windows-x64.exe
+          $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') {
+            throw "SignPath Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+          }
+
+      - name: Optional Authenticode code signing (PFX fallback)
+        if: steps.signpath-config.outputs.enabled != 'true'
         shell: pwsh
         env:
           CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -83,6 +129,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
             & $signtool verify /pa /v dist/atlas-windows-x64.exe
             if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+            $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
           }
