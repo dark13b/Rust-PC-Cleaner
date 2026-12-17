@@ -1456,23 +1456,39 @@ pub fn validate_duplicate_group_recycle(
     }
 
     let dups = load_json(data_dir, "duplicates.json");
-    let groups = dups["verified_groups"]
+    let group_files: Vec<String> = if let Some(group) = dups["verified_groups"]
         .as_array()
-        .ok_or_else(|| "No verified duplicate groups found in duplicates.json".to_string())?;
-
-    let group = groups
-        .iter()
-        .find(|g| g["hash_sha256"].as_str() == Some(hash_clean))
-        .ok_or_else(|| format!("Unknown duplicate group_hash: {}", hash_clean))?;
-
-    let group_files: Vec<String> = group["files"]
+        .and_then(|groups| {
+            groups
+                .iter()
+                .find(|g| g["hash_sha256"].as_str() == Some(hash_clean))
+        }) {
+        group["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f["path"].as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if let Some(folder_group) = dups["duplicate_folders"]
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| f["path"].as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|groups| {
+            groups
+                .iter()
+                .find(|g| g["merkle_hash"].as_str() == Some(hash_clean))
+        }) {
+        folder_group["folders"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        return Err(format!("Unknown duplicate group_hash: {}", hash_clean));
+    };
 
     if group_files.len() < 2 {
         return Err("Duplicate group does not have multiple copies".to_string());

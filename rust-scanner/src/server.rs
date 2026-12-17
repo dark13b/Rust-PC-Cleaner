@@ -7,7 +7,7 @@ use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry, query_nvidia_smi_live,
 };
-use crate::index::FolderSizeDelta;
+use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::mft;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
@@ -83,7 +83,112 @@ pub struct ScanState {
 struct LiveTelemetryState {
     sys: System,
     networks: Networks,
+    last_disk_io: Option<(u64, u64)>,
     last_tick: Instant,
+}
+
+/// Samples cumulative Windows physical-disk `(bytes_read, bytes_written)` via
+/// `IOCTL_DISK_PERFORMANCE` across `\\.\PhysicalDrive0..15` (unprivileged, WMI-free).
+#[cfg(windows)]
+fn sample_windows_disk_io_bytes() -> Option<(u64, u64)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let mut total_read: u64 = 0;
+    let mut total_written: u64 = 0;
+    let mut any_ok = false;
+    let mut consecutive_misses = 0u8;
+
+    for idx in 0..16u32 {
+        let dev = format!(r"\\.\PhysicalDrive{}", idx);
+        let wide: Vec<u16> = OsStr::new(&dev)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0, // metadata/IOCTL query without requiring admin write access
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            consecutive_misses += 1;
+            if consecutive_misses >= 4 {
+                break;
+            }
+            continue;
+        }
+        consecutive_misses = 0;
+
+        let mut perf: DISK_PERFORMANCE = unsafe { std::mem::zeroed() };
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_PERFORMANCE,
+                std::ptr::null(),
+                0,
+                (&mut perf as *mut DISK_PERFORMANCE).cast(),
+                std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+
+        if ok != 0 {
+            any_ok = true;
+            if perf.BytesRead > 0 {
+                total_read = total_read.saturating_add(perf.BytesRead as u64);
+            }
+            if perf.BytesWritten > 0 {
+                total_written = total_written.saturating_add(perf.BytesWritten as u64);
+            }
+        }
+    }
+
+    if any_ok {
+        Some((total_read, total_written))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn sample_windows_disk_io_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+/// Computes `(disk_read_mb_s, disk_write_mb_s)` from consecutive cumulative byte counters.
+/// Safely returns `(0.0, 0.0)` on initial sample, missing counters, non-positive interval,
+/// or counter wraparound/reset (`curr < prev`).
+pub fn compute_disk_throughput_mb_s(
+    prev: Option<(u64, u64)>,
+    curr: Option<(u64, u64)>,
+    dt_secs: f64,
+) -> (f64, f64) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (Some((pr, pw)), Some((cr, cw))) = (prev, curr) else {
+        return (0.0, 0.0);
+    };
+    let dr = cr.saturating_sub(pr);
+    let dw = cw.saturating_sub(pw);
+    let read_mb_s = round_dp((dr as f64) / 1_048_576.0 / dt_secs, 3).max(0.0);
+    let write_mb_s = round_dp((dw as f64) / 1_048_576.0 / dt_secs, 3).max(0.0);
+    (read_mb_s, write_mb_s)
 }
 
 pub struct AppState {
@@ -126,6 +231,7 @@ impl AppState {
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
+                last_disk_io: sample_windows_disk_io_bytes(),
                 last_tick: Instant::now(),
             }),
         })
@@ -316,6 +422,140 @@ impl Stream for MpscSseStream {
     }
 }
 
+/// Broadcasts incremental folder deltas to all subscribed `/api/storage/stream` SSE clients.
+pub fn broadcast_folder_deltas(
+    tx: &broadcast::Sender<FolderSizeDelta>,
+    deltas: Vec<FolderSizeDelta>,
+) -> usize {
+    let mut sent = 0usize;
+    for delta in deltas {
+        if tx.send(delta).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// Spawns a background NTFS USN Journal delta producer that polls fixed NTFS volumes
+/// and broadcasts live `FolderSizeDelta` updates to `/api/storage/stream`.
+/// Returns `None` (graceful degradation) when not running elevated.
+pub fn spawn_usn_delta_producer(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
+    if !mft::is_elevated() {
+        return None;
+    }
+
+    Some(tokio::spawn(async move {
+        struct WatchedVolume {
+            drive: String,
+            index: VolumeIndex,
+        }
+
+        let data_dir = state.data_dir.clone();
+        let mut watched: Vec<WatchedVolume> = tokio::task::spawn_blocking(move || {
+            let mut vols = Vec::new();
+            for letter in b'C'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                let Ok(vol) = mft::query_volume_info(&drive) else {
+                    continue;
+                };
+                if !vol.is_ntfs {
+                    continue;
+                }
+                let Ok(journal) = mft::query_usn_journal(&drive) else {
+                    continue;
+                };
+                let index = VolumeIndex::load(&data_dir, vol.volume_serial, journal.journal_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| VolumeIndex {
+                        version: 1,
+                        volume_serial: vol.volume_serial,
+                        journal_id: journal.journal_id,
+                        last_usn: journal.next_usn,
+                        drive_root: vol.root_path.clone(),
+                        updated_at_unix: mft::unix_now_secs(),
+                        entries: std::collections::HashMap::new(),
+                    });
+                vols.push(WatchedVolume { drive, index });
+            }
+            vols
+        })
+        .await
+        .unwrap_or_default();
+
+        if watched.is_empty() {
+            return;
+        }
+
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            ticker.tick().await;
+            if state.storage_delta_tx.receiver_count() == 0 {
+                continue;
+            }
+
+            let polled = tokio::task::spawn_blocking(move || {
+                let mut out_deltas: Vec<FolderSizeDelta> = Vec::new();
+                let mut surviving = Vec::with_capacity(watched.len());
+                for mut w in watched {
+                    match mft::read_usn_deltas(
+                        &w.drive,
+                        w.index.journal_id,
+                        w.index.last_usn,
+                        mft::DEFAULT_MAX_USN_DELTAS,
+                    ) {
+                        Ok((deltas, new_usn)) => {
+                            if !deltas.is_empty() {
+                                let summary = w.index.apply_deltas(
+                                    &deltas,
+                                    new_usn,
+                                    mft::resolve_file_metadata,
+                                );
+                                out_deltas.extend(summary.folder_deltas);
+                            } else if new_usn > w.index.last_usn {
+                                w.index.last_usn = new_usn;
+                            }
+                            surviving.push(w);
+                        }
+                        Err(mft::MftError::JournalChanged | mft::MftError::DeltasTooLarge(_)) => {
+                            if let Ok(j) = mft::query_usn_journal(&w.drive) {
+                                w.index.journal_id = j.journal_id;
+                                w.index.last_usn = j.next_usn;
+                                surviving.push(w);
+                            }
+                        }
+                        Err(
+                            mft::MftError::NotElevated
+                            | mft::MftError::NotNtfs(_)
+                            | mft::MftError::JournalNotActive,
+                        ) => {
+                            // Gracefully drop volume if USN is unavailable
+                        }
+                        Err(_) => {
+                            surviving.push(w);
+                        }
+                    }
+                }
+                (surviving, out_deltas)
+            })
+            .await;
+
+            match polled {
+                Ok((surviving, deltas)) => {
+                    watched = surviving;
+                    if !deltas.is_empty() {
+                        broadcast_folder_deltas(&state.storage_delta_tx, deltas);
+                    }
+                    if watched.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
 /// WS12 #9: Live treemap SSE stream (`/api/storage/stream`), protected by WS1
 /// token, Host, and Origin/Sec-Fetch-Site middleware.
 async fn api_storage_stream(
@@ -378,6 +618,11 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             0.0
         };
 
+        let curr_disk_io = sample_windows_disk_io_bytes();
+        let (disk_read_mb_s, disk_write_mb_s) =
+            compute_disk_throughput_mb_s(tel.last_disk_io, curr_disk_io, dt);
+        tel.last_disk_io = curr_disk_io;
+
         let (net_rx, net_tx): (u64, u64) =
             tel.networks.iter().fold((0u64, 0u64), |(rx, tx), (_, d)| {
                 (rx + d.received(), tx + d.transmitted())
@@ -396,8 +641,8 @@ async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
             "ram_used_gb": round_dp((ram_used as f64) / 1_073_741_824.0, 2),
             "ram_total_gb": round_dp((ram_total as f64) / 1_073_741_824.0, 2),
             "swap_percent": swap_pct,
-            "disk_read_mb_s": 0.0,
-            "disk_write_mb_s": 0.0,
+            "disk_read_mb_s": disk_read_mb_s,
+            "disk_write_mb_s": disk_write_mb_s,
             "net_recv_mb_s": recv_mb_s,
             "net_sent_mb_s": sent_mb_s,
             "gpu": gpu,
@@ -2391,6 +2636,71 @@ mod tests {
             .unwrap();
         let unconf_resp = app.oneshot(unconf_req).await.unwrap();
         assert_eq!(unconf_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn disk_throughput_delta_handles_normal_initial_zero_and_wraparound() {
+        let mb = 1_048_576u64;
+        // Initial sample (prev = None) -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(None, Some((10 * mb, 5 * mb)), 1.0),
+            (0.0, 0.0)
+        );
+        // Unavailable counter (curr = None) -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((10 * mb, 5 * mb)), None, 1.0),
+            (0.0, 0.0)
+        );
+        // Zero / negative dt -> (0.0, 0.0)
+        assert_eq!(
+            compute_disk_throughput_mb_s(Some((0, 0)), Some((10 * mb, 5 * mb)), 0.0),
+            (0.0, 0.0)
+        );
+        // Normal delta: 20 MB read, 10 MB write over 2.0s -> (10.0, 5.0) MB/s
+        assert_eq!(
+            compute_disk_throughput_mb_s(
+                Some((100 * mb, 50 * mb)),
+                Some((120 * mb, 60 * mb)),
+                2.0
+            ),
+            (10.0, 5.0)
+        );
+        // Counter wraparound / reset (curr < prev) -> safely clamps to 0.0
+        assert_eq!(
+            compute_disk_throughput_mb_s(
+                Some((500 * mb, 300 * mb)),
+                Some((10 * mb, 5 * mb)),
+                1.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_stream_broadcasts_folder_deltas_with_token_auth() {
+        let data_dir =
+            std::env::temp_dir().join(format!("atlas_sse_delta_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let state = AppState::new("127.0.0.1".to_string(), 8742, data_dir.clone());
+        let mut rx = state.storage_delta_tx.subscribe();
+        let sent = broadcast_folder_deltas(
+            &state.storage_delta_tx,
+            vec![FolderSizeDelta {
+                folder: r"C:\Work".to_string(),
+                delta_bytes: 4096,
+                new_total_bytes: 8192,
+                files_delta: 1,
+                timestamp: Utc::now().to_rfc3339(),
+            }],
+        );
+        assert_eq!(sent, 1);
+        let received = rx.recv().await.expect("delta received");
+        assert_eq!(received.folder, r"C:\Work");
+        assert_eq!(received.delta_bytes, 4096);
 
         let _ = fs::remove_dir_all(&data_dir);
     }

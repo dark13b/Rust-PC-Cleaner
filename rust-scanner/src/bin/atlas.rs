@@ -2,7 +2,7 @@ use atlas_scanner::collectors::collect_system_bootstrap;
 use atlas_scanner::paths::{
     ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, set_portable_mode,
 };
-use atlas_scanner::server::{build_router, AppState};
+use atlas_scanner::server::{build_router, spawn_usn_delta_producer, AppState};
 use std::env;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
@@ -139,6 +139,7 @@ async fn main() {
     println!("================================================================");
 
     let state = AppState::new(DEFAULT_HOST.to_string(), actual_port, data_dir);
+    let _usn_producer = spawn_usn_delta_producer(std::sync::Arc::clone(&state));
     let app = build_router(state);
 
     if !no_browser {
