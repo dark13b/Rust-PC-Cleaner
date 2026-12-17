@@ -45,6 +45,7 @@ pub const PROTECTED_PRO_EXTS: &[&str] = &[
     ".nwd",
     ".skp",
     ".3dm",
+    ".pln",
     ".blend",
     ".uproject",
     ".psd",
@@ -57,7 +58,13 @@ pub const PROTECTED_PRO_EXTS: &[&str] = &[
     ".fig",
     ".max",
     ".c4d",
+    ".hip",
+    ".hiplc",
+    ".hipnc",
 ];
+
+pub const PROTECTED_VIRTUAL_DISK_EXTS: &[&str] = &[".vhdx", ".vhd"];
+pub const PROTECTED_KEYSTORE_EXTS: &[&str] = &[".jks", ".keystore"];
 
 const AI_AGENT_ROOT_DIRS: &[&str] = &[
     ".claude",
@@ -502,6 +509,18 @@ fn check_protected_extension(norm: &str) -> Option<BlockReason> {
     }
     if let Some(ext) = Path::new(norm).extension() {
         let e = format!(".{}", ext.to_string_lossy().to_lowercase());
+        if PROTECTED_VIRTUAL_DISK_EXTS.contains(&e.as_str()) {
+            return Some(BlockReason::new(
+                "protected_virtual_disk",
+                "Protected Virtual Disk (.vhdx/.vhd) cannot be deleted — use guided shrink advisor",
+            ));
+        }
+        if PROTECTED_KEYSTORE_EXTS.contains(&e.as_str()) {
+            return Some(BlockReason::new(
+                "protected_signing_keystore",
+                "Protected Signing Keystore (.jks/.keystore) cannot be deleted",
+            ));
+        }
         if PROTECTED_PRO_EXTS.contains(&e.as_str()) {
             return Some(BlockReason::new(
                 "protected_pro_asset",

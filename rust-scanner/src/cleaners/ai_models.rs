@@ -2,14 +2,18 @@ use crate::cleaners::{
     age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
     now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
 };
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_AI_MODEL_MIN_AGE_DAYS: u64 = 30;
+pub const HF_INCOMPLETE_MIN_AGE_SECS: u64 = 86_400; // 24 hours
 const MAX_MODEL_WALK_ENTRIES: usize = 50_000;
+const HASH_CHUNK_SIZE: usize = 256 * 1024;
 
 /// Explicit root overrides for deterministic temp-dir testing (never touches real user profile in tests).
 #[derive(Clone, Debug, Default)]
@@ -478,6 +482,340 @@ pub fn scan_ai_models_with_roots(roots: &AiModelRoots, min_age_days: u64) -> Cle
                 .to_string(),
         ],
     }
+}
+
+/// Top-level Issue #45 scan report (cross-runtime duplicate GGUF/safetensors weights via BLAKE3,
+/// unreferenced Ollama blobs, and stale Hugging Face `.incomplete` partial downloads).
+pub fn scan_ai_model_hygiene_report(opts: &CleanerOptions) -> CleanerScanReport {
+    let roots = AiModelRoots::from_env();
+    let mut items = scan_ai_model_hygiene(&roots);
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    CleanerScanReport {
+        cleaner: "ai_hygiene".to_string(),
+        min_age_days: opts.min_age_days.unwrap_or(0),
+        scanned_roots: Vec::new(),
+        total_cleanable_bytes,
+        total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
+        item_count: items.len(),
+        info_items: Vec::new(),
+        items,
+        notes: vec![
+            "Cross-runtime duplicate GGUF/safetensors weights enforce keep-at-least-one (primary copy is never flagged)."
+                .to_string(),
+            "Ollama orphaned blobs are detected by cross-checking manifests/ against blobs/."
+                .to_string(),
+        ],
+    }
+}
+
+/// Streams a file in 256 KiB chunks to compute its BLAKE3 hex digest with O(1) RAM.
+pub fn hash_file_blake3(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; HASH_CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+fn collect_digests_from_json(val: &serde_json::Value, out: &mut HashSet<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(d) = map.get("digest").and_then(|v| v.as_str()) {
+                if let Some(hex) = d.strip_prefix("sha256:") {
+                    out.insert(format!("sha256-{}", hex.to_lowercase()));
+                }
+            }
+            for v in map.values() {
+                collect_digests_from_json(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_digests_from_json(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Walks `<ollama_models>/manifests/` and returns every referenced blob filename (`sha256-<hex>`).
+/// Returns `None` if `manifests/` does not exist (fail-closed: never orphan blobs without manifests).
+pub fn collect_ollama_referenced_blobs(manifests_dir: &Path) -> Option<HashSet<String>> {
+    if !manifests_dir.is_dir() {
+        return None;
+    }
+    let mut referenced = HashSet::new();
+    let mut stack = vec![manifests_dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > MAX_MODEL_WALK_ENTRIES {
+                break;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    collect_digests_from_json(&val, &mut referenced);
+                }
+            }
+        }
+    }
+    Some(referenced)
+}
+
+/// Issue #45: Detects cross-runtime duplicate `.gguf`/`.safetensors` weights via BLAKE3,
+/// unreferenced Ollama blobs, and stale Hugging Face `.incomplete` downloads (> 24h).
+pub fn scan_ai_model_hygiene(roots: &AiModelRoots) -> Vec<CleanerItem> {
+    let mut next_id = 1usize;
+    scan_ai_model_hygiene_with_now(roots, now_unix_secs(), &mut next_id)
+}
+
+fn scan_ai_model_hygiene_with_now(
+    roots: &AiModelRoots,
+    now_secs: u64,
+    next_id: &mut usize,
+) -> Vec<CleanerItem> {
+    let mut items = Vec::new();
+
+    // 1. Ollama orphaned blobs (blobs/ entries not referenced by any file in manifests/)
+    if let Some(ref ollama_root) = roots.ollama_models {
+        let manifests_dir = ollama_root.join("manifests");
+        let blobs_dir = ollama_root.join("blobs");
+        if blobs_dir.is_dir() {
+            if let Some(referenced) = collect_ollama_referenced_blobs(&manifests_dir) {
+                if let Ok(rd) = fs::read_dir(&blobs_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if meta.is_dir()
+                            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                        {
+                            continue;
+                        }
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        let fname_lower = fname.to_lowercase();
+                        if !fname_lower.starts_with("sha256-") {
+                            continue;
+                        }
+                        if !referenced.contains(&fname_lower) {
+                            let (_mt, age_days, last_used) =
+                                metadata_age_and_last_used(&meta, now_secs);
+                            push_model_item(
+                                &mut items,
+                                "AI-ORPHAN",
+                                next_id,
+                                "ollama_orphaned_blob",
+                                format!("ollama-orphan:{}", fname),
+                                &p,
+                                meta.len(),
+                                age_days,
+                                last_used,
+                                false,
+                                "Orphaned Ollama blob not referenced by any manifest under manifests/"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Stale Hugging Face .incomplete partial downloads (> 24h unmodified)
+    if let Some(ref hf_root) = roots.huggingface_hub {
+        if hf_root.is_dir() {
+            let mut stack = vec![hf_root.clone()];
+            let mut seen = 0usize;
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    seen += 1;
+                    if seen > MAX_MODEL_WALK_ENTRIES {
+                        break;
+                    }
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.to_lowercase().ends_with(".incomplete") {
+                        let (mt_opt, age_days, last_used) =
+                            metadata_age_and_last_used(&meta, now_secs);
+                        let elapsed_secs = mt_opt.map(|m| now_secs.saturating_sub(m)).unwrap_or(0);
+                        if elapsed_secs >= HF_INCOMPLETE_MIN_AGE_SECS {
+                            push_model_item(
+                                &mut items,
+                                "AI-HFINC",
+                                next_id,
+                                "hf_incomplete_download",
+                                fname,
+                                &p,
+                                meta.len(),
+                                age_days,
+                                last_used,
+                                false,
+                                "Abandoned Hugging Face .incomplete partial download (> 24h unmodified)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Cross-runtime duplicate GGUF / safetensors weights via BLAKE3 (keep-at-least-one)
+    let mut weight_roots: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(ref p) = roots.ollama_models {
+        let blobs = p.join("blobs");
+        weight_roots.push(("ollama", if blobs.is_dir() { blobs } else { p.clone() }));
+    }
+    if let Some(ref p) = roots.huggingface_hub {
+        weight_roots.push(("huggingface", p.clone()));
+    }
+    for p in &roots.lm_studio_models {
+        weight_roots.push(("lm_studio", p.clone()));
+    }
+    if let Some(ref p) = roots.comfyui_models {
+        weight_roots.push(("comfyui", p.clone()));
+    }
+
+    struct WeightCandidate<'a> {
+        runtime: &'a str,
+        path: PathBuf,
+        size: u64,
+        age_days: Option<u64>,
+        last_used: Option<String>,
+    }
+
+    let mut by_size: HashMap<u64, Vec<WeightCandidate<'_>>> = HashMap::new();
+    for (runtime, root) in weight_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > MAX_MODEL_WALK_ENTRIES {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let sz = meta.len();
+                if sz == 0 {
+                    continue;
+                }
+                let fname_lower = entry.file_name().to_string_lossy().to_lowercase();
+                let is_weight = fname_lower.ends_with(".gguf")
+                    || fname_lower.ends_with(".safetensors")
+                    || (runtime == "ollama" && fname_lower.starts_with("sha256-"));
+                if !is_weight {
+                    continue;
+                }
+                let (_mt, age_days, last_used) = metadata_age_and_last_used(&meta, now_secs);
+                by_size.entry(sz).or_default().push(WeightCandidate {
+                    runtime,
+                    path: p,
+                    size: sz,
+                    age_days,
+                    last_used,
+                });
+            }
+        }
+    }
+
+    let mut by_hash: HashMap<String, Vec<WeightCandidate<'_>>> = HashMap::new();
+    for (_sz, candidates) in by_size {
+        if candidates.len() < 2 {
+            continue;
+        }
+        for cand in candidates {
+            if let Some(digest) = hash_file_blake3(&cand.path) {
+                by_hash.entry(digest).or_default().push(cand);
+            }
+        }
+    }
+
+    for (digest, mut group) in by_hash {
+        if group.len() < 2 {
+            continue;
+        }
+        // Deterministic ordering: keep index 0 unconditionally (keep-at-least-one invariant)
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let kept_path = group[0].path.to_string_lossy().to_string();
+        let kept_runtime = group[0].runtime;
+        let short_hash = &digest[..digest.len().min(12)];
+
+        for cand in group.into_iter().skip(1) {
+            let fname = cand
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "model-weight".to_string());
+            push_model_item(
+                &mut items,
+                "AI-DUP",
+                next_id,
+                "duplicate_model_weight",
+                format!("{} ({})", fname, cand.runtime),
+                &cand.path,
+                cand.size,
+                cand.age_days,
+                cand.last_used,
+                false,
+                format!(
+                    "Duplicate weight (BLAKE3 {}...) — primary copy kept in {} at '{}'",
+                    short_hash, kept_runtime, kept_path
+                ),
+            );
+        }
+    }
+
+    items
 }
 
 /// Top-level AI model cache scan honoring `OLLAMA_MODELS`, `HF_HOME`, `TORCH_HOME`, `COMFYUI_MODELS`.

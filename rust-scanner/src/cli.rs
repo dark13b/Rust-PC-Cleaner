@@ -389,6 +389,9 @@ pub enum CliCommand {
     Status,
     Selftest,
     Mcp,
+    RulesVerify {
+        file: PathBuf,
+    },
     Help,
     Version,
 }
@@ -415,9 +418,8 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
                 i += 2;
             }
             "scan" | "plan" | "clean" | "cleaners" | "completions" | "history" | "restore"
-            | "status" | "selftest" | "mcp" | "help" | "-h" | "--help" | "-V" | "--version" => {
-                return true
-            }
+            | "status" | "selftest" | "mcp" | "rules" | "help" | "-h" | "--help" | "-V"
+            | "--version" => return true,
             _ => return false,
         }
     }
@@ -886,6 +888,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
             }
             CliCommand::Restore { last, session_id }
         }
+        "rules" => {
+            let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+            if sub != "verify" || sub_args.len() < 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::RulesVerify {
+                file: PathBuf::from(&sub_args[1]),
+            }
+        }
         other => {
             return Err((
                 EXIT_USAGE,
@@ -1000,6 +1016,29 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
 
 pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -> CliOutcome {
     match cmd {
+        CliCommand::RulesVerify { file } => {
+            let rep = crate::cleaners::rules_engine::verify_rule_file(file);
+            if rep.ok {
+                let items_found = rep
+                    .dry_run_report
+                    .as_ref()
+                    .map(|r| r.item_count)
+                    .unwrap_or(0);
+                let text = format!(
+                    "OK: rule pack '{}' (category={}, {} rules, {} dry-run items)",
+                    rep.pack_name, rep.category, rep.rule_count, items_found
+                );
+                CliOutcome::ok(json!(rep), text, json_mode)
+            } else {
+                let summary = rep
+                    .errors
+                    .iter()
+                    .map(|e| format!("[{}.{}] {}", e.rule_id, e.field, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                CliOutcome::err(EXIT_BLOCKED, "INVALID_RULE_PACK", summary, json_mode)
+            }
+        }
         CliCommand::Help => CliOutcome::ok(
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
