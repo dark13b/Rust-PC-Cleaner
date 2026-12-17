@@ -3,6 +3,7 @@ use crate::cleaners::{
     now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
 };
 use crate::mft;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
@@ -488,6 +489,370 @@ pub fn execute_dism_cleanup() -> Result<String, String> {
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         Err(format!(
             "DISM exited with code {}: {}",
+            code,
+            detail.lines().take(3).collect::<Vec<_>>().join(" | ")
+        ))
+    }
+}
+
+// ============================================================================
+// Issue #49: DriverStore Old GPU/Hardware Driver Auditor & Safe pnputil Cleaner
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverPackage {
+    pub published_name: String,
+    pub original_name: String,
+    pub provider: String,
+    pub class_name: String,
+    pub class_guid: String,
+    pub driver_date: String,
+    pub driver_version: String,
+    pub version_tuple: (u64, u64, u64, u64),
+    pub date_ymd: (u32, u32, u32),
+}
+
+/// Strictly validates that `name` is an OEM driver package identifier (`oem<digits>.inf`).
+pub fn is_valid_oem_inf(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("oem")
+        .and_then(|s| s.strip_suffix(".inf"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 6 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_version_tuple(s: &str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = [0u64; 4];
+    for (i, p) in parts.iter().enumerate() {
+        nums[i] = p.parse::<u64>().ok()?;
+    }
+    Some((nums[0], nums[1], nums[2], nums[3]))
+}
+
+fn parse_mmddyyyy(s: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = s.trim().split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let m: u32 = parts[0].parse().ok()?;
+    let d: u32 = parts[1].parse().ok()?;
+    let y: u32 = parts[2].parse().ok()?;
+    if (1..=12).contains(&m) && (1..=31).contains(&d) && y >= 1990 {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+/// Locale-resilient parser for `pnputil /enum-drivers` output.
+///
+/// Works across English, German, French, Arabic, Chinese, and Japanese Windows locales by
+/// matching structural tokens (`oemXX.inf`, `.inf`, `{GUID}`, `MM/DD/YYYY A.B.C.D`) plus
+/// field positions rather than hardcoded English labels.
+pub fn parse_pnputil_enum_drivers(output: &str) -> Vec<DriverPackage> {
+    let mut packages = Vec::new();
+    let mut current_values: Vec<String> = Vec::new();
+
+    let flush = |vals: &mut Vec<String>, out: &mut Vec<DriverPackage>| {
+        if vals.is_empty() {
+            return;
+        }
+        let mut published = String::new();
+        let mut original = String::new();
+        let mut provider = String::new();
+        let mut class_name = String::new();
+        let mut class_guid = String::new();
+        let mut driver_date = String::new();
+        let mut driver_version = String::new();
+        let mut version_tuple = (0, 0, 0, 0);
+        let mut date_ymd = (0, 0, 0);
+
+        for (idx, v) in vals.iter().enumerate() {
+            let trimmed = v.trim();
+            if published.is_empty() && is_valid_oem_inf(trimmed) {
+                published = trimmed.to_lowercase();
+            } else if original.is_empty() && trimmed.to_lowercase().ends_with(".inf") {
+                original = trimmed.to_lowercase();
+            } else if class_guid.is_empty() && trimmed.starts_with('{') && trimmed.ends_with('}') {
+                class_guid = trimmed.to_lowercase();
+            } else if driver_version.is_empty() {
+                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                if tokens.len() >= 2 {
+                    if let (Some(dt), Some(vt)) =
+                        (parse_mmddyyyy(tokens[0]), parse_version_tuple(tokens[1]))
+                    {
+                        driver_date = tokens[0].to_string();
+                        driver_version = tokens[1].to_string();
+                        date_ymd = dt;
+                        version_tuple = vt;
+                        continue;
+                    }
+                }
+                if idx == 2 && provider.is_empty() {
+                    provider = trimmed.to_string();
+                } else if idx == 3 && class_name.is_empty() {
+                    class_name = trimmed.to_string();
+                }
+            }
+        }
+
+        if !published.is_empty() && !original.is_empty() {
+            out.push(DriverPackage {
+                published_name: published,
+                original_name: original,
+                provider,
+                class_name,
+                class_guid,
+                driver_date,
+                driver_version,
+                version_tuple,
+                date_ymd,
+            });
+        }
+        vals.clear();
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut current_values, &mut packages);
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            let val = rhs.trim();
+            if !val.is_empty() {
+                // Start a new block if we encounter a new `oemXX.inf` even without a blank line
+                if is_valid_oem_inf(val) && !current_values.is_empty() {
+                    flush(&mut current_values, &mut packages);
+                }
+                current_values.push(val.to_string());
+            }
+        }
+    }
+    flush(&mut current_values, &mut packages);
+
+    packages
+}
+
+/// Extracts all currently active/bound `oemXX.inf` names from `pnputil /enum-devices /connected`.
+pub fn parse_pnputil_active_drivers(output: &str) -> HashSet<String> {
+    let mut active = HashSet::new();
+    for line in output.lines() {
+        for token in line.split(|c: char| c.is_whitespace() || c == ':' || c == ',' || c == ';') {
+            if is_valid_oem_inf(token) {
+                active.insert(token.to_lowercase());
+            }
+        }
+    }
+    active
+}
+
+/// Audits `pnputil` outputs to identify superseded, non-active DriverStore packages.
+/// Never flags currently active/bound drivers or the newest version in each driver family.
+pub fn audit_driver_store_from_outputs(
+    enum_drivers_out: &str,
+    active_devices_out: &str,
+    file_repo_dir: Option<&Path>,
+) -> CleanerScanReport {
+    let packages = parse_pnputil_enum_drivers(enum_drivers_out);
+    let active_oems = parse_pnputil_active_drivers(active_devices_out);
+    let elevated = mft::is_elevated();
+
+    let mut groups: HashMap<(String, String, String), Vec<DriverPackage>> = HashMap::new();
+    for pkg in packages {
+        let key = (
+            if !pkg.class_guid.is_empty() {
+                pkg.class_guid.clone()
+            } else {
+                pkg.class_name.to_lowercase()
+            },
+            pkg.original_name.clone(),
+            pkg.provider.to_lowercase(),
+        );
+        groups.entry(key).or_default().push(pkg);
+    }
+
+    let mut items = Vec::new();
+    let mut next_id = 1usize;
+
+    for (_key, mut group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        // Sort newest version first
+        group.sort_by(|a, b| {
+            b.version_tuple
+                .cmp(&a.version_tuple)
+                .then_with(|| b.date_ymd.cmp(&a.date_ymd))
+                .then_with(|| b.published_name.cmp(&a.published_name))
+        });
+
+        let newest_ver = group[0].driver_version.clone();
+        // Skip index 0 (newest) AND never flag any active/currently bound driver
+        for pkg in group.into_iter().skip(1) {
+            if active_oems.contains(&pkg.published_name) {
+                continue;
+            }
+            let est_bytes = file_repo_dir
+                .map(|repo| estimate_driver_repo_size(repo, &pkg.original_name))
+                .unwrap_or(0);
+            let cmd = format!("pnputil /delete-driver {}", pkg.published_name);
+            items.push(CleanerItem {
+                id: format!("WIN-DRV-{}", next_id),
+                cleaner: "driver_store".to_string(),
+                subcategory: "superseded_driver".to_string(),
+                label: format!(
+                    "{} ({} v{})",
+                    pkg.published_name,
+                    if pkg.provider.is_empty() {
+                        &pkg.original_name
+                    } else {
+                        &pkg.provider
+                    },
+                    pkg.driver_version
+                ),
+                path: pkg.published_name.clone(),
+                size_bytes: est_bytes,
+                size_mb: bytes_to_mb(est_bytes),
+                age_days: None,
+                last_used: if pkg.driver_date.is_empty() {
+                    None
+                } else {
+                    Some(pkg.driver_date.clone())
+                },
+                risk: "advanced".to_string(),
+                preselected: false,
+                action_kind: "pnputil_delete_driver".to_string(),
+                command_preview: Some(cmd),
+                requires_admin: true,
+                info_only: false,
+                reason: format!(
+                    "Superseded inactive driver package '{}' (v{}; newer v{} installed; never deletes DriverStore files directly)",
+                    pkg.original_name, pkg.driver_version, newest_ver
+                ),
+                blocked_reason: if elevated {
+                    None
+                } else {
+                    Some("Requires Administrator privileges to run pnputil /delete-driver".to_string())
+                },
+                model_name: None,
+                is_dir: false,
+            });
+            next_id += 1;
+        }
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+
+    CleanerScanReport {
+        cleaner: "driver_store".to_string(),
+        min_age_days: 0,
+        scanned_roots: file_repo_dir
+            .map(|p| vec![p.to_string_lossy().to_string()])
+            .unwrap_or_else(|| vec![r"C:\Windows\System32\DriverStore\FileRepository".to_string()]),
+        total_cleanable_bytes,
+        total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
+        item_count: items.len(),
+        info_items: Vec::new(),
+        items,
+        notes: vec![
+            "Currently active/bound drivers are strictly excluded and never flagged.".to_string(),
+            "Driver removal executes official `pnputil /delete-driver oemXX.inf` (never deletes files directly inside DriverStore)."
+                .to_string(),
+        ],
+    }
+}
+
+fn estimate_driver_repo_size(repo_dir: &Path, original_inf: &str) -> u64 {
+    let prefix = format!("{}_", original_inf.to_lowercase());
+    let Ok(rd) = fs::read_dir(repo_dir) else {
+        return 0;
+    };
+    let mut best = 0u64;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with(&prefix) && entry.path().is_dir() {
+            let (sz, _, _) = dir_stats_bounded(&entry.path(), 5_000);
+            if sz > best {
+                best = sz;
+            }
+        }
+    }
+    best
+}
+
+/// Runs `pnputil /enum-drivers` and `pnputil /enum-devices /connected` to audit superseded drivers.
+pub fn scan_driver_store(_opts: &CleanerOptions) -> CleanerScanReport {
+    let drivers_out = Command::new("pnputil.exe")
+        .args(["/enum-drivers"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let devices_out = Command::new("pnputil.exe")
+        .args(["/enum-devices", "/connected"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    let sys_root = env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let repo = sys_root
+        .join("System32")
+        .join("DriverStore")
+        .join("FileRepository");
+
+    audit_driver_store_from_outputs(
+        &drivers_out,
+        &devices_out,
+        if repo.is_dir() { Some(&repo) } else { None },
+    )
+}
+
+/// Safely executes `pnputil.exe /delete-driver <oemXX.inf>` after strict input validation and elevation check.
+pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
+    let clean = oem_inf.trim().to_lowercase();
+    if !is_valid_oem_inf(&clean) {
+        return Err(format!(
+            "Blocked: '{}' is not a valid OEM driver package name (expected oem<digits>.inf)",
+            oem_inf
+        ));
+    }
+    if !mft::is_elevated() {
+        return Err(
+            "Blocked: pnputil /delete-driver requires Administrator privileges".to_string(),
+        );
+    }
+    let output = Command::new("pnputil.exe")
+        .args(["/delete-driver", &clean])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to launch pnputil.exe: {}", e))?;
+
+    if output.status.success() {
+        Ok(format!(
+            "pnputil /delete-driver {} completed successfully",
+            clean
+        ))
+    } else {
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!(
+            "pnputil exited with code {}: {}",
             code,
             detail.lines().take(3).collect::<Vec<_>>().join(" | ")
         ))

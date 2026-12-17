@@ -2681,6 +2681,37 @@ pub fn execute_plan_items_with_journal(
                     }));
                 }
             },
+            "pnputil_delete_driver" => {
+                match crate::cleaners::windows::execute_pnputil_delete_driver(&it.target) {
+                    Ok(msg) => {
+                        succeeded += 1;
+                        log_journal(&it.kind, it.target.clone(), 0, None, "ok", None);
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": true,
+                            "message": msg
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        log_journal(
+                            &it.kind,
+                            it.target.clone(),
+                            0,
+                            None,
+                            "error",
+                            Some(e.clone()),
+                        );
+                        logs.push(json!({
+                            "id": it.id,
+                            "target": it.target,
+                            "ok": false,
+                            "message": e
+                        }));
+                    }
+                }
+            }
             "compress_folder" => {
                 match crate::cleaners::compress::execute_compress(
                     Path::new(it.target.trim()),
