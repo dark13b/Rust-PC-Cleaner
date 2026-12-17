@@ -1,7 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Treemap,
-} from 'recharts';
+import { DonutChart, HorizontalBarChart, SquarifiedTreemap, VerticalBarChart } from '../components/Charts';
 import {
   Sparkles, FolderTree, ChevronRight, ChevronDown, ArrowLeft, Download,
   Trash2, CheckCircle2, RefreshCw, Eye, EyeOff, FolderOpen, ArrowUpDown, CheckSquare,
@@ -381,16 +379,7 @@ export function CommandCenterPage({
           {classMixView === 'chart' ? (
             <>
               <div className="h-56" dir="ltr" role="img" aria-label={t('command.classMixTitle')}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie data={riskChart} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72} paddingAngle={3}>
-                      {riskChart.map((_, idx) => (
-                        <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
-                      ))}
-                    </Pie>
-                    <Tooltip />
-                  </PieChart>
-                </ResponsiveContainer>
+                <DonutChart data={riskChart} colors={CHART_COLORS} innerRadius={42} outerRadius={72} paddingAngle={3} />
               </div>
               <div className="flex flex-wrap gap-1.5 justify-center">
                 {riskChart.map((r, idx) => (
@@ -517,28 +506,6 @@ export function CommandCenterPage({
   );
 }
 
-function TreemapTile(props: any) {
-  const { x, y, width, height, name, size, index, onTileClick, node } = props;
-  if (!width || !height || width < 42 || height < 26) return <g />;
-  const fill = CHART_COLORS[(index || 0) % CHART_COLORS.length];
-  return (
-    <g
-      onClick={() => node && onTileClick && onTileClick(node)}
-      style={{ cursor: node ? 'pointer' : 'default' }}
-    >
-      <rect x={x} y={y} width={width} height={height} rx={8} ry={8} fill={fill} fillOpacity={0.88} stroke="#FFFFFF" strokeWidth={2} />
-      <text x={x + 8} y={y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
-        {String(name || '').slice(0, Math.floor(width / 7))}
-      </text>
-      {height > 40 && (
-        <text x={x + 8} y={y + 34} fill="#FFFFFF" fillOpacity={0.9} fontSize={10}>
-          {size} GB {node?.children?.length ? '▸' : ''}
-        </text>
-      )}
-    </g>
-  );
-}
-
 /* ==================== 02. STORAGE EXPLORER ==================== */
 export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onInspectPath }: CommonProps) {
   const { t } = useI18n();
@@ -618,26 +585,17 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
 
         {treemapView === 'chart' ? (
           <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('storage.treemapTitle')}>
-            <ResponsiveContainer width="100%" height="100%">
-              <Treemap
-                data={treemapData}
-                dataKey="size"
-                nameKey="name"
-                stroke="#FFFFFF"
-                fill="#3B82F6"
-                content={
-                  <TreemapTile
-                    onTileClick={(node: any) => {
-                      if (node.children && node.children.length > 0) {
-                        setTrail([...trail, node]);
-                      } else if (node.path) {
-                        onInspectPath(node.path);
-                      }
-                    }}
-                  />
+            <SquarifiedTreemap
+              data={treemapData}
+              colors={CHART_COLORS}
+              onTileClick={(node: any) => {
+                if (node.children && node.children.length > 0) {
+                  setTrail([...trail, node]);
+                } else if (node.path) {
+                  onInspectPath(node.path);
                 }
-              />
-            </ResponsiveContainer>
+              }}
+            />
           </div>
         ) : (
           <div className="overflow-x-auto max-h-72 overflow-y-auto">
@@ -736,18 +694,15 @@ export function StorageExplorerPage({ bundle, favorites, onToggleFavorite, onIns
         >
           {catChartView === 'chart' ? (
             <div className="h-72" dir="ltr" role="img" aria-label={t('storage.byCategoryTitle')}>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={byCat} layout="vertical" margin={{ left: 20, right: 20 }}>
-                  <XAxis type="number" tick={{ fontSize: 11 }} />
-                  <YAxis type="category" dataKey="category" width={145} tick={{ fontSize: 11 }} />
-                  <Tooltip formatter={(v: any) => [`${v} GB`, t('common.size')]} />
-                  <Bar dataKey="gb" radius={[0, 8, 8, 0]}>
-                    {byCat.map((_: any, i: number) => (
-                      <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+              <HorizontalBarChart
+                data={byCat}
+                labelKey="category"
+                valueKey="gb"
+                colors={CHART_COLORS}
+                labelWidth={145}
+                unit="GB"
+                tooltipLabel={t('common.size')}
+              />
             </div>
           ) : (
             <div className="overflow-x-auto max-h-72 overflow-y-auto">
@@ -1333,18 +1288,14 @@ export function ForgottenFilesPage({ bundle, favorites, onToggleFavorite, onInsp
       >
         {ageChartView === 'chart' ? (
           <div className="h-64" dir="ltr" role="img" aria-label={t('forgotten.ageTitle')}>
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData}>
-                <XAxis dataKey="bucket" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v: any) => [`${v} GB`, t('common.storage')]} />
-                <Bar dataKey="gb" radius={[8, 8, 0, 0]}>
-                  {chartData.map((_, i) => (
-                    <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+            <VerticalBarChart
+              data={chartData}
+              labelKey="bucket"
+              valueKey="gb"
+              colors={CHART_COLORS}
+              unit="GB"
+              tooltipLabel={t('common.storage')}
+            />
           </div>
         ) : (
           <div className="overflow-x-auto">

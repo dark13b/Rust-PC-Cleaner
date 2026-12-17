@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import {
-  LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, CartesianGrid,
-} from 'recharts';
+import { HorizontalBarChart, MultiLineChart } from '../components/Charts';
 import { Battery, Lock, Play, Pause } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AtlasBundle, PageId, fmtGB } from '../types';
@@ -488,34 +486,31 @@ export function PerformancePage({ bundle }: CommonProps) {
           subtitle={liveMode ? t('perf.chartLiveSub') : t('perf.chartSnapSub')}
         >
           <div className="h-64" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={liveMode && livePoints.length ? livePoints : snaps}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#F1EFEA" />
-                <XAxis
-                  dataKey={liveMode && livePoints.length ? 'label' : 'sample'}
-                  tickFormatter={(v) => (liveMode ? v : t('perf.sampleLabel', { n: v }))}
-                  tick={{ fontSize: 11 }}
-                />
-                <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} />
-                <Tooltip />
-                <Line type="monotone" dataKey="ram_percent" name="RAM %" stroke="#F43F5E" strokeWidth={2.5} dot={{ r: 3 }} isAnimationActive={false} />
-                <Line type="monotone" dataKey="cpu_percent" name="CPU %" stroke="#3B82F6" strokeWidth={2.5} dot={{ r: 3 }} isAnimationActive={false} />
-                <Line type="monotone" dataKey="swap_percent" name="Commit %" stroke="#F59E0B" strokeWidth={2} dot={false} isAnimationActive={false} />
-              </LineChart>
-            </ResponsiveContainer>
+            <MultiLineChart
+              data={liveMode && livePoints.length ? livePoints : snaps}
+              xKey={liveMode && livePoints.length ? 'label' : 'sample'}
+              xTickFormatter={(v) => (liveMode ? v : t('perf.sampleLabel', { n: v }))}
+              domain={[0, 100]}
+              series={[
+                { dataKey: 'ram_percent', name: 'RAM %', stroke: '#F43F5E', strokeWidth: 2.5, showDots: true },
+                { dataKey: 'cpu_percent', name: 'CPU %', stroke: '#3B82F6', strokeWidth: 2.5, showDots: true },
+                { dataKey: 'swap_percent', name: 'Commit %', stroke: '#F59E0B', strokeWidth: 2, showDots: false },
+              ]}
+            />
           </div>
         </BentoCard>
 
         <BentoCard title={t('perf.topRamTitle')} subtitle={t('perf.topRamSub')}>
           <div className="h-64" dir="ltr">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={topRam.slice(0, 10)} layout="vertical" margin={{ left: 20, right: 20 }}>
-                <XAxis type="number" tick={{ fontSize: 11 }} />
-                <YAxis type="category" dataKey="name" width={125} tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v: any) => [`${v} MB`, 'RAM']} />
-                <Bar dataKey="ram_mb" fill="#7C3AED" radius={[0, 8, 8, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            <HorizontalBarChart
+              data={topRam.slice(0, 10)}
+              labelKey="name"
+              valueKey="ram_mb"
+              fill="#7C3AED"
+              labelWidth={125}
+              unit="MB"
+              tooltipLabel="RAM"
+            />
           </div>
         </BentoCard>
       </div>

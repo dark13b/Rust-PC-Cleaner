@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+import { HorizontalBarChart } from '../components/Charts';
 import { Download, RefreshCw, ShieldCheck, Sparkles, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
 import {
   AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, Lang, PageId, RiskTier,
@@ -168,16 +168,17 @@ export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
         >
           {simView === 'chart' ? (
             <div className="h-56" dir="ltr" role="img" aria-label={t('cleanup.simTitle')}>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={simData} layout="vertical" margin={{ left: 30, right: 20 }}>
-                  <XAxis type="number" tick={{ fontSize: 11 }} />
-                  <YAxis type="category" dataKey="state" width={120} tick={{ fontSize: 11 }} />
-                  <Tooltip formatter={(v: any) => [`${v} GB`]} />
-                  <Legend />
-                  <Bar dataKey="UsedGB" stackId="a" fill="#7C3AED" name={t('cleanup.usedGb')} radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="FreeGB" stackId="a" fill="#3B82F6" name={t('cleanup.freeGb')} radius={[0, 8, 8, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+              <HorizontalBarChart
+                data={simData}
+                labelKey="state"
+                labelWidth={120}
+                unit="GB"
+                showLegend
+                bars={[
+                  { dataKey: 'UsedGB', fill: '#7C3AED', name: t('cleanup.usedGb') },
+                  { dataKey: 'FreeGB', fill: '#3B82F6', name: t('cleanup.freeGb') },
+                ]}
+              />
             </div>
           ) : (
             <div className="overflow-x-auto">
