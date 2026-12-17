@@ -329,7 +329,7 @@ pub fn collect_tools_registry(data_dir: &Path, on_log: &impl Fn(String)) -> Resu
         json!({
             "name": "Win32 COM IFileOperation Recycle Bin Executor",
             "category": "Embedded Rust Engine",
-            "version": "windows 0.58",
+            "version": "windows 0.57",
             "source": "https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation",
             "location": "Embedded in atlas.exe",
             "reason": "Reversible Recycle Bin moves (FOFX_RECYCLEONDELETE) with protected system & CAD/BIM guards",

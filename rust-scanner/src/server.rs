@@ -1607,6 +1607,31 @@ fn inject_atlas_token(html_bytes: &[u8], token: &str) -> String {
     }
 }
 
+fn content_type_for_path(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
 async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let req_path = uri.path().trim_start_matches('/');
     let candidate = if req_path.is_empty() {
@@ -1617,9 +1642,7 @@ async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: Uri) -> Res
 
     if candidate != "index.html" {
         if let Some(asset) = DashboardAssets::get(candidate) {
-            let mime = mime_guess::from_path(candidate)
-                .first_or_octet_stream()
-                .to_string();
+            let mime = content_type_for_path(candidate);
             return (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, mime)],

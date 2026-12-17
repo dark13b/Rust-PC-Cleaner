@@ -20,32 +20,29 @@ name = "atlas_action"
 path = "src/bin/atlas_action.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 blake3 = "1.5"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 dashmap = "6.1"
 futures-core = "0.3"
 getrandom = "0.2"
-lz4_flex = "0.11"
-mime_guess = "2"
-open = "5"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rayon = "1.10"
 rust-embed = "8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-subtle = "2"
-sysinfo = "0.33"
+subtle = { version = "2", default-features = false }
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk", "network", "multithread"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-windows = { version = "0.58", features = [
+windows = { version = "0.57", features = [
     "implement",
     "Win32_Foundation",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
-windows-core = "0.58"
+windows-core = "0.57"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -53,7 +50,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
 ] }
 winreg = "0.55"
 
@@ -65,3 +61,4 @@ tower = { version = "0.5", features = ["util"] }
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = true
