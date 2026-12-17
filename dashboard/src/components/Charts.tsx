@@ -61,7 +61,7 @@ export function DonutChart({
   paddingAngle = 3,
 }: {
   data: DonutDatum[];
-  colors: string[];
+  colors: readonly string[];
   innerRadius?: number;
   outerRadius?: number;
   paddingAngle?: number;
@@ -182,7 +182,7 @@ export function HorizontalBarChart({
   labelKey: string;
   valueKey?: string;
   bars?: BarSeries[];
-  colors?: string[];
+  colors?: readonly string[];
   fill?: string;
   labelWidth?: number;
   unit?: string;
@@ -314,7 +314,7 @@ export function VerticalBarChart({
   data: Record<string, any>[];
   labelKey: string;
   valueKey: string;
-  colors: string[];
+  colors: readonly string[];
   unit?: string;
   tooltipLabel?: string;
 }) {
@@ -634,7 +634,7 @@ export function SquarifiedTreemap({
   onTileClick,
 }: {
   data: TreemapItem[];
-  colors: string[];
+  colors: readonly string[];
   onTileClick?: (node: any) => void;
 }) {
   const { ref, width, height } = useContainerSize(800, 288);

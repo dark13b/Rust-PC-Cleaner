@@ -251,6 +251,7 @@ impl AppState {
             telemetry: Mutex::new(LiveTelemetryState {
                 sys: System::new(),
                 networks: Networks::new(),
+                last_disk_io: None,
                 last_tick: Instant::now(),
             }),
         })
