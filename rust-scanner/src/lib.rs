@@ -1,4 +1,6 @@
 pub mod action;
+pub mod adb;
+pub mod ai_advisor;
 pub mod cleaners;
 pub mod cli;
 pub mod collectors;
@@ -6,6 +8,7 @@ pub mod index;
 pub mod journal;
 pub mod mft;
 pub mod paths;
+pub mod platform;
 pub mod project_guard;
 pub mod safety;
 pub mod scanner;
