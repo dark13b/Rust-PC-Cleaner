@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-publish:
@@ -92,6 +94,11 @@ jobs:
           $line = "$hash  atlas-windows-x64.exe`n"
           [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $line, (New-Object System.Text.UTF8Encoding($false)))
           Get-Content dist/SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/atlas-windows-x64.exe
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

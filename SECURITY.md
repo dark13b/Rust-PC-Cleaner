@@ -64,7 +64,7 @@ ATLAS runs a local HTTP server (`127.0.0.1:<port>`, default `8742`) that serves 
 
 ### 8. Privacy & Distribution Integrity
 - **Zero Telemetry**: ATLAS makes no outbound network requests and collects no analytics. Local audit datasets (`data/`, `reports/`, `snapshots/`, `journal.jsonl`) stay on disk and are gitignored.
-- **Release Verification**: GitHub Releases publish `SHA256SUMS.txt` alongside `atlas-windows-x64.exe`. See [`packaging/README.md`](packaging/README.md) for Authenticode code-signing and checksum verification steps.
+- **Release Verification**: GitHub Releases publish `SHA256SUMS.txt` and SLSA build provenance attestations (`gh attestation verify atlas-windows-x64.exe --owner dark13b`) alongside `atlas-windows-x64.exe`. See [`packaging/README.md`](packaging/README.md) for Authenticode code-signing, provenance, and checksum verification steps.
 
 ---
 

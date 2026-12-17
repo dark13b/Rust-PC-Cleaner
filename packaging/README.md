@@ -16,6 +16,14 @@ $actual = (Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower(
 if ($actual -eq $expected) { "OK: $actual" } else { throw "MISMATCH: expected $expected, got $actual" }
 ```
 
+### SLSA Build Provenance Attestation
+
+Tagged releases also generate a cryptographic SLSA build provenance attestation via `actions/attest@v4` bound to the exact workflow run and commit. Verify with the GitHub CLI:
+
+```powershell
+gh attestation verify .\atlas-windows-x64.exe --owner dark13b
+```
+
 ---
 
 ## 2. Windows Authenticode Code Signing
