@@ -416,7 +416,11 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
     fs::write(live_dir.join("small.txt"), vec![b'a'; 128]).unwrap();
     fs::write(live_dir.join("large.bin"), vec![b'b'; 4096]).unwrap();
 
-    let encoded_live = live_dir.to_string_lossy().replace('\\', "%5C");
+    let encoded_live: String = live_dir
+        .to_string_lossy()
+        .bytes()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect();
     let req_live = HttpRequest::builder()
         .method(Method::GET)
         .uri(format!(
@@ -438,7 +442,7 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
     assert_eq!(live_children[0]["size_bytes"], 4096);
 
     // 2. VolumeIndex LZ4 index backed query (aggregates subfolder sizes & sorts descending)
-    let mut entries = std::collections::HashMap::new();
+    let mut entries = crate::index::VolumeEntries::default();
     entries.insert(
         10u64,
         crate::index::IndexedEntry {

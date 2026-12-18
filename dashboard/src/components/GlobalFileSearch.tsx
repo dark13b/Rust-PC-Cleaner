@@ -4,7 +4,7 @@ import { useI18n } from '../i18n';
 import { openLocalFolder } from '../types';
 import { subscribeStorageStream } from '../utils/storageStream';
 
-type Page = { items: { id: string; name: string; path: string; is_dir: boolean }[]; next_cursor: string | null; request_id: string; generation: number; revision: number; status: 'building' | 'ready' | 'partial' | 'stale' | 'repairing' | 'failed'; coverage: { indexed_roots: string[]; fallback_roots: string[]; indexed_entries: number } };
+type Page = { items: { id: string; name: string; path: string; is_dir: boolean }[]; next_cursor: string | null; request_id: string; live_generation: number; live_revision: number; generation: number; revision: number; status: 'building' | 'ready' | 'partial' | 'stale' | 'repairing' | 'failed'; coverage: { indexed_roots: string[]; fallback_roots: string[]; indexed_entries: number } };
 
 export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string; fallbackFiles?: { name: string; path: string }[] }) {
   const { t } = useI18n();
@@ -24,33 +24,52 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
     if (cursor) params.set('cursor', cursor);
     try {
       const response = await apiFetch(`/api/search?${params}`, { signal: abort.signal });
+      if (abort.signal.aborted || id !== String(sequence.current)) return;
       if (response.status === 409 && cursor && retry) { setPage(null); await load(undefined, false); return; }
       if (!response.ok) throw new Error(response.status === 400 ? 'invalid' : 'unavailable');
       const result: Page = await response.json();
       if (abort.signal.aborted || id !== String(sequence.current) || result.request_id !== id) return;
-      snapshot.current = { generation: result.generation, revision: result.revision };
+      snapshot.current = { generation: result.live_generation, revision: result.live_revision };
       if (result.status === 'failed') { setPage(null); setError('unavailable'); return; }
       setPage(previous => cursor && previous ? { ...result, items: [...previous.items, ...result.items] } : result);
     } catch (e) {
       if (!abort.signal.aborted && id === String(sequence.current)) { setPage(null); setError(e instanceof Error && e.message === 'invalid' ? 'invalid' : 'unavailable'); }
-    } finally { if (id === String(sequence.current)) setLoading(false); }
+    } finally {
+      if (id === String(sequence.current)) {
+        controller.current = null;
+        setLoading(false);
+      }
+    }
   }, [query]);
   useEffect(() => {
     setPage(null); setError('');
     if (!query.trim()) return;
     const timer = window.setTimeout(() => void load(), 25);
-    return () => { window.clearTimeout(timer); controller.current?.abort(); sequence.current++; };
+    return () => { window.clearTimeout(timer); controller.current?.abort(); controller.current = null; sequence.current++; };
   }, [query, load]);
   useEffect(() => {
     if (!query.trim()) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Coalesce bursts without indefinitely postponing a refresh. A change
+    // during the first request must be checked after its response arrives.
+    let latest: { generation: number; revision: number } | undefined;
+    const refresh = () => {
+      timer = undefined;
+      if (!latest) return;
+      if (controller.current) {
+        timer = setTimeout(refresh, 40);
+        return;
+      }
+      const current = snapshot.current;
+      if (current && (latest.generation !== current.generation || latest.revision > current.revision)) {
+        void load();
+      }
+    };
     const callbacks = {
       onStateChange: () => {}, onDelta: () => {},
       onRevision: (next: { generation: number; revision: number }) => {
-        const current = snapshot.current;
-        if (!current || (next.generation === current.generation && next.revision === current.revision)) return;
-        clearTimeout(timer);
-        timer = setTimeout(() => { setPage(null); void load(); }, 100);
+        latest = next;
+        if (timer === undefined) timer = setTimeout(refresh, 60);
       },
     };
     const unsubscribe = subscribeStorageStream(callbacks);

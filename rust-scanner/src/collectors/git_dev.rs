@@ -1,4 +1,4 @@
-use super::{round_dp, run_cmd_quiet, CREATE_NO_WINDOW};
+use super::{round_dp, run_cmd_quiet};
 use crate::paths::{atomic_write_json, ensure_data_dirs};
 use crate::platform::registry::{RegKey, HKEY_CURRENT_USER};
 use crate::scanner::{fmt_gb, fmt_mb, get_fixed_drives};
@@ -7,9 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) fn filter_safe_merged_branches(
     raw_merged_out: &str,
@@ -183,12 +181,7 @@ fn dir_size_bytes_capped(path: &Path, max_files: usize) -> u64 {
 }
 
 fn run_git_in(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
+    let out = crate::project_guard::run_git_output(repo, args)?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

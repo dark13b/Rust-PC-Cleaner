@@ -16,30 +16,40 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
-    execute_plan_items_with_journal(items, None, None)
+#[cfg(test)]
+pub(crate) fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
+    execute_plan_items_with_journal(items, None, None, None)
 }
 
-pub fn execute_plan_items_with_data_dir(items: Vec<PlannedItem>, data_dir: Option<&Path>) -> Value {
-    execute_plan_items_with_journal(items, data_dir, None)
-}
+type ApprovalCheck<'a> = &'a dyn Fn(&PlannedItem) -> Option<String>;
 
-pub fn execute_plan_items_with_journal(
+pub(super) fn execute_plan_items_with_journal(
     items: Vec<PlannedItem>,
     data_dir: Option<&Path>,
     plan_id: Option<&str>,
+    check_approval: Option<ApprovalCheck<'_>>,
 ) -> Value {
     let t0 = Instant::now();
     let session_id = journal::new_session_id();
+    if let (Some(dir), Some(id)) = (data_dir, plan_id) {
+        if let Err(error) = journal::reserve_plan_execution(dir, id) {
+            return json!({
+                "session_id": session_id,
+                "succeeded": 0,
+                "failed": items.len(),
+                "logs": [],
+                "recycled_paths": [],
+                "error": format!("Plan execution reservation failed: {}", error),
+            });
+        }
+    }
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut freed_mb = 0.0f64;
     let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let mut recycled_paths: Vec<String> = Vec::new();
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
     let recycle_lock = items
         .iter()
@@ -90,21 +100,66 @@ pub fn execute_plan_items_with_journal(
         }
     };
 
+    let record_recycle_success =
+        |kind: &str, path: &str, size: u64, mtime: Option<u64>| -> Result<(), String> {
+            let dir = data_dir.ok_or("A data directory is required for the journal")?;
+            journal::append_record(
+                dir,
+                &JournalRecord {
+                    item_id: journal::new_item_id(),
+                    session_id: session_id.clone(),
+                    timestamp: journal::now_rfc3339(),
+                    action_kind: kind.to_string(),
+                    original_path: path.to_string(),
+                    size,
+                    mtime,
+                    plan_id: plan_id.map(str::to_string),
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            )
+            .map_err(|e| format!("Recycle completed but journal could not be persisted: {e}"))
+        };
+
     // Snapshot disk free space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
     for it in &items {
         let path_part = it.target.split("||").next().unwrap_or(&it.target);
         let norm = normalize_path_lower(path_part);
         if let Some(vol) = extract_volume_root(&norm) {
-            volume_free_before
-                .entry(vol.clone())
-                .or_insert_with(|| query_volume_free_bytes(&vol).unwrap_or(0));
+            if let Some(bytes) = query_volume_free_bytes(&vol) {
+                volume_free_before.entry(vol).or_insert(bytes);
+            }
         }
     }
 
     // WS12 item 2: Each item runs isolated; a failure on one item NEVER aborts the remaining items.
     for it in items {
         if it.kind == "info" {
+            continue;
+        }
+
+        if let Some(msg) = it
+            .blocked_reason
+            .clone()
+            .or_else(|| check_approval.and_then(|check| check(&it)))
+            .or_else(|| {
+                (it.excluded_by_rule || !it.exists_live)
+                    .then(|| "Item was excluded or missing in the reviewed preview".to_string())
+            })
+        {
+            failed += 1;
+            log_journal(
+                &it.kind,
+                it.target.clone(),
+                0,
+                None,
+                "blocked",
+                Some(msg.clone()),
+            );
+            logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": msg}));
             continue;
         }
 
@@ -292,23 +347,25 @@ pub fn execute_plan_items_with_journal(
                 } else {
                     None
                 };
-                let recycled = recycle_canonical_target(&canonical);
+                let recycled =
+                    super::receipts::with_receipt(data_dir, "recycle", &canon_str, || {
+                        recycle_canonical_target(&canonical)?;
+                        record_recycle_success(
+                            &it.kind,
+                            &canon_str,
+                            canonical.size_bytes,
+                            canonical.mtime_secs,
+                        )
+                    });
                 // The survivor cannot be opened for a write or delete during the recycle effect.
                 drop(duplicate_guard);
                 match recycled {
                     Ok(()) => {
+                        recycled_paths.push(canon_str.clone());
                         succeeded += 1;
                         estimated_freed_bytes =
                             estimated_freed_bytes.saturating_add(canonical.size_bytes);
                         freed_mb += it.size_mb;
-                        log_journal(
-                            &it.kind,
-                            canon_str,
-                            canonical.size_bytes,
-                            canonical.mtime_secs,
-                            "ok",
-                            None,
-                        );
                         logs.push(json!({"id": it.id, "target": it.target, "ok": true, "message": format!("Moved to Recycle Bin ({:.2} MB)", it.size_mb)}));
                     }
                     Err(e) => {
@@ -515,51 +572,73 @@ pub fn execute_plan_items_with_journal(
                 let mut cleared = 0usize;
                 let mut child_failed = 0usize;
                 let mut cleared_bytes = 0u64;
-                if let Ok(rd) = fs::read_dir(target_path) {
-                    for entry in rd.flatten().take(300) {
-                        let p = entry.path();
-                        if let Ok(target) = check_deletable_with_context(&p, &safety_ctx) {
-                            if !target.is_dir {
-                                let canon_str = target.canonical_path.to_string_lossy().to_string();
-                                match recycle_canonical_target(&target) {
-                                    Ok(()) => {
-                                        cleared += 1;
-                                        cleared_bytes =
-                                            cleared_bytes.saturating_add(target.size_bytes);
-                                        log_journal(
-                                            "run_cache_clean_item",
-                                            canon_str,
-                                            target.size_bytes,
-                                            target.mtime_secs,
-                                            "ok",
-                                            None,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        child_failed += 1;
-                                        log_journal(
-                                            "run_cache_clean_item",
-                                            canon_str,
-                                            target.size_bytes,
-                                            target.mtime_secs,
-                                            "error",
-                                            Some(e),
-                                        );
+                match fs::read_dir(target_path) {
+                    Ok(rd) => {
+                        for entry in rd.take(300) {
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(_) => {
+                                    child_failed += 1;
+                                    continue;
+                                }
+                            };
+                            let p = entry.path();
+                            if let Ok(target) = check_deletable_with_context(&p, &safety_ctx) {
+                                if !target.is_dir {
+                                    let canon_str =
+                                        target.canonical_path.to_string_lossy().to_string();
+                                    match super::receipts::with_receipt(
+                                        data_dir,
+                                        "recycle",
+                                        &canon_str,
+                                        || {
+                                            recycle_canonical_target(&target)?;
+                                            record_recycle_success(
+                                                "run_cache_clean_item",
+                                                &canon_str,
+                                                target.size_bytes,
+                                                target.mtime_secs,
+                                            )
+                                        },
+                                    ) {
+                                        Ok(()) => {
+                                            recycled_paths.push(canon_str.clone());
+                                            cleared += 1;
+                                            cleared_bytes =
+                                                cleared_bytes.saturating_add(target.size_bytes);
+                                        }
+                                        Err(e) => {
+                                            child_failed += 1;
+                                            log_journal(
+                                                "run_cache_clean_item",
+                                                canon_str,
+                                                target.size_bytes,
+                                                target.mtime_secs,
+                                                "error",
+                                                Some(e),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    Err(_) => child_failed += 1,
                 }
-                succeeded += 1;
+                let ok = child_failed == 0;
+                if ok {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
                 estimated_freed_bytes = estimated_freed_bytes.saturating_add(cleared_bytes);
                 let cleared_mb = ((cleared_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
                 freed_mb += cleared_mb;
                 logs.push(json!({
                     "id": it.id,
                     "target": it.target,
-                    "ok": true,
-                    "message": format!("Safely moved {} unlocked temp file(s) to Recycle Bin ({} skipped/locked)", cleared, child_failed)
+                    "ok": ok,
+                    "message": format!("Safely moved {} unlocked temp file(s) to Recycle Bin ({} failed)", cleared, child_failed)
                 }));
             }
             "package_cache_cmd" => {
@@ -751,5 +830,6 @@ pub fn execute_plan_items_with_journal(
         "measured_freed_mb": measured_freed_mb,
         "measured_freed_gb": measured_freed_gb,
         "logs": logs,
+        "recycled_paths": recycled_paths,
     })
 }

@@ -17,17 +17,34 @@ permissions:
   attestations: write
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-and-publish:
+    needs: verify
     name: Build, Checksum & Publish Windows x64 Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify that the selected release tag points to the tested commit
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.-]+)?$') { throw 'Invalid release tag' }
+          git fetch --no-tags origin "refs/tags/$($env:RELEASE_TAG)"
+          if ($LASTEXITCODE) { throw 'Release tag unavailable' }
+          $tagCommit = git rev-parse --verify 'FETCH_HEAD^{commit}'
+          if ($LASTEXITCODE -or $tagCommit -ne $env:GITHUB_SHA) { throw 'Tag differs from reviewed commit' }
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
@@ -36,11 +53,16 @@ jobs:
         shell: pwsh
         run: |
           npm ci
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
           npm run build
-          npm run test:a11y
+          if ($LASTEXITCODE) { throw 'Dashboard build failed' }
+          npm test
+          if ($LASTEXITCODE) { throw 'Dashboard tests failed' }
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -51,8 +73,10 @@ jobs:
         working-directory: rust-scanner
         shell: pwsh
         run: |
-          cargo test
-          cargo build --release --bin atlas
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'Scanner tests failed' }
+          cargo build --locked --release --bin atlas
+          if ($LASTEXITCODE) { throw 'Release build failed' }
 
       - name: Stage release binary
         shell: pwsh
@@ -152,15 +176,6 @@ jobs:
         with:
           subject-path: dist/atlas-windows-x64.exe
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/atlas-windows-x64.exe
-            dist/SHA256SUMS.txt
-
       - name: Prepare WinGet & Scoop manifests for release
         id: packaging
         shell: pwsh
@@ -200,6 +215,12 @@ jobs:
             [IO.File]::WriteAllText((Join-Path (Resolve-Path $wingetOutDir).Path $file.Name), $content, (New-Object System.Text.UTF8Encoding($false)))
           }
 
+          $saved = Get-Content "$scoopOutDir/atlas.json" -Raw | ConvertFrom-Json
+          if ($saved.architecture.'64bit'.hash -cne $shaLower -or $saved.architecture.'64bit'.url -cne $url) { throw 'Invalid Scoop artifact' }
+          $installers = @(Get-ChildItem -LiteralPath $wingetOutDir -Filter '*.installer.yaml')
+          if ($installers.Count -ne 1) { throw 'Expected one installer manifest' }
+          $manifest = Get-Content -LiteralPath $installers[0].FullName -Raw
+          if (!$manifest.Contains($shaUpper) -or !$manifest.Contains($url)) { throw 'Invalid WinGet artifact' }
           if (Get-Command winget -ErrorAction SilentlyContinue) {
             winget validate --manifest $wingetOutDir
             if ($LASTEXITCODE -ne 0) { throw "winget validate failed with exit code $LASTEXITCODE" }
@@ -217,6 +238,15 @@ jobs:
           name: packaging-manifests-${{ steps.packaging.outputs.version }}
           path: dist/packaging
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/atlas-windows-x64.exe
+            dist/SHA256SUMS.txt
 
       - name: Publish updated manifest to winget-pkgs
         if: steps.packaging.outputs.winget_enabled == 'true'

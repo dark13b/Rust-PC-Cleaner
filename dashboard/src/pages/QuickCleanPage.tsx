@@ -32,11 +32,15 @@ export function QuickCleanPage({
   const isScanning = !!scanStatus?.running;
   const latestScanLog = scanStatus?.log_tail?.[scanStatus.log_tail.length - 1];
 
-  const liveCleanableGb = cleanersReport ? cleanersReport.total_cleanable_bytes / 1_073_741_824 : 0;
+  const liveSafeBytes = cleanersReport?.reports.flatMap((report) => report.items).reduce(
+    (bytes, item) => item.risk === 'safe' && item.preselected && !item.blocked_reason && !item.info_only
+      && ['recycle_file', 'recycle_dir'].includes(item.action_kind) ? bytes + item.size_bytes : bytes,
+    0,
+  );
   const bundleSafeGb = Number(
     bundle.cleanup_plan?.totals?.safe_gb ?? sum.kpis?.low_risk_recoverable_gb ?? 0
   );
-  const safeReclaimGb = liveCleanableGb > 0 ? liveCleanableGb : bundleSafeGb;
+  const safeReclaimGb = liveSafeBytes === undefined ? bundleSafeGb : liveSafeBytes / 1_073_741_824;
   const hasSafeJunk = !isFirstRun && safeReclaimGb > 0.001;
 
   const handlePrimaryHeroAction = () => {

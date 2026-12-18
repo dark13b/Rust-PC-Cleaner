@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const INDEX_MAGIC: &[u8; 4] = b"ATLX";
-const INDEX_VERSION: u32 = 1;
+const LEGACY_INDEX_VERSION: u32 = 1;
+pub(crate) const INDEX_VERSION: u32 = 2;
 /// Hard upper bound on decompressed LZ4 index size (512 MiB) to prevent OOM on
 /// corrupted or maliciously crafted index headers.
 pub const MAX_INDEX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
@@ -65,6 +68,134 @@ impl From<&MftEntry> for IndexedEntry {
     }
 }
 
+const ENTRY_SHARD_BITS: u32 = 8;
+const ENTRY_SHARDS: usize = 1 << ENTRY_SHARD_BITS;
+type EntryShard = HashMap<u64, IndexedEntry>;
+
+/// Snapshot storage keyed by NTFS file reference number. Cloning shares the
+/// shard table; the first write copies that table and only the affected shards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeEntries {
+    shards: Arc<[Arc<EntryShard>; ENTRY_SHARDS]>,
+    len: usize,
+}
+
+impl Default for VolumeEntries {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
+impl VolumeEntries {
+    fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity / ENTRY_SHARDS;
+        let empty = Arc::new(EntryShard::new());
+        Self {
+            shards: Arc::new(std::array::from_fn(|_| {
+                if capacity == 0 {
+                    empty.clone()
+                } else {
+                    Arc::new(EntryShard::with_capacity(capacity))
+                }
+            })),
+            len: 0,
+        }
+    }
+
+    fn shard(frn: u64) -> usize {
+        // Multiplication spreads sequential FRNs and common strides across shards.
+        (frn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - ENTRY_SHARD_BITS)) as usize
+    }
+
+    fn shard_mut(&mut self, shard: usize) -> &mut EntryShard {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.shards)[shard])
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, frn: &u64) -> Option<&IndexedEntry> {
+        self.shards[Self::shard(*frn)].get(frn)
+    }
+
+    pub fn get_mut(&mut self, frn: &u64) -> Option<&mut IndexedEntry> {
+        self.get(frn)?;
+        self.shard_mut(Self::shard(*frn)).get_mut(frn)
+    }
+
+    pub fn contains_key(&self, frn: &u64) -> bool {
+        self.get(frn).is_some()
+    }
+
+    pub fn insert(&mut self, frn: u64, entry: IndexedEntry) -> Option<IndexedEntry> {
+        let previous = self.shard_mut(Self::shard(frn)).insert(frn, entry);
+        self.len += usize::from(previous.is_none());
+        previous
+    }
+
+    pub fn remove(&mut self, frn: &u64) -> Option<IndexedEntry> {
+        self.get(frn)?;
+        let previous = self.shard_mut(Self::shard(*frn)).remove(frn);
+        self.len -= usize::from(previous.is_some());
+        previous
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &IndexedEntry)> {
+        self.shards.iter().flat_map(|shard| shard.iter())
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &IndexedEntry> {
+        self.shards.iter().flat_map(|shard| shard.values())
+    }
+
+    pub(crate) fn par_values(&self) -> impl rayon::iter::ParallelIterator<Item = &IndexedEntry> {
+        use rayon::prelude::*;
+
+        self.shards.par_iter().flat_map_iter(|shard| shard.values())
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut IndexedEntry> {
+        Arc::make_mut(&mut self.shards)
+            .iter_mut()
+            .filter(|shard| !shard.is_empty())
+            .flat_map(|shard| Arc::make_mut(shard).values_mut())
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&u64, &IndexedEntry) -> bool) {
+        for shard in Arc::make_mut(&mut self.shards).iter_mut() {
+            let before = shard.len();
+            if before > 0 {
+                Arc::make_mut(shard).retain(|frn, entry| keep(frn, entry));
+                self.len -= before - shard.len();
+            }
+        }
+    }
+}
+
+impl Index<&u64> for VolumeEntries {
+    type Output = IndexedEntry;
+
+    fn index(&self, frn: &u64) -> &Self::Output {
+        self.get(frn).expect("indexed FRN is missing")
+    }
+}
+
+impl FromIterator<(u64, IndexedEntry)> for VolumeEntries {
+    fn from_iter<T: IntoIterator<Item = (u64, IndexedEntry)>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let mut entries = Self::with_capacity(iter.size_hint().0);
+        for (frn, entry) in iter {
+            entries.insert(frn, entry);
+        }
+        entries
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderSizeDelta {
     pub folder: String,
@@ -103,12 +234,12 @@ pub struct VolumeIndex {
     pub last_usn: i64,
     pub drive_root: String,
     pub updated_at_unix: u64,
-    pub entries: HashMap<u64, IndexedEntry>,
+    pub entries: VolumeEntries,
 }
 
 impl VolumeIndex {
     pub fn from_mft_scan(scan: &MftScanResult) -> Self {
-        let mut entries = HashMap::with_capacity(scan.entries.len());
+        let mut entries = VolumeEntries::with_capacity(scan.entries.len());
         for e in &scan.entries {
             entries.insert(e.frn, IndexedEntry::from(e));
         }
@@ -154,28 +285,49 @@ impl VolumeIndex {
             write_str(&mut buf, &entry.name);
             write_str(&mut buf, &entry.path);
         }
+        if self.version == INDEX_VERSION {
+            let checksum = blake3::hash(&buf);
+            buf.extend_from_slice(checksum.as_bytes());
+        }
         buf
     }
 
     /// Deserializes from compact little-endian binary bytes.
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
-        let mut cur = Cursor::new(bytes);
-        let magic = cur.read_bytes(4)?;
-        if magic != INDEX_MAGIC {
+        let mut header = Cursor::new(bytes);
+        if header.read_bytes(4)? != INDEX_MAGIC {
             return Err("invalid ATLAS index magic header".to_string());
         }
-        let version = cur.read_u32()?;
-        if version != INDEX_VERSION {
-            return Err(format!("unsupported ATLAS index version {}", version));
-        }
+        let version = header.read_u32()?;
+        let data = match version {
+            LEGACY_INDEX_VERSION => bytes,
+            INDEX_VERSION => {
+                let end = bytes
+                    .len()
+                    .checked_sub(32)
+                    .ok_or("index checksum missing")?;
+                let (data, checksum) = bytes.split_at(end);
+                if blake3::hash(data).as_bytes().as_slice() != checksum {
+                    return Err("index checksum mismatch".to_string());
+                }
+                data
+            }
+            _ => return Err(format!("unsupported ATLAS index version {}", version)),
+        };
+        let mut cur = Cursor::new(data);
+        cur.read_bytes(8)?;
         let volume_serial = cur.read_u32()?;
         let journal_id = cur.read_u64()?;
         let last_usn = cur.read_i64()?;
         let updated_at_unix = cur.read_u64()?;
         let drive_root = cur.read_str()?;
-        let count = cur.read_u64()? as usize;
+        let count = usize::try_from(cur.read_u64()?).map_err(|_| "invalid index record count")?;
+        // Each serialized record takes at least 53 bytes before its name and path.
+        if count > data.len().saturating_sub(cur.pos) / 53 {
+            return Err("invalid ATLAS index record count".to_string());
+        }
 
-        let mut entries = HashMap::with_capacity(count.min(1_000_000));
+        let mut entries = VolumeEntries::with_capacity(count.min(1_000_000));
         for _ in 0..count {
             let frn = cur.read_u64()?;
             let parent_frn = cur.read_u64()?;
@@ -188,21 +340,29 @@ impl VolumeIndex {
             let ctime = cur.read_u64()?;
             let name = cur.read_str()?;
             let path = cur.read_str()?;
-            entries.insert(
-                frn,
-                IndexedEntry {
+            if entries
+                .insert(
                     frn,
-                    parent_frn,
-                    name,
-                    path,
-                    is_dir,
-                    attributes,
-                    allocated_size,
-                    mtime,
-                    ctime,
-                    in_recycle_bin,
-                },
-            );
+                    IndexedEntry {
+                        frn,
+                        parent_frn,
+                        name,
+                        path,
+                        is_dir,
+                        attributes,
+                        allocated_size,
+                        mtime,
+                        ctime,
+                        in_recycle_bin,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate ATLAS index record".to_string());
+            }
+        }
+        if cur.pos != data.len() {
+            return Err("unexpected data after ATLAS index records".to_string());
         }
 
         Ok(Self {
@@ -225,6 +385,9 @@ impl VolumeIndex {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create indexes dir: {}", e))?;
 
         let raw = self.encode_binary();
+        if raw.len() > MAX_INDEX_DECOMPRESSED_BYTES {
+            return Err("index exceeds the supported checkpoint size".into());
+        }
         let compressed = lz4_flex::compress_prepend_size(&raw);
 
         let seq = IDX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -239,7 +402,7 @@ impl VolumeIndex {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(&compressed)?;
             f.flush()?;
-            let _ = f.sync_all();
+            f.sync_all()?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -638,7 +801,7 @@ mod tests {
     use crate::mft::{FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT};
 
     fn synthetic_index() -> VolumeIndex {
-        let mut entries = HashMap::new();
+        let mut entries = VolumeEntries::default();
         entries.insert(
             10,
             IndexedEntry {
@@ -681,6 +844,34 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_mutation_copies_only_the_affected_shard() {
+        let original = synthetic_index();
+        let mut next = original.clone();
+        let touched = VolumeEntries::shard(20);
+
+        assert!(Arc::ptr_eq(&next.entries.shards, &original.entries.shards));
+        next.entries.get_mut(&20).unwrap().allocated_size = 12;
+        for (shard, (old, new)) in original
+            .entries
+            .shards
+            .iter()
+            .zip(next.entries.shards.iter())
+            .enumerate()
+        {
+            assert_eq!(Arc::ptr_eq(old, new), shard != touched);
+        }
+
+        assert_eq!(original.entries[&20].allocated_size, 4096);
+        assert_eq!(next.entries[&20].allocated_size, 12);
+        assert_eq!(next.entries.remove(&20).unwrap().allocated_size, 12);
+        assert_eq!(next.entries.len(), original.entries.len() - 1);
+        assert_eq!(
+            VolumeIndex::decode_binary(&next.encode_binary()).unwrap(),
+            next
+        );
+    }
+
+    #[test]
     fn lz4_binary_index_save_and_load_roundtrip() {
         let dir = std::env::temp_dir().join(format!("atlas_idx_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -715,6 +906,7 @@ mod tests {
             // New file created in C:\Work
             UsnDelta {
                 frn: 21,
+                file_id: 21,
                 parent_frn: 10,
                 name: "b.bin".to_string(),
                 reason: 0x100,
@@ -726,6 +918,7 @@ mod tests {
             // Existing file a.bin grows from 4096 -> 10000
             UsnDelta {
                 frn: 20,
+                file_id: 20,
                 parent_frn: 10,
                 name: "a.bin".to_string(),
                 reason: 0x2,
@@ -737,6 +930,7 @@ mod tests {
             // Cloud placeholder must be skipped without calling resolver
             UsnDelta {
                 frn: 22,
+                file_id: 22,
                 parent_frn: 10,
                 name: "cloud.bin".to_string(),
                 reason: 0x100,
@@ -748,6 +942,7 @@ mod tests {
             // Reparse point must be skipped
             UsnDelta {
                 frn: 23,
+                file_id: 23,
                 parent_frn: 10,
                 name: "link_dir".to_string(),
                 reason: 0x100,
@@ -795,6 +990,7 @@ mod tests {
         // Now delete b.bin
         let del = vec![UsnDelta {
             frn: 21,
+            file_id: 21,
             parent_frn: 10,
             name: "b.bin".to_string(),
             reason: 0x200,
@@ -809,6 +1005,16 @@ mod tests {
         assert_eq!(summary2.folder_deltas[0].delta_bytes, -2048);
         assert_eq!(summary2.folder_deltas[0].new_total_bytes, 10000);
         assert_eq!(summary2.folder_deltas[0].files_delta, -1);
+    }
+
+    #[test]
+    fn versioned_checkpoint_detects_payload_corruption() {
+        let mut index = synthetic_index();
+        index.version = INDEX_VERSION;
+        let mut bytes = index.encode_binary();
+        assert_eq!(VolumeIndex::decode_binary(&bytes).unwrap(), index);
+        bytes[30] ^= 1;
+        assert!(VolumeIndex::decode_binary(&bytes).is_err());
     }
 
     #[test]

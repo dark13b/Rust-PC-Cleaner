@@ -7,6 +7,7 @@ use super::fs_meta::{
     sys_time_to_unix, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use crate::index::{FolderSizeDelta, VolumeIndex};
+use crate::index_delta::JournalPatch;
 use crate::mft::{self, MftError, DEFAULT_MAX_USN_DELTAS};
 use dashmap::DashMap;
 use rayon::prelude::*;
@@ -422,7 +423,7 @@ pub(super) fn walk_dir(
 
 pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
     let root_norm = vol_idx.drive_root.trim_end_matches('\\');
-    vol_idx.entries.par_iter().for_each(|(_, entry)| {
+    vol_idx.entries.par_values().for_each(|entry| {
         if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             ctx.reparse_skipped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -702,7 +703,11 @@ pub fn try_scan_drive_mft_or_usn(
     let journal = mft::query_usn_journal(drive_root)?;
 
     // Try incremental USN delta update against persisted LZ4 index
-    if let Ok(Some(mut idx)) = VolumeIndex::load(data_dir, vol.volume_serial, journal.journal_id) {
+    let previous = VolumeIndex::load(data_dir, vol.volume_serial, journal.journal_id)
+        .ok()
+        .flatten()
+        .filter(|idx| idx.version == crate::index::INDEX_VERSION);
+    if let Some(mut idx) = previous {
         match mft::read_usn_deltas(
             drive_root,
             journal.journal_id,
@@ -710,30 +715,57 @@ pub fn try_scan_drive_mft_or_usn(
             DEFAULT_MAX_USN_DELTAS,
         ) {
             Ok((deltas, next_usn)) => {
-                let summary = idx.apply_deltas(&deltas, next_usn, mft::resolve_file_metadata);
-                if let Err(e) = idx.save(data_dir) {
-                    on_log(format!(
-                        "[RUST] Warning: failed to persist updated USN index for {}: {}",
-                        drive_root, e
-                    ));
+                let metadata = mft::JournalMetadata::open(drive_root)?;
+                match JournalPatch::prepare(
+                    &idx,
+                    &deltas,
+                    next_usn,
+                    |_, delta| metadata.read(delta),
+                    |_| false,
+                ) {
+                    Ok(patch) => {
+                        let folder_deltas = patch.folder_deltas(&idx);
+                        patch
+                            .apply(&mut idx)
+                            .map_err(|gap| MftError::Io(gap.reason().into()))?;
+                        if let Err(e) = idx.save(data_dir) {
+                            on_log(format!(
+                                "[RUST] Warning: failed to persist updated USN index: {e}"
+                            ));
+                        }
+                        on_log(format!(
+                            "[RUST] {drive_root} USN incremental update: {} records read",
+                            deltas.len()
+                        ));
+                        let cloud_skipped = deltas
+                            .iter()
+                            .filter(|d| {
+                                !d.is_dir
+                                    && !d.is_deleted
+                                    && mft::is_cloud_placeholder(d.attributes)
+                            })
+                            .count() as u64;
+                        let reparse_skipped = deltas
+                            .iter()
+                            .filter(|d| !d.is_deleted && mft::is_reparse_point(d.attributes))
+                            .count() as u64;
+                        return Ok((
+                            idx,
+                            "mft_usn_incremental",
+                            cloud_skipped,
+                            reparse_skipped,
+                            folder_deltas,
+                        ));
+                    }
+                    Err(gap) => {
+                        on_log(format!(
+                            "[RUST] {drive_root} USN {}. Rebuilding the MFT baseline",
+                            gap.reason()
+                        ));
+                    }
                 }
-                on_log(format!(
-                    "[RUST] {} USN incremental update: {} deltas applied ({} created, {} updated, {} deleted)",
-                    drive_root,
-                    summary.applied_deltas,
-                    summary.created,
-                    summary.updated,
-                    summary.deleted
-                ));
-                return Ok((
-                    idx,
-                    "mft_usn_incremental",
-                    summary.skipped_cloud as u64,
-                    summary.skipped_reparse as u64,
-                    summary.folder_deltas,
-                ));
             }
-            Err(MftError::JournalChanged) => {
+            Err(MftError::JournalChanged | MftError::JournalMalformed) => {
                 on_log(format!(
                     "[RUST] {} USN journal changed; falling back to full MFT scan",
                     drive_root
@@ -751,7 +783,25 @@ pub fn try_scan_drive_mft_or_usn(
 
     // Full MFT enumeration + persist LZ4 index
     let scan = mft::enumerate_mft(drive_root)?;
-    let idx = VolumeIndex::from_mft_scan(&scan);
+    let mut idx = VolumeIndex::from_mft_scan(&scan);
+    let (deltas, next_usn) = mft::read_usn_deltas(
+        drive_root,
+        idx.journal_id,
+        idx.last_usn,
+        DEFAULT_MAX_USN_DELTAS,
+    )?;
+    let metadata = mft::JournalMetadata::open(drive_root)?;
+    let patch = JournalPatch::prepare(
+        &idx,
+        &deltas,
+        next_usn,
+        |_, delta| metadata.read(delta),
+        |_| false,
+    )
+    .map_err(|gap| MftError::Io(gap.reason().into()))?;
+    patch
+        .apply(&mut idx)
+        .map_err(|gap| MftError::Io(gap.reason().into()))?;
     if let Err(e) = idx.save(data_dir) {
         on_log(format!(
             "[RUST] Warning: failed to persist MFT index for {}: {}",

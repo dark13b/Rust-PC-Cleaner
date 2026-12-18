@@ -3,15 +3,23 @@ import { StorageDeltaEvent } from '../types';
 
 export type StreamConnectionState = 'connecting' | 'live' | 'unavailable' | 'reconnecting';
 
-export interface StorageStreamStatus {
+export interface StorageSnapshotVersion {
+  generation: number;
+  revision: number;
+}
+
+export interface StorageStreamStatus extends Partial<StorageSnapshotVersion> {
   usn_active: boolean;
   stream?: string;
   timestamp?: string;
+  reason?: string | null;
+  reset?: boolean;
 }
 
 export interface StorageStreamCallbacks {
   onStateChange: (state: StreamConnectionState) => void;
   onStatus?: (status: StorageStreamStatus) => void;
+  onRevision?: (snapshot: StorageSnapshotVersion) => void;
   onDelta: (delta: StorageDeltaEvent) => void;
 }
 
@@ -112,6 +120,10 @@ export function subscribeStorageStream(callbacks: StorageStreamCallbacks): () =>
             if (ev.event === 'status') {
               callbacks.onStatus?.(parsed);
               callbacks.onStateChange(parsed.usn_active ? 'live' : 'unavailable');
+            }
+            if ((ev.event === 'status' || ev.event === 'revision')
+              && Number.isSafeInteger(parsed.generation) && Number.isSafeInteger(parsed.revision)) {
+              callbacks.onRevision?.({ generation: parsed.generation, revision: parsed.revision });
             } else if (ev.event === 'delta') {
               callbacks.onDelta(parsed);
             }

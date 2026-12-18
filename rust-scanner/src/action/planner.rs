@@ -5,9 +5,9 @@ use super::plan_types::{
     path_matches_extensions, PlannedItem, StoredPlan,
 };
 use super::prompt_parser::{
-    extract_age_days_threshold, extract_extension_filters, extract_mb_threshold,
-    prompt_mentions_ai_models, prompt_mentions_downloads, prompt_mentions_image,
-    prompt_mentions_temp, prompt_mentions_video, prompt_wants_mutation,
+    extract_extension_filters, parse_thresholds, prompt_mentions_ai_models,
+    prompt_mentions_downloads, prompt_mentions_image, prompt_mentions_temp, prompt_mentions_video,
+    prompt_wants_mutation,
 };
 use super::recycle::is_allowlisted_cache_dir;
 use super::PLAN_TTL;
@@ -51,12 +51,9 @@ fn build_recycle_plan(
     let plan_id = generate_plan_id();
     let mut items: Vec<PlannedItem> = Vec::with_capacity(paths.len());
     let mut excluded_by_rules_count = 0usize;
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
-    for (idx, raw) in paths.iter().take(100).enumerate() {
+    for (idx, raw) in paths.iter().enumerate() {
         let p = raw.trim().to_string();
         let path_obj = Path::new(&p);
         let exists = path_obj.exists();
@@ -115,22 +112,26 @@ fn build_recycle_plan(
         attach_proofs(&mut items, &report, group_hash, duplicate_only);
     }
 
-    let safe_count = items.iter().filter(|i| i.blocked_reason.is_none()).count();
-    let blocked_count = items.iter().filter(|i| i.blocked_reason.is_some()).count();
-    let stored = StoredPlan {
-        plan_id: plan_id.clone(),
-        section: "recycle".to_string(),
-        prompt: "direct_recycle".to_string(),
-        created_at: Instant::now(),
-        items: items.clone(),
-    };
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        "recycle".to_string(),
+        "direct_recycle".to_string(),
+        items,
+        &safety_ctx,
+    );
+    let safe_count = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_none())
+        .count();
+    let blocked_count = stored.items.len() - safe_count;
     let body = json!({
         "plan_id": plan_id,
         "expires_in_seconds": PLAN_TTL.as_secs(),
         "executable_count": safe_count,
         "blocked_protected_count": blocked_count,
         "excluded_by_rules_count": excluded_by_rules_count,
-        "items": items,
+        "items": stored.items,
     });
     (stored, body)
 }
@@ -144,23 +145,53 @@ pub fn build_section_plan_with_store(
     section: &str,
     prompt: &str,
 ) -> (StoredPlan, Value) {
+    build_section_plan_with_minimum_age(data_dir, section, prompt, None)
+}
+
+pub(crate) fn build_section_plan_with_minimum_age(
+    data_dir: &Path,
+    section: &str,
+    prompt: &str,
+    minimum_live_age: Option<u64>,
+) -> (StoredPlan, Value) {
     let t0 = Instant::now();
     let plan_id = generate_plan_id();
     let pl = prompt.to_lowercase();
-    let min_mb = extract_mb_threshold(&pl).unwrap_or(0.0);
-    let min_age_days = extract_age_days_threshold(&pl);
+    let safety_ctx = SafetyContext::for_data_dir(Some(data_dir));
+    let (size_filter, age_filter) = match parse_thresholds(prompt) {
+        Ok(filters) => filters,
+        Err(message) => {
+            return (
+                StoredPlan::new(
+                    plan_id,
+                    section.to_string(),
+                    prompt.to_string(),
+                    Vec::new(),
+                    &safety_ctx,
+                ),
+                json!({"error": message, "code": "INVALID_FILTER", "items": []}),
+            );
+        }
+    };
+    let matches_size = |mb: f64| {
+        size_filter.is_none_or(|(comparison, bytes)| {
+            mb.is_finite()
+                && mb >= 0.0
+                && comparison.matches((mb * 1_048_576.0).round() as u64, bytes)
+        })
+    };
     let ext_filters = extract_extension_filters(prompt);
     let wants_delete = prompt_wants_mutation(&pl);
 
     let mut items: Vec<PlannedItem> = Vec::new();
     let mut live_checked = 0usize;
     let mut already_deleted = 0usize;
-    let mut excluded_by_rules_count = 0usize;
-    let settings = crate::settings::load_settings(data_dir);
-    let safety_ctx = SafetyContext {
-        settings_dir: Some(data_dir.to_path_buf()),
-        ..Default::default()
-    };
+    let settings = safety_ctx
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.as_ref().ok())
+        .map(|policy| policy.settings.clone())
+        .unwrap_or_default();
 
     let summary_msg: String = match section {
         "duplicates" => {
@@ -215,15 +246,16 @@ pub fn build_section_plan_with_store(
                     already_deleted += 1;
                     continue;
                 }
-                if mb < min_mb {
+                if !matches_size(mb) {
                     continue;
                 }
                 if !path_matches_extensions(&p, &ext_filters) {
                     continue;
                 }
-                if let Some(min_age) = min_age_days {
-                    let age = file_age_days(mtime.as_deref(), &p).unwrap_or(0);
-                    if age < min_age {
+                if let Some((comparison, days)) = age_filter {
+                    if !file_age_days(mtime.as_deref(), &p)
+                        .is_some_and(|age| comparison.matches(age, days))
+                    {
                         continue;
                     }
                 }
@@ -238,9 +270,7 @@ pub fn build_section_plan_with_store(
                         Ok(_) => (None, false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-                            if is_ex {
-                                excluded_by_rules_count += 1;
-                            }
+
                             (Some(r.message), is_ex)
                         }
                     };
@@ -303,10 +333,7 @@ pub fn build_section_plan_with_store(
                 }
                 let (blocked, excluded_by_rule) =
                     match crate::settings::check_exclusions_list(&path, &settings.exclusions) {
-                        Err(r) => {
-                            excluded_by_rules_count += 1;
-                            (Some(r.message), true)
-                        }
+                        Err(r) => (Some(r.message), true),
                         Ok(()) => (
                             crate::project_guard::validate_worktree_removal(&repo, &path)
                                 .err()
@@ -378,18 +405,17 @@ pub fn build_section_plan_with_store(
                 let mb = f["mb"]
                     .as_f64()
                     .unwrap_or_else(|| f["gb"].as_f64().unwrap_or(0.0) * 1024.0);
-                if mb < min_mb {
+                if !matches_size(mb) {
                     continue;
                 }
                 if !path_matches_extensions(&p, &ext_filters) {
                     continue;
                 }
-                if let Some(min_age) = min_age_days {
+                if let Some((comparison, days)) = age_filter {
                     let age = f["age_days"]
                         .as_u64()
-                        .or_else(|| file_age_days(f["mtime"].as_str(), &p))
-                        .unwrap_or(0);
-                    if age < min_age {
+                        .or_else(|| file_age_days(f["mtime"].as_str(), &p));
+                    if !age.is_some_and(|age| comparison.matches(age, days)) {
                         continue;
                     }
                 }
@@ -409,9 +435,7 @@ pub fn build_section_plan_with_store(
                         Ok(_) => (None, false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-                            if is_ex {
-                                excluded_by_rules_count += 1;
-                            }
+
                             (Some(r.message), is_ex)
                         }
                     };
@@ -467,7 +491,7 @@ pub fn build_section_plan_with_store(
                 let repro = c["reproducibility"].as_str().unwrap_or("");
                 let ex = Path::new(&p).exists();
                 live_checked += 1;
-                if !ex || mb < min_mb {
+                if !ex || !matches_size(mb) {
                     continue;
                 }
                 let is_ai_model = repro.contains("AI Models");
@@ -479,9 +503,7 @@ pub fn build_section_plan_with_store(
                         Ok(_) => (None, false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-                            if is_ex {
-                                excluded_by_rules_count += 1;
-                            }
+
                             (Some(r.message), is_ex)
                         }
                     };
@@ -565,24 +587,16 @@ pub fn build_section_plan_with_store(
                 let mb = c["size_mb"].as_f64().unwrap_or(0.0);
                 let ex = Path::new(&p).exists();
                 live_checked += 1;
-                if !ex || mb < min_mb {
+                if !ex || !matches_size(mb) {
                     continue;
                 }
-                let pg_cfg =
-                    crate::project_guard::ProjectGuardConfig::from_settings(Some(data_dir));
-                let pro_safety_ctx = SafetyContext {
-                    settings_dir: Some(data_dir.to_path_buf()),
-                    min_project_age_days_override: Some(pg_cfg.min_project_age_days),
-                    ..Default::default()
-                };
+                let pro_safety_ctx = &safety_ctx;
                 let (blocked, excluded_by_rule) =
-                    match check_deletable_with_context(Path::new(&p), &pro_safety_ctx) {
+                    match check_deletable_with_context(Path::new(&p), pro_safety_ctx) {
                         Ok(_) => (None, false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-                            if is_ex {
-                                excluded_by_rules_count += 1;
-                            }
+
                             (Some(r.message), is_ex)
                         }
                     };
@@ -746,20 +760,53 @@ pub fn build_section_plan_with_store(
         }
     };
 
-    let safe_items: Vec<&PlannedItem> = items
+    if let Some(days) = minimum_live_age {
+        items.retain(|item| file_age_days(None, &item.target).is_some_and(|age| age >= days));
+    }
+    let section_uses_scanned_age = matches!(
+        section.trim().to_ascii_lowercase().as_str(),
+        "storage" | "files" | "forgotten" | "duplicates"
+    );
+    items.retain(|item| {
+        matches_size(item.size_mb)
+            && (section_uses_scanned_age
+                || age_filter.is_none_or(|(comparison, days)| {
+                    file_age_days(None, &item.target)
+                        .is_some_and(|age| comparison.matches(age, days))
+                }))
+    });
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        section.to_string(),
+        prompt.to_string(),
+        items,
+        &safety_ctx,
+    );
+    let excluded_by_rules_count = stored
+        .items
+        .iter()
+        .filter(|item| item.excluded_by_rule)
+        .count();
+    let summary_msg = if size_filter.is_some() || age_filter.is_some() || minimum_live_age.is_some()
+    {
+        format!(
+            "{} items matched the specified filters.",
+            stored.items.len()
+        )
+    } else {
+        summary_msg
+    };
+    let safe_items: Vec<&PlannedItem> = stored
+        .items
         .iter()
         .filter(|i| i.blocked_reason.is_none() && i.kind != "info")
         .collect();
     let total_mb: f64 = safe_items.iter().map(|i| i.size_mb).sum();
-    let blocked_cnt = items.iter().filter(|i| i.blocked_reason.is_some()).count();
-
-    let stored = StoredPlan {
-        plan_id: plan_id.clone(),
-        section: section.to_string(),
-        prompt: prompt.to_string(),
-        created_at: Instant::now(),
-        items: items.clone(),
-    };
+    let blocked_cnt = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_some())
+        .count();
 
     let response = json!({
         "engine": "ATLAS Native Rust Smart Filter",
@@ -769,8 +816,9 @@ pub fn build_section_plan_with_store(
         "prompt": prompt,
         "wants_mutation": wants_delete,
         "filters": {
-            "min_mb": min_mb,
-            "min_age_days": min_age_days,
+            "size": size_filter.map(|(comparison, bytes)| json!({"operator": comparison.operator(), "bytes": bytes})),
+            "age": age_filter.map(|(comparison, days)| json!({"operator": comparison.operator(), "days": days})),
+            "min_live_age_days": minimum_live_age,
             "extensions": ext_filters,
         },
         "elapsed_ms": t0.elapsed().as_millis(),
@@ -782,7 +830,7 @@ pub fn build_section_plan_with_store(
         "estimated_reclaim_mb": (total_mb * 100.0).round() / 100.0,
         "estimated_reclaim_gb": (total_mb / 1024.0 * 100.0).round() / 100.0,
         "summary": summary_msg,
-        "items": items,
+        "items": stored.items,
     });
 
     (stored, response)

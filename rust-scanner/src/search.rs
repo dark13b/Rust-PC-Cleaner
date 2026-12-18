@@ -1,6 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SearchRow {
@@ -131,7 +131,7 @@ impl SearchQuery {
 
         match key {
             "drive" => {
-                let value = value.trim_end_matches(':');
+                let value = value.strip_suffix(':').unwrap_or(value);
                 if value.len() != 1 || !value.as_bytes()[0].is_ascii_alphabetic() {
                     return Err("Drive filter requires one drive letter.".into());
                 }
@@ -488,19 +488,19 @@ impl SearchIndex {
     }
 
     pub fn search(&self, query: &SearchQuery, offset: usize, limit: usize) -> SearchPage {
-        Self::search_many([self], query, offset, limit)
+        Self::search_many([(self, None)], query, offset, limit)
     }
 
     pub(crate) fn search_many<'a>(
-        indexes: impl IntoIterator<Item = &'a Self>,
+        indexes: impl IntoIterator<Item = (&'a Self, Option<&'a HashSet<String>>)>,
         query: &SearchQuery,
         offset: usize,
         limit: usize,
     ) -> SearchPage {
         let wanted = offset.saturating_add(limit).saturating_add(1);
         let mut matches = Vec::new();
-        for index in indexes {
-            matches.extend(index.top_matches(query, wanted));
+        for (index, hidden) in indexes {
+            matches.extend(index.top_matches(query, wanted, hidden));
         }
         // A single index has already emitted results in rank and path order.
         if !matches.is_sorted_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path_cmp(b.1)).is_le()) {
@@ -517,7 +517,15 @@ impl SearchIndex {
         }
     }
 
-    fn top_matches(&self, query: &SearchQuery, wanted: usize) -> Vec<(usize, &Entry)> {
+    fn top_matches(
+        &self,
+        query: &SearchQuery,
+        wanted: usize,
+        hidden: Option<&HashSet<String>>,
+    ) -> Vec<(usize, &Entry)> {
+        let allows = |entry: &Entry| {
+            query.allows(entry) && hidden.is_none_or(|ids| !ids.contains(&entry.row.id))
+        };
         let mut smallest: Option<&Posting> = None;
         for posting in query
             .drive
@@ -547,7 +555,7 @@ impl SearchIndex {
                 exact
                     .iter()
                     .map(|&id| &self.entries[id as usize])
-                    .filter(|entry| query.allows(entry))
+                    .filter(|entry| allows(entry))
                     .take(wanted),
             );
 
@@ -585,7 +593,7 @@ impl SearchIndex {
                     {
                         continue;
                     }
-                    if query.allows(entry) {
+                    if allows(entry) {
                         if best_prefixes.len() == slots {
                             best_prefixes.pop();
                         }
@@ -607,7 +615,7 @@ impl SearchIndex {
             let path_only = query.text.contains('\\');
             let mut scan = |id: usize| {
                 let entry = &self.entries[id];
-                if query.allows(entry) {
+                if allows(entry) {
                     match query.rank(entry) {
                         Some(0) if query.text.is_empty() => ranks[0].push(entry),
                         Some(2) => ranks[2].push(entry),
@@ -649,6 +657,52 @@ mod tests {
             size_bytes: u64::from(id) * 1_000_000,
             mtime: 1_773_780_000 + u64::from(id),
         }
+    }
+
+    #[test]
+    fn fixed_width_limits_and_fractional_comparisons_match_integer_reference() {
+        for (unit, factor) in [
+            ("B", 1u128),
+            ("KB", 1000),
+            ("MiB", 1 << 20),
+            ("GB", 1_000_000_000),
+            ("TiB", 1 << 40),
+        ] {
+            let max = u128::from(u64::MAX) / factor;
+            for n in [0, 1, 2, max - 1, max, max + 1, max + 2] {
+                let exact = n * factor;
+                let got = parse_size(&format!("={n}{unit}")).ok().map(|(_, v)| v);
+                assert_eq!(got, u64::try_from(exact).ok());
+            }
+        }
+        for tenth in 0..=100 {
+            for bytes in 0..=11u64 {
+                for (symbol, expected) in [
+                    ("<", bytes * 10 < tenth),
+                    ("<=", bytes * 10 <= tenth),
+                    (">", bytes * 10 > tenth),
+                    (">=", bytes * 10 >= tenth),
+                ] {
+                    let q = SearchQuery::parse(
+                        &format!("size:{symbol}{}.{}B", tenth / 10, tenth % 10),
+                        "",
+                    )
+                    .unwrap();
+                    let mut item = row(1, "n", "e:/n".into());
+                    item.size_bytes = bytes;
+                    assert_eq!(
+                        q.allows(&Entry {
+                            row: item,
+                            name: "n".into(),
+                            path: "e:/n".into()
+                        }),
+                        expected
+                    );
+                }
+            }
+        }
+        assert!(parse_size("16777216TiB").is_err());
+        assert!(parse_size("18446744073709551.616KB").is_err());
     }
 
     #[test]

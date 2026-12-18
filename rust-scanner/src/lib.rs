@@ -6,6 +6,7 @@ pub mod cli;
 pub mod collectors;
 pub mod index;
 pub mod index_children;
+mod index_delta;
 pub mod journal;
 pub mod mft;
 pub mod paths;

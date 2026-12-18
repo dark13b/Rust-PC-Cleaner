@@ -468,9 +468,34 @@ pub(super) struct AiPreviewReq {
     question: Option<String>,
 }
 
-pub(super) async fn api_ai_preview(Json(req): Json<AiPreviewReq>) -> Json<Value> {
-    let preview = crate::ai_advisor::build_metadata_preview(&req.paths, req.question.as_deref());
-    Json(serde_json::to_value(preview).unwrap_or_default())
+pub(super) async fn api_ai_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AiPreviewReq>,
+) -> (StatusCode, Json<Value>) {
+    let dir = state.data_dir.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::ai_advisor::prepare_review(&dir, &req.paths, req.question.as_deref())
+    })
+    .await;
+    let Ok(Ok((mut payload, consent))) = result else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Unable to prepare preview"})),
+        );
+    };
+    let mut reviews = state.ai_reviews.lock().unwrap_or_else(|e| e.into_inner());
+    reviews.retain(|_, c| !c.expired());
+    if reviews.len() >= 64 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"Too many pending previews"})),
+        );
+    }
+    let id = super::generate_session_token();
+    reviews.insert(id.clone(), consent);
+    payload["preview_id"] = json!(id);
+    payload["expires_in_secs"] = json!(900);
+    (StatusCode::OK, Json(payload))
 }
 
 #[derive(Deserialize)]
@@ -480,6 +505,8 @@ pub(super) struct AiAnalyzeReq {
     question: Option<String>,
     #[serde(default)]
     confirmed_preview: bool,
+    #[serde(default)]
+    preview_id: String,
 }
 
 pub(super) async fn api_ai_analyze(
@@ -487,12 +514,24 @@ pub(super) async fn api_ai_analyze(
     Json(req): Json<AiAnalyzeReq>,
 ) -> (StatusCode, Json<Value>) {
     let data_dir = state.data_dir.clone();
+    let review = state
+        .ai_reviews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.preview_id);
+    if review.is_none() || !req.confirmed_preview {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Confirm a fresh AI metadata preview"})),
+        );
+    }
     let res = tokio::task::spawn_blocking(move || {
         crate::ai_advisor::analyze_with_llm(
             &data_dir,
             &req.paths,
             req.question.as_deref(),
             req.confirmed_preview,
+            review,
         )
     })
     .await;
