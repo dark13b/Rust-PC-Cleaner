@@ -212,10 +212,8 @@ fn render_quick_clean_simple(
 
     let safe_reclaim_gb = if let Some(rep) = active_report {
         (executable_safe_cleaners_bytes(rep) as f64) / 1_073_741_824.0
-    } else if app.snapshot.cleanup_plan.safe_gb > 0.0 {
-        app.snapshot.cleanup_plan.safe_gb
     } else {
-        s.low_risk_recoverable_gb
+        0.0
     };
     let has_safe_junk = !is_first_run && safe_reclaim_gb > 0.001;
 
@@ -237,6 +235,7 @@ fn render_quick_clean_simple(
 
     let arrow = if is_rtl { "←" } else { "→" };
 
+    let needs_cleaner_scan = !is_first_run && active_report.is_none();
     let cta_label = if is_scanning {
         t(lang, "topbar.scanning").to_string()
     } else if has_safe_junk {
@@ -245,6 +244,8 @@ fn render_quick_clean_simple(
             "quickClean.ctaCleanNow",
             &[("size", format_gb(safe_reclaim_gb))],
         )
+    } else if needs_cleaner_scan {
+        t(lang, "cleaners.scanNow").to_string()
     } else {
         t(lang, "quickClean.ctaScanPc").to_string()
     };
@@ -286,6 +287,8 @@ fn render_quick_clean_simple(
             }
             if has_safe_junk {
                 this.open_cleaners_plan_preview(None, cx);
+            } else if needs_cleaner_scan {
+                this.trigger_cleaners_scan(cx);
             } else {
                 this.trigger_storage_scan(cx);
             }
@@ -442,24 +445,26 @@ fn render_quick_clean_simple(
                                         .text_color(hero_fg)
                                         .child(truncate_str(log_line.as_ref(), 42)),
                                 )
-                                .child(
-                                    div()
-                                        .id("qc-hero-cancel-scan")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(10.0))
-                                        .bg(hero_pill_bg)
-                                        .border_1()
-                                        .border_color(hero_fg)
-                                        .text_size(p.text_xs_px())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(hero_fg)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_active_scan(cx);
-                                        }))
-                                        .child(t(lang, "topbar.cancelScan")),
-                                ),
+                                .when(app.active_scan_cancellable, |el| {
+                                    el.child(
+                                        div()
+                                            .id("qc-hero-cancel-scan")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(10.0))
+                                            .bg(hero_pill_bg)
+                                            .border_1()
+                                            .border_color(hero_fg)
+                                            .text_size(p.text_xs_px())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hero_fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_active_scan(cx);
+                                            }))
+                                            .child(t(lang, "topbar.cancelScan")),
+                                    )
+                                }),
                         )
                     }),
             ),
@@ -602,6 +607,9 @@ fn render_quick_clean_simple(
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.advanced_mode {
+                                this.set_advanced_mode(true, cx);
+                            }
                             this.set_tab(NavTab::Cleaners, cx);
                         })),
                     ),
@@ -712,10 +720,7 @@ fn render_quick_clean_simple(
         );
 
     if app.overview_compress_expanded {
-        let folder_val = app.input_value("compress.folder").to_string();
-        let preview_folder = folder_val.clone();
-        let exec_folder = folder_val.clone();
-        let undo_folder = folder_val;
+        let preview_folder = app.input_value("compress.folder").to_string();
 
         let mut expanded = div()
             .flex()
@@ -746,12 +751,17 @@ fn render_quick_clean_simple(
                         secondary_button("qc-lzx-open-full", t(lang, "cleaners.tabCompress"), p)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cleaners_sub_tab = 1;
+                                if !this.advanced_mode {
+                                    this.set_advanced_mode(true, cx);
+                                }
                                 this.set_tab(NavTab::Cleaners, cx);
                             })),
                     ),
             );
 
         if let Some(prev) = &app.compress_preview {
+            let canon_exec = prev.canonical_path.clone();
+            let canon_undo = prev.canonical_path.clone();
             expanded = expanded.child(
                 rtl_row(is_rtl)
                     .flex_wrap()
@@ -781,7 +791,7 @@ fn render_quick_clean_simple(
                             .child(
                                 mono_text(p)
                                     .text_color(p.text_muted)
-                                    .child(prev.path.clone()),
+                                    .child(prev.canonical_path.clone()),
                             ),
                     )
                     .child(
@@ -797,14 +807,14 @@ fn render_quick_clean_simple(
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.trigger_compress_execute(exec_folder.clone(), cx);
+                                        this.trigger_compress_execute(canon_exec.clone(), cx);
                                     },
                                 )),
                             )
                             .child(
                                 secondary_button("qc-lzx-undo", t(lang, "compress.undoBtn"), p)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.trigger_compress_undo(undo_folder.clone(), cx);
+                                        this.trigger_compress_undo(canon_undo.clone(), cx);
                                     })),
                             ),
                     ),

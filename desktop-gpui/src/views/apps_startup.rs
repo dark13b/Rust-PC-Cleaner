@@ -1,7 +1,7 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, kpi_tile, mono_text, pill_badge, primary_button,
-    render_freshness_bar, rtl_row, secondary_button, subtle_button, switch_toggle, text_input,
-    BadgeTone, ToastVariant,
+    bento_card, card_header, danger_button, mono_text, pill_badge, primary_button,
+    render_freshness_bar, rtl_row, secondary_button, static_kpi_tile, subtle_button, switch_toggle,
+    text_input, BadgeTone, ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
@@ -820,15 +820,15 @@ pub(super) fn render_apps_startup(
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
     let apps_data = &app.snapshot.applications;
-    let query = app.input_value("apps.query").trim().to_ascii_lowercase();
+    let query = app.input_value("apps.query").trim().to_lowercase();
 
     let filtered_apps: Vec<_> = apps_data
         .applications
         .iter()
         .filter(|a| {
             query.is_empty()
-                || a.name.to_ascii_lowercase().contains(&query)
-                || a.publisher.to_ascii_lowercase().contains(&query)
+                || a.name.to_lowercase().contains(&query)
+                || a.publisher.to_lowercase().contains(&query)
         })
         .collect();
 
@@ -842,32 +842,28 @@ pub(super) fn render_apps_startup(
     let kpi_row = rtl_row(is_rtl)
         .flex_wrap()
         .gap(px(14.0))
-        .child(kpi_tile(
-            "apps-kpi-installed",
+        .child(static_kpi_tile(
             t(lang, "apps.kpiInstalled"),
             apps_data.total_installed_apps.to_string(),
             "Windows Uninstall Registry".to_string(),
             p.accent_text,
             p,
         ))
-        .child(kpi_tile(
-            "apps-kpi-startup",
+        .child(static_kpi_tile(
             t(lang, "apps.kpiStartup"),
             live_startup_count.to_string(),
             "Run keys, folders & tasks".to_string(),
             p.violet,
             p,
         ))
-        .child(kpi_tile(
-            "apps-kpi-overlap",
+        .child(static_kpi_tile(
             t(lang, "apps.kpiOverlapping"),
             apps_data.overlapping_categories_count.to_string(),
             "Duplicate utility roles".to_string(),
             p.warning_text,
             p,
         ))
-        .child(kpi_tile(
-            "apps-kpi-updates",
+        .child(static_kpi_tile(
             t(lang, "apps.kpiUpdates"),
             apps_data.updates_available_count.to_string(),
             "Pending software updates".to_string(),

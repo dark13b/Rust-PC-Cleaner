@@ -1,7 +1,8 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, kpi_tile, mono_text, pill_badge, primary_button,
-    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button, subtle_button,
-    switch_toggle, tab_bar_container, tab_pill, text_input, truncate_str, BadgeTone, ToastVariant,
+    bento_card, card_header, danger_button, mono_text, pill_badge, primary_button,
+    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button, static_kpi_tile,
+    subtle_button, switch_toggle, tab_bar_container, tab_pill, text_input, truncate_str, BadgeTone,
+    ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::{can_select_duplicate_copy, DuplicateFileEntry, DuplicateGroupItem};
@@ -256,6 +257,19 @@ fn apply_smart_preset(
     cx.notify();
 }
 
+/// Counts non-missing copies in a duplicate group so keep-at-least-1 guards always protect
+/// the last remaining live copy on disk.
+fn live_duplicate_copy_count(
+    group: &DuplicateGroupItem,
+    live_status: &HashMap<String, bool>,
+) -> usize {
+    group
+        .files
+        .iter()
+        .filter(|f| live_status.get(&f.path) != Some(&false))
+        .count()
+}
+
 fn select_all_in_folder(
     app: &mut AtlasDesktopApp,
     folder: &str,
@@ -280,11 +294,12 @@ fn select_all_in_folder(
             .iter()
             .find(|g| g.hash == hash)
         {
-            let total_copies = group.files.len();
-            if total_copies < 2 {
+            let live_copies = live_duplicate_copy_count(group, &app.files_live_status);
+            if live_copies < 2 {
                 continue;
             }
             let entry = app.selected_dup_paths.entry(hash.clone()).or_default();
+            entry.retain(|p| app.files_live_status.get(p) != Some(&false));
             for f in &group.files {
                 if app.files_live_status.get(&f.path) == Some(&false) {
                     continue;
@@ -294,7 +309,7 @@ fn select_all_in_folder(
                     dir_norm == prefix || dir_norm.starts_with(&format!("{prefix}\\"));
                 if matches_dir
                     && !entry.contains(&f.path)
-                    && can_select_duplicate_copy(total_copies, entry.len(), false)
+                    && can_select_duplicate_copy(live_copies, entry.len(), false)
                 {
                     entry.insert(f.path.clone());
                     added += 1;
@@ -302,6 +317,7 @@ fn select_all_in_folder(
             }
         }
     }
+    app.selected_dup_paths.retain(|_, s| !s.is_empty());
     app.push_toast(
         ToastVariant::Success,
         format!("Selected {added} duplicate copy/copies in '{folder}' (keep-at-least-1 enforced)."),
@@ -330,8 +346,12 @@ fn select_precision_matching_duplicates(
             .iter()
             .find(|g| g.hash == hash)
         {
-            let total_copies = group.files.len();
+            let live_copies = live_duplicate_copy_count(group, &app.files_live_status);
+            if select && live_copies < 2 {
+                continue;
+            }
             let entry = app.selected_dup_paths.entry(hash.clone()).or_default();
+            entry.retain(|p| app.files_live_status.get(p) != Some(&false));
             for f in &group.files {
                 if app.files_live_status.get(&f.path) == Some(&false) {
                     continue;
@@ -342,7 +362,7 @@ fn select_precision_matching_duplicates(
                 if select {
                     if !f.is_recommended_keep
                         && !entry.contains(&f.path)
-                        && can_select_duplicate_copy(total_copies, entry.len(), false)
+                        && can_select_duplicate_copy(live_copies, entry.len(), false)
                     {
                         entry.insert(f.path.clone());
                         changed += 1;
@@ -727,7 +747,13 @@ fn render_exact_duplicates_tab(
                                     .justify_center()
                                     .text_size(p.text_xs_px())
                                     .text_color(p.text_secondary)
-                                    .child(if is_open { "▾" } else { "▸" }),
+                                    .child(if is_open {
+                                        "▾"
+                                    } else if is_rtl {
+                                        "◂"
+                                    } else {
+                                        "▸"
+                                    }),
                             )
                             .child(
                                 div()
@@ -837,6 +863,7 @@ fn render_exact_duplicates_tab(
                     .border_t_1()
                     .border_color(p.border_subtle);
 
+                let live_copies = live_duplicate_copy_count(group, &app.files_live_status);
                 for (f_idx, f) in group.files.iter().enumerate() {
                     let is_selected = selected_set.map(|s| s.contains(&f.path)).unwrap_or(false);
                     let live_missing = app.files_live_status.get(&f.path) == Some(&false);
@@ -849,7 +876,6 @@ fn render_exact_duplicates_tab(
                     let path_copy = f.path.clone();
                     let path_fav = f.path.clone();
                     let is_fav = app.is_favorite(&f.path);
-                    let total_copies = group.copies;
 
                     let (role_label, role_tone) = if live_missing {
                         (t(lang, "modal.notFound"), BadgeTone::Neutral)
@@ -921,7 +947,7 @@ fn render_exact_duplicates_tab(
                                                 if !live_missing {
                                                     this.toggle_duplicate_path(
                                                         &hash_toggle,
-                                                        total_copies,
+                                                        live_copies,
                                                         &path_toggle,
                                                         cx,
                                                     );
@@ -1629,32 +1655,28 @@ pub(super) fn render_duplicates(
     let kpi_row = rtl_row(is_rtl)
         .flex_wrap()
         .gap(px(14.0))
-        .child(kpi_tile(
-            "dup-kpi-groups",
+        .child(static_kpi_tile(
             t(lang, "duplicates.kpiGroups"),
             visible_groups.len().to_string(),
             "Verified BLAKE3".to_string(),
             p.accent_text,
             p,
         ))
-        .child(kpi_tile(
-            "dup-kpi-copies",
+        .child(static_kpi_tile(
             t(lang, "duplicates.kpiCopies"),
             redundant_copies.to_string(),
             "Safe to prune".to_string(),
             p.violet,
             p,
         ))
-        .child(kpi_tile(
-            "dup-kpi-rec",
+        .child(static_kpi_tile(
             t(lang, "duplicates.kpiRecoverable"),
             format_bytes(recoverable_bytes),
             "Keep-at-least-1 active".to_string(),
             p.danger_text,
             p,
         ))
-        .child(kpi_tile(
-            "dup-kpi-sel",
+        .child(static_kpi_tile(
             t(lang, "duplicates.kpiSelected"),
             total_selected.to_string(),
             format!("{exact_sel} exact · {perc_sel} perceptual"),
@@ -1702,7 +1724,12 @@ pub(super) fn render_duplicates(
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_tab(NavTab::Settings, cx);
+                            if this.advanced_mode {
+                                this.set_tab(NavTab::Settings, cx);
+                            } else {
+                                this.history_sub_tab = 2;
+                                this.set_tab(NavTab::History, cx);
+                            }
                         })),
                     ),
             )
@@ -1836,5 +1863,29 @@ mod tests {
             choose_keeper_index(&refs, SmartDupPreset::PreferFolder, r"C:\Keep"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn live_duplicate_guard_blocks_selecting_last_remaining_live_copy() {
+        let group = DuplicateGroupItem {
+            hash: "abc123".to_string(),
+            category: "Photos".to_string(),
+            copies: 2,
+            file_size_bytes: 2048,
+            recoverable_bytes: 2048,
+            files: vec![
+                sample_entry(r"C:\Photos\only_live.jpg", 10, true, None, None),
+                sample_entry(r"D:\Gone\missing.jpg", 20, false, None, None),
+            ],
+        };
+        let mut live_status = HashMap::new();
+        live_status.insert(r"C:\Photos\only_live.jpg".to_string(), true);
+        live_status.insert(r"D:\Gone\missing.jpg".to_string(), false);
+
+        let live_copies = live_duplicate_copy_count(&group, &live_status);
+        assert_eq!(live_copies, 1);
+        assert!(!can_select_duplicate_copy(live_copies, 0, false));
+        // Deselecting an already-selected item remains allowed
+        assert!(can_select_duplicate_copy(live_copies, 1, true));
     }
 }

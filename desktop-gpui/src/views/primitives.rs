@@ -5,6 +5,62 @@ use crate::backend::DriveItem;
 use crate::i18n::{t, t_fmt, Lang};
 use crate::theme::{format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, Rgba, SharedString};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Guards non-finite floats (`NaN`, `+-inf`) before clamping so GPUI `relative()` / `px()`
+/// layout calculations never receive `NaN`.
+pub fn finite_clamp_f64(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        min
+    }
+}
+
+pub fn finite_clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        min
+    }
+}
+
+/// Converts civil date (YYYY, MM, DD) to days since 1970-01-01 (Howard Hinnant's algorithm).
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Estimates age in whole days from an ISO-8601 date prefix (`YYYY-MM-DD...`).
+/// Byte-boundary safe against non-ASCII strings.
+pub fn estimate_age_days(mtime: &str) -> Option<u64> {
+    let trimmed = mtime.trim();
+    let b = trimmed.as_bytes();
+    if b.len() < 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let y: i64 = trimmed[0..4].parse().ok()?;
+    let m: u32 = trimmed[5..7].parse().ok()?;
+    let d: u32 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let now_days = (SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() / 86_400) as i64;
+    let file_days = days_from_civil(y, m, d);
+    Some(now_days.saturating_sub(file_days).max(0) as u64)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -68,17 +124,18 @@ impl PrecisionFilterState {
         *self = Self::default();
     }
 
-    /// Evaluates an item against all active filter facets using ReDoS-safe linear wildcard matching.
+    /// Evaluates an item against all active filter facets using ReDoS-safe linear wildcard matching
+    /// and full Unicode case-folding (supporting DE/TR/ES/FR/AR filenames & paths).
     pub fn matches(&self, name: &str, path: &str, size_bytes: u64, age_days: Option<u64>) -> bool {
-        let lower_name = name.to_ascii_lowercase();
-        let lower_path = path.to_ascii_lowercase();
+        let lower_name = name.to_lowercase();
+        let lower_path = path.to_lowercase();
         let ext = lower_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
 
         if !self.ext_include.trim().is_empty() {
             let allowed = self
                 .ext_include
                 .split([',', ';', ' '])
-                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .map(|s| s.trim().trim_start_matches('.').to_lowercase())
                 .filter(|s| !s.is_empty())
                 .any(|e| e == ext);
             if !allowed {
@@ -90,7 +147,7 @@ impl PrecisionFilterState {
             let excluded = self
                 .ext_exclude
                 .split([',', ';', ' '])
-                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .map(|s| s.trim().trim_start_matches('.').to_lowercase())
                 .filter(|s| !s.is_empty())
                 .any(|e| e == ext);
             if excluded {
@@ -121,12 +178,12 @@ impl PrecisionFilterState {
             }
         }
 
-        let scope = self.folder_scope.trim().to_ascii_lowercase();
+        let scope = self.folder_scope.trim().to_lowercase();
         if !scope.is_empty() && !lower_path.contains(&scope) {
             return false;
         }
 
-        let pat = self.pattern.trim().to_ascii_lowercase();
+        let pat = self.pattern.trim().to_lowercase();
         if !pat.is_empty()
             && !wildcard_match_linear(&pat, &lower_name)
             && !lower_path.contains(&pat)
@@ -276,9 +333,7 @@ pub fn card_header(
         );
     }
 
-    let mut row = div()
-        .flex()
-        .flex_row()
+    let mut row = rtl_row(p.is_rtl)
         .items_start()
         .justify_between()
         .gap(px(12.0))
@@ -329,6 +384,21 @@ pub fn secondary_button(
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(move |s| s.bg(p.bg_hover))
+        .child(label.into())
+}
+
+pub fn disabled_button(label: impl Into<SharedString>, p: ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(12.0))
+        .bg(p.bg_surface_alt)
+        .text_color(p.text_muted)
+        .border_1()
+        .border_color(p.border)
+        .text_size(p.text_xs_px())
+        .font_weight(FontWeight::MEDIUM)
         .child(label.into())
 }
 
@@ -417,8 +487,9 @@ pub fn text_input(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .min_w(px(120.0))
-        .px(px(12.0))
+        .w_full()
+        .min_w(px(64.0))
+        .px(px(10.0))
         .py(px(7.0))
         .rounded(px(12.0))
         .bg(p.bg_input)
@@ -587,7 +658,7 @@ pub fn drive_usage_card(
     lang: Lang,
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
-    let pct = drive.used_pct.clamp(0.0, 100.0);
+    let pct = finite_clamp_f64(drive.used_pct, 0.0, 100.0);
     let (bar_color, tone) = if pct >= 90.0 {
         (p.danger, BadgeTone::Coral)
     } else if pct >= 75.0 {
@@ -595,7 +666,7 @@ pub fn drive_usage_card(
     } else {
         (p.treemap_bars[0], BadgeTone::Blue)
     };
-    let fill_pct = (pct as f32).clamp(2.0, 100.0);
+    let fill_pct = finite_clamp_f32(pct as f32, 2.0, 100.0);
     let base = div()
         .id(id.into())
         .flex()
@@ -740,21 +811,21 @@ pub fn render_precision_filter_bar(
                     p,
                     cx,
                 )))
-                .child(div().w(px(92.0)).child(text_input(
+                .child(div().w(px(104.0)).child(text_input(
                     app,
                     &format!("{prefix}.min_mb"),
                     t(lang, "filter.minMb"),
                     p,
                     cx,
                 )))
-                .child(div().w(px(92.0)).child(text_input(
+                .child(div().w(px(104.0)).child(text_input(
                     app,
                     &format!("{prefix}.max_mb"),
                     t(lang, "filter.maxMb"),
                     p,
                     cx,
                 )))
-                .child(div().w(px(100.0)).child(text_input(
+                .child(div().w(px(110.0)).child(text_input(
                     app,
                     &format!("{prefix}.min_age"),
                     t(lang, "filter.minAge"),
@@ -879,7 +950,7 @@ pub fn score_color(score: f64, p: ThemePalette) -> Rgba {
 
 /// Visual ring indicator matching `ScoreRing` from `dashboard/src/components/UiPrimitives.tsx`.
 pub fn score_ring_widget(score: f64, label: &str, p: ThemePalette) -> Div {
-    let clamped = score.clamp(0.0, 100.0);
+    let clamped = finite_clamp_f64(score, 0.0, 100.0);
     let ring_col = score_color(clamped, p);
     div()
         .flex()
@@ -954,9 +1025,60 @@ pub fn kpi_tile(
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong))
         .child(
+            rtl_row(p.is_rtl)
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child(label.to_uppercase()),
+                )
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(999.0)).bg(accent)),
+        )
+        .child(
             div()
-                .flex()
-                .flex_row()
+                .text_size(p.text_kpi_px())
+                .font_weight(FontWeight::BOLD)
+                .text_color(accent)
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(sub),
+        );
+
+    if p.high_contrast {
+        card.border_2()
+    } else {
+        card.border_1()
+    }
+}
+
+/// Non-interactive display-only KPI tile without clickable pointer/hover affordances.
+pub fn static_kpi_tile(
+    label: &str,
+    value: String,
+    sub: String,
+    accent: Rgba,
+    p: ThemePalette,
+) -> Div {
+    let card = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(180.0))
+        .gap(px(6.0))
+        .p(px(16.0))
+        .rounded(px(20.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .shadow(p.card_shadows())
+        .child(
+            rtl_row(p.is_rtl)
                 .items_center()
                 .justify_between()
                 .child(
@@ -1064,9 +1186,7 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 pub fn metric_row(label: &str, value: String, val_color: Rgba, p: ThemePalette) -> Div {
-    div()
-        .flex()
-        .flex_row()
+    rtl_row(p.is_rtl)
         .items_center()
         .justify_between()
         .pb(px(6.0))
@@ -1111,9 +1231,7 @@ pub fn roadmap_tile(
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong).bg(p.accent_soft))
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(p.is_rtl)
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
@@ -1175,5 +1293,33 @@ mod tests {
         assert!(!wildcard_match_linear(evil, &input));
         f.reset();
         assert!(f.is_empty());
+    }
+
+    #[test]
+    fn precision_filter_supports_unicode_case_folding_and_age_estimation() {
+        let f = PrecisionFilterState {
+            folder_scope: "münchen".to_string(),
+            pattern: "*übersicht*".to_string(),
+            min_age_days: "30".to_string(),
+            ..Default::default()
+        };
+        let age = estimate_age_days("2020-01-15T10:00:00Z");
+        assert!(age.is_some_and(|d| d >= 30));
+        assert!(f.matches(
+            "ÜBERSICHT_2020.PDF",
+            r"C:\Users\Max\München\ÜBERSICHT_2020.PDF",
+            2_097_152,
+            age,
+        ));
+        assert_eq!(estimate_age_days("2026-日本語-01"), None);
+    }
+
+    #[test]
+    fn finite_clamp_guards_nan_and_infinities() {
+        assert_eq!(finite_clamp_f64(f64::NAN, 0.0, 100.0), 0.0);
+        assert_eq!(finite_clamp_f64(f64::INFINITY, 0.0, 100.0), 0.0);
+        assert_eq!(finite_clamp_f64(150.0, 0.0, 100.0), 100.0);
+        assert_eq!(finite_clamp_f32(f32::NAN, 0.02, 1.0), 0.02);
+        assert_eq!(finite_clamp_f32(0.5, 0.02, 1.0), 0.5);
     }
 }

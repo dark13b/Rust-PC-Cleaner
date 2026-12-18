@@ -1,7 +1,7 @@
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, danger_button, mono_text, pill_badge,
-    primary_button, render_freshness_bar, rtl_row, secondary_button, subtle_button, tab_pill,
-    BadgeTone,
+    bento_card, card_header, chart_table_toggle, danger_button, disabled_button, finite_clamp_f32,
+    mono_text, pill_badge, primary_button, render_freshness_bar, rtl_row, secondary_button,
+    subtle_button, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::CleanupPlanActionItem;
@@ -60,6 +60,73 @@ fn ensure_planner_materialized(app: &mut AtlasDesktopApp) {
     }
 }
 
+/// Maps checked Cleanup Planner actions to specific cleaner categories and/or duplicate removal
+/// so "Preview & Clean Selected" strictly scopes to what the user checked.
+fn map_planner_actions_to_targets(selected: &[&CleanupPlanActionItem]) -> (Vec<String>, bool) {
+    let mut categories: Vec<String> = Vec::new();
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    let mut include_duplicates = false;
+
+    let mut push_cat = |cat: &'static str| {
+        if seen.insert(cat) {
+            categories.push(cat.to_string());
+        }
+    };
+
+    for action in selected {
+        let cat_lower = action.category.to_lowercase();
+        let title_lower = action.title.to_lowercase();
+        let combined = format!("{cat_lower} {title_lower}");
+
+        if combined.contains("duplicate") {
+            include_duplicates = true;
+        }
+        if !title_lower.contains("recycle bin")
+            && (combined.contains("temp")
+                || combined.contains("crash dump")
+                || combined.contains("windows"))
+        {
+            push_cat("windows");
+        }
+        if combined.contains("package") || combined.contains("dev environment") {
+            push_cat("packages");
+            push_cat("ide_sdk");
+        }
+        if combined.contains("project cache") || combined.contains("game engine") {
+            push_cat("game_engines");
+            push_cat("python_venv");
+        }
+        if combined.contains("ai model")
+            || combined.contains("huggingface")
+            || combined.contains("ollama")
+        {
+            push_cat("ai_models");
+        }
+        if combined.contains("pro app")
+            || combined.contains("creative")
+            || combined.contains("adobe")
+        {
+            push_cat("pro_apps");
+            push_cat("creative_caches");
+        }
+        if combined.contains("steam") || combined.contains("gaming") {
+            push_cat("steam");
+            push_cat("gaming_launchers");
+        }
+        if combined.contains("shader") || combined.contains("gpu") {
+            push_cat("gpu_shaders");
+        }
+        if combined.contains("electron")
+            || combined.contains("discord")
+            || combined.contains("slack")
+        {
+            push_cat("electron");
+        }
+    }
+
+    (categories, include_duplicates)
+}
+
 fn render_sim_bar_row(
     label: &str,
     used_gb: f64,
@@ -68,9 +135,13 @@ fn render_sim_bar_row(
     is_rtl: bool,
     p: ThemePalette,
 ) -> Div {
-    let denom = total_gb.max(1.0);
-    let used_ratio = ((used_gb / denom) as f32).clamp(0.0, 1.0);
-    let free_ratio = ((free_gb / denom) as f32).clamp(0.0, 1.0);
+    let denom = if total_gb.is_finite() {
+        total_gb.max(1.0)
+    } else {
+        1.0
+    };
+    let used_ratio = finite_clamp_f32((used_gb / denom) as f32, 0.0, 1.0);
+    let free_ratio = finite_clamp_f32((free_gb / denom) as f32, 0.0, 1.0);
 
     div()
         .flex()
@@ -100,14 +171,12 @@ fn render_sim_bar_row(
                 ))),
         )
         .child(
-            div()
+            rtl_row(is_rtl)
                 .w_full()
                 .h(px(16.0))
                 .rounded(px(999.0))
                 .bg(p.track_bg)
                 .overflow_hidden()
-                .flex()
-                .flex_row()
                 .child(
                     div()
                         .w(gpui::relative(used_ratio))
@@ -164,143 +233,161 @@ pub(super) fn render_planner(
     let active_cat_filter = app.input_value("planner.cat_filter").to_string();
 
     // Left Card: Reclaim Calculator
-    let calc_card =
-        bento_card(p)
-            .flex_1()
-            .min_w(px(340.0))
-            .child(card_header(
-                t(lang, "planner.selectedReclaim"),
-                Some("Interactive dry-run reclaim calculator across approved risk tiers."),
-                Some(pill_badge(
-                    format!("{exclusions_count} exclusion rule(s)"),
-                    if exclusions_count > 0 {
-                        BadgeTone::Violet
-                    } else {
-                        BadgeTone::Neutral
-                    },
-                    p,
-                )),
+    let calc_card = bento_card(p)
+        .flex_1()
+        .min_w(px(340.0))
+        .child(card_header(
+            t(lang, "planner.selectedReclaim"),
+            Some("Interactive dry-run reclaim calculator across approved risk tiers."),
+            Some(pill_badge(
+                format!("{exclusions_count} exclusion rule(s)"),
+                if exclusions_count > 0 {
+                    BadgeTone::Violet
+                } else {
+                    BadgeTone::Neutral
+                },
                 p,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(p.text_hero_px())
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(p.accent_text)
-                            .child(format_gb(selected_gb)),
-                    )
-                    .child(
-                        div()
-                            .text_size(p.text_xs_px())
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "Selected {} of {} actions (Total recoverable: {})",
-                                selected_actions.len(),
-                                actions.len(),
-                                format_gb(plan.total_recoverable_gb)
-                            )),
+            )),
+            p,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(p.text_hero_px())
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(p.accent_text)
+                        .child(format_gb(selected_gb)),
+                )
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Selected {} of {} actions (Total recoverable: {})",
+                            selected_actions.len(),
+                            actions.len(),
+                            format_gb(plan.total_recoverable_gb)
+                        )),
+                ),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(95.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_muted)
+                                .child(t(lang, "common.safe")),
+                        )
+                        .child(
+                            mono_text(p)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent_text)
+                                .child(format_gb(plan.safe_gb)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(95.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_muted)
+                                .child(t(lang, "common.moderate")),
+                        )
+                        .child(
+                            mono_text(p)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.warning_text)
+                                .child(format_gb(plan.moderate_gb)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(95.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_muted)
+                                .child(t(lang, "common.advanced")),
+                        )
+                        .child(
+                            mono_text(p)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.danger_text)
+                                .child(format_gb(plan.advanced_gb)),
+                        ),
+                ),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child({
+                    if selected_actions.is_empty() {
+                        disabled_button("Preview & Clean Selected (0)", p).into_any_element()
+                    } else {
+                        let (mapped_cats, include_dups) =
+                            map_planner_actions_to_targets(&selected_actions);
+                        let sel_count = selected_actions.len();
+                        let label = format!("Cleanup Planner ({sel_count} selected)");
+                        danger_button(
+                            "plan-preview-clean",
+                            format!("Preview & Clean Selected ({sel_count})"),
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_planner_selected_preview(
+                                mapped_cats.clone(),
+                                include_dups,
+                                label.clone(),
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                    }
+                })
+                .child(
+                    primary_button("plan-open-cleaners", t(lang, "planner.openCleaners"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_tab(NavTab::Cleaners, cx);
+                        })),
+                )
+                .child(
+                    secondary_button("plan-export-csv", t(lang, "common.exportCsv"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_export_plan_csv(cx);
+                        }),
                     ),
-            )
-            .child(
-                rtl_row(is_rtl)
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(95.0))
-                            .p(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(p.bg_surface_alt)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(p.text_xs_px())
-                                    .text_color(p.text_muted)
-                                    .child(t(lang, "common.safe")),
-                            )
-                            .child(
-                                mono_text(p)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.accent_text)
-                                    .child(format_gb(plan.safe_gb)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(95.0))
-                            .p(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(p.bg_surface_alt)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(p.text_xs_px())
-                                    .text_color(p.text_muted)
-                                    .child(t(lang, "common.moderate")),
-                            )
-                            .child(
-                                mono_text(p)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.warning_text)
-                                    .child(format_gb(plan.moderate_gb)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(95.0))
-                            .p(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(p.bg_surface_alt)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(p.text_xs_px())
-                                    .text_color(p.text_muted)
-                                    .child(t(lang, "common.advanced")),
-                            )
-                            .child(
-                                mono_text(p)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.danger_text)
-                                    .child(format_gb(plan.advanced_gb)),
-                            ),
-                    ),
-            )
-            .child(
-                rtl_row(is_rtl)
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        danger_button("plan-preview-clean", "Preview & Clean Selected", p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_cleaners_plan_preview(None, cx);
-                            })),
-                    )
-                    .child(
-                        primary_button("plan-open-cleaners", t(lang, "planner.openCleaners"), p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_tab(NavTab::Cleaners, cx);
-                            })),
-                    )
-                    .child(
-                        secondary_button("plan-export-csv", t(lang, "common.exportCsv"), p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_export_plan_csv(cx);
-                            })),
-                    ),
-            );
+                ),
+        );
 
     // Right Card: Before vs After Storage Simulation
     let sim_body = if app.planner_view_table {
@@ -855,4 +942,59 @@ pub(super) fn render_planner(
         )
         .child(bento_card(p).child(filter_row_1).child(cat_row))
         .child(actions_list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_action(id: &str, title: &str, category: &str) -> CleanupPlanActionItem {
+        CleanupPlanActionItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            category: category.to_string(),
+            risk: "safe".to_string(),
+            risk_tier: "Low-Risk".to_string(),
+            timeline: "Quick Wins".to_string(),
+            recoverable_gb: 1.5,
+            confidence: "High".to_string(),
+            what_changes: String::new(),
+            why_recommended: String::new(),
+            performance_benefit: String::new(),
+            risks: String::new(),
+            reversibility: String::new(),
+            evidence: String::new(),
+            item_count: String::new(),
+        }
+    }
+
+    #[test]
+    fn planner_action_mapping_scopes_to_selected_categories_only() {
+        let ai = sample_action(
+            "a1",
+            "Review & Prune Unused Local AI Model Caches (HuggingFace / Ollama)",
+            "AI Model Caches",
+        );
+        let (cats, include_dups) = map_planner_actions_to_targets(&[&ai]);
+        assert_eq!(cats, vec!["ai_models".to_string()]);
+        assert!(!include_dups);
+
+        let dups = sample_action(
+            "a2",
+            "Remove Verified Exact Duplicate Files (BLAKE3 Confirmed)",
+            "Duplicate Removal",
+        );
+        let (cats2, include_dups2) = map_planner_actions_to_targets(&[&dups]);
+        assert!(cats2.is_empty());
+        assert!(include_dups2);
+
+        let temp = sample_action(
+            "a3",
+            "Clear User Temp Files & Old Crash Dumps",
+            "Cache & Temp Cleanup",
+        );
+        let (cats3, include_dups3) = map_planner_actions_to_targets(&[&temp]);
+        assert_eq!(cats3, vec!["windows".to_string()]);
+        assert!(!include_dups3);
+    }
 }

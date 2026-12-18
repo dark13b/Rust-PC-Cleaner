@@ -178,6 +178,7 @@ pub const TREEMAP_OTHER_COLOR: Rgba = Rgba {
 pub struct ThemePalette {
     pub is_dark: bool,
     pub high_contrast: bool,
+    pub is_rtl: bool,
     pub font_scale: u16,
     pub chart_palette: ChartPaletteId,
     pub bg_app: Rgba,
@@ -230,6 +231,7 @@ impl ThemePalette {
         Self {
             is_dark: false,
             high_contrast: false,
+            is_rtl: false,
             font_scale: 100,
             chart_palette: ChartPaletteId::Default,
             bg_app: rgb(0xfaf9f6),
@@ -282,6 +284,7 @@ impl ThemePalette {
         Self {
             is_dark: true,
             high_contrast: false,
+            is_rtl: false,
             font_scale: 100,
             chart_palette: ChartPaletteId::Default,
             bg_app: rgb(0x0b1120),
@@ -335,6 +338,7 @@ impl ThemePalette {
         Self {
             is_dark: true,
             high_contrast: true,
+            is_rtl: false,
             font_scale: 100,
             chart_palette: ChartPaletteId::OkabeIto,
             bg_app: rgb(0x000000),
@@ -423,6 +427,11 @@ impl ThemePalette {
 
     pub fn with_font_scale(mut self, scale: u16) -> Self {
         self.font_scale = scale.clamp(90, 150);
+        self
+    }
+
+    pub fn with_rtl(mut self, is_rtl: bool) -> Self {
+        self.is_rtl = is_rtl;
         self
     }
 

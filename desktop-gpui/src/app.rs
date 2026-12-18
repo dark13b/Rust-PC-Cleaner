@@ -5,14 +5,14 @@ use crate::backend::{
     export_snapshot_json, export_standalone_html, generate_ai_metadata_preview,
     get_context_menu_status, ignore_dup_group, inspect_live_path, launch_uninstaller,
     load_snapshot, load_snapshot_diff, load_startup_overview, open_in_explorer, persist_settings,
-    preview_cleaners_plan, preview_duplicate_group_recycle, preview_duplicate_groups_recycle,
-    preview_folder_compress, preview_recycle_paths, prune_cleaners_report,
-    remove_reg_key_with_backup, run_category_rescan, run_cleaners_scan_with_age,
-    run_full_storage_scan_cancellable, run_growth_check_now, save_ui_prefs, scan_leftovers_for_app,
-    scan_orphaned_registry_keys, scan_perceptual_media, select_visible_cleaner_paths,
-    toggle_ai_advisor, toggle_startup_item, undo_folder_compress, undo_session, undo_single_item,
-    undo_startup_item, unignore_dup_group, AtlasSnapshot, InstalledAppItem, LaunchConfig,
-    LivePathInspection, RecycleExecutionOutcome, RecyclePreview,
+    preview_cleaners_plan, preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
+    preview_folder_compress, preview_planner_selection, preview_recycle_paths,
+    prune_cleaners_report, remove_reg_key_with_backup, run_category_rescan,
+    run_cleaners_scan_with_age, run_full_storage_scan_cancellable, run_growth_check_now,
+    save_ui_prefs, scan_leftovers_for_app, scan_orphaned_registry_keys, scan_perceptual_media,
+    select_visible_cleaner_paths, toggle_ai_advisor, toggle_startup_item, undo_folder_compress,
+    undo_session, undo_single_item, undo_startup_item, unignore_dup_group, AtlasSnapshot,
+    InstalledAppItem, LaunchConfig, LivePathInspection, RecycleExecutionOutcome, RecyclePreview,
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
@@ -23,8 +23,8 @@ use crate::nav::{
 use crate::theme::{ChartPaletteId, ThemeMode, ThemePalette};
 use crate::views::primitives::rtl_row;
 use crate::views::{
-    self, filtered_palette_commands, PaletteAction, PrecisionFilterState, ToastNotification,
-    ToastVariant,
+    self, filtered_palette_commands, OrganizerCachedScan, PaletteAction, PrecisionFilterState,
+    ToastNotification, ToastVariant,
 };
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
@@ -44,8 +44,84 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub(crate) const TEXT_INPUT_MAX_CHARS: usize = 512;
+
+/// Allows normal printable keys AND Windows AltGr (`control && alt`) so DE/TR/ES/AR keyboards
+/// can type `\`, `@`, `{`, `}`, `|` in GPUI text inputs while still blocking `Ctrl+<key>` shortcuts.
+pub(crate) fn should_accept_text_input_char(control: bool, alt: bool, key_char: &str) -> bool {
+    let modifier_ok = (!control && !alt) || (control && alt);
+    modifier_ok && !key_char.is_empty() && !key_char.chars().any(char::is_control)
+}
+
+/// Appends printable characters into `buf` enforcing a strict total character cap (`max_chars`).
+/// Returns `true` if at least one character was appended.
+pub(crate) fn append_capped_chars(buf: &mut String, addition: &str, max_chars: usize) -> bool {
+    let current = buf.chars().count();
+    if current >= max_chars {
+        return false;
+    }
+    let remaining = max_chars - current;
+    let mut added = false;
+    for ch in addition.chars().filter(|c| !c.is_control()).take(remaining) {
+        buf.push(ch);
+        added = true;
+    }
+    added
+}
+
+/// Extracts a valid Windows drive root (e.g. `C:\`) strictly requiring `<ASCII-letter>:\` or `<ASCII-letter>:/`.
+/// Returns `None` for UNC paths (`\\server\share`), relative paths, or malformed strings.
+pub(crate) fn extract_windows_drive_root(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let b = trimmed.as_bytes();
+    let valid_drive = (b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/'))
+        || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if valid_drive {
+        Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Prunes recycled paths from perceptual duplicate selections/groups and app leftover selections/scan.
+pub(crate) fn prune_recycled_media_and_leftovers(
+    recycled_lower: &HashSet<String>,
+    selected_perceptual_paths: &mut HashMap<String, HashSet<String>>,
+    perceptual_groups: &mut Vec<PerceptualGroup>,
+    selected_leftover_paths: &mut HashSet<String>,
+    leftover_scan: &mut Option<LeftoverScanResult>,
+) {
+    for paths in selected_perceptual_paths.values_mut() {
+        paths.retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
+    }
+    selected_perceptual_paths.retain(|_, paths| !paths.is_empty());
+
+    for group in perceptual_groups.iter_mut() {
+        group
+            .items
+            .retain(|it| !recycled_lower.contains(&it.path.trim().to_ascii_lowercase()));
+    }
+    perceptual_groups.retain(|g| g.items.len() >= 2);
+
+    selected_leftover_paths.retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
+
+    if let Some(scan) = leftover_scan.as_mut() {
+        scan.files
+            .retain(|f| !recycled_lower.contains(&f.path.trim().to_ascii_lowercase()));
+        scan.total_deletable_bytes = scan
+            .files
+            .iter()
+            .filter(|f| f.deletable)
+            .map(|f| f.size_bytes)
+            .fold(0u64, u64::saturating_add);
+    }
+}
 
 fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -92,6 +168,7 @@ pub struct AtlasDesktopApp {
     pub snapshot: AtlasSnapshot,
     pub cleaners_report: Option<AllCleanersReport>,
     pub busy_label: Option<SharedString>,
+    pub active_scan_cancellable: bool,
     pub scan_live_log: Option<SharedString>,
     pub scan_cancel_flag: Arc<AtomicBool>,
     pub toast_seq: u64,
@@ -120,6 +197,7 @@ pub struct AtlasDesktopApp {
     pub inspector_path: Option<String>,
     pub inspector_data: Option<LivePathInspection>,
     pub inspector_loading: bool,
+    pub inspector_request_id: u64,
 
     // Storage / Disk Map / Treemap / What Grew
     pub focused_drive: Option<String>,
@@ -161,6 +239,8 @@ pub struct AtlasDesktopApp {
     pub compress_preview: Option<CompressPreview>,
     pub compress_result: Option<CompressExecutionResult>,
     pub organizer_mode: String,
+    pub organizer_cached_scan: Option<OrganizerCachedScan>,
+    pub organizer_cached_error: Option<String>,
 
     // Apps, Startup & Uninstaller Leftovers
     pub startup_overview: Option<StartupOverview>,
@@ -246,6 +326,7 @@ impl AtlasDesktopApp {
             snapshot: AtlasSnapshot::empty(),
             cleaners_report: None,
             busy_label: Some("Loading ATLAS datasets...".into()),
+            active_scan_cancellable: false,
             scan_live_log: None,
             scan_cancel_flag: Arc::new(AtomicBool::new(false)),
             toast_seq: 0,
@@ -269,6 +350,7 @@ impl AtlasDesktopApp {
             inspector_path: None,
             inspector_data: None,
             inspector_loading: false,
+            inspector_request_id: 0,
             focused_drive: None,
             storage_drill_path: None,
             storage_live_children: None,
@@ -300,6 +382,8 @@ impl AtlasDesktopApp {
             compress_preview: None,
             compress_result: None,
             organizer_mode: "category".to_string(),
+            organizer_cached_scan: None,
+            organizer_cached_error: None,
             startup_overview: None,
             last_startup_toggle: None,
             uninstall_modal_app: None,
@@ -336,7 +420,13 @@ impl AtlasDesktopApp {
             .as_deref()
             .map(ChartPaletteId::from_str_lossy)
             .unwrap_or(ChartPaletteId::Default);
-        self.advanced_mode = fresh.settings.advanced_mode || fresh.ui_prefs.advanced_mode;
+        self.advanced_mode = fresh.settings.advanced_mode;
+        if !self.advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&self.active_tab) {
+            self.active_tab = NavTab::Overview;
+        }
+        if self.advanced_mode && self.history_sub_tab == 2 {
+            self.history_sub_tab = 0;
+        }
         if self.cleaners_report.is_none() {
             if let Some(cached) = fresh.cleaners_cached.clone() {
                 self.cleaners_report = Some(cached);
@@ -345,9 +435,7 @@ impl AtlasDesktopApp {
         if let Some(fp) = focus_path {
             let clean = fp.trim_end_matches("\\.").to_string();
             self.storage_drill_path = Some(clean.clone());
-            if let Some(drv) = clean.get(0..3) {
-                self.focused_drive = Some(drv.to_string());
-            }
+            self.focused_drive = extract_windows_drive_root(&clean);
         } else if self.storage_drill_path.is_none() {
             if let Some(largest) = fresh.hierarchy.iter().max_by_key(|n| n.bytes) {
                 self.focused_drive = Some(largest.path.clone());
@@ -366,6 +454,7 @@ impl AtlasDesktopApp {
             self.chart_palette,
             self.snapshot.settings.font_scale,
         )
+        .with_rtl(self.lang.is_rtl())
     }
 
     pub fn any_modal_open(&self) -> bool {
@@ -377,7 +466,7 @@ impl AtlasDesktopApp {
             || self.last_restore_summary.is_some()
             || self.command_palette_open
             || self.inspector_path.is_some()
-            || self.uninstall_modal_app.is_some()
+            || (self.active_tab == NavTab::AppsStartup && self.uninstall_modal_app.is_some())
     }
 
     // --- Toast & Notice helpers ---
@@ -454,6 +543,9 @@ impl AtlasDesktopApp {
 
     pub fn clear_input(&mut self, id: &str, cx: &mut Context<Self>) {
         self.input_values.remove(id);
+        if id == "palette.query" {
+            self.command_palette_selected = 0;
+        }
         cx.notify();
     }
 
@@ -541,14 +633,13 @@ impl AtlasDesktopApp {
         }
 
         if let Some(field_id) = self.active_input.clone() {
-            if ks.modifiers.control && key_lower == "v" {
+            if ks.modifiers.control && !ks.modifiers.alt && key_lower == "v" {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(text) = item.text() {
-                        let clean: String =
-                            text.chars().filter(|c| !c.is_control()).take(512).collect();
                         let entry = self.input_values.entry(field_id).or_default();
-                        entry.push_str(&clean);
-                        if self.command_palette_open {
+                        if append_capped_chars(entry, &text, TEXT_INPUT_MAX_CHARS)
+                            && self.command_palette_open
+                        {
                             self.command_palette_selected = 0;
                         }
                         cx.notify();
@@ -557,8 +648,14 @@ impl AtlasDesktopApp {
                 cx.stop_propagation();
                 return;
             }
-            if ks.modifiers.control && (key_lower == "u" || key_lower == "backspace") {
+            if ks.modifiers.control
+                && !ks.modifiers.alt
+                && (key_lower == "u" || key_lower == "backspace")
+            {
                 self.input_values.remove(&field_id);
+                if self.command_palette_open {
+                    self.command_palette_selected = 0;
+                }
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -589,24 +686,27 @@ impl AtlasDesktopApp {
                     cx.stop_propagation();
                 }
                 "space" if !ks.modifiers.control && !ks.modifiers.alt => {
-                    self.input_values.entry(field_id).or_default().push(' ');
+                    let entry = self.input_values.entry(field_id).or_default();
+                    if append_capped_chars(entry, " ", TEXT_INPUT_MAX_CHARS)
+                        && self.command_palette_open
+                    {
+                        self.command_palette_selected = 0;
+                    }
                     cx.notify();
                     cx.stop_propagation();
                 }
                 _ => {
-                    if !ks.modifiers.control && !ks.modifiers.alt {
-                        if let Some(ch) = &ks.key_char {
-                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
-                                let entry = self.input_values.entry(field_id).or_default();
-                                if entry.len() < 512 {
-                                    entry.push_str(ch);
-                                }
-                                if self.command_palette_open {
-                                    self.command_palette_selected = 0;
-                                }
-                                cx.notify();
-                                cx.stop_propagation();
+                    if let Some(ch) = &ks.key_char {
+                        if should_accept_text_input_char(ks.modifiers.control, ks.modifiers.alt, ch)
+                        {
+                            let entry = self.input_values.entry(field_id).or_default();
+                            if append_capped_chars(entry, ch, TEXT_INPUT_MAX_CHARS)
+                                && self.command_palette_open
+                            {
+                                self.command_palette_selected = 0;
                             }
+                            cx.notify();
+                            cx.stop_propagation();
                         }
                     }
                 }
@@ -625,6 +725,16 @@ impl AtlasDesktopApp {
     // --- Navigation, Mode, Language & Theme controls ---
 
     pub fn set_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        if !self.advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&tab) {
+            // In Simple Mode, Settings lives inside "Undo & Settings" (History sub-tab 2).
+            if tab == NavTab::Settings {
+                self.active_tab = NavTab::History;
+                self.history_sub_tab = 2;
+                self.lang_menu_open = false;
+                cx.notify();
+            }
+            return;
+        }
         self.active_tab = tab;
         self.lang_menu_open = false;
         if tab == NavTab::AppsStartup && self.startup_overview.is_none() {
@@ -636,7 +746,14 @@ impl AtlasDesktopApp {
     pub fn set_advanced_mode(&mut self, advanced: bool, cx: &mut Context<Self>) {
         self.advanced_mode = advanced;
         if !advanced && !NavTab::SIMPLE_MODE_TABS.contains(&self.active_tab) {
-            self.active_tab = NavTab::Overview;
+            if self.active_tab == NavTab::Settings {
+                self.active_tab = NavTab::History;
+                self.history_sub_tab = 2;
+            } else {
+                self.active_tab = NavTab::Overview;
+            }
+        } else if advanced && self.history_sub_tab == 2 {
+            self.history_sub_tab = 0;
         }
         let mut next_settings = self.snapshot.settings.clone();
         next_settings.advanced_mode = advanced;
@@ -784,7 +901,11 @@ impl AtlasDesktopApp {
         match action {
             PaletteAction::Navigate(tab) => {
                 if !self.advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&tab) {
-                    self.advanced_mode = true;
+                    if tab == NavTab::Settings {
+                        self.set_tab(NavTab::Settings, cx);
+                        return;
+                    }
+                    self.set_advanced_mode(true, cx);
                 }
                 self.set_tab(tab, cx);
             }
@@ -844,6 +965,8 @@ impl AtlasDesktopApp {
     // --- Inspector Drawer ---
 
     pub fn open_inspector(&mut self, path: String, cx: &mut Context<Self>) {
+        self.inspector_request_id = self.inspector_request_id.wrapping_add(1);
+        let req_id = self.inspector_request_id;
         self.inspector_path = Some(path.clone());
         self.inspector_loading = true;
         cx.notify();
@@ -854,6 +977,9 @@ impl AtlasDesktopApp {
                 .spawn(async move { catch_unwind(AssertUnwindSafe(|| inspect_live_path(&path))) })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.inspector_request_id != req_id || app.inspector_path.is_none() {
+                    return;
+                }
                 app.inspector_loading = false;
                 match outcome {
                     Ok(info) => app.inspector_data = Some(info),
@@ -868,6 +994,7 @@ impl AtlasDesktopApp {
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_request_id = self.inspector_request_id.wrapping_add(1);
         self.inspector_path = None;
         self.inspector_data = None;
         self.inspector_loading = false;
@@ -886,10 +1013,8 @@ impl AtlasDesktopApp {
 
     pub fn focus_storage_path(&mut self, path: String, cx: &mut Context<Self>) {
         let clean = path.trim().trim_end_matches("\\.").to_string();
-        if let Some(drv) = clean.get(0..3) {
-            if drv.ends_with(":\\") {
-                self.focused_drive = Some(drv.to_string());
-            }
+        if let Some(drv) = extract_windows_drive_root(&clean) {
+            self.focused_drive = Some(drv);
         }
         self.storage_drill_path = Some(clean.clone());
         self.inspected_folder_path = Some(clean.clone());
@@ -983,8 +1108,12 @@ impl AtlasDesktopApp {
     // --- Snapshot Reload & Scans (with cancellation) ---
 
     pub fn cancel_active_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.active_scan_cancellable {
+            return;
+        }
         self.scan_cancel_flag.store(true, Ordering::Relaxed);
-        self.scan_live_log = Some("Cancelling active scan...".into());
+        self.scan_live_log =
+            Some("Cancellation requested — stopping after current phase...".into());
         self.push_toast(
             ToastVariant::Warning,
             t(self.lang, "toast.scanCancelled"),
@@ -1038,27 +1167,60 @@ impl AtlasDesktopApp {
             return;
         }
         self.scan_cancel_flag.store(false, Ordering::Relaxed);
+        self.active_scan_cancellable = true;
         self.busy_label = Some("Running native Rust storage scan...".into());
         self.scan_live_log = Some("Indexing local volumes...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
         let cancel = self.scan_cancel_flag.clone();
         let baseline = self.what_grew_baseline;
+        let log_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let log_bg = log_slot.clone();
+        let log_ui = log_slot;
+        let done_ui = done_flag.clone();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut last_seen: Option<String> = None;
+            while !done_ui.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = log_ui.lock().ok().and_then(|g| g.clone());
+                if latest.is_some() && latest != last_seen {
+                    last_seen = latest.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        if app.active_scan_cancellable {
+                            app.scan_live_log = latest.map(SharedString::from);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let res = run_full_storage_scan_cancellable(&data_dir, &cancel, |_| {});
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        let res = run_full_storage_scan_cancellable(&data_dir, &cancel, |line| {
+                            if let Ok(mut guard) = log_bg.lock() {
+                                *guard = Some(line);
+                            }
+                        });
                         let snap = load_snapshot(&data_dir, server_url.as_deref());
                         let diff = load_snapshot_diff(&data_dir, baseline);
                         (res, snap, diff)
-                    }))
+                    }));
+                    done_flag.store(true, Ordering::Relaxed);
+                    result
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.active_scan_cancellable = false;
                 app.busy_label = None;
                 app.scan_live_log = None;
                 match outcome {
@@ -1086,26 +1248,59 @@ impl AtlasDesktopApp {
             return;
         }
         self.scan_cancel_flag.store(false, Ordering::Relaxed);
+        self.active_scan_cancellable = true;
         let cat = category.to_string();
         self.busy_label = Some(format!("Running {cat} audit...").into());
         self.scan_live_log = Some(format!("Scanning {cat} datasets...").into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
         let cancel = self.scan_cancel_flag.clone();
+        let log_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let log_bg = log_slot.clone();
+        let log_ui = log_slot;
+        let done_ui = done_flag.clone();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut last_seen: Option<String> = None;
+            while !done_ui.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = log_ui.lock().ok().and_then(|g| g.clone());
+                if latest.is_some() && latest != last_seen {
+                    last_seen = latest.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        if app.active_scan_cancellable {
+                            app.scan_live_log = latest.map(SharedString::from);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let res = run_category_rescan(&data_dir, &cat, &cancel, |_| {});
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        let res = run_category_rescan(&data_dir, &cat, &cancel, |line| {
+                            if let Ok(mut guard) = log_bg.lock() {
+                                *guard = Some(line);
+                            }
+                        });
                         let snap = load_snapshot(&data_dir, server_url.as_deref());
                         (res, snap)
-                    }))
+                    }));
+                    done_flag.store(true, Ordering::Relaxed);
+                    result
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.active_scan_cancellable = false;
                 app.busy_label = None;
                 app.scan_live_log = None;
                 match outcome {
@@ -1210,6 +1405,87 @@ impl AtlasDesktopApp {
                         app.recycle_modal_open = true;
                     }
                     Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Previews ONLY the cleaner categories and/or redundant live duplicate copies mapped from
+    /// the user's currently checked Cleanup Planner actions.
+    pub fn open_planner_selected_preview(
+        &mut self,
+        cleaner_categories: Vec<String>,
+        include_duplicates: bool,
+        source_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let mut extra_paths: Vec<String> = Vec::new();
+        if include_duplicates {
+            for group in &self.snapshot.duplicate_groups {
+                let live_files: Vec<_> = group
+                    .files
+                    .iter()
+                    .filter(|f| self.files_live_status.get(&f.path) != Some(&false))
+                    .collect();
+                if live_files.len() < 2 {
+                    continue;
+                }
+                let keep_idx = live_files
+                    .iter()
+                    .position(|f| f.is_recommended_keep)
+                    .unwrap_or(0);
+                for (idx, f) in live_files.iter().enumerate() {
+                    if idx != keep_idx {
+                        extra_paths.push(f.path.clone());
+                    }
+                }
+            }
+        }
+        if cleaner_categories.is_empty() && extra_paths.is_empty() {
+            self.push_toast(
+                ToastVariant::Warning,
+                "Selected planner actions require manual review in Files, Forgotten, or Cleaners (no automatic cleaner paths matched).",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        self.busy_label = Some("Building scoped cleanup planner preview...".into());
+        let data_dir = self.config.data_dir.clone();
+        let min_age = Some(self.cleaners_min_age_days);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        preview_planner_selection(
+                            &data_dir,
+                            &cleaner_categories,
+                            &extra_paths,
+                            min_age,
+                            &source_label,
+                        )
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_label = None;
+                match outcome {
+                    Ok(Ok(preview)) => {
+                        app.pending_preview = Some(preview);
+                        app.last_recycle_outcome = None;
+                        app.recycle_modal_open = true;
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Warning, e, cx),
                     Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
                 }
                 cx.notify();
@@ -1407,6 +1683,39 @@ impl AtlasDesktopApp {
                     }
                     app.files_live_status.insert(p, ok);
                 }
+                // Enforce keep-at-least-1 live copy across existing duplicate selections
+                // after live verification discovers missing copies.
+                for group in &app.snapshot.duplicate_groups {
+                    if let Some(selected) = app.selected_dup_paths.get_mut(&group.hash) {
+                        selected.retain(|p| app.files_live_status.get(p) != Some(&false));
+                        let live_copies = group
+                            .files
+                            .iter()
+                            .filter(|f| app.files_live_status.get(&f.path) != Some(&false))
+                            .count();
+                        if live_copies < 2 {
+                            selected.clear();
+                        } else if selected.len() >= live_copies {
+                            if let Some(keep_path) = group
+                                .files
+                                .iter()
+                                .find(|f| {
+                                    app.files_live_status.get(&f.path) != Some(&false)
+                                        && f.is_recommended_keep
+                                })
+                                .or_else(|| {
+                                    group.files.iter().find(|f| {
+                                        app.files_live_status.get(&f.path) != Some(&false)
+                                    })
+                                })
+                                .map(|f| f.path.clone())
+                            {
+                                selected.remove(&keep_path);
+                            }
+                        }
+                    }
+                }
+                app.selected_dup_paths.retain(|_, s| !s.is_empty());
                 app.push_toast(
                     ToastVariant::Success,
                     format!("Verified live: {present} present, {missing} missing."),
@@ -1546,7 +1855,8 @@ impl AtlasDesktopApp {
         }
         self.busy_label = Some("Verifying duplicate selection safety guard...".into());
         let data_dir = self.config.data_dir.clone();
-        let selections = self.selected_dup_paths.clone();
+        let exact_selections = self.selected_dup_paths.clone();
+        let perceptual_selections = self.selected_perceptual_paths.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1554,7 +1864,11 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        preview_duplicate_groups_recycle(&data_dir, &selections)
+                        preview_combined_duplicates_recycle(
+                            &data_dir,
+                            &exact_selections,
+                            &perceptual_selections,
+                        )
                     }))
                 })
                 .await;
@@ -1636,6 +1950,13 @@ impl AtlasDesktopApp {
                                     });
                                 }
                                 app.selected_dup_paths.retain(|_, paths| !paths.is_empty());
+                                prune_recycled_media_and_leftovers(
+                                    &recycled_lower,
+                                    &mut app.selected_perceptual_paths,
+                                    &mut app.perceptual_groups,
+                                    &mut app.selected_leftover_paths,
+                                    &mut app.leftover_scan,
+                                );
                                 if let Some(report) = app.cleaners_report.as_mut() {
                                     prune_cleaners_report(report, &exec.succeeded_paths);
                                 }
@@ -1835,13 +2156,27 @@ impl AtlasDesktopApp {
             .iter()
             .find(|g| g.hash == group_hash)
         {
-            let keep_idx = group
+            let live_files: Vec<_> = group
                 .files
+                .iter()
+                .filter(|f| self.files_live_status.get(&f.path) != Some(&false))
+                .collect();
+            if live_files.len() < 2 {
+                self.selected_dup_paths.remove(group_hash);
+                self.push_toast(
+                    ToastVariant::Warning,
+                    "Keep-at-least-one guard: fewer than 2 live copies remain in this duplicate group.",
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            let keep_idx = live_files
                 .iter()
                 .position(|f| f.is_recommended_keep)
                 .unwrap_or(0);
             let mut set = HashSet::new();
-            for (idx, file) in group.files.iter().enumerate() {
+            for (idx, file) in live_files.iter().enumerate() {
                 if idx != keep_idx {
                     set.insert(file.path.clone());
                 }
@@ -1921,16 +2256,20 @@ impl AtlasDesktopApp {
     pub fn select_all_redundant_duplicates(&mut self, cx: &mut Context<Self>) {
         let mut next: HashMap<String, HashSet<String>> = HashMap::new();
         for group in &self.snapshot.duplicate_groups {
-            if group.files.len() < 2 {
+            let live_files: Vec<_> = group
+                .files
+                .iter()
+                .filter(|f| self.files_live_status.get(&f.path) != Some(&false))
+                .collect();
+            if live_files.len() < 2 {
                 continue;
             }
-            let keep_idx = group
-                .files
+            let keep_idx = live_files
                 .iter()
                 .position(|f| f.is_recommended_keep)
                 .unwrap_or(0);
             let mut set = HashSet::new();
-            for (idx, file) in group.files.iter().enumerate() {
+            for (idx, file) in live_files.iter().enumerate() {
                 if idx != keep_idx {
                     set.insert(file.path.clone());
                 }
@@ -1945,6 +2284,7 @@ impl AtlasDesktopApp {
 
     pub fn clear_duplicate_selections(&mut self, cx: &mut Context<Self>) {
         self.selected_dup_paths.clear();
+        self.selected_perceptual_paths.clear();
         cx.notify();
     }
 
@@ -2178,39 +2518,71 @@ impl AtlasDesktopApp {
         subkey: String,
         cx: &mut Context<Self>,
     ) {
-        match export_reg_key_backup(&self.config.data_dir, &hive, &subkey) {
-            Ok(backup) => {
-                let path = backup.backup_path.clone();
-                self.last_reg_backup = Some(backup);
-                self.push_toast(
-                    ToastVariant::Success,
-                    format!("Verified .reg backup exported to {path}"),
-                    cx,
-                );
-            }
-            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
-        }
-        cx.notify();
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        export_reg_key_backup(&data_dir, &hive, &subkey)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(backup)) => {
+                        let path = backup.backup_path.clone();
+                        app.last_reg_backup = Some(backup);
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Verified .reg backup exported to {path}"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_remove_reg_key(&mut self, hive: String, subkey: String, cx: &mut Context<Self>) {
-        match remove_reg_key_with_backup(&self.config.data_dir, &hive, &subkey) {
-            Ok(res) => {
-                self.orphaned_reg_keys
-                    .retain(|k| !(k.hive == hive && k.subkey == subkey));
-                if let Some(scan) = self.leftover_scan.as_mut() {
-                    scan.registry_keys
-                        .retain(|k| !(k.hive == hive && k.subkey == subkey));
+        let data_dir = self.config.data_dir.clone();
+        let hive_match = hive.clone();
+        let subkey_match = subkey.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        remove_reg_key_with_backup(&data_dir, &hive, &subkey)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(res)) => {
+                        app.orphaned_reg_keys
+                            .retain(|k| !(k.hive == hive_match && k.subkey == subkey_match));
+                        if let Some(scan) = app.leftover_scan.as_mut() {
+                            scan.registry_keys
+                                .retain(|k| !(k.hive == hive_match && k.subkey == subkey_match));
+                        }
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Removed key with .reg backup at {}", res.backup_path),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
                 }
-                self.push_toast(
-                    ToastVariant::Success,
-                    format!("Removed key with .reg backup at {}", res.backup_path),
-                    cx,
-                );
-            }
-            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- Settings, Exclusions, OS Integrations & Exports ---
@@ -2302,44 +2674,73 @@ impl AtlasDesktopApp {
     }
 
     pub fn toggle_context_menu(&mut self, enable: bool, cx: &mut Context<Self>) {
-        let res = if enable {
-            enable_explorer_context_menu()
-        } else {
-            disable_explorer_context_menu()
-        };
-        match res {
-            Ok(status) => {
-                let state = if status.registered {
-                    "registered"
-                } else {
-                    "removed"
-                };
-                self.context_menu_status = status;
-                self.push_toast(
-                    ToastVariant::Success,
-                    format!("Explorer Context Menu (HKCU) {state}."),
-                    cx,
-                );
-            }
-            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
-        }
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        if enable {
+                            enable_explorer_context_menu()
+                        } else {
+                            disable_explorer_context_menu()
+                        }
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(status)) => {
+                        let state = if status.registered {
+                            "registered"
+                        } else {
+                            "removed"
+                        };
+                        app.context_menu_status = status;
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Explorer Context Menu (HKCU) {state}."),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_growth_check(&mut self, cx: &mut Context<Self>) {
-        let report = run_growth_check_now(
-            &self.config.data_dir,
-            self.snapshot.settings.tray_alert_threshold_gb,
-            self.config.server_url.as_deref(),
-        );
-        let variant = if report.triggered {
-            ToastVariant::Warning
-        } else {
-            ToastVariant::Success
-        };
-        self.push_toast(variant, report.message.clone(), cx);
-        self.last_growth_report = Some(report);
-        cx.notify();
+        let data_dir = self.config.data_dir.clone();
+        let threshold_gb = self.snapshot.settings.tray_alert_threshold_gb;
+        let server_url = self.config.server_url.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        run_growth_check_now(&data_dir, threshold_gb, server_url.as_deref())
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(report) => {
+                        let variant = if report.triggered {
+                            ToastVariant::Warning
+                        } else {
+                            ToastVariant::Success
+                        };
+                        app.push_toast(variant, report.message.clone(), cx);
+                        app.last_growth_report = Some(report);
+                    }
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
@@ -2639,5 +3040,138 @@ mod tests {
 
         let msg_other = format_panic_payload(Box::new(42usize));
         assert!(msg_other.contains("unlocked safely"));
+    }
+
+    #[test]
+    fn text_input_accepts_altgr_and_enforces_512_char_cap() {
+        // Windows AltGr arrives as control=true, alt=true — must accept \ and @
+        assert!(should_accept_text_input_char(true, true, "\\"));
+        assert!(should_accept_text_input_char(true, true, "@"));
+        assert!(should_accept_text_input_char(false, false, "a"));
+        // Regular Ctrl / Alt shortcuts must remain rejected
+        assert!(!should_accept_text_input_char(true, false, "a"));
+        assert!(!should_accept_text_input_char(false, true, "a"));
+        assert!(!should_accept_text_input_char(true, true, "\n"));
+
+        let mut buf = "x".repeat(510);
+        assert!(append_capped_chars(&mut buf, "abcde", TEXT_INPUT_MAX_CHARS));
+        assert_eq!(buf.chars().count(), 512);
+        assert!(buf.ends_with("ab"));
+        // Space or paste after hitting cap must not exceed 512
+        assert!(!append_capped_chars(&mut buf, " ", TEXT_INPUT_MAX_CHARS));
+        assert_eq!(buf.chars().count(), 512);
+    }
+
+    #[test]
+    fn extract_windows_drive_root_rejects_unc_and_relative_paths() {
+        assert_eq!(
+            extract_windows_drive_root(r"C:\Users\Demo"),
+            Some("C:\\".to_string())
+        );
+        assert_eq!(
+            extract_windows_drive_root("d:/Games/Steam"),
+            Some("D:\\".to_string())
+        );
+        assert_eq!(extract_windows_drive_root(r"\\server\share\folder"), None);
+        assert_eq!(extract_windows_drive_root(r"relative\path\file"), None);
+        assert_eq!(extract_windows_drive_root("日本語\\path"), None);
+    }
+
+    #[test]
+    fn prune_recycled_media_and_leftovers_clears_all_four_structures() {
+        use atlas_scanner::cleaners::perceptual::PerceptualMediaItem;
+        use atlas_scanner::startup::LeftoverFileEntry;
+
+        let recycled: HashSet<String> = HashSet::from([
+            r"c:\photos\dup_b.jpg".to_string(),
+            r"c:\appdata\oldapp\cache".to_string(),
+        ]);
+
+        let mut selected_perc: HashMap<String, HashSet<String>> = HashMap::from([(
+            "g1".to_string(),
+            HashSet::from([r"C:\Photos\dup_b.jpg".to_string()]),
+        )]);
+        let mut perc_groups = vec![PerceptualGroup {
+            group_id: "g1".to_string(),
+            algorithm: PerceptualAlgo::DHash,
+            max_distance: 10,
+            items: vec![
+                PerceptualMediaItem {
+                    path: r"C:\Photos\dup_a.jpg".to_string(),
+                    media_kind: "image".to_string(),
+                    format: "jpg".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    size_bytes: 1000,
+                    modified: None,
+                    age_days: None,
+                    hash: 1,
+                    distance_to_primary: 0,
+                    is_primary: true,
+                },
+                PerceptualMediaItem {
+                    path: r"C:\Photos\dup_b.jpg".to_string(),
+                    media_kind: "image".to_string(),
+                    format: "jpg".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    size_bytes: 1000,
+                    modified: None,
+                    age_days: None,
+                    hash: 2,
+                    distance_to_primary: 1,
+                    is_primary: false,
+                },
+            ],
+        }];
+
+        let mut selected_leftovers = HashSet::from([
+            r"C:\AppData\OldApp\cache".to_string(),
+            r"C:\AppData\OldApp\logs".to_string(),
+        ]);
+        let mut leftover_scan = Some(LeftoverScanResult {
+            app_name: "OldApp".to_string(),
+            publisher: None,
+            files: vec![
+                LeftoverFileEntry {
+                    path: r"C:\AppData\OldApp\cache".to_string(),
+                    root_label: "LocalAppData".to_string(),
+                    is_dir: true,
+                    size_bytes: 4000,
+                    file_count: 10,
+                    deletable: true,
+                    block_reason: None,
+                    risk: "safe".to_string(),
+                },
+                LeftoverFileEntry {
+                    path: r"C:\AppData\OldApp\logs".to_string(),
+                    root_label: "LocalAppData".to_string(),
+                    is_dir: true,
+                    size_bytes: 1500,
+                    file_count: 3,
+                    deletable: true,
+                    block_reason: None,
+                    risk: "safe".to_string(),
+                },
+            ],
+            registry_keys: vec![],
+            total_deletable_bytes: 5500,
+        });
+
+        prune_recycled_media_and_leftovers(
+            &recycled,
+            &mut selected_perc,
+            &mut perc_groups,
+            &mut selected_leftovers,
+            &mut leftover_scan,
+        );
+
+        assert!(selected_perc.is_empty());
+        assert!(perc_groups.is_empty());
+        assert_eq!(selected_leftovers.len(), 1);
+        assert!(selected_leftovers.contains(r"C:\AppData\OldApp\logs"));
+        let scan = leftover_scan.unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.total_deletable_bytes, 1500);
     }
 }
