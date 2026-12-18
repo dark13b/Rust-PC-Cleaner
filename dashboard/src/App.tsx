@@ -265,6 +265,7 @@ function AtlasShell() {
     ...loadLocalA11yPrefs(),
     advanced_mode: readInitialAdvancedMode(),
   }));
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
   const isAdvanced = !!settings.advanced_mode;
   const resolvedDark =
@@ -348,13 +349,19 @@ function AtlasShell() {
           theme_mode: (resolvedTheme as ThemeMode) ?? 'system',
           advanced_mode: adv,
         });
+        setSettingsLoaded(true);
         return;
       }
       showToast(data.error || t('app.settingsLoadError'), 'error');
-    } catch {
+    } catch (err) {
+      if (isAtlasAuthError(err)) {
+        setAuthRequired(true);
+        return;
+      }
       // keep defaults + local prefs if unavailable
     }
     setSettings((prev) => ({ ...prev, ...localPrefs, advanced_mode: cachedAdv }));
+    setSettingsLoaded(true);
   };
 
   const saveSettings = async (next: AtlasSettings) => {
@@ -366,6 +373,10 @@ function AtlasShell() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized),
       });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       const saved = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(saved.error || t('app.settingsSaveError'));
       setSettings({
@@ -377,6 +388,7 @@ function AtlasShell() {
         theme_mode: saved.theme_mode ?? normalized.theme_mode ?? 'system',
         advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
       });
+      setSettingsLoaded(true);
       if (!nextAdv && !SIMPLE_PAGES.has(page)) {
         setPage('command');
       }
@@ -395,6 +407,10 @@ function AtlasShell() {
       }
       showToast(t('settings.savedToast'), 'success');
     } catch (err) {
+      if (isAtlasAuthError(err)) {
+        setAuthRequired(true);
+        return;
+      }
       showToast(err instanceof Error ? err.message : t('app.settingsSaveError'), 'error');
     }
   };
@@ -406,10 +422,11 @@ function AtlasShell() {
 
   // Redirect to Quick Clean if advanced_mode is turned off while on an Advanced-only route
   useEffect(() => {
+    if (!settingsLoaded) return;
     if (!isAdvanced && !SIMPLE_PAGES.has(page)) {
       setPage('command');
     }
-  }, [isAdvanced, page]);
+  }, [settingsLoaded, isAdvanced, page]);
 
   const ignoreDuplicate = async (hash: string) => {
     try {
@@ -542,22 +559,30 @@ function AtlasShell() {
 
   // Lazily fetch only the datasets needed for the active page when booted via /api/overview
   useEffect(() => {
-    if (loading || bundleModeRef.current !== 'overview') return;
+    if (loading || authRequired || bundleModeRef.current !== 'overview') return;
     const needed = getRequiredDatasets(page, isAdvanced).filter((d) => !loadedDatasetsRef.current.has(d));
     if (needed.length === 0) return;
 
     const controller = new AbortController();
+    let authFailed = false;
     Promise.all(
       needed.map(async (name) => {
         try {
           const data = await fetchDataset(name, undefined, { signal: controller.signal });
           return [name, data] as const;
-        } catch {
+        } catch (err) {
+          if (isAtlasAuthError(err)) {
+            authFailed = true;
+          }
           return [name, null] as const;
         }
       })
     ).then((entries) => {
       if (controller.signal.aborted) return;
+      if (authFailed) {
+        setAuthRequired(true);
+        return;
+      }
       const patch: Partial<AtlasBundle> = {};
       for (const [name, data] of entries) {
         if (data !== null) {
@@ -573,13 +598,17 @@ function AtlasShell() {
     return () => {
       controller.abort();
     };
-  }, [page, isAdvanced, dataVersion, loading]);
+  }, [page, isAdvanced, dataVersion, loading, authRequired]);
 
   useEffect(() => {
-    if (!scanStatus.running) return;
+    if (!scanStatus.running || authRequired) return;
     const id = setInterval(async () => {
       try {
         const r = await apiFetch('/api/rescan/status');
+        if (r.status === 401) {
+          setAuthRequired(true);
+          return;
+        }
         if (!r.ok) return;
         const st = await r.json();
         setScanStatus(st);
@@ -595,16 +624,23 @@ function AtlasShell() {
           }
           refreshAllData();
         }
-      } catch {
+      } catch (err) {
+        if (isAtlasAuthError(err)) {
+          setAuthRequired(true);
+        }
         // ignore transient poll failure
       }
     }, 2000);
     return () => clearInterval(id);
-  }, [scanStatus.running, refreshAllData, showToast, t]);
+  }, [scanStatus.running, authRequired, refreshAllData, showToast, t]);
 
   const triggerRescan = async (cat: string) => {
     try {
       const r = await apiFetch(`/api/rescan/${cat}`, { method: 'POST' });
+      if (r.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       const data = await r.json().catch(() => ({}));
       if (r.ok) {
         setCancellingScan(false);
@@ -615,7 +651,11 @@ function AtlasShell() {
           'error'
         );
       }
-    } catch {
+    } catch (err) {
+      if (isAtlasAuthError(err)) {
+        setAuthRequired(true);
+        return;
+      }
       showToast(t('app.rescanError'), 'error');
     }
   };
@@ -1078,7 +1118,7 @@ function AtlasShell() {
                 <button
                   type="button"
                   onClick={() => {
-                    void loadInitialData();
+                    refreshAllData();
                     void loadSettings();
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"

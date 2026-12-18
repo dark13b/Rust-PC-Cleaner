@@ -186,17 +186,31 @@ export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
       credentials: 'same-origin',
       headers: buildHeaders(tok),
     });
-    if (!tok && input.startsWith('/api/') && !input.startsWith('/api/auth/')) {
+    if (input.startsWith('/api/') && !input.startsWith('/api/auth/')) {
       return firstPromise.then(async (res) => {
         if (res && res.status === 401) {
-          const recovered = await refreshTokenFromSessionCookie();
+          if (cachedToken === tok || (!tok && cachedToken === null)) {
+            cachedToken = null;
+          }
+          const recovered =
+            cachedToken && cachedToken !== tok
+              ? cachedToken
+              : await refreshTokenFromSessionCookie();
           if (recovered) {
-            return fetch(input, {
+            const retryRes = await fetch(input, {
               ...init,
               credentials: 'same-origin',
               headers: buildHeaders(recovered),
             });
+            if (retryRes && retryRes.status === 401) {
+              if (cachedToken === recovered) {
+                cachedToken = null;
+              }
+              throw new AtlasAuthError('HTTP 401');
+            }
+            return retryRes;
           }
+          throw new AtlasAuthError('HTTP 401');
         }
         return res;
       });
@@ -393,6 +407,9 @@ export async function fetchDataset<T = any>(
     return datasetCache.get(url) as T;
   }
   const res = await apiFetch(url, { signal: options?.signal });
+  if (res.status === 401) {
+    throw new AtlasAuthError('HTTP 401');
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
