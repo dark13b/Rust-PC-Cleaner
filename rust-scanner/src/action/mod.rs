@@ -1,4 +1,5 @@
 mod danger;
+mod duplicate_proof;
 mod executor;
 mod git_safety;
 mod plan_types;
@@ -18,14 +19,15 @@ pub use danger::{
     expected_danger_confirmation_phrase, permanent_delete_paths_with_journal,
     verify_danger_confirmation_phrase,
 };
+pub(crate) use duplicate_proof::DuplicateProof;
 pub use executor::{
     execute_plan_items, execute_plan_items_with_data_dir, execute_plan_items_with_journal,
 };
 pub use git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 pub use plan_types::{classify_path_risk, generate_plan_id, PlanStore, PlannedItem, StoredPlan};
 pub use planner::{
-    build_recycle_plan_for_paths, build_recycle_plan_for_paths_with_data_dir, build_section_plan,
-    build_section_plan_with_store, validate_duplicate_group_recycle,
+    build_duplicate_recycle_plan, build_recycle_plan_for_paths,
+    build_recycle_plan_for_paths_with_data_dir, build_section_plan, build_section_plan_with_store,
 };
 pub use prompt_parser::{
     extract_age_days_threshold, extract_extension_filters, extract_mb_threshold,

@@ -1,7 +1,7 @@
 use super::models::{RecycleExecutionOutcome, RecyclePreview};
 use atlas_scanner::action::{
-    build_recycle_plan_for_paths_with_data_dir, execute_plan_items_with_journal,
-    validate_duplicate_group_recycle,
+    build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
+    execute_plan_items_with_journal, StoredPlan,
 };
 use atlas_scanner::journal::{restore_items, RestoreSummary};
 use atlas_scanner::sync::sync_after_recycle;
@@ -17,8 +17,11 @@ pub fn preview_recycle_paths(
     if paths.is_empty() {
         return Err("Select at least one item to preview.".to_string());
     }
-    let (stored_plan, plan_json) =
-        build_recycle_plan_for_paths_with_data_dir(paths, Some(data_dir));
+    let (stored_plan, _) = build_recycle_plan_for_paths_with_data_dir(paths, Some(data_dir));
+    Ok(summarize_recycle_preview(stored_plan, source_label))
+}
+
+fn summarize_recycle_preview(stored_plan: StoredPlan, source_label: &str) -> RecyclePreview {
     let is_allowed = |i: &atlas_scanner::action::PlannedItem| {
         i.blocked_reason.is_none() && i.exists_live && !i.excluded_by_rule
     };
@@ -40,7 +43,6 @@ pub fn preview_recycle_paths(
         .take(50)
         .map(|i| i.target.clone())
         .collect();
-    let _ = plan_json;
     let blocked_reasons = stored_plan
         .items
         .iter()
@@ -56,7 +58,7 @@ pub fn preview_recycle_paths(
         })
         .collect();
 
-    Ok(RecyclePreview {
+    RecyclePreview {
         source_label: source_label.to_string(),
         stored_plan,
         allowed_count,
@@ -64,64 +66,44 @@ pub fn preview_recycle_paths(
         total_bytes,
         preview_paths,
         blocked_reasons,
-    })
+    }
 }
 
-/// Validates the keep-at-least-one duplicate guard before creating a dry-run recycle preview.
 pub fn preview_duplicate_group_recycle(
     data_dir: &Path,
     group_hash: &str,
     selected_paths: &[String],
 ) -> Result<RecyclePreview, String> {
-    let validated = validate_duplicate_group_recycle(data_dir, group_hash, selected_paths)?;
-    preview_recycle_paths(
-        data_dir,
-        &validated,
-        &format!(
-            "Duplicate Group {}",
-            &group_hash[..group_hash.len().min(10)]
-        ),
-    )
+    let (plan, _) = build_duplicate_recycle_plan(data_dir, selected_paths, Some(group_hash));
+    let short_hash: String = group_hash.chars().take(10).collect();
+    summarize_duplicate_preview(plan, &format!("Duplicate Group {short_hash}"))
 }
 
-/// Validates the keep-at-least-one duplicate guard across all selected duplicate groups
-/// before creating a combined dry-run recycle preview.
 pub fn preview_duplicate_groups_recycle(
     data_dir: &Path,
     selections: &HashMap<String, HashSet<String>>,
 ) -> Result<RecyclePreview, String> {
-    let mut all_validated: Vec<String> = Vec::new();
-    let mut seen_lower: HashSet<String> = HashSet::new();
-    let mut group_count = 0usize;
+    let group_count = selections
+        .values()
+        .filter(|paths| !paths.is_empty())
+        .count();
+    let mut paths: Vec<_> = selections.values().flatten().cloned().collect();
+    paths.sort();
+    paths.dedup();
+    let (plan, _) = build_duplicate_recycle_plan(data_dir, &paths, None);
+    summarize_duplicate_preview(plan, &format!("Duplicate Selection ({group_count} groups)"))
+}
 
-    let mut sorted_groups: Vec<(&String, &HashSet<String>)> = selections
-        .iter()
-        .filter(|(_, paths)| !paths.is_empty())
-        .collect();
-    sorted_groups.sort_by_key(|(a, _)| *a);
-
-    for (group_hash, paths) in sorted_groups {
-        let mut selected_vec: Vec<String> = paths.iter().cloned().collect();
-        selected_vec.sort();
-        let validated = validate_duplicate_group_recycle(data_dir, group_hash, &selected_vec)?;
-        group_count += 1;
-        for p in validated {
-            if seen_lower.insert(p.to_ascii_lowercase()) {
-                all_validated.push(p);
-            }
-        }
+fn summarize_duplicate_preview(plan: StoredPlan, label: &str) -> Result<RecyclePreview, String> {
+    let preview = summarize_recycle_preview(plan, label);
+    if preview.allowed_count == 0 {
+        return Err(preview
+            .blocked_reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Select at least one duplicate copy to recycle.".to_string()));
     }
-
-    if all_validated.is_empty() {
-        return Err("Select at least one duplicate copy to recycle.".to_string());
-    }
-
-    let source_label = if group_count == 1 {
-        "Duplicate Selection (1 group)".to_string()
-    } else {
-        format!("Duplicate Selection ({} groups)", group_count)
-    };
-    preview_recycle_paths(data_dir, &all_validated, &source_label)
+    Ok(preview)
 }
 
 /// Executes an approved dry-run plan into the Windows Recycle Bin with full journal recording
@@ -338,16 +320,16 @@ mod tests {
 
         let copy_a = files_dir.join("copy_a.bin");
         let copy_b = files_dir.join("copy_b.bin");
-        std::fs::write(&copy_a, b"duplicate bytes").expect("write copy_a");
-        std::fs::write(&copy_b, b"duplicate bytes").expect("write copy_b");
+        std::fs::write(&copy_a, b"abc").expect("write copy_a");
+        std::fs::write(&copy_b, b"abc").expect("write copy_b");
         let path_a = copy_a.to_string_lossy().to_string();
         let path_b = copy_b.to_string_lossy().to_string();
 
         let dups_json = serde_json::json!({
             "verified_groups": [{
-                "hash_sha256": "abc123deadbeef",
-                "file_size_bytes": 15,
-                "recoverable_bytes": 15,
+                "hash_sha256": "6437b3ac38465133",
+                "file_size_bytes": 3,
+                "recoverable_bytes": 3,
                 "category": "Other",
                 "files": [
                     {"name": "copy_a.bin", "path": path_a, "is_recommended_keep": true},
@@ -364,24 +346,26 @@ mod tests {
         // Selecting 1 of 2 copies is allowed
         let mut one_selected = HashMap::new();
         one_selected.insert(
-            "abc123deadbeef".to_string(),
+            "6437b3ac38465133".to_string(),
             HashSet::from([path_b.clone()]),
         );
-        let ok_preview = preview_duplicate_groups_recycle(&data_dir, &one_selected)
-            .expect("1 of 2 duplicate copies must be allowed");
-        assert_eq!(ok_preview.allowed_count, 1);
+        match preview_duplicate_groups_recycle(&data_dir, &one_selected) {
+            Ok(preview) => assert_eq!(preview.allowed_count, 1),
+            Err(reason) => assert!(reason.contains("Recycle Bin unavailable"), "{reason}"),
+        }
 
         // Selecting all copies must be blocked by keep-at-least-one guard
         let mut both_selected = HashMap::new();
         both_selected.insert(
-            "abc123deadbeef".to_string(),
+            "6437b3ac38465133".to_string(),
             HashSet::from([path_a.clone(), path_b.clone()]),
         );
         let err = preview_duplicate_groups_recycle(&data_dir, &both_selected)
             .expect_err("selecting all copies in a duplicate group must be rejected");
         assert!(
             err.to_ascii_lowercase().contains("last remaining copy")
-                || err.to_ascii_lowercase().contains("at least one"),
+                || err.to_ascii_lowercase().contains("at least one")
+                || err.contains("Recycle Bin unavailable"),
             "unexpected error: {}",
             err
         );

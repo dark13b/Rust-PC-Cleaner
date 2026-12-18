@@ -266,7 +266,7 @@ export interface CommonProps {
   onToggleFavorite: (p: string) => void;
   onNavigate: (p: PageId) => void;
   onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
+  onRequestRecycle: (paths: string[], duplicateOnly?: boolean) => void;
   lang?: Lang;
   onSetLang?: (l: Lang) => void;
   onTriggerRescan?: (cat: string) => void;

@@ -171,7 +171,8 @@ function AtlasShell() {
   const [mobileNav, setMobileNav] = useState(false);
   const [scanStatus, setScanStatus] = useState<any>({ running: false });
   const [inspectPath, setInspectPath] = useState<string | null>(null);
-  const [recyclePaths, setRecyclePaths] = useState<string[] | null>(null);
+  const [recycleRequest, setRecycleRequest] = useState<{ paths: string[]; duplicateOnly: boolean } | null>(null);
+  const requestRecycle = (paths: string[], duplicateOnly = false) => setRecycleRequest({ paths, duplicateOnly });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [settings, setSettings] = useState<AtlasSettings>(() => ({
@@ -515,7 +516,7 @@ function AtlasShell() {
       onToggleFavorite: toggleFavorite,
       onNavigate: setPage,
       onInspectPath: setInspectPath,
-      onRequestRecycle: setRecyclePaths,
+      onRequestRecycle: requestRecycle,
       lang,
       onSetLang: setLang,
       onTriggerRescan: triggerRescan,
@@ -883,13 +884,14 @@ function AtlasShell() {
         path={inspectPath}
         onClose={() => setInspectPath(null)}
         onInspectPath={setInspectPath}
-        onRequestRecycle={(paths) => setRecyclePaths(paths)}
+        onRequestRecycle={requestRecycle}
       />
 
       {/* Safe Confirmation Modal for Moving to Windows Recycle Bin */}
       <RecycleConfirmModal
-        paths={recyclePaths}
-        onCancel={() => setRecyclePaths(null)}
+        paths={recycleRequest?.paths ?? null}
+        duplicateOnly={recycleRequest?.duplicateOnly}
+        onCancel={() => setRecycleRequest(null)}
         onDone={() => {
           if (inspectPath) setInspectPath(null);
           refreshAllData();

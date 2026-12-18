@@ -42,7 +42,6 @@ export function DuplicatesPage({
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
   const [activeTab, setActiveTab] = useState<'files' | 'folders'>('files');
-  const [selectedDupFolders, setSelectedDupFolders] = useState<Record<string, boolean>>({});
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
@@ -248,10 +247,7 @@ export function DuplicatesPage({
       {activeTab === 'folders' ? (
         <DuplicateFoldersTab
           dupFolderGroups={dupFolderGroups}
-          selectedDupFolders={selectedDupFolders}
-          onChangeSelectedDupFolders={setSelectedDupFolders}
           onInspectPath={onInspectPath}
-          onRequestRecycle={onRequestRecycle}
         />
       ) : (
         <>
@@ -390,7 +386,7 @@ export function DuplicatesPage({
               {selectedList.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => onRequestRecycle(selectedList)}
+                  onClick={() => onRequestRecycle(selectedList, true)}
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}

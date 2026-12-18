@@ -106,6 +106,7 @@ pub fn run_selftest() -> (bool, Value) {
             blocked_reason: None,
             snapshot_size_bytes: Some(22),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         }],
     };
     let save_ok = save_persisted_plan(&test_data_dir, &stored).is_ok();

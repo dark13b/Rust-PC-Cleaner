@@ -10,6 +10,44 @@ use chrono::Utc;
 use http_body_util::BodyExt;
 use std::fs;
 use tower::ServiceExt;
+
+#[tokio::test]
+async fn raw_duplicate_and_repurposed_danger_plans_are_refused() {
+    let (app, state) = test_app();
+    let mut settings = load_settings(&state.data_dir);
+    settings.danger_mode_enabled = true;
+    save_settings(&state.data_dir, &settings).unwrap();
+
+    let cases = [
+        (
+            "/api/recycle",
+            json!({"confirmed": true, "group_hash": "fixture", "paths": []}),
+        ),
+        (
+            "/api/danger/delete",
+            json!({
+                "confirmed": true,
+                "confirmation_phrase": "PERMANENT DELETE 1 FILES",
+                "plan_id": "plan_00000000",
+                "item_ids": ["REC-1"]
+            }),
+        ),
+    ];
+    for (uri, payload) in cases {
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
 #[test]
 fn disk_throughput_delta_handles_normal_initial_zero_and_wraparound() {
     let mb = 1_048_576u64;

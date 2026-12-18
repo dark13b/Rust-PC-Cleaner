@@ -9,8 +9,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, REG_OPTION_NON_VOLATILE,
 };
 pub use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE,
@@ -316,6 +316,53 @@ impl RegKey {
         }
     }
 
+    /// Removes one direct key. The kernel refuses the operation if the key has subkeys.
+    pub fn delete_leaf_subkey(&self, subkey: &str) -> io::Result<()> {
+        if subkey.is_empty() || subkey.contains(['\\', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a direct registry subkey",
+            ));
+        }
+        let wide = to_wide_null(subkey);
+        let status = unsafe { RegDeleteKeyW(self.hkey, wide.as_ptr()) };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(win32_err(status))
+        }
+    }
+
+    /// Captures the shape and last-write time of the key around a value inventory read.
+    pub fn inventory_stamp(&self) -> io::Result<(u32, u32, u64)> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut subkeys = 0;
+        let mut values = 0;
+        let mut modified = FILETIME::default();
+        let status = unsafe {
+            RegQueryInfoKeyW(
+                self.hkey,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut subkeys,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut values,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut modified,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(win32_err(status));
+        }
+        let modified =
+            (u64::from(modified.dwHighDateTime) << 32) | u64::from(modified.dwLowDateTime);
+        Ok((subkeys, values, modified))
+    }
+
     /// Enumerates direct child subkey names under this key.
     pub fn enum_keys(&self) -> std::vec::IntoIter<io::Result<String>> {
         let mut max_subkey_len: u32 = 256;
@@ -429,7 +476,13 @@ impl RegKey {
                 )
             };
             if status == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let name = match String::from_utf16(&name_buf[..name_len as usize]) {
+                    Ok(name) => name,
+                    Err(err) => {
+                        results.push(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                        break;
+                    }
+                };
                 let bytes = data_buf[..data_len as usize].to_vec();
                 results.push(Ok((name, RegValue { bytes, vtype })));
                 index += 1;

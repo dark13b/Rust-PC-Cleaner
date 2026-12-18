@@ -25,6 +25,8 @@ struct PersistedPlanItem {
     pub blocked_reason: Option<String>,
     pub snapshot_size_bytes: Option<u64>,
     pub snapshot_mtime_secs: Option<u64>,
+    #[serde(default)]
+    duplicate_proof: Option<crate::action::DuplicateProof>,
 }
 
 impl From<&PlannedItem> for PersistedPlanItem {
@@ -43,6 +45,7 @@ impl From<&PlannedItem> for PersistedPlanItem {
             blocked_reason: it.blocked_reason.clone(),
             snapshot_size_bytes: it.snapshot_size_bytes,
             snapshot_mtime_secs: it.snapshot_mtime_secs,
+            duplicate_proof: it.duplicate_proof.clone(),
         }
     }
 }
@@ -63,6 +66,7 @@ impl From<PersistedPlanItem> for PlannedItem {
             blocked_reason: p.blocked_reason,
             snapshot_size_bytes: p.snapshot_size_bytes,
             snapshot_mtime_secs: p.snapshot_mtime_secs,
+            duplicate_proof: p.duplicate_proof,
         }
     }
 }

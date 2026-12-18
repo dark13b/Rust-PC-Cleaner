@@ -298,11 +298,13 @@ export function InspectorDrawer({
 export function RecycleConfirmModal({
   paths,
   groupHash,
+  duplicateOnly,
   onCancel,
   onDone,
 }: {
   paths: string[] | null;
   groupHash?: string | null;
+  duplicateOnly?: boolean;
   onCancel: () => void;
   onDone: (result: any) => void;
 }) {
@@ -320,22 +322,22 @@ export function RecycleConfirmModal({
   const execute = async () => {
     setBusy(true);
     try {
-      let body: Record<string, any>;
-      if (groupHash) {
-        body = { confirmed: true, group_hash: groupHash, paths };
-      } else {
-        const planResp = await apiFetch('/api/recycle/plan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paths }),
-        });
-        const planData = await planResp.json();
-        if (!planResp.ok || !planData.plan_id) {
-          throw new Error(planData.error || t('prompt.execError'));
-        }
-        const itemIds = (planData.items || []).map((it: any) => it.id);
-        body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
+      const planResp = await apiFetch('/api/recycle/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, group_hash: groupHash || undefined, duplicate_only: duplicateOnly }),
+      });
+      const planData = await planResp.json();
+      if (!planResp.ok || !planData.plan_id) {
+        throw new Error(planData.error || t('prompt.execError'));
       }
+      const itemIds = (planData.items || [])
+        .filter((it: any) => it.exists_live && !it.blocked_reason && !it.excluded_by_rule)
+        .map((it: any) => it.id);
+      if (!itemIds.length) {
+        throw new Error(planData.items?.find((it: any) => it.blocked_reason)?.blocked_reason || t('prompt.execError'));
+      }
+      const body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
 
       const r = await apiFetch('/api/recycle', {
         method: 'POST',

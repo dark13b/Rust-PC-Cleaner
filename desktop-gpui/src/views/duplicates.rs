@@ -244,13 +244,11 @@ pub(super) fn render_duplicates(
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .child(
-            bento_card(p).child(card_header(
-                "Verified Exact Duplicates (BLAKE3)",
-                Some("Keep-at-least-one guard is strictly enforced in both UI selection and atlas_scanner::action::validate_duplicate_group_recycle."),
-                dup_header_actions,
-                p,
-            )),
-        )
+        .child(bento_card(p).child(card_header(
+            "Verified Exact Duplicates (BLAKE3)",
+            Some("ATLAS checks for an independent copy before recycling duplicate files."),
+            dup_header_actions,
+            p,
+        )))
         .child(list)
 }

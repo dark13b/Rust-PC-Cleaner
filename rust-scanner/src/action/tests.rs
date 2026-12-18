@@ -161,6 +161,7 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "TEST-PROTECTED".to_string(),
@@ -176,6 +177,7 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "TEST-EMPTY".to_string(),
@@ -191,6 +193,7 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ];
 
@@ -491,6 +494,7 @@ fn validates_safe_merged_branch_deletion_rules() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "BR-FORCE".to_string(),
@@ -506,6 +510,7 @@ fn validates_safe_merged_branch_deletion_rules() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ]);
     assert_eq!(res["succeeded"].as_u64(), Some(0));
@@ -537,6 +542,7 @@ fn run_cache_clean_on_non_allowlisted_dir_is_blocked() {
         blocked_reason: None,
         snapshot_size_bytes: None,
         snapshot_mtime_secs: None,
+        duplicate_proof: None,
     }]);
 
     assert_eq!(res["succeeded"].as_u64(), Some(0));
@@ -565,11 +571,13 @@ fn duplicate_group_validation_blocks_deleting_last_copy() {
     fs::write(&copy1, b"identical bytes").unwrap();
     fs::write(&copy2, b"identical bytes").unwrap();
 
+    let digest = blake3::hash(b"identical bytes").to_hex();
+    let group_id = &digest.as_str()[..16];
     atomic_write_json(
         &dir.join("duplicates.json"),
         &json!({
             "verified_groups": [{
-                "hash_sha256": "deadbeef12345678",
+                "hash_sha256": group_id,
                 "files": [
                     { "name": "copy1.tmp", "path": copy1.to_string_lossy() },
                     { "name": "copy2.tmp", "path": copy2.to_string_lossy() }
@@ -579,26 +587,30 @@ fn duplicate_group_validation_blocks_deleting_last_copy() {
     )
     .unwrap();
 
-    // Deleting both copies -> rejected!
-    let err = validate_duplicate_group_recycle(
-        &dir,
-        "deadbeef12345678",
-        &[
-            copy1.to_string_lossy().to_string(),
-            copy2.to_string_lossy().to_string(),
-        ],
-    )
-    .expect_err("Deleting all copies of a duplicate group must be rejected");
-    assert!(err.contains("last remaining copy"));
+    let report = super::plan_types::load_json(&dir, "duplicates.json");
+    let preview = |paths: &[String]| {
+        let (mut plan, _) = build_recycle_plan_for_paths(paths);
+        for item in &mut plan.items {
+            item.blocked_reason = None;
+        }
+        super::duplicate_proof::attach_proofs(&mut plan.items, &report, Some(group_id), true);
+        plan
+    };
+    let all = preview(&[
+        copy1.to_string_lossy().to_string(),
+        copy2.to_string_lossy().to_string(),
+    ]);
+    assert!(all.items.iter().all(|item| item
+        .blocked_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("last remaining copy"))));
 
-    // Deleting 1 of 2 copies -> allowed!
-    let ok = validate_duplicate_group_recycle(
-        &dir,
-        "deadbeef12345678",
-        &[copy2.to_string_lossy().to_string()],
-    )
-    .expect("Deleting one redundant copy while keeping one on disk should succeed");
-    assert_eq!(ok.len(), 1);
+    let one = preview(&[copy2.to_string_lossy().to_string()]);
+    assert!(
+        one.items[0].duplicate_proof.is_some(),
+        "{:?}",
+        one.items[0].blocked_reason
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -655,6 +667,7 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         // Second item is a valid temp file that should still be recycled via COM IFileOperation
         PlannedItem {
@@ -671,6 +684,7 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             blocked_reason: None,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
+            duplicate_proof: None,
         },
     ];
 

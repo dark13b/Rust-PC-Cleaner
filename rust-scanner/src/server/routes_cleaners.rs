@@ -129,6 +129,7 @@ pub(super) async fn api_cleaners_compress_preview(
                 blocked_reason: None,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
+                duplicate_proof: None,
             };
             let stored = crate::action::StoredPlan {
                 plan_id: plan_id.clone(),

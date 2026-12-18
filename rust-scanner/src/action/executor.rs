@@ -1,5 +1,6 @@
+use super::duplicate_proof::{RecycleLock, RecycleScope, DUPLICATE_ACTION};
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
-use super::plan_types::PlannedItem;
+use super::plan_types::{load_json, PlannedItem};
 use super::recycle::{is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target};
 use super::CREATE_NO_WINDOW;
 use crate::journal::{self, JournalRecord};
@@ -39,6 +40,28 @@ pub fn execute_plan_items_with_journal(
         settings_dir: data_dir.map(|d| d.to_path_buf()),
         ..Default::default()
     };
+
+    let recycle_lock = items
+        .iter()
+        .any(|item| {
+            matches!(
+                item.kind.as_str(),
+                "recycle_file"
+                    | "recycle_dir"
+                    | DUPLICATE_ACTION
+                    | "git_worktree_remove"
+                    | "run_cache_clean"
+            )
+        })
+        .then(RecycleLock::acquire)
+        .transpose();
+    let has_duplicate_actions = items.iter().any(|item| item.kind == DUPLICATE_ACTION);
+    let duplicate_report = has_duplicate_actions.then(|| {
+        data_dir
+            .map(|dir| load_json(dir, "duplicates.json"))
+            .unwrap_or_default()
+    });
+    let duplicate_scope = has_duplicate_actions.then(|| RecycleScope::new(&items));
 
     let log_journal = |action_kind: &str,
                        original_path: String,
@@ -85,8 +108,29 @@ pub fn execute_plan_items_with_journal(
             continue;
         }
 
+        if let Err(message) = &recycle_lock {
+            failed += 1;
+            logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": message}));
+            continue;
+        }
+
         match it.kind.as_str() {
-            "recycle_file" | "recycle_dir" => {
+            "recycle_file" | "recycle_dir" | DUPLICATE_ACTION => {
+                if let Some(message) = it.blocked_reason.as_ref() {
+                    failed += 1;
+                    log_journal(
+                        &it.kind,
+                        it.target.clone(),
+                        0,
+                        None,
+                        "blocked",
+                        Some(message.clone()),
+                    );
+                    logs.push(
+                        json!({"id": it.id, "target": it.target, "ok": false, "message": message}),
+                    );
+                    continue;
+                }
                 let target_trimmed = it.target.trim();
                 if target_trimmed.is_empty() {
                     failed += 1;
@@ -209,7 +253,49 @@ pub fn execute_plan_items_with_journal(
                     }
                 }
 
-                match recycle_canonical_target(&canonical) {
+                let duplicate_guard = if it.kind == DUPLICATE_ACTION || it.category == "Duplicates"
+                {
+                    let verified = it
+                        .duplicate_proof
+                        .as_ref()
+                        .zip(duplicate_report.as_ref())
+                        .zip(duplicate_scope.as_ref())
+                        .ok_or_else(|| {
+                            it.blocked_reason.clone().unwrap_or_else(|| {
+                                "Missing live duplicate evidence. Create a new preview.".to_string()
+                            })
+                        })
+                        .and_then(|((proof, report), scope)| {
+                            proof.verify_live(
+                                target_trimmed,
+                                &canonical.canonical_path,
+                                report,
+                                scope,
+                            )
+                        });
+                    match verified {
+                        Ok(handles) => Some(handles),
+                        Err(message) => {
+                            failed += 1;
+                            log_journal(
+                                &it.kind,
+                                canon_str,
+                                canonical.size_bytes,
+                                canonical.mtime_secs,
+                                "blocked",
+                                Some(message.clone()),
+                            );
+                            logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": message}));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let recycled = recycle_canonical_target(&canonical);
+                // The survivor cannot be opened for a write or delete during the recycle effect.
+                drop(duplicate_guard);
+                match recycled {
                     Ok(()) => {
                         succeeded += 1;
                         estimated_freed_bytes =

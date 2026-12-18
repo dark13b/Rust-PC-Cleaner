@@ -1,9 +1,9 @@
 use super::{round_dp, AppState};
 use crate::action::{
-    build_recycle_plan_for_paths_with_data_dir, build_section_plan_with_store,
-    execute_plan_items_with_journal, expected_danger_confirmation_phrase,
-    permanent_delete_paths_with_journal, recycle_paths_with_journal,
-    validate_duplicate_group_recycle, verify_danger_confirmation_phrase,
+    build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
+    build_section_plan_with_store, execute_plan_items_with_journal,
+    expected_danger_confirmation_phrase, permanent_delete_paths_with_journal,
+    verify_danger_confirmation_phrase,
 };
 use crate::settings::{
     ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
@@ -144,6 +144,9 @@ pub(super) async fn api_verify_paths(Json(payload): Json<Value>) -> Json<Value> 
 #[derive(Deserialize)]
 pub(super) struct RecyclePlanRequest {
     paths: Vec<String>,
+    group_hash: Option<String>,
+    #[serde(default)]
+    duplicate_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +178,11 @@ pub(super) async fn api_recycle_plan(
     let paths = req.paths;
     let data_dir = state.data_dir.clone();
     let Ok((stored, body)) = tokio::task::spawn_blocking(move || {
-        build_recycle_plan_for_paths_with_data_dir(&paths, Some(&data_dir))
+        if req.duplicate_only || req.group_hash.is_some() {
+            build_duplicate_recycle_plan(&data_dir, &paths, req.group_hash.as_deref())
+        } else {
+            build_recycle_plan_for_paths_with_data_dir(&paths, Some(&data_dir))
+        }
     })
     .await
     else {
@@ -288,22 +295,21 @@ pub(super) async fn api_danger_delete(
         );
     }
 
-    let plan_id_opt = req.plan_id.clone();
-    let targets: Vec<String> = if let Some(ref pid) = req.plan_id {
-        let item_ids = req.item_ids.unwrap_or_default();
-        let items = match resolve_plan_items_from_store(&state, pid, &item_ids) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        items.into_iter().map(|i| i.target).collect()
-    } else {
-        req.paths
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect()
-    };
+    if req.plan_id.is_some() || req.item_ids.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": "Cleanup plans only authorize their original action. Supply the explicit paths for Danger Mode."}),
+            ),
+        );
+    }
+    let targets: Vec<String> = req
+        .paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
 
     if targets.is_empty() {
         return (
@@ -330,12 +336,8 @@ pub(super) async fn api_danger_delete(
     let data_dir = state.data_dir.clone();
     let reason = req.reason;
     let res = tokio::task::spawn_blocking(move || {
-        let mut out = permanent_delete_paths_with_journal(
-            &targets,
-            &data_dir,
-            reason.as_deref(),
-            plan_id_opt.as_deref(),
-        );
+        let mut out =
+            permanent_delete_paths_with_journal(&targets, &data_dir, reason.as_deref(), None);
         let deleted_ok: Vec<String> = out["results"]
             .as_array()
             .map(|arr| {
@@ -367,13 +369,34 @@ pub(super) async fn api_recycle(
         );
     }
 
-    // Mode 1: Server-side plan execution `{confirmed: true, plan_id, item_ids}`
+    if req.group_hash.is_some() || req.paths.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": "Preview the requested paths using /api/recycle/plan before confirming."}),
+            ),
+        );
+    }
+
+    // Server-side plan execution `{confirmed: true, plan_id, item_ids}`
     if let Some(plan_id) = req.plan_id {
         let item_ids = req.item_ids.unwrap_or_default();
         let items = match resolve_plan_items_from_store(&state, &plan_id, &item_ids) {
             Ok(v) => v,
             Err(resp) => return resp,
         };
+
+        if items.iter().any(|item| {
+            !matches!(
+                item.kind.as_str(),
+                "recycle_file" | "recycle_dir" | "recycle_duplicate"
+            )
+        }) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "The recycle endpoint only accepts recycle actions."})),
+            );
+        }
 
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -404,56 +427,10 @@ pub(super) async fn api_recycle(
         return (StatusCode::OK, Json(res));
     }
 
-    // Mode 2: Duplicate group recycle `{confirmed: true, group_hash, paths}`
-    // Enforces server-side that at least one verified copy in the group remains on disk.
-    if let Some(group_hash) = req.group_hash {
-        let req_paths = req.paths.unwrap_or_default();
-        let data_dir = state.data_dir.clone();
-        let validation = tokio::task::spawn_blocking(move || {
-            validate_duplicate_group_recycle(&data_dir, &group_hash, &req_paths)
-        })
-        .await;
-
-        let verified_paths = match validation {
-            Ok(Ok(paths)) => paths,
-            Ok(Err(msg)) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
-            }
-            Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "Duplicate group validation failed"})),
-                );
-            }
-        };
-
-        let data_dir = state.data_dir.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut out = recycle_paths_with_journal(&verified_paths, Some(&data_dir), None);
-            let recycled_ok: Vec<String> = out["results"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|r| r["ok"].as_bool() == Some(true))
-                        .filter_map(|r| r["path"].as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !recycled_ok.is_empty() {
-                out["sync"] = sync_after_recycle(&recycled_ok, &data_dir);
-            }
-            out
-        })
-        .await
-        .unwrap_or_else(|_| json!({"error": "Recycle execution failed"}));
-
-        return (StatusCode::OK, Json(res));
-    }
-
     (
         StatusCode::BAD_REQUEST,
         Json(json!({
-            "error": "Direct path recycling is disabled. Provide {plan_id, item_ids} from a server plan or {group_hash, paths} for verified duplicates."
+            "error": "Provide {plan_id, item_ids} from a reviewed recycle plan."
         })),
     )
 }

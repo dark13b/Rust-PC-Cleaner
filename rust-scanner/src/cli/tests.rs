@@ -230,6 +230,7 @@ fn dry_run_default_never_deletes_without_apply() {
             blocked_reason: None,
             snapshot_size_bytes: Some(26),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         }],
     };
     save_persisted_plan(&data_dir, &stored).expect("save plan");
@@ -446,6 +447,7 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             blocked_reason: None,
             snapshot_size_bytes: Some(5),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "O1".to_string(),
@@ -461,6 +463,7 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             blocked_reason: None,
             snapshot_size_bytes: Some(3),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ];
 

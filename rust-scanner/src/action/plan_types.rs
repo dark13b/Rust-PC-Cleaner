@@ -115,6 +115,8 @@ pub struct PlannedItem {
     pub snapshot_size_bytes: Option<u64>,
     #[serde(default, skip_serializing)]
     pub snapshot_mtime_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) duplicate_proof: Option<super::DuplicateProof>,
 }
 
 #[derive(Clone, Debug)]

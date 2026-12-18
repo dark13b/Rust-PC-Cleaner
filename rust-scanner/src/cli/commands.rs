@@ -666,7 +666,10 @@ pub(super) fn cmd_clean(
         for it in &selected {
             let live_block = if let Some(ref b) = it.blocked_reason {
                 Some(b.clone())
-            } else if matches!(it.kind.as_str(), "recycle_file" | "recycle_dir") {
+            } else if matches!(
+                it.kind.as_str(),
+                "recycle_file" | "recycle_dir" | "recycle_duplicate"
+            ) {
                 match check_deletable_with_context(Path::new(&it.target), &safety_ctx) {
                     Ok(_) => None,
                     Err(reason) => Some(format!("{}: {}", reason.code, reason.message)),

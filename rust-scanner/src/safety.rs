@@ -648,7 +648,7 @@ pub fn canonicalize_with_winapi(path: &Path) -> Result<PathBuf, BlockReason> {
     Ok(PathBuf::from(cleaned))
 }
 
-fn check_drive_is_fixed(volume_root: &str) -> Result<(), BlockReason> {
+pub(crate) fn check_drive_is_fixed(volume_root: &str) -> Result<(), BlockReason> {
     let wide = to_wide_null(OsStr::new(volume_root));
     let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
     if dtype != DRIVE_FIXED {

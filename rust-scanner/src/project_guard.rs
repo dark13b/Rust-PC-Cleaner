@@ -1350,6 +1350,7 @@ mod tests {
                 excluded_by_rule: false,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
+                duplicate_proof: None,
             },
             PlannedItem {
                 id: "WT-UNLISTED".to_string(),
@@ -1365,6 +1366,7 @@ mod tests {
                 excluded_by_rule: false,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
+                duplicate_proof: None,
             },
         ]);
 

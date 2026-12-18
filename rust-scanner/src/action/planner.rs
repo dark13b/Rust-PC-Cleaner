@@ -1,3 +1,4 @@
+use super::duplicate_proof::attach_proofs;
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 use super::plan_types::{
     capture_live_snapshot, classify_path_risk, file_age_days, generate_plan_id, load_json,
@@ -10,10 +11,10 @@ use super::prompt_parser::{
 };
 use super::recycle::is_allowlisted_cache_dir;
 use super::PLAN_TTL;
-use crate::safety::{check_deletable_with_context, normalize_path_lower, SafetyContext};
+use crate::safety::{check_deletable_with_context, SafetyContext};
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -29,6 +30,23 @@ pub fn build_recycle_plan_for_paths(paths: &[String]) -> (StoredPlan, Value) {
 pub fn build_recycle_plan_for_paths_with_data_dir(
     paths: &[String],
     data_dir: Option<&Path>,
+) -> (StoredPlan, Value) {
+    build_recycle_plan(paths, data_dir, None, false)
+}
+
+pub fn build_duplicate_recycle_plan(
+    data_dir: &Path,
+    paths: &[String],
+    group_hash: Option<&str>,
+) -> (StoredPlan, Value) {
+    build_recycle_plan(paths, Some(data_dir), group_hash, true)
+}
+
+fn build_recycle_plan(
+    paths: &[String],
+    data_dir: Option<&Path>,
+    group_hash: Option<&str>,
+    duplicate_only: bool,
 ) -> (StoredPlan, Value) {
     let plan_id = generate_plan_id();
     let mut items: Vec<PlannedItem> = Vec::with_capacity(paths.len());
@@ -88,7 +106,13 @@ pub fn build_recycle_plan_for_paths_with_data_dir(
             blocked_reason: blocked,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
+            duplicate_proof: None,
         });
+    }
+
+    if let Some(dir) = data_dir {
+        let report = load_json(dir, "duplicates.json");
+        attach_proofs(&mut items, &report, group_hash, duplicate_only);
     }
 
     let safe_count = items.iter().filter(|i| i.blocked_reason.is_none()).count();
@@ -109,98 +133,6 @@ pub fn build_recycle_plan_for_paths_with_data_dir(
         "items": items,
     });
     (stored, body)
-}
-
-/// Validates a duplicate-group recycle request (`{group_hash, paths}`):
-/// 1. Looks up `group_hash` in `<data_dir>/duplicates.json`.
-/// 2. Ensures every requested path belongs to that verified duplicate group.
-/// 3. Verifies on disk that at least one verified copy in the group remains after deletion.
-pub fn validate_duplicate_group_recycle(
-    data_dir: &Path,
-    group_hash: &str,
-    requested_paths: &[String],
-) -> Result<Vec<String>, String> {
-    let hash_clean = group_hash.trim();
-    if hash_clean.is_empty() {
-        return Err("Missing duplicate group_hash".to_string());
-    }
-    if requested_paths.is_empty() {
-        return Err("No paths provided for duplicate group".to_string());
-    }
-
-    let dups = load_json(data_dir, "duplicates.json");
-    let group_files: Vec<String> = if let Some(group) =
-        dups["verified_groups"].as_array().and_then(|groups| {
-            groups
-                .iter()
-                .find(|g| g["hash_sha256"].as_str() == Some(hash_clean))
-        }) {
-        group["files"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|f| f["path"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else if let Some(folder_group) = dups["duplicate_folders"].as_array().and_then(|groups| {
-        groups
-            .iter()
-            .find(|g| g["merkle_hash"].as_str() == Some(hash_clean))
-    }) {
-        folder_group["folders"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|f| f.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        return Err(format!("Unknown duplicate group_hash: {}", hash_clean));
-    };
-
-    if group_files.len() < 2 {
-        return Err("Duplicate group does not have multiple copies".to_string());
-    }
-
-    let group_norm_map: HashMap<String, String> = group_files
-        .iter()
-        .map(|p| (normalize_path_lower(p), p.clone()))
-        .collect();
-
-    let mut requested_norms: HashSet<String> = HashSet::new();
-    let mut verified_targets: Vec<String> = Vec::new();
-    for raw in requested_paths {
-        let norm = normalize_path_lower(raw);
-        let Some(canonical_member) = group_norm_map.get(&norm) else {
-            return Err(format!(
-                "Path '{}' does not belong to duplicate group '{}'",
-                raw, hash_clean
-            ));
-        };
-        if requested_norms.insert(norm) {
-            verified_targets.push(canonical_member.clone());
-        }
-    }
-
-    // Count how many copies in this group currently exist on disk and are NOT being deleted.
-    let remaining_existing = group_files
-        .iter()
-        .filter(|p| {
-            let norm = normalize_path_lower(p);
-            !requested_norms.contains(&norm) && Path::new(p).exists()
-        })
-        .count();
-
-    if remaining_existing == 0 {
-        return Err(
-            "Blocked: cannot delete the last remaining copy in a duplicate group (at least one verified copy must remain on disk)"
-                .to_string(),
-        );
-    }
-
-    Ok(verified_targets)
 }
 
 pub fn build_section_plan(data_dir: &Path, section: &str, prompt: &str) -> Value {
@@ -319,7 +251,7 @@ pub fn build_section_plan_with_store(
                     label: nm,
                     target: p,
                     size_mb: (mb * 100.0).round() / 100.0,
-                    reason: format!("Verified BLAKE3 redundant copy ({})", cat),
+                    reason: format!("Exact duplicate candidate ({})", cat),
                     risk: "safe".to_string(),
                     category: "Duplicates".to_string(),
                     excluded_by_rule,
@@ -327,14 +259,20 @@ pub fn build_section_plan_with_store(
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
+                    duplicate_proof: None,
                 });
                 if items.len() >= 120 {
                     break;
                 }
             }
+            attach_proofs(&mut items, &dups, None, true);
+            let verified = items
+                .iter()
+                .filter(|item| item.duplicate_proof.is_some())
+                .count();
             format!(
-                "Smart filter live-verified {} duplicate copies ({} already gone). Found {} live redundant file(s) matching your filter.",
-                live_checked, already_deleted, items.len()
+                "Checked {} duplicate candidates ({} already gone). {} matched the filter and have a live, independent survivor.",
+                live_checked, already_deleted, verified
             )
         }
 
@@ -394,6 +332,7 @@ pub fn build_section_plan_with_store(
                     blocked_reason: blocked,
                     snapshot_size_bytes: None,
                     snapshot_mtime_secs: None,
+                    duplicate_proof: None,
                 });
             }
             format!(
@@ -503,6 +442,7 @@ pub fn build_section_plan_with_store(
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
+                    duplicate_proof: None,
                 });
                 if items.len() >= 80 {
                     break;
@@ -567,6 +507,7 @@ pub fn build_section_plan_with_store(
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
+                    duplicate_proof: None,
                 });
             }
             if let Ok(temp_dir) = env::var("TEMP") {
@@ -598,6 +539,7 @@ pub fn build_section_plan_with_store(
                             blocked_reason: None,
                             snapshot_size_bytes: None,
                             snapshot_mtime_secs: None,
+                            duplicate_proof: None,
                         });
                     }
                 }
@@ -663,6 +605,7 @@ pub fn build_section_plan_with_store(
                     blocked_reason: blocked,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
+                    duplicate_proof: None,
                 });
                 if items.len() >= 40 {
                     break;
@@ -729,6 +672,7 @@ pub fn build_section_plan_with_store(
                         blocked_reason: blocked,
                         snapshot_size_bytes: None,
                         snapshot_mtime_secs: None,
+                        duplicate_proof: None,
                     });
                     if items.len() >= 100 {
                         break;
@@ -789,6 +733,7 @@ pub fn build_section_plan_with_store(
                         blocked_reason: None,
                         snapshot_size_bytes: None,
                         snapshot_mtime_secs: None,
+                        duplicate_proof: None,
                     });
                 }
             }

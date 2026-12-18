@@ -381,6 +381,7 @@ pub fn build_cleaner_plan(
                 blocked_reason: blocked,
                 snapshot_size_bytes: snap_sz,
                 snapshot_mtime_secs: snap_mtime,
+                duplicate_proof: None,
             });
         }
     }

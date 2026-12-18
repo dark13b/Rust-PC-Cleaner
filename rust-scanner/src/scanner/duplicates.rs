@@ -138,6 +138,7 @@ pub(super) fn verify_exact_duplicates(
 
                     groups.push(serde_json::json!({
                         "hash_sha256": &fh[..16],
+                        "content_digest": {"algorithm": "blake3", "version": 1, "hex": fh},
                         "file_size_bytes": sz,
                         "file_size_mb": fmt_mb(sz),
                         "copies": fitems.len(),
