@@ -1377,15 +1377,28 @@ mod tests {
 
     #[test]
     fn command_timeout_kills_hanging_process_and_fails_closed() {
-        // Spawn a process that runs longer than the timeout; must be terminated and return None.
-        let mut cmd = Command::new("ping");
-        cmd.args(["-n", "10", "127.0.0.1"])
-            .creation_flags(CREATE_NO_WINDOW);
+        // Re-enter only this test in a child. No network or shell is required.
+        const CHILD: &str = "ATLAS_TEST_TIMEOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "project_guard::tests::command_timeout_kills_hanging_process_and_fails_closed",
+        ])
+        .env(CHILD, "1")
+        .creation_flags(CREATE_NO_WINDOW);
         let start = Instant::now();
         let out = run_command_with_timeout(&mut cmd, Duration::from_millis(150));
         assert!(
             out.is_none(),
             "Timed-out subprocess must return None (fail-closed)"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(150),
+            "child failed to start"
         );
         assert!(
             start.elapsed() < Duration::from_secs(2),
@@ -1402,8 +1415,11 @@ mod tests {
         let target = base.join("important.txt");
         fs::write(&target, "data").unwrap();
 
-        let err =
-            check_deletable(&target).expect_err("Broken .git must fail-closed and block deletion");
+        let status = run_git_output(&base, &["status", "--porcelain"]).expect("git must start");
+        assert!(!status.status.success());
+        // Check Git directly so a missing shell Recycle Bin cannot mask this assertion.
+        let err = check_path_for_safety(&target, Some(&base), Some(14))
+            .expect_err("Broken .git must fail closed");
         assert_eq!(err.code, "git_status_unavailable");
         assert_has_en_and_ar(&err.message);
 
