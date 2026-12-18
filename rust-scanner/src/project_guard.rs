@@ -584,13 +584,14 @@ fn check_git_unpushed_commits(repo_root: &Path) -> Result<(), GuardBlockReason> 
     // Fail closed if `git rev-list --count HEAD` failed (e.g. corrupt refs, dubious ownership,
     // permission error) UNLESS we can affirmatively prove this is an empty unborn repository
     // with zero commits across all refs.
-    let all_out = run_git_output(repo_root, &["rev-list", "--all", "--count"]).ok_or_else(|| {
-        GuardBlockReason::new(
-            "git_status_unavailable",
-            "Could not verify local Git commit history (fail-closed)",
-            "تعذر التحقق من سجل التزامات Git المحلية (إيقاف آمن)",
-        )
-    })?;
+    let all_out =
+        run_git_output(repo_root, &["rev-list", "--all", "--count"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify local Git commit history (fail-closed)",
+                "تعذر التحقق من سجل التزامات Git المحلية (إيقاف آمن)",
+            )
+        })?;
     if !all_out.status.success() {
         return Err(GuardBlockReason::new(
             "git_status_unavailable",
@@ -1026,17 +1027,23 @@ pub fn validate_worktree_removal_with_data_dir(
     }
 
     // Protect detached-HEAD worktrees whose HEAD commit is not reachable from any branch/remote ref.
-    let sym = run_git_output(&matched_wt, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
-        GuardBlockReason::new(
-            "git_status_unavailable",
-            "Could not verify worktree HEAD state (fail-closed)",
-            "تعذر التحقق من حالة HEAD في شجرة العمل (إيقاف آمن)",
-        )
-    })?;
+    let sym =
+        run_git_output(&matched_wt, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify worktree HEAD state (fail-closed)",
+                "تعذر التحقق من حالة HEAD في شجرة العمل (إيقاف آمن)",
+            )
+        })?;
     if !sym.status.success() {
         let refs_out = run_git_output(
             &matched_wt,
-            &["for-each-ref", "--contains=HEAD", "refs/heads", "refs/remotes"],
+            &[
+                "for-each-ref",
+                "--contains=HEAD",
+                "refs/heads",
+                "refs/remotes",
+            ],
         )
         .ok_or_else(|| {
             GuardBlockReason::new(
@@ -1045,8 +1052,7 @@ pub fn validate_worktree_removal_with_data_dir(
                 "تعذر التحقق من وصول التزامات HEAD المنفصلة (إيقاف آمن)",
             )
         })?;
-        if !refs_out.status.success()
-            || String::from_utf8_lossy(&refs_out.stdout).trim().is_empty()
+        if !refs_out.status.success() || String::from_utf8_lossy(&refs_out.stdout).trim().is_empty()
         {
             return Err(GuardBlockReason::new(
                 "worktree_detached_unreferenced_commits",
@@ -1685,7 +1691,11 @@ mod tests {
         let tracked = repo.join("src").join("lib.rs");
         // Remove remotes and corrupt HEAD ref so `git rev-list --count HEAD` fails non-zero
         let _ = fs::remove_dir_all(repo.join(".git").join("refs").join("remotes"));
-        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/missing_branch\n").unwrap();
+        fs::write(
+            repo.join(".git").join("HEAD"),
+            "ref: refs/heads/missing_branch\n",
+        )
+        .unwrap();
 
         let err = check_git_unpushed_commits(&repo)
             .expect_err("Repo with local commits and broken/unborn HEAD must fail closed");

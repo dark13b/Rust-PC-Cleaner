@@ -64,8 +64,13 @@ pub fn summarize_apfs_metrics(entries: &[ApfsFileMetrics]) -> InodeAccounting {
 /// Returns the resulting Trash path when available.
 #[cfg(target_os = "macos")]
 pub fn move_to_macos_trash(path: &Path) -> Result<PathBuf, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("Path does not exist or is inaccessible ({}): {}", path.display(), e))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Path does not exist or is inaccessible ({}): {}",
+            path.display(),
+            e
+        )
+    })?;
     // Never canonicalize/follow symlinks into Finder Trash (prevents trashing symlink target — SYS-06).
     if meta.file_type().is_symlink() {
         return Err(format!(

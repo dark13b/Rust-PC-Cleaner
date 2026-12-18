@@ -320,9 +320,8 @@ pub(super) async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Js
             "net_sent_mb_s": sent_mb_s,
             "gpu": gpu,
         });
-        *st.telemetry_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), payload.clone()));
+        *st.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), payload.clone()));
         payload
     })
     .await

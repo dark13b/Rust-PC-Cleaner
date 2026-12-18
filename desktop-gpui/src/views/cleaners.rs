@@ -184,16 +184,25 @@ pub(super) fn render_cleaners(
                             .items_center()
                             .justify_between()
                             .pt(px(4.0))
-                            .child(div().text_xs().text_color(p.text_muted).child(if is_expanded {
-                                format!("Showing all {} items in {}", cat.items.len(), cat.cleaner)
-                            } else {
-                                format!(
-                                    "Showing {} of {} items ({} hidden — not preselected)",
-                                    CLEANER_INITIAL_LIMIT,
-                                    cat.items.len(),
-                                    hidden_count
-                                )
-                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(if is_expanded {
+                                        format!(
+                                            "Showing all {} items in {}",
+                                            cat.items.len(),
+                                            cat.cleaner
+                                        )
+                                    } else {
+                                        format!(
+                                            "Showing {} of {} items ({} hidden — not preselected)",
+                                            CLEANER_INITIAL_LIMIT,
+                                            cat.items.len(),
+                                            hidden_count
+                                        )
+                                    }),
+                            )
                             .child(
                                 secondary_button(
                                     format!("cln-expand-{}", c_idx),
@@ -204,9 +213,11 @@ pub(super) fn render_cleaners(
                                     },
                                     p,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_cleaner_category_expanded(&cleaner_name, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_cleaner_category_expanded(&cleaner_name, cx);
+                                    },
+                                )),
                             ),
                     );
                 }

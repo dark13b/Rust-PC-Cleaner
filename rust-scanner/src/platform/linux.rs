@@ -71,8 +71,13 @@ pub fn resolve_freedesktop_trash_dir() -> Result<PathBuf, String> {
 /// without dereferencing symlinks via `canonicalize` (SYS-06).
 /// Returns the trashed file path inside `trash_root/files/`.
 pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<PathBuf, String> {
-    let meta = fs::symlink_metadata(source)
-        .map_err(|e| format!("Source path does not exist or is inaccessible ({}): {}", source.display(), e))?;
+    let meta = fs::symlink_metadata(source).map_err(|e| {
+        format!(
+            "Source path does not exist or is inaccessible ({}): {}",
+            source.display(),
+            e
+        )
+    })?;
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir)
@@ -115,7 +120,11 @@ pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<
             suffix = suffix.saturating_add(1);
             continue;
         }
-        match OpenOptions::new().write(true).create_new(true).open(&info_p) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_p)
+        {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(trashinfo_content.as_bytes()) {
                     let _ = fs::remove_file(&info_p);

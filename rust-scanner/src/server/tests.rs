@@ -569,7 +569,9 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
         "min_project_age_days": 21,
         "ignored_duplicate_groups": [],
         "font_scale": 125,
-        "reduced_motion": true
+        "reduced_motion": true,
+        "high_contrast": true,
+        "chart_palette": "okabe-ito"
     });
     let put_req = HttpRequest::builder()
         .method(Method::PUT)
@@ -585,6 +587,8 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
     let put_json: Value = serde_json::from_slice(&put_bytes).unwrap();
     assert_eq!(put_json["font_scale"], 125);
     assert_eq!(put_json["min_project_age_days"], 21);
+    assert_eq!(put_json["high_contrast"], true);
+    assert_eq!(put_json["chart_palette"], "okabe-ito");
 
     // POST /api/duplicates/ignore -> persists hash
     let ign_req = HttpRequest::builder()
@@ -614,6 +618,8 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
     let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
     let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
     assert_eq!(get_json["font_scale"], 125);
+    assert_eq!(get_json["high_contrast"], true);
+    assert_eq!(get_json["chart_palette"], "okabe-ito");
     assert_eq!(get_json["ignored_duplicate_groups"], json!(["abc12345"]));
 }
 

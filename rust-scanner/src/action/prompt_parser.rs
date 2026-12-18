@@ -391,8 +391,27 @@ pub fn extract_extension_filters(prompt: &str) -> Vec<String> {
 }
 
 fn is_latin_or_ascii_word(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, 'ä' | 'ö' | 'ü' | 'ß' | 'é' | 'í' | 'á' | 'ó' | 'ú' | 'ı' | 'ş' | 'ç' | 'ğ' | ' ' | '-' | '\''))
+    s.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                'ä' | 'ö'
+                    | 'ü'
+                    | 'ß'
+                    | 'é'
+                    | 'í'
+                    | 'á'
+                    | 'ó'
+                    | 'ú'
+                    | 'ı'
+                    | 'ş'
+                    | 'ç'
+                    | 'ğ'
+                    | ' '
+                    | '-'
+                    | '\''
+            )
+    })
 }
 
 /// Checks whether `needle` appears in `haystack` respecting word boundaries for Latin/ASCII
@@ -425,9 +444,7 @@ fn contains_word_aware(haystack: &str, needle: &str, exact_end: bool) -> bool {
 }
 
 fn contains_any_word(haystack: &str, exact: &[&str], stems: &[&str]) -> bool {
-    exact
-        .iter()
-        .any(|n| contains_word_aware(haystack, n, true))
+    exact.iter().any(|n| contains_word_aware(haystack, n, true))
         || stems
             .iter()
             .any(|n| contains_word_aware(haystack, n, false))

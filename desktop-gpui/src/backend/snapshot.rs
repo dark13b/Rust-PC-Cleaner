@@ -419,11 +419,8 @@ mod tests {
         assert!(!collapsed.contains(r"C:\Temp\f15.tmp"));
 
         // Expanded: all 20 rows considered minus blocked item #0 -> 19 selected
-        let expanded = select_visible_cleaner_paths(
-            &report,
-            &HashSet::from(["Temp".to_string()]),
-            false,
-        );
+        let expanded =
+            select_visible_cleaner_paths(&report, &HashSet::from(["Temp".to_string()]), false);
         assert_eq!(expanded.len(), 19);
         assert!(expanded.contains(r"C:\Temp\f19.tmp"));
     }

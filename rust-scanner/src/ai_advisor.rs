@@ -496,7 +496,12 @@ pub fn load_ai_config(data_dir: &Path) -> AiConfig {
 pub fn save_ai_config(data_dir: &Path, update: &AiConfigUpdate) -> Result<AiConfig, String> {
     let endpoint =
         validate_endpoint_url(update.endpoint.as_deref().unwrap_or(""), update.provider)?;
-    let model = match update.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let model = match update
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(m) => validate_model_name(m)?,
         None => update.provider.default_model().to_string(),
     };
@@ -1142,13 +1147,13 @@ mod tests {
         assert!(validate_model_name("model with space").is_err());
 
         // Official host pinning for Claude/Gemini and private/metadata IP blocking
+        assert!(validate_endpoint_url(
+            "https://api.anthropic.com/v1/messages",
+            LlmProvider::Claude
+        )
+        .is_ok());
         assert!(
-            validate_endpoint_url("https://api.anthropic.com/v1/messages", LlmProvider::Claude)
-                .is_ok()
-        );
-        assert!(
-            validate_endpoint_url("https://evil.example/v1/messages", LlmProvider::Claude)
-                .is_err()
+            validate_endpoint_url("https://evil.example/v1/messages", LlmProvider::Claude).is_err()
         );
         assert!(validate_endpoint_url(
             "https://generativelanguage.googleapis.com/v1beta/models",
@@ -1190,7 +1195,9 @@ mod tests {
             &AiConfigUpdate {
                 enabled: true,
                 provider: LlmProvider::OpenaiCompatible,
-                endpoint: Some("https://api.other-provider.example/v1/chat/completions".to_string()),
+                endpoint: Some(
+                    "https://api.other-provider.example/v1/chat/completions".to_string(),
+                ),
                 model: Some("gpt-4o-mini".to_string()),
                 api_key: None,
             },

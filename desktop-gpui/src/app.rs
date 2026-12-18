@@ -133,7 +133,8 @@ impl AtlasDesktopApp {
 
     pub fn toggle_history_session_expanded(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if !self.history_expanded_sessions.remove(session_id) {
-            self.history_expanded_sessions.insert(session_id.to_string());
+            self.history_expanded_sessions
+                .insert(session_id.to_string());
         }
         cx.notify();
     }

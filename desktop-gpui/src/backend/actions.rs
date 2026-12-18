@@ -183,7 +183,12 @@ pub fn execute_recycle_preview(
 
     let sync_note = sync_warning
         .as_deref()
-        .map(|w| format!(" Warning: dataset sync failed ({}) — press Reload (Ctrl+R) to refresh.", w))
+        .map(|w| {
+            format!(
+                " Warning: dataset sync failed ({}) — press Reload (Ctrl+R) to refresh.",
+                w
+            )
+        })
         .unwrap_or_default();
 
     let summary_message = if failed > 0 {

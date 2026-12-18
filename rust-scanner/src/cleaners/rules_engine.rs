@@ -512,10 +512,7 @@ fn validate_rule_path_candidate(
         });
     }
 
-    let segments: Vec<&str> = p_trimmed
-        .split('\\')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = p_trimmed.split('\\').filter(|s| !s.is_empty()).collect();
 
     if !is_info_only {
         // Block wildcards immediately beneath a drive root (`C:\*`, `C:\Win*`) or bare env root
@@ -563,10 +560,7 @@ fn validate_rule_path_candidate(
         }
         // Protect `<drive>:\Users`, `<drive>:\Users\<profile>`, `<drive>:\Users\*`,
         // `<drive>:\Users\<profile>\*`, and bare `AppData\{Local,Roaming}` roots.
-        if segments.len() >= 2
-            && is_drive_letter_segment(segments[0])
-            && segments[1] == "users"
-        {
+        if segments.len() >= 2 && is_drive_letter_segment(segments[0]) && segments[1] == "users" {
             let unsafe_users_target = segments.len() <= 3
                 || segments[2].contains('*')
                 || segments[2].contains('?')
@@ -752,7 +746,11 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
                         if errors.len() > before_len && before_len > 0 {
                             let mut seen_msgs = std::collections::HashSet::new();
                             errors.retain(|e| {
-                                seen_msgs.insert((e.rule_id.clone(), e.field.clone(), e.message.clone()))
+                                seen_msgs.insert((
+                                    e.rule_id.clone(),
+                                    e.field.clone(),
+                                    e.message.clone(),
+                                ))
                             });
                         }
                     }
@@ -1133,7 +1131,8 @@ fn scan_rule_pack_inner(
                     if is_protected_file(&p, rule) {
                         continue;
                     }
-                    if emeta.is_dir() && dir_contains_protected_file(&p, rule, MAX_RULE_WALK_ENTRIES)
+                    if emeta.is_dir()
+                        && dir_contains_protected_file(&p, rule, MAX_RULE_WALK_ENTRIES)
                     {
                         continue;
                     }
