@@ -2,6 +2,7 @@ mod middleware;
 mod routes_actions;
 mod routes_cleaners;
 mod routes_data;
+mod routes_search;
 mod routes_system;
 mod spa;
 mod telemetry;
@@ -9,6 +10,7 @@ mod telemetry;
 mod tests;
 #[cfg(test)]
 mod tests_data;
+mod volume_cache;
 
 #[allow(unused_imports)]
 pub(crate) use routes_data::load_dataset_cached;
@@ -17,7 +19,7 @@ pub use telemetry::{
 };
 
 use crate::action::PlanStore;
-use crate::index::{FolderSizeDelta, VolumeIndex};
+use crate::index::FolderSizeDelta;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::middleware as axum_middleware;
 use axum::routing::{get, post};
@@ -104,7 +106,8 @@ pub struct AppState {
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
-    index_cache: DashMap<PathBuf, (SystemTime, u64, Arc<VolumeIndex>)>,
+    index_cache: Mutex<volume_cache::PersistedIndexCache>,
+    search_state: Mutex<routes_search::SearchState>,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -124,7 +127,8 @@ impl AppState {
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
-            index_cache: DashMap::new(),
+            index_cache: Mutex::default(),
+            search_state: Mutex::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -145,7 +149,8 @@ impl AppState {
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
-            index_cache: DashMap::new(),
+            index_cache: Mutex::default(),
+            search_state: Mutex::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys: System::new(),
                 networks: Networks::new(),
@@ -165,6 +170,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/bundle", get(api_bundle))
         .route("/api/data/{name}", get(api_data))
         .route("/api/index/children", get(api_index_children))
+        .route("/api/search", get(routes_search::api_search))
         .route("/api/rescan/status", get(api_rescan_status))
         .route("/api/rescan/{category}", post(api_rescan_trigger))
         .route("/api/inspect-path", post(api_inspect_path))

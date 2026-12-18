@@ -1,6 +1,8 @@
 //! Deterministic, synthetic full-corpus baseline. Never reads user files.
 //! cargo run --locked --release --example search_bench -- 1000000 1000 5
 use atlas_scanner::index::{IndexedEntry, VolumeIndex};
+use atlas_scanner::index_children::DirectoryIndex;
+use atlas_scanner::search::{SearchIndex, SearchQuery, SearchRow};
 use serde_json::{json, Value};
 use std::{collections::BinaryHeap, time::Instant};
 
@@ -127,14 +129,20 @@ fn folders(rows: Vec<Row>) -> Value {
             })
             .collect(),
     };
+    let index = DirectoryIndex::new(&volume);
+    let mut indexed_times = vec![];
     let mut times = vec![];
     for _ in 0..5 {
         let start = Instant::now();
         let (_, children) = volume.list_direct_children("e:\\work\\00000", 50);
         times.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        let (_, actual) = index.list_direct_children("e:\\work\\00000", 50).unwrap();
+        indexed_times.push(start.elapsed().as_micros());
+        assert_eq!(actual, children);
         assert_eq!(children.len(), 50.min(volume.entries.len()));
     }
-    percentiles(times)
+    json!({"linear":percentiles(times),"indexed":percentiles(indexed_times)})
 }
 
 fn main() {
@@ -149,15 +157,52 @@ fn main() {
     let rows = corpus(n);
     let queries = cases(count);
     std::hint::black_box(reference(&rows, &queries[0]));
-    let runs: Vec<_> = (0..rounds)
-        .map(|_| sample(&queries, |q| reference(&rows, q)))
-        .collect();
-    assert!(runs
-        .iter()
-        .all(|r| r["ordered_ids"] == runs[0]["ordered_ids"]));
+    let build = Instant::now();
+    let index = SearchIndex::new(
+        rows.iter()
+            .enumerate()
+            .map(|(id, r)| SearchRow {
+                id: id.to_string(),
+                name: r.name.clone(),
+                path: r.path.clone(),
+                is_dir: false,
+                size_bytes: 1,
+                mtime: 0,
+            })
+            .collect(),
+    );
+    let build_ms = build.elapsed().as_millis();
+    let linear = || sample(&queries, |q| reference(&rows, q));
+    let indexed = || {
+        sample(&queries, |q| {
+            let query = SearchQuery::parse(q, "").unwrap();
+            index
+                .search(&query, 0, 50)
+                .items
+                .iter()
+                .map(|r| r.id.parse().unwrap())
+                .collect()
+        })
+    };
+    std::hint::black_box(index.search(&SearchQuery::parse(&queries[0], "").unwrap(), 0, 50));
+    let mut runs = Vec::new();
+    for i in 0..rounds {
+        let (a, b) = if i % 2 == 0 {
+            (linear(), indexed())
+        } else {
+            let b = indexed();
+            (linear(), b)
+        };
+        assert_eq!(
+            a["ordered_ids"], b["ordered_ids"],
+            "indexed and reference search diverged"
+        );
+        runs.push(json!({"linear":a,"indexed":b}));
+    }
+    drop(index);
     println!(
         "{}",
-        json!({"fixture":"atlas-v1","rows":n,"queries":count,"linear":runs,"folder":folders(rows)})
+        json!({"fixture":"atlas-v1","rows":n,"queries":count,"runs":runs, "index_build_ms":build_ms,"folder":folders(rows)})
     );
 }
 

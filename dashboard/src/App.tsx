@@ -6,6 +6,7 @@ import {
   Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
   Command, Archive,
 } from 'lucide-react';
+import { GlobalFileSearch } from './components/GlobalFileSearch';
 import { CommandPalette } from './components/CommandPalette';
 import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
@@ -460,11 +461,6 @@ function AtlasShell() {
     const q = search.trim().toLowerCase();
     if (!q || !bundle) return [];
     const hits: { type: string; title: string; sub: string; target: PageId }[] = [];
-    (bundle.storage?.largest_files || []).forEach((f: any) => {
-      if (f.name?.toLowerCase().includes(q) || f.path?.toLowerCase().includes(q)) {
-        hits.push({ type: t('app.searchTypeFile'), title: f.name, sub: f.path, target: 'files' });
-      }
-    });
     (bundle.git_repos?.repositories || []).forEach((r: any) => {
       if (r.name?.toLowerCase().includes(q) || r.path?.toLowerCase().includes(q)) {
         hits.push({ type: t('app.searchTypeGitRepo'), title: r.name, sub: r.path, target: 'git' });
@@ -764,8 +760,9 @@ function AtlasShell() {
                   placeholder={t('app.searchPlaceholder')}
                   className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
                 />
-                {searchResults.length > 0 && (
+                {search.trim() && (
                   <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                    <GlobalFileSearch query={search} fallbackFiles={bundle?.storage?.largest_files || []} />
                     {searchResults.map((h, i) => (
                       <button
                         type="button"

@@ -4,7 +4,6 @@ use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry,
 };
-use crate::index::VolumeIndex;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
 use crate::settings::load_settings;
@@ -48,51 +47,6 @@ pub(crate) fn load_dataset_cached(state: &AppState, name: &str) -> Option<Arc<Va
             None
         }
     }
-}
-
-fn load_volume_index_for_path_cached(
-    state: &AppState,
-    target_path: &str,
-) -> Option<Arc<VolumeIndex>> {
-    let files = VolumeIndex::list_index_files(&state.data_dir);
-    for fp in files {
-        let Ok(meta) = fs::metadata(&fp) else {
-            state.index_cache.remove(&fp);
-            continue;
-        };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let size = meta.len();
-
-        let cached = state.index_cache.get(&fp).and_then(|e| {
-            if e.0 == mtime && e.1 == size {
-                Some(Arc::clone(&e.2))
-            } else {
-                None
-            }
-        });
-
-        let idx = match cached {
-            Some(arc) => arc,
-            None => match VolumeIndex::load_from_file(&fp) {
-                Ok(loaded) => {
-                    let arc = Arc::new(loaded);
-                    state
-                        .index_cache
-                        .insert(fp.clone(), (mtime, size, Arc::clone(&arc)));
-                    arc
-                }
-                Err(_) => {
-                    state.index_cache.remove(&fp);
-                    continue;
-                }
-            },
-        };
-
-        if idx.covers_path(target_path) {
-            return Some(idx);
-        }
-    }
-    None
 }
 
 pub(super) async fn api_overview(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -673,10 +627,11 @@ pub(super) async fn api_index_children(
     let st = Arc::clone(&state);
 
     let result = tokio::task::spawn_blocking(move || {
-        // 1. Try cached VolumeIndex LZ4 index first
-        if let Some(idx) = load_volume_index_for_path_cached(&st, &target) {
-            let (total, entries) = idx.list_direct_children(&target, limit);
-            if total > 0 {
+        let volumes = super::volume_cache::load_persisted_volumes(&st);
+        let volume = crate::search::drive_key(&target)
+            .and_then(|root| volumes.get(&root.to_ascii_uppercase()));
+        if let Some(volume) = volume {
+            if let Some((total, entries)) = volume.listing().list_direct_children(&target, limit) {
                 let children: Vec<Value> = entries
                     .into_iter()
                     .map(|e| {

@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const tr: Partial<TranslationDict> = {
+  "globalFiles.status.building": "Oluşturuluyor",
+  "globalFiles.status.ready": "Hazır",
+  "globalFiles.status.partial": "Kısmi",
+  "globalFiles.status.stale": "Güncel değil",
+  "globalFiles.status.repairing": "Onarılıyor",
+  "globalFiles.status.failed": "Başarısız",
+
+  "globalFiles.title": "Dizinlenmiş dosyalar",
+  "globalFiles.loading": "Aranıyor…",
+  "globalFiles.invalid": "Geçersiz arama filtresi",
+  "globalFiles.unavailable": "Arama kullanılamıyor; kayıtlı büyük dosyalar gösteriliyor",
+  "globalFiles.status": "Dizin durumu:",
+  "globalFiles.indexed": "dizinlenmiş öğe",
+  "globalFiles.fallback": "yedek kök",
+  "globalFiles.empty": "Eşleşen dosya yok",
+  "globalFiles.more": "Daha fazla göster",
+
   // Navigation labels (18 views)
   'nav.command': 'Komuta Merkezi',
   'nav.storage': 'Depolama Gezgini',
