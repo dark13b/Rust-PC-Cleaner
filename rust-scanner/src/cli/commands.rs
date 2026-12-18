@@ -46,12 +46,22 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
         set_portable_mode(true);
     }
 
+    let needs_writable_data_dir = !matches!(
+        parsed.command,
+        CliCommand::Help
+            | CliCommand::Version
+            | CliCommand::Completions { .. }
+            | CliCommand::Bench { .. }
+            | CliCommand::VerifyBackup { .. }
+            | CliCommand::Diff { .. }
+            | CliCommand::RulesVerify { .. }
+            | CliCommand::RulesValidate { .. }
+            | CliCommand::RulesTest { .. }
+    );
+
     let data_dir = match parsed.data_dir_override {
         Some(dir) => {
-            if !matches!(
-                parsed.command,
-                CliCommand::Help | CliCommand::Version | CliCommand::Completions { .. }
-            ) {
+            if needs_writable_data_dir {
                 if let Err(e) = ensure_writable_data_dir(&dir) {
                     let outcome = CliOutcome::err(
                         EXIT_ERROR,
@@ -67,10 +77,7 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
         }
         None => {
             let dir = resolve_data_dir_path(parsed.portable);
-            if !matches!(
-                parsed.command,
-                CliCommand::Help | CliCommand::Version | CliCommand::Completions { .. }
-            ) {
+            if needs_writable_data_dir {
                 if let Err(e) = ensure_writable_data_dir(&dir) {
                     let outcome = CliOutcome::err(
                         EXIT_ERROR,
@@ -111,15 +118,73 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
                 );
                 CliOutcome::ok(json!(rep), text, json_mode)
             } else {
-                let summary = rep
-                    .errors
-                    .iter()
-                    .map(|e| format!("[{}.{}] {}", e.rule_id, e.field, e.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let summary = format_rule_errors(&rep.errors);
                 CliOutcome::err(EXIT_BLOCKED, "INVALID_RULE_PACK", summary, json_mode)
             }
         }
+        CliCommand::RulesValidate { file } => {
+            let rep = crate::cleaners::rules_engine::validate_rule_file_only(file);
+            if rep.ok {
+                let text = format!(
+                    "OK: rule pack '{}' (category={}, {} rules) is valid",
+                    rep.pack_name, rep.category, rep.rule_count
+                );
+                CliOutcome::ok(json!(rep), text, json_mode)
+            } else {
+                let summary = format_rule_errors(&rep.errors);
+                CliOutcome {
+                    exit_code: EXIT_BLOCKED,
+                    envelope: CliEnvelope {
+                        ok: false,
+                        data: json!(rep),
+                        error: Some(CliError {
+                            code: "INVALID_RULE_PACK".to_string(),
+                            message: summary.clone(),
+                        }),
+                    },
+                    human_text: summary,
+                    json_mode,
+                }
+            }
+        }
+        CliCommand::RulesTest { file, dir } => {
+            match crate::cleaners::rules_engine::test_rule_file_in_dir(file, dir) {
+                Err(msg) => CliOutcome::err(EXIT_NOT_FOUND, "FIXTURE_DIR_ERROR", msg, json_mode),
+                Ok(rep) if rep.ok => {
+                    let items_found = rep
+                        .dry_run_report
+                        .as_ref()
+                        .map(|r| r.item_count)
+                        .unwrap_or(0);
+                    let text = format!(
+                        "OK: rule pack '{}' matched {} fixture item(s) (read-only dry-run in '{}')",
+                        rep.pack_name,
+                        items_found,
+                        dir.display()
+                    );
+                    CliOutcome::ok(json!(rep), text, json_mode)
+                }
+                Ok(rep) => {
+                    let summary = format_rule_errors(&rep.errors);
+                    CliOutcome {
+                        exit_code: EXIT_BLOCKED,
+                        envelope: CliEnvelope {
+                            ok: false,
+                            data: json!(rep),
+                            error: Some(CliError {
+                                code: "INVALID_RULE_PACK".to_string(),
+                                message: summary.clone(),
+                            }),
+                        },
+                        human_text: summary,
+                        json_mode,
+                    }
+                }
+            }
+        }
+        CliCommand::VerifyBackup { src, dst } => cmd_verify_backup(src, dst, json_mode),
+        CliCommand::Diff { dir_a, dir_b } => cmd_diff(dir_a, dir_b, json_mode),
+        CliCommand::Bench { target } => cmd_bench(target, json_mode),
         CliCommand::Help => CliOutcome::ok(
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -165,6 +230,62 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             "Use run_mcp_stdio() for `atlas mcp`",
             json_mode,
         ),
+    }
+}
+
+fn format_rule_errors(errors: &[crate::cleaners::rules_engine::RuleValidationError]) -> String {
+    errors
+        .iter()
+        .map(|e| match e.line {
+            Some(ln) => format!("[{}.{}@line {}] {}", e.rule_id, e.field, ln, e.message),
+            None => format!("[{}.{}] {}", e.rule_id, e.field, e.message),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn cmd_bench(target: &str, json_mode: bool) -> CliOutcome {
+    let report = crate::scanner::benchmark_drive(target);
+    let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    CliOutcome::ok(data, report.format_report(), json_mode)
+}
+
+fn cmd_verify_backup(src: &Path, dst: &Path, json_mode: bool) -> CliOutcome {
+    match crate::scanner::verify_backup_trees(src, dst) {
+        Err(msg) => CliOutcome::err(EXIT_ERROR, "VERIFY_BACKUP_FAILED", msg, json_mode),
+        Ok(report) => {
+            let human = report.format_human();
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if report.bit_identical {
+                CliOutcome::ok(data, human, json_mode)
+            } else {
+                CliOutcome {
+                    exit_code: EXIT_ERROR,
+                    envelope: CliEnvelope {
+                        ok: false,
+                        data,
+                        error: Some(CliError {
+                            code: "BACKUP_MISMATCH".to_string(),
+                            message: "Backup verification found differences or unreadable entries"
+                                .to_string(),
+                        }),
+                    },
+                    human_text: human,
+                    json_mode,
+                }
+            }
+        }
+    }
+}
+
+fn cmd_diff(dir_a: &Path, dir_b: &Path, json_mode: bool) -> CliOutcome {
+    match crate::scanner::diff_directories(dir_a, dir_b) {
+        Err(msg) => CliOutcome::err(EXIT_NOT_FOUND, "DIFF_FAILED", msg, json_mode),
+        Ok(report) => {
+            let human = report.format_human();
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            CliOutcome::ok(data, human, json_mode)
+        }
     }
 }
 
@@ -683,6 +804,9 @@ pub(super) fn cmd_clean(
                 "risk": it.risk,
                 "would_execute": live_block.is_none() && it.kind != "info",
                 "blocked_reason": live_block,
+                "block_code": it.block_code,
+                "offending_path": it.offending_path,
+                "remediation_hint": it.remediation_hint,
             }));
         }
 

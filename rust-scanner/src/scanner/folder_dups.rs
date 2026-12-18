@@ -445,3 +445,534 @@ pub fn find_duplicate_and_similar_folders(
         similar_folders,
     }
 }
+
+// ============================================================================
+// #156 — Bit-exact BLAKE3 backup tree verifier (`atlas verify-backup`)
+// #160 — Fast Merkle + BLAKE3 directory comparison (`atlas diff`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupSizeMismatch {
+    pub rel_path: String,
+    pub src_bytes: u64,
+    pub dst_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupHashMismatch {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub src_blake3: String,
+    pub dst_blake3: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupVerifyReport {
+    pub src: String,
+    pub dst: String,
+    pub bit_identical: bool,
+    pub src_files: usize,
+    pub dst_files: usize,
+    pub verified_files: usize,
+    pub verified_bytes: u64,
+    pub skipped_reparse_points: usize,
+    pub missing_in_dst: Vec<String>,
+    pub extra_in_dst: Vec<String>,
+    pub size_mismatches: Vec<BackupSizeMismatch>,
+    pub hash_mismatches: Vec<BackupHashMismatch>,
+    pub unreadable_entries: Vec<String>,
+}
+
+impl BackupVerifyReport {
+    pub fn format_human(&self) -> String {
+        let status = if self.bit_identical {
+            "PASS (bit-identical)"
+        } else {
+            "FAIL (differences or unreadable entries detected)"
+        };
+        let mut lines = vec![
+            format!("Backup verification: {status}"),
+            format!("Source   : {}", self.src),
+            format!("Dest     : {}", self.dst),
+            format!(
+                "Verified : {} file(s) ({} bytes) | src={} dst={} | skipped_reparse={}",
+                self.verified_files,
+                self.verified_bytes,
+                self.src_files,
+                self.dst_files,
+                self.skipped_reparse_points
+            ),
+        ];
+        if !self.missing_in_dst.is_empty() {
+            lines.push(format!(
+                "Missing in dst ({}): {}",
+                self.missing_in_dst.len(),
+                self.missing_in_dst
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.extra_in_dst.is_empty() {
+            lines.push(format!(
+                "Extra in dst ({}): {}",
+                self.extra_in_dst.len(),
+                self.extra_in_dst
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.size_mismatches.is_empty() {
+            lines.push(format!(
+                "Size mismatches ({}): {}",
+                self.size_mismatches.len(),
+                self.size_mismatches
+                    .iter()
+                    .take(20)
+                    .map(|m| format!("{} ({} vs {})", m.rel_path, m.src_bytes, m.dst_bytes))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.hash_mismatches.is_empty() {
+            lines.push(format!(
+                "Hash mismatches ({}): {}",
+                self.hash_mismatches.len(),
+                self.hash_mismatches
+                    .iter()
+                    .take(20)
+                    .map(|m| m.rel_path.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.unreadable_entries.is_empty() {
+            lines.push(format!(
+                "Unreadable entries ({}): {}",
+                self.unreadable_entries.len(),
+                self.unreadable_entries
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffModifiedEntry {
+    pub rel_path: String,
+    pub size_a: u64,
+    pub size_b: u64,
+    pub hash_a: String,
+    pub hash_b: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectoryDiffReport {
+    pub dir_a: String,
+    pub dir_b: String,
+    pub identical_trees: bool,
+    pub dir_a_merkle: String,
+    pub dir_b_merkle: String,
+    pub identical_count: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<DiffModifiedEntry>,
+    pub skipped_reparse_points: usize,
+    pub unreadable_entries: Vec<String>,
+}
+
+impl DirectoryDiffReport {
+    pub fn format_human(&self) -> String {
+        let verdict = if self.identical_trees {
+            "IDENTICAL"
+        } else {
+            "DIFFERENT"
+        };
+        let mut lines = vec![
+            format!("Directory diff: {verdict}"),
+            format!("Dir A    : {} (merkle={})", self.dir_a, self.dir_a_merkle),
+            format!("Dir B    : {} (merkle={})", self.dir_b, self.dir_b_merkle),
+            format!(
+                "Summary  : identical={} added={} removed={} modified={} skipped_reparse={}",
+                self.identical_count,
+                self.added.len(),
+                self.removed.len(),
+                self.modified.len(),
+                self.skipped_reparse_points
+            ),
+        ];
+        if !self.added.is_empty() {
+            lines.push(format!(
+                "Added ({}): {}",
+                self.added.len(),
+                self.added
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.removed.is_empty() {
+            lines.push(format!(
+                "Removed ({}): {}",
+                self.removed.len(),
+                self.removed
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.modified.is_empty() {
+            lines.push(format!(
+                "Modified ({}): {}",
+                self.modified.len(),
+                self.modified
+                    .iter()
+                    .take(20)
+                    .map(|m| m.rel_path.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.unreadable_entries.is_empty() {
+            lines.push(format!(
+                "Unreadable ({}): {}",
+                self.unreadable_entries.len(),
+                self.unreadable_entries
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+struct CollectedTree {
+    /// Keyed by normalized relative path (`a/b/c.txt`, forward slashes, preserved casing or lower).
+    files: HashMap<String, (std::path::PathBuf, u64)>,
+    skipped_reparse_points: usize,
+    unreadable_entries: Vec<String>,
+}
+
+fn validate_walk_root(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot access {label} '{}': {e}", path.display()))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "{label} '{}' is a symlink or reparse point (refusing to follow)",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} '{}' is not a directory", path.display()));
+    }
+    Ok(())
+}
+
+fn collect_relative_files(root: &Path, skip_cloud: bool) -> CollectedTree {
+    let mut files = HashMap::new();
+    let mut skipped_reparse_points = 0usize;
+    let mut unreadable_entries = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
+
+    while let Some((cur, rel_prefix, depth)) = stack.pop() {
+        if depth >= MAX_MERKLE_DEPTH {
+            unreadable_entries.push(format!(
+                "{} (exceeds max depth {})",
+                if rel_prefix.is_empty() {
+                    cur.to_string_lossy().to_string()
+                } else {
+                    rel_prefix
+                },
+                MAX_MERKLE_DEPTH
+            ));
+            continue;
+        }
+        let rd = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) => {
+                unreadable_entries.push(format!(
+                    "{}: {e}",
+                    if rel_prefix.is_empty() {
+                        cur.to_string_lossy().to_string()
+                    } else {
+                        rel_prefix
+                    }
+                ));
+                continue;
+            }
+        };
+        for entry_res in rd {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    unreadable_entries.push(format!("{}: {e}", cur.display()));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let child_path = entry.path();
+            let meta = match fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    unreadable_entries.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            };
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                skipped_reparse_points += 1;
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((child_path, rel, depth + 1));
+            } else if meta.is_file() {
+                if skip_cloud && should_skip_cloud_placeholder(attrs) {
+                    skipped_reparse_points += 1;
+                    continue;
+                }
+                files.insert(rel, (child_path, meta.len()));
+            }
+        }
+    }
+
+    CollectedTree {
+        files,
+        skipped_reparse_points,
+        unreadable_entries,
+    }
+}
+
+/// Verifies that `dst` is a bit-for-bit BLAKE3 backup copy of `src` without following symlinks/junctions.
+pub fn verify_backup_trees(src: &Path, dst: &Path) -> Result<BackupVerifyReport, String> {
+    validate_walk_root(src, "Source directory")?;
+    validate_walk_root(dst, "Destination directory")?;
+
+    let src_tree = collect_relative_files(src, false);
+    let dst_tree = collect_relative_files(dst, false);
+
+    let mut missing_in_dst = Vec::new();
+    let mut extra_in_dst = Vec::new();
+    let mut size_mismatches = Vec::new();
+    let mut unreadable_entries = src_tree.unreadable_entries;
+    unreadable_entries.extend(dst_tree.unreadable_entries);
+
+    let mut to_hash: Vec<(String, std::path::PathBuf, std::path::PathBuf, u64)> = Vec::new();
+
+    for (rel, (src_path, src_sz)) in &src_tree.files {
+        match dst_tree.files.get(rel) {
+            None => missing_in_dst.push(rel.clone()),
+            Some((dst_path, dst_sz)) => {
+                if src_sz != dst_sz {
+                    size_mismatches.push(BackupSizeMismatch {
+                        rel_path: rel.clone(),
+                        src_bytes: *src_sz,
+                        dst_bytes: *dst_sz,
+                    });
+                } else {
+                    to_hash.push((rel.clone(), src_path.clone(), dst_path.clone(), *src_sz));
+                }
+            }
+        }
+    }
+    for rel in dst_tree.files.keys() {
+        if !src_tree.files.contains_key(rel) {
+            extra_in_dst.push(rel.clone());
+        }
+    }
+
+    let hash_outcomes: Vec<(String, u64, Option<String>, Option<String>)> = to_hash
+        .into_par_iter()
+        .map(|(rel, sp, dp, sz)| {
+            let sh = full_blake3(&sp.to_string_lossy());
+            let dh = full_blake3(&dp.to_string_lossy());
+            (rel, sz, sh, dh)
+        })
+        .collect();
+
+    let mut verified_files = 0usize;
+    let mut verified_bytes = 0u64;
+    let mut hash_mismatches = Vec::new();
+    for (rel, sz, sh_opt, dh_opt) in hash_outcomes {
+        match (sh_opt, dh_opt) {
+            (Some(sh), Some(dh)) => {
+                verified_files += 1;
+                verified_bytes = verified_bytes.saturating_add(sz);
+                if sh != dh {
+                    hash_mismatches.push(BackupHashMismatch {
+                        rel_path: rel,
+                        size_bytes: sz,
+                        src_blake3: sh,
+                        dst_blake3: dh,
+                    });
+                }
+            }
+            (None, _) => unreadable_entries.push(format!("src:{rel} (unreadable)")),
+            (_, None) => unreadable_entries.push(format!("dst:{rel} (unreadable)")),
+        }
+    }
+
+    missing_in_dst.sort();
+    extra_in_dst.sort();
+    size_mismatches.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    hash_mismatches.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    unreadable_entries.sort();
+
+    let bit_identical = missing_in_dst.is_empty()
+        && extra_in_dst.is_empty()
+        && size_mismatches.is_empty()
+        && hash_mismatches.is_empty()
+        && unreadable_entries.is_empty();
+
+    Ok(BackupVerifyReport {
+        src: src.to_string_lossy().to_string(),
+        dst: dst.to_string_lossy().to_string(),
+        bit_identical,
+        src_files: src_tree.files.len(),
+        dst_files: dst_tree.files.len(),
+        verified_files,
+        verified_bytes,
+        skipped_reparse_points: src_tree.skipped_reparse_points + dst_tree.skipped_reparse_points,
+        missing_in_dst,
+        extra_in_dst,
+        size_mismatches,
+        hash_mismatches,
+        unreadable_entries,
+    })
+}
+
+fn compute_tree_merkle_root(entries: &HashMap<String, (u64, String)>) -> String {
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ATLAS_TREE_DIFF_MERKLE_V1");
+    for k in keys {
+        let (sz, h) = &entries[k];
+        hasher.update(b"F:");
+        hasher.update(&(k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&sz.to_le_bytes());
+        hasher.update(h.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Compares two directory trees read-only using parallel BLAKE3 hashing and deterministic Merkle roots.
+pub fn diff_directories(dir_a: &Path, dir_b: &Path) -> Result<DirectoryDiffReport, String> {
+    validate_walk_root(dir_a, "Directory A")?;
+    validate_walk_root(dir_b, "Directory B")?;
+
+    let tree_a = collect_relative_files(dir_a, true);
+    let tree_b = collect_relative_files(dir_b, true);
+
+    let mut unreadable_entries = tree_a.unreadable_entries;
+    unreadable_entries.extend(tree_b.unreadable_entries);
+
+    let hash_a_vec: Vec<(String, u64, Option<String>)> = tree_a
+        .files
+        .into_par_iter()
+        .map(|(rel, (p, sz))| (rel, sz, full_blake3(&p.to_string_lossy())))
+        .collect();
+    let hash_b_vec: Vec<(String, u64, Option<String>)> = tree_b
+        .files
+        .into_par_iter()
+        .map(|(rel, (p, sz))| (rel, sz, full_blake3(&p.to_string_lossy())))
+        .collect();
+
+    let mut map_a: HashMap<String, (u64, String)> = HashMap::with_capacity(hash_a_vec.len());
+    for (rel, sz, h) in hash_a_vec {
+        match h {
+            Some(digest) => {
+                map_a.insert(rel, (sz, digest));
+            }
+            None => unreadable_entries.push(format!("dir_a:{rel} (unreadable)")),
+        }
+    }
+    let mut map_b: HashMap<String, (u64, String)> = HashMap::with_capacity(hash_b_vec.len());
+    for (rel, sz, h) in hash_b_vec {
+        match h {
+            Some(digest) => {
+                map_b.insert(rel, (sz, digest));
+            }
+            None => unreadable_entries.push(format!("dir_b:{rel} (unreadable)")),
+        }
+    }
+
+    let dir_a_merkle = compute_tree_merkle_root(&map_a);
+    let dir_b_merkle = compute_tree_merkle_root(&map_b);
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+    let mut identical_count = 0usize;
+
+    for (rel, (sz_a, h_a)) in &map_a {
+        match map_b.get(rel) {
+            None => removed.push(rel.clone()),
+            Some((sz_b, h_b)) => {
+                if sz_a == sz_b && h_a == h_b {
+                    identical_count += 1;
+                } else {
+                    modified.push(DiffModifiedEntry {
+                        rel_path: rel.clone(),
+                        size_a: *sz_a,
+                        size_b: *sz_b,
+                        hash_a: h_a.clone(),
+                        hash_b: h_b.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for rel in map_b.keys() {
+        if !map_a.contains_key(rel) {
+            added.push(rel.clone());
+        }
+    }
+
+    added.sort();
+    removed.sort();
+    modified.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    unreadable_entries.sort();
+
+    let identical_trees = added.is_empty()
+        && removed.is_empty()
+        && modified.is_empty()
+        && unreadable_entries.is_empty()
+        && dir_a_merkle == dir_b_merkle;
+
+    Ok(DirectoryDiffReport {
+        dir_a: dir_a.to_string_lossy().to_string(),
+        dir_b: dir_b.to_string_lossy().to_string(),
+        identical_trees,
+        dir_a_merkle,
+        dir_b_merkle,
+        identical_count,
+        added,
+        removed,
+        modified,
+        skipped_reparse_points: tree_a.skipped_reparse_points + tree_b.skipped_reparse_points,
+        unreadable_entries,
+    })
+}

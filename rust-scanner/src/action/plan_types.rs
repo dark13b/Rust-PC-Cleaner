@@ -114,6 +114,12 @@ pub struct PlannedItem {
     pub excluded_by_rule: bool,
     pub exists_live: bool,
     pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_hint: Option<String>,
     /// Server-side TOCTOU snapshot captured at plan creation time.
     #[serde(default, skip_serializing)]
     pub snapshot_size_bytes: Option<u64>,

@@ -95,6 +95,8 @@ pub struct CanonicalTarget {
 pub struct BlockReason {
     pub code: &'static str,
     pub message: String,
+    pub offending_path: Option<String>,
+    pub remediation_hint: Option<String>,
 }
 
 impl BlockReason {
@@ -102,7 +104,90 @@ impl BlockReason {
         Self {
             code,
             message: message.into(),
+            offending_path: None,
+            remediation_hint: None,
         }
+    }
+
+    pub fn with_offending_path(mut self, path: impl Into<String>) -> Self {
+        let p = path.into();
+        if !p.trim().is_empty() {
+            self.offending_path = Some(p);
+        }
+        self
+    }
+
+    pub fn with_remediation_hint(mut self, hint: impl Into<String>) -> Self {
+        let h = hint.into();
+        if !h.trim().is_empty() {
+            self.remediation_hint = Some(h);
+        }
+        self
+    }
+
+    pub fn resolved_remediation_hint(&self) -> String {
+        self.remediation_hint
+            .clone()
+            .unwrap_or_else(|| default_remediation_hint(self.code).to_string())
+    }
+}
+
+/// Returns a clear, actionable remediation hint for any canonical safety `block_code`.
+pub fn default_remediation_hint(code: &str) -> &'static str {
+    match code {
+        "git_metadata_protected" => "ATLAS never recycles folders containing .git/.hg/.svn repositories. Clean build artifacts inside the project instead, or archive the repository manually.",
+        "git_dirty_worktree" | "git_uncommitted_changes" => "Commit, stash, or revert uncommitted Git changes before cleaning this path.",
+        "git_untracked_source" | "git_untracked_file" => "Commit, .gitignore, or move untracked files out of the Git repository before cleaning.",
+        "git_ignored_user_file" => "Back up or move gitignored non-artifact files (such as .env or local databases) before cleaning this folder.",
+        "git_unpushed_commits" => "Push local commits to your remote branch before cleaning this repository path.",
+        "git_status_failed" | "git_status_unavailable" => "Ensure git is installed and the repository is healthy, then retry the preview.",
+        "project_too_recent" | "project_too_fresh" => "Wait until the project's source files are older than the minimum project age threshold in Settings, or adjust that threshold carefully.",
+        "protected_descendant" => "Move or exclude the protected descendant file before recycling its parent folder.",
+        "protected_pro_extension" => "ATLAS protects creative, CAD, and BIM master files. Move or archive them manually if you intentionally want to remove them.",
+        "revit_master_protected" => "ATLAS protects Revit model files and unbacked-up backups. Verify a valid sibling master file exists before managing backups.",
+        "virtual_disk_protected" => "Virtual disk images (.vhdx/.vhd) are protected from accidental cleanup. Manage them through Hyper-V, WSL, or Docker.",
+        "keystore_protected" => "Signing keystores (.jks/.keystore) are protected because losing them can permanently break app signing.",
+        "ai_agent_protected" => "AI agent configuration and memory folders are protected. Only safe cache/logs/temp subdirectories can be recycled.",
+        "user_excluded" => "This path matches one of your custom exclusion rules in Settings. Remove or narrow that rule if you want to clean it.",
+        "embedded_reparse_point" => "A symlink or NTFS junction lives inside this folder. Unlink or inspect it manually so cleanup cannot cross boundaries.",
+        "reparse_point" => "Symlinks, NTFS junctions, and cloud placeholders are never followed or deleted automatically for safety.",
+        "protected_system_path" => "Windows OS and Program Files directories are permanently protected by ATLAS.",
+        "known_folder_root" => "Top-level user libraries (Documents, Desktop, Downloads, Pictures, etc.) cannot be recycled as a whole folder. Select individual items inside instead.",
+        "drive_root" => "Drive roots can never be recycled.",
+        "atlas_data_dir" => "ATLAS protects its own data directory, settings, and recovery journal.",
+        "non_fixed_drive" => "Only local fixed drives with a supported Recycle Bin can be cleaned safely.",
+        "exceeds_recycle_bin_quota" => "Item is larger than the Recycle Bin maximum quota on this drive. Increase Recycle Bin size in Windows or clean smaller batches.",
+        "recycle_bin_disabled" => "The Windows Recycle Bin is disabled for this drive. Enable it in Recycle Bin Properties for safe recoverable cleanup.",
+        "recycle_bin_would_evict" => "Recycling this item would evict existing items in the Recycle Bin. Empty or free Recycle Bin space first.",
+        "recycle_bin_unavailable" => "ATLAS could not verify Recycle Bin capacity on this volume (fail-closed).",
+        "dir_walk_cap_exceeded" => "This folder has too many entries to verify safely in one pass. Inspect and recycle smaller subfolders instead.",
+        "dir_walk_timeout" => "Safety verification timed out on this folder. Recycle smaller subfolders instead.",
+        "invalid_safety_policy" => "Your settings.json file is unreadable or invalid. Repair or reset Settings before running cleanup actions.",
+        _ => "ATLAS blocked this item as a safety precaution. Inspect the target path and remove any protected items before retrying.",
+    }
+}
+
+/// Evaluates `check_deletable_with_context` read-only and returns the structured `#152` explanation payload.
+pub fn explain_path_protection(path: &Path, data_dir: Option<&Path>) -> serde_json::Value {
+    let ctx = SafetyContext::for_data_dir(data_dir);
+    let path_str = path.to_string_lossy().to_string();
+    match check_deletable_with_context(path, &ctx) {
+        Ok(_) => serde_json::json!({
+            "path": path_str,
+            "blocked": false,
+            "block_code": serde_json::Value::Null,
+            "blocked_reason": serde_json::Value::Null,
+            "offending_path": serde_json::Value::Null,
+            "remediation_hint": serde_json::Value::Null,
+        }),
+        Err(reason) => serde_json::json!({
+            "path": path_str,
+            "blocked": true,
+            "block_code": reason.code,
+            "blocked_reason": reason.message,
+            "offending_path": reason.offending_path,
+            "remediation_hint": reason.resolved_remediation_hint(),
+        }),
     }
 }
 
@@ -1393,7 +1478,8 @@ fn verify_directory_tree_safe(
                             "Directory contains protected VCS repository metadata '{}': blocked for safety",
                             child_path.display()
                         ),
-                    ));
+                    )
+                    .with_offending_path(child_path.to_string_lossy().to_string()));
                 }
             }
 
@@ -1406,7 +1492,9 @@ fn verify_directory_tree_safe(
                         child_path.display(),
                         reason.message
                     ),
-                ));
+                )
+                .with_offending_path(child_path.to_string_lossy().to_string())
+                .with_remediation_hint(default_remediation_hint(reason.code)));
             }
             if let Err(reason) =
                 crate::settings::check_exclusions_list(&child_norm, user_exclusions)
@@ -1418,7 +1506,8 @@ fn verify_directory_tree_safe(
                         child_path.display(),
                         reason.message
                     ),
-                ));
+                )
+                .with_offending_path(child_path.to_string_lossy().to_string()));
             }
 
             // Do not descend into reparse points inside a directory (fail closed on embedded junctions too)
@@ -1429,7 +1518,8 @@ fn verify_directory_tree_safe(
                         "Directory contains a reparse point / junction '{}': blocked for safety",
                         child_path.display()
                     ),
-                ));
+                )
+                .with_offending_path(child_path.to_string_lossy().to_string()));
             }
 
             if meta.is_dir() {
@@ -1565,9 +1655,15 @@ fn check_deletable_inner(
 
     // 4. Re-check all protected roots, known folders, AI-agent rules, pro extensions, and user exclusions on canonical path
     if let Some(reason) = check_static_rules(&canonical_norm, &roots, Some(&canonical_path)) {
-        return Err(reason);
+        let off = reason
+            .offending_path
+            .clone()
+            .unwrap_or_else(|| canonical_path.to_string_lossy().to_string());
+        return Err(reason.with_offending_path(off));
     }
-    crate::settings::check_exclusions_list(&canonical_norm, user_exclusions)?;
+    if let Err(reason) = crate::settings::check_exclusions_list(&canonical_norm, user_exclusions) {
+        return Err(reason.with_offending_path(canonical_path.to_string_lossy().to_string()));
+    }
 
     // 5. True mount-point volume check (GetVolumePathNameW catches volumes mounted in NTFS folders)
     let volume_root = resolve_volume_mount_point(&canonical_path)?;
@@ -2156,6 +2252,66 @@ mod tests {
         let prot_err = check_deletable_for_permanent_delete(&protected, &ctx)
             .expect_err("protected .rvt must still be blocked in permanent delete");
         assert_eq!(prot_err.code, "protected_pro_asset");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explain_path_protection_reports_offending_child_and_hint() {
+        let root = make_temp_dir("explain_protection");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let proj_rvt = root.join("proj_rvt");
+        fs::create_dir_all(&proj_rvt).unwrap();
+        let rvt_file = proj_rvt.join("model.rvt");
+        fs::write(&rvt_file, b"revit").unwrap();
+
+        let expl_rvt = explain_path_protection(&proj_rvt, Some(&data_dir));
+        assert_eq!(expl_rvt["blocked"], serde_json::json!(true));
+        assert_eq!(
+            expl_rvt["block_code"],
+            serde_json::json!("protected_descendant")
+        );
+        assert!(expl_rvt["offending_path"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .ends_with("model.rvt"));
+        assert!(!expl_rvt["remediation_hint"].as_str().unwrap().is_empty());
+
+        let proj_git = root.join("proj_git");
+        let git_dir = proj_git.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let expl_git = explain_path_protection(&proj_git, Some(&data_dir));
+        assert_eq!(expl_git["blocked"], serde_json::json!(true));
+        assert_eq!(
+            expl_git["block_code"],
+            serde_json::json!("git_metadata_protected")
+        );
+        assert!(expl_git["offending_path"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .ends_with(".git"));
+
+        let excl_dir = root.join("proj_excl");
+        fs::create_dir_all(&excl_dir).unwrap();
+        let excl_file = excl_dir.join("keep.secret");
+        fs::write(&excl_file, b"secret").unwrap();
+        let settings = crate::settings::AtlasSettings {
+            exclusions: vec!["*.secret".to_string()],
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+        let expl_ex = explain_path_protection(&excl_dir, Some(&data_dir));
+        assert_eq!(expl_ex["blocked"], serde_json::json!(true));
+        assert_eq!(expl_ex["block_code"], serde_json::json!("user_excluded"));
+        assert!(expl_ex["offending_path"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .ends_with("keep.secret"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -30,6 +30,12 @@ struct PersistedPlanItem {
     pub excluded_by_rule: bool,
     pub exists_live: bool,
     pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_hint: Option<String>,
     pub snapshot_size_bytes: Option<u64>,
     pub snapshot_mtime_secs: Option<u64>,
     #[serde(default)]
@@ -50,6 +56,9 @@ impl From<&PlannedItem> for PersistedPlanItem {
             excluded_by_rule: it.excluded_by_rule,
             exists_live: it.exists_live,
             blocked_reason: it.blocked_reason.clone(),
+            block_code: it.block_code.clone(),
+            offending_path: it.offending_path.clone(),
+            remediation_hint: it.remediation_hint.clone(),
             snapshot_size_bytes: it.snapshot_size_bytes,
             snapshot_mtime_secs: it.snapshot_mtime_secs,
             duplicate_proof: it.duplicate_proof.clone(),
@@ -71,6 +80,9 @@ impl From<PersistedPlanItem> for PlannedItem {
             excluded_by_rule: p.excluded_by_rule,
             exists_live: p.exists_live,
             blocked_reason: p.blocked_reason,
+            block_code: p.block_code,
+            offending_path: p.offending_path,
+            remediation_hint: p.remediation_hint,
             snapshot_size_bytes: p.snapshot_size_bytes,
             snapshot_mtime_secs: p.snapshot_mtime_secs,
             duplicate_proof: p.duplicate_proof,

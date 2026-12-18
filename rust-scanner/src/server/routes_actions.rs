@@ -725,6 +725,83 @@ pub(super) async fn api_put_settings(
     }
 }
 
+pub(super) async fn api_safety_explain(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let raw = payload["path"].as_str().unwrap_or("");
+    let target = match super::validate_local_fs_path(raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::safety::explain_path_protection(Path::new(&target), Some(&data_dir))
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "Safety explain failed"}));
+    (StatusCode::OK, Json(res))
+}
+
+pub(super) async fn api_settings_policy_export(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::settings::export_portable_policy(&data_dir))
+        .await
+    {
+        Ok(Ok(bundle)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(bundle).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to export portable policy"})),
+        ),
+    }
+}
+
+pub(super) async fn api_settings_policy_import(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let merge_exclusions = payload
+        .get("merge_exclusions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let confirm_clear_exclusions = payload
+        .get("confirm_clear_exclusions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::settings::import_portable_policy(
+            &data_dir,
+            &payload,
+            merge_exclusions,
+            confirm_clear_exclusions,
+        )
+    })
+    .await
+    {
+        Ok(Ok(saved)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "settings": saved })),
+        ),
+        Ok(Err((code, message))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": message, "code": code })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Failed to import portable policy" })),
+        ),
+    }
+}
+
 pub(super) async fn api_duplicates_ignore(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DuplicateIgnoreRequest>,

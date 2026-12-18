@@ -116,6 +116,22 @@ pub struct RuleValidationError {
     pub rule_id: String,
     pub field: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+fn rule_err(
+    rule_id: impl Into<String>,
+    field: impl Into<String>,
+    message: impl Into<String>,
+    line: Option<usize>,
+) -> RuleValidationError {
+    RuleValidationError {
+        rule_id: rule_id.into(),
+        field: field.into(),
+        message: message.into(),
+        line,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,36 +250,49 @@ fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
 
 /// Parses a declarative TOML rule pack (`[pack]` + one or more `[[rule]]` blocks).
 pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationError>> {
+    parse_rule_pack_with_lines(toml_src).map(|(pack, _)| pack)
+}
+
+fn parse_rule_pack_with_lines(
+    toml_src: &str,
+) -> Result<(RulePack, Vec<usize>), Vec<RuleValidationError>> {
     let mut pack = RulePack::default();
+    let mut rule_lines: Vec<usize> = Vec::new();
     let mut errors = Vec::new();
     let mut in_pack = false;
-    let mut cur_rule: Option<CleanerRule> = None;
+    let mut cur_rule: Option<(CleanerRule, usize)> = None;
 
     let lines: Vec<&str> = toml_src.lines().collect();
     let mut idx = 0usize;
     while idx < lines.len() {
+        let line_no = idx + 1;
         let raw_line = strip_toml_comment(lines[idx]).trim();
         idx += 1;
         if raw_line.is_empty() {
             continue;
         }
         if raw_line == "[pack]" {
-            if let Some(r) = cur_rule.take() {
+            if let Some((r, ln)) = cur_rule.take() {
                 pack.rules.push(r);
+                rule_lines.push(ln);
             }
             in_pack = true;
             continue;
         }
         if raw_line == "[[rule]]" {
-            if let Some(r) = cur_rule.take() {
+            if let Some((r, ln)) = cur_rule.take() {
                 pack.rules.push(r);
+                rule_lines.push(ln);
             }
             in_pack = false;
-            cur_rule = Some(CleanerRule {
-                action: "recycle".to_string(),
-                risk: "safe".to_string(),
-                ..Default::default()
-            });
+            cur_rule = Some((
+                CleanerRule {
+                    action: "recycle".to_string(),
+                    risk: "safe".to_string(),
+                    ..Default::default()
+                },
+                line_no,
+            ));
             continue;
         }
 
@@ -284,14 +313,15 @@ pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationErr
         }
 
         let Some((k, v)) = stmt.split_once('=') else {
-            errors.push(RuleValidationError {
-                rule_id: cur_rule
+            errors.push(rule_err(
+                cur_rule
                     .as_ref()
-                    .map(|r| r.id.clone())
+                    .map(|(r, _)| r.id.clone())
                     .unwrap_or_else(|| "pack".to_string()),
-                field: "syntax".to_string(),
-                message: format!("Invalid TOML line: {}", stmt),
-            });
+                "syntax",
+                format!("Invalid TOML line: {}", stmt),
+                Some(line_no),
+            ));
             continue;
         };
         let key = k.trim();
@@ -301,46 +331,31 @@ pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationErr
             match key {
                 "name" => match parse_toml_string(val) {
                     Ok(s) => pack.name = s,
-                    Err(e) => errors.push(RuleValidationError {
-                        rule_id: "pack".to_string(),
-                        field: "name".to_string(),
-                        message: e,
-                    }),
+                    Err(e) => errors.push(rule_err("pack", "name", e, Some(line_no))),
                 },
                 "category" => match parse_toml_string(val) {
                     Ok(s) => pack.category = s,
-                    Err(e) => errors.push(RuleValidationError {
-                        rule_id: "pack".to_string(),
-                        field: "category".to_string(),
-                        message: e,
-                    }),
+                    Err(e) => errors.push(rule_err("pack", "category", e, Some(line_no))),
                 },
                 "description" => match parse_toml_string(val) {
                     Ok(s) => pack.description = s,
-                    Err(e) => errors.push(RuleValidationError {
-                        rule_id: "pack".to_string(),
-                        field: "description".to_string(),
-                        message: e,
-                    }),
+                    Err(e) => errors.push(rule_err("pack", "description", e, Some(line_no))),
                 },
-                other => errors.push(RuleValidationError {
-                    rule_id: "pack".to_string(),
-                    field: other.to_string(),
-                    message: format!("Unknown [pack] field '{}'", other),
-                }),
+                other => errors.push(rule_err(
+                    "pack",
+                    other,
+                    format!("Unknown [pack] field '{}'", other),
+                    Some(line_no),
+                )),
             }
-        } else if let Some(ref mut rule) = cur_rule {
+        } else if let Some((ref mut rule, _)) = cur_rule {
             let rid = if rule.id.is_empty() {
                 "rule".to_string()
             } else {
                 rule.id.clone()
             };
             let mut push_err = |field: &str, msg: String| {
-                errors.push(RuleValidationError {
-                    rule_id: rid.clone(),
-                    field: field.to_string(),
-                    message: msg,
-                });
+                errors.push(rule_err(rid.clone(), field, msg, Some(line_no)));
             };
             match key {
                 "id" => match parse_toml_string(val) {
@@ -403,22 +418,24 @@ pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationErr
                 other => push_err(other, format!("Unknown [[rule]] field '{}'", other)),
             }
         } else {
-            errors.push(RuleValidationError {
-                rule_id: "root".to_string(),
-                field: key.to_string(),
-                message: "Key-value pair found outside [pack] or [[rule]]".to_string(),
-            });
+            errors.push(rule_err(
+                "root",
+                key,
+                "Key-value pair found outside [pack] or [[rule]]",
+                Some(line_no),
+            ));
         }
     }
 
-    if let Some(r) = cur_rule.take() {
+    if let Some((r, ln)) = cur_rule.take() {
         pack.rules.push(r);
+        rule_lines.push(ln);
     }
 
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(pack)
+    Ok((pack, rule_lines))
 }
 
 // ============================================================================
@@ -470,46 +487,52 @@ fn validate_rule_path_candidate(
     p_trimmed: &str,
     rid: &str,
     is_info_only: bool,
+    rule_line: Option<usize>,
     errors: &mut Vec<RuleValidationError>,
 ) {
     if is_drive_root_template(p_trimmed) {
-        errors.push(RuleValidationError {
-            rule_id: rid.to_string(),
-            field: "paths".to_string(),
-            message: format!("Drive root or wildcard root is forbidden: '{}'", raw_path),
-        });
+        errors.push(rule_err(
+            rid,
+            "paths",
+            format!("Drive root or wildcard root is forbidden: '{}'", raw_path),
+            rule_line,
+        ));
         return;
     }
     if p_trimmed.starts_with("\\\\") || p_trimmed.starts_with("//") {
-        errors.push(RuleValidationError {
-            rule_id: rid.to_string(),
-            field: "paths".to_string(),
-            message: format!("UNC or device path prefix is forbidden: '{}'", raw_path),
-        });
+        errors.push(rule_err(
+            rid,
+            "paths",
+            format!("UNC or device path prefix is forbidden: '{}'", raw_path),
+            rule_line,
+        ));
     }
     if p_trimmed.contains("**") {
-        errors.push(RuleValidationError {
-            rule_id: rid.to_string(),
-            field: "paths".to_string(),
-            message: format!("Recursive '**' wildcard is forbidden: '{}'", raw_path),
-        });
+        errors.push(rule_err(
+            rid,
+            "paths",
+            format!("Recursive '**' wildcard is forbidden: '{}'", raw_path),
+            rule_line,
+        ));
     }
     if has_path_traversal(raw_path) {
-        errors.push(RuleValidationError {
-            rule_id: rid.to_string(),
-            field: "paths".to_string(),
-            message: format!("Path traversal ('..') is forbidden: '{}'", raw_path),
-        });
+        errors.push(rule_err(
+            rid,
+            "paths",
+            format!("Path traversal ('..') is forbidden: '{}'", raw_path),
+            rule_line,
+        ));
     }
     if BARE_ENV_ROOTS.contains(&p_trimmed) {
-        errors.push(RuleValidationError {
-            rule_id: rid.to_string(),
-            field: "paths".to_string(),
-            message: format!(
+        errors.push(rule_err(
+            rid,
+            "paths",
+            format!(
                 "Bare environment root '{}' is forbidden; specify a cache subdirectory",
                 raw_path
             ),
-        });
+            rule_line,
+        ));
     }
 
     let segments: Vec<&str> = p_trimmed.split('\\').filter(|s| !s.is_empty()).collect();
@@ -521,14 +544,15 @@ fn validate_rule_path_candidate(
             && (is_drive_letter_segment(segments[0]) || BARE_ENV_ROOTS.contains(&segments[0]))
             && (segments[1].contains('*') || segments[1].contains('?'))
         {
-            errors.push(RuleValidationError {
-                rule_id: rid.to_string(),
-                field: "paths".to_string(),
-                message: format!(
+            errors.push(rule_err(
+                rid,
+                "paths",
+                format!(
                     "Wildcard in top-level root segment is forbidden: '{}'",
                     raw_path
                 ),
-            });
+                rule_line,
+            ));
         }
 
         // Block `%SystemDrive%` templates and system root directories on ANY drive letter
@@ -536,27 +560,29 @@ fn validate_rule_path_candidate(
             .first()
             .is_some_and(|s| *s == "%systemdrive%" || *s == "%systemroot%" || *s == "%windir%")
         {
-            errors.push(RuleValidationError {
-                rule_id: rid.to_string(),
-                field: "paths".to_string(),
-                message: format!(
+            errors.push(rule_err(
+                rid,
+                "paths",
+                format!(
                     "System drive/root template '{}' cannot use action='recycle'",
                     raw_path
                 ),
-            });
+                rule_line,
+            ));
         }
         if segments.len() >= 2
             && is_drive_letter_segment(segments[0])
             && PROTECTED_SYSTEM_ROOT_SEGMENTS.contains(&segments[1])
         {
-            errors.push(RuleValidationError {
-                rule_id: rid.to_string(),
-                field: "paths".to_string(),
-                message: format!(
+            errors.push(rule_err(
+                rid,
+                "paths",
+                format!(
                     "System directory '{}' cannot use action='recycle' (use action='info')",
                     raw_path
                 ),
-            });
+                rule_line,
+            ));
         }
         // Protect `<drive>:\Users`, `<drive>:\Users\<profile>`, `<drive>:\Users\*`,
         // `<drive>:\Users\<profile>\*`, and bare `AppData\{Local,Roaming}` roots.
@@ -576,27 +602,29 @@ fn validate_rule_path_candidate(
                     && matches!(segments[4], "local" | "roaming" | "locallow")
                     && (segments[5].contains('*') || segments[5].contains('?')));
             if unsafe_users_target {
-                errors.push(RuleValidationError {
-                    rule_id: rid.to_string(),
-                    field: "paths".to_string(),
-                    message: format!(
+                errors.push(rule_err(
+                    rid,
+                    "paths",
+                    format!(
                         "User profile or bare AppData root '{}' cannot use action='recycle'",
                         raw_path
                     ),
-                });
+                    rule_line,
+                ));
             }
         }
 
         for sys in PROTECTED_SYSTEM_PREFIXES {
             if p_trimmed == *sys || p_trimmed.starts_with(&format!("{}\\", sys)) {
-                errors.push(RuleValidationError {
-                    rule_id: rid.to_string(),
-                    field: "paths".to_string(),
-                    message: format!(
+                errors.push(rule_err(
+                    rid,
+                    "paths",
+                    format!(
                         "System directory '{}' cannot use action='recycle' (use action='info')",
                         raw_path
                     ),
-                });
+                    rule_line,
+                ));
             }
         }
 
@@ -620,14 +648,15 @@ fn validate_rule_path_candidate(
                             && (segments[kf_idx + 1].contains('*')
                                 || segments[kf_idx + 1].contains('?')));
                     if is_bare_or_wildcard_child {
-                        errors.push(RuleValidationError {
-                            rule_id: rid.to_string(),
-                            field: "paths".to_string(),
-                            message: format!(
+                        errors.push(rule_err(
+                            rid,
+                            "paths",
+                            format!(
                                 "User Known Folder '{}' cannot be targeted directly or with a broad wildcard",
                                 raw_path
                             ),
-                        });
+                            rule_line,
+                        ));
                     }
                 }
             }
@@ -637,14 +666,15 @@ fn validate_rule_path_candidate(
     // Reject auth/session/cookie/credential/save paths
     for forbidden in FORBIDDEN_AUTH_SEGMENTS {
         if segments.contains(forbidden) || p_trimmed.contains(forbidden) {
-            errors.push(RuleValidationError {
-                rule_id: rid.to_string(),
-                field: "paths".to_string(),
-                message: format!(
+            errors.push(rule_err(
+                rid,
+                "paths",
+                format!(
                     "Protected auth/session/config path segment '{}' is forbidden in '{}'",
                     forbidden, raw_path
                 ),
-            });
+                rule_line,
+            ));
         }
     }
 }
@@ -652,72 +682,78 @@ fn validate_rule_path_candidate(
 /// Validates a parsed `RulePack`, rejecting unsafe paths, globs, system directories,
 /// drive roots, auth/cookie paths, and protected extensions.
 pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
+    validate_rule_pack_with_lines(pack, &[])
+}
+
+fn validate_rule_pack_with_lines(
+    pack: &RulePack,
+    rule_lines: &[usize],
+) -> Vec<RuleValidationError> {
     let mut errors = Vec::new();
     if pack.name.trim().is_empty() {
-        errors.push(RuleValidationError {
-            rule_id: "pack".to_string(),
-            field: "name".to_string(),
-            message: "Pack name is required".to_string(),
-        });
+        errors.push(rule_err("pack", "name", "Pack name is required", Some(1)));
     }
     if pack.category.trim().is_empty() {
-        errors.push(RuleValidationError {
-            rule_id: "pack".to_string(),
-            field: "category".to_string(),
-            message: "Pack category is required".to_string(),
-        });
+        errors.push(rule_err(
+            "pack",
+            "category",
+            "Pack category is required",
+            Some(1),
+        ));
     }
     if pack.rules.is_empty() {
-        errors.push(RuleValidationError {
-            rule_id: "pack".to_string(),
-            field: "rules".to_string(),
-            message: "Rule pack must declare at least one [[rule]]".to_string(),
-        });
+        errors.push(rule_err(
+            "pack",
+            "rules",
+            "Rule pack must declare at least one [[rule]]",
+            Some(1),
+        ));
     }
 
-    for rule in &pack.rules {
+    for (rule_idx, rule) in pack.rules.iter().enumerate() {
+        let rline = rule_lines.get(rule_idx).copied();
         let rid = if rule.id.is_empty() {
             "<missing-id>".to_string()
         } else {
             rule.id.clone()
         };
         if rule.id.trim().is_empty() {
-            errors.push(RuleValidationError {
-                rule_id: rid.clone(),
-                field: "id".to_string(),
-                message: "Rule id is required".to_string(),
-            });
+            errors.push(rule_err(rid.clone(), "id", "Rule id is required", rline));
         }
         if rule.app.trim().is_empty() {
-            errors.push(RuleValidationError {
-                rule_id: rid.clone(),
-                field: "app".to_string(),
-                message: "Rule app name is required".to_string(),
-            });
+            errors.push(rule_err(
+                rid.clone(),
+                "app",
+                "Rule app name is required",
+                rline,
+            ));
         }
         if !matches!(rule.risk.as_str(), "safe" | "moderate" | "advanced") {
-            errors.push(RuleValidationError {
-                rule_id: rid.clone(),
-                field: "risk".to_string(),
-                message: format!(
+            errors.push(rule_err(
+                rid.clone(),
+                "risk",
+                format!(
                     "Invalid risk '{}'; must be safe|moderate|advanced",
                     rule.risk
                 ),
-            });
+                rline,
+            ));
         }
         if !matches!(rule.action.as_str(), "recycle" | "info") {
-            errors.push(RuleValidationError {
-                rule_id: rid.clone(),
-                field: "action".to_string(),
-                message: format!("Invalid action '{}'; must be recycle|info", rule.action),
-            });
+            errors.push(rule_err(
+                rid.clone(),
+                "action",
+                format!("Invalid action '{}'; must be recycle|info", rule.action),
+                rline,
+            ));
         }
         if rule.paths.is_empty() {
-            errors.push(RuleValidationError {
-                rule_id: rid.clone(),
-                field: "paths".to_string(),
-                message: "Rule must specify at least one target path".to_string(),
-            });
+            errors.push(rule_err(
+                rid.clone(),
+                "paths",
+                "Rule must specify at least one target path",
+                rline,
+            ));
         }
 
         let is_info_only = rule.action == "info";
@@ -725,7 +761,14 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
         for raw_path in &rule.paths {
             let p_norm = raw_path.trim().replace('/', "\\").to_lowercase();
             let p_trimmed = p_norm.trim_end_matches('\\');
-            validate_rule_path_candidate(raw_path, p_trimmed, &rid, is_info_only, &mut errors);
+            validate_rule_path_candidate(
+                raw_path,
+                p_trimmed,
+                &rid,
+                is_info_only,
+                rline,
+                &mut errors,
+            );
 
             // Also validate expanded env-var form so sneaky env vars (e.g., %WINDIR%, %COMSPEC%,
             // %SYSTEMDRIVE%\Windows) cannot bypass static template checks (SYS-03).
@@ -740,6 +783,7 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
                             exp_trimmed,
                             &rid,
                             is_info_only,
+                            rline,
                             &mut errors,
                         );
                         // Avoid duplicating identical errors if raw validation already caught it
@@ -761,11 +805,12 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
         for glob in &rule.globs {
             let g_lower = glob.trim().to_lowercase();
             if g_lower.contains("..") {
-                errors.push(RuleValidationError {
-                    rule_id: rid.clone(),
-                    field: "globs".to_string(),
-                    message: format!("Glob traversal is forbidden: '{}'", glob),
-                });
+                errors.push(rule_err(
+                    rid.clone(),
+                    "globs",
+                    format!("Glob traversal is forbidden: '{}'", glob),
+                    rline,
+                ));
             }
             for ext in PROTECTED_PRO_EXTS
                 .iter()
@@ -773,11 +818,12 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
                 .chain(PROTECTED_VIRTUAL_DISK_EXTS.iter())
             {
                 if g_lower.ends_with(ext) {
-                    errors.push(RuleValidationError {
-                        rule_id: rid.clone(),
-                        field: "globs".to_string(),
-                        message: format!("Glob '{}' targets protected extension '{}'", glob, ext),
-                    });
+                    errors.push(rule_err(
+                        rid.clone(),
+                        "globs",
+                        format!("Glob '{}' targets protected extension '{}'", glob, ext),
+                        rline,
+                    ));
                 }
             }
         }
@@ -1236,7 +1282,23 @@ pub fn verify_rule_pack_str(
     toml_src: &str,
     env_overrides: Option<&HashMap<String, String>>,
 ) -> RuleVerifyReport {
-    match parse_rule_pack(toml_src) {
+    let report = validate_rule_pack_str_only(toml_src);
+    if !report.ok {
+        return report;
+    }
+    let Ok((pack, _)) = parse_rule_pack_with_lines(toml_src) else {
+        return report;
+    };
+    let dry_run = scan_rule_pack(&pack, &CleanerOptions::default(), env_overrides);
+    RuleVerifyReport {
+        dry_run_report: Some(dry_run),
+        ..report
+    }
+}
+
+/// Validates a TOML rule pack string without scanning the host filesystem (`atlas rules validate`).
+pub fn validate_rule_pack_str_only(toml_src: &str) -> RuleVerifyReport {
+    match parse_rule_pack_with_lines(toml_src) {
         Err(errors) => RuleVerifyReport {
             ok: false,
             pack_name: String::new(),
@@ -1245,29 +1307,140 @@ pub fn verify_rule_pack_str(
             errors,
             dry_run_report: None,
         },
-        Ok(pack) => {
-            let errors = validate_rule_pack(&pack);
-            if !errors.is_empty() {
-                return RuleVerifyReport {
-                    ok: false,
-                    pack_name: pack.name,
-                    category: pack.category,
-                    rule_count: pack.rules.len(),
-                    errors,
-                    dry_run_report: None,
-                };
-            }
-            let dry_run = scan_rule_pack(&pack, &CleanerOptions::default(), env_overrides);
+        Ok((pack, rule_lines)) => {
+            let errors = validate_rule_pack_with_lines(&pack, &rule_lines);
             RuleVerifyReport {
-                ok: true,
+                ok: errors.is_empty(),
                 pack_name: pack.name,
                 category: pack.category,
                 rule_count: pack.rules.len(),
-                errors: Vec::new(),
-                dry_run_report: Some(dry_run),
+                errors,
+                dry_run_report: None,
             }
         }
     }
+}
+
+/// Validates a `.toml` rule pack file on disk without scanning host paths (`atlas rules validate`).
+pub fn validate_rule_file_only(path: &Path) -> RuleVerifyReport {
+    match fs::read_to_string(path) {
+        Ok(content) => validate_rule_pack_str_only(&content),
+        Err(e) => RuleVerifyReport {
+            ok: false,
+            pack_name: String::new(),
+            category: String::new(),
+            rule_count: 0,
+            errors: vec![rule_err(
+                "file",
+                "path",
+                format!("Failed to read '{}': {}", path.display(), e),
+                None,
+            )],
+            dry_run_report: None,
+        },
+    }
+}
+
+/// Validates a `.toml` rule pack file and runs a strictly read-only dry-run match preview
+/// sandboxed to `fixture_dir` (`atlas rules test <file.toml> --dir <fixture>`).
+pub fn test_rule_file_in_dir(path: &Path, fixture_dir: &Path) -> Result<RuleVerifyReport, String> {
+    let meta = fs::symlink_metadata(fixture_dir).map_err(|e| {
+        format!(
+            "Fixture directory '{}' is inaccessible: {e}",
+            fixture_dir.display()
+        )
+    })?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(format!(
+            "Fixture directory '{}' is a symlink or reparse point (refusing to follow)",
+            fixture_dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "Fixture path '{}' is not a directory",
+            fixture_dir.display()
+        ));
+    }
+
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(RuleVerifyReport {
+                ok: false,
+                pack_name: String::new(),
+                category: String::new(),
+                rule_count: 0,
+                errors: vec![rule_err(
+                    "file",
+                    "path",
+                    format!("Failed to read '{}': {}", path.display(), e),
+                    None,
+                )],
+                dry_run_report: None,
+            });
+        }
+    };
+
+    let (mut pack, rule_lines) = match parse_rule_pack_with_lines(&content) {
+        Ok(v) => v,
+        Err(errors) => {
+            return Ok(RuleVerifyReport {
+                ok: false,
+                pack_name: String::new(),
+                category: String::new(),
+                rule_count: 0,
+                errors,
+                dry_run_report: None,
+            });
+        }
+    };
+    let errors = validate_rule_pack_with_lines(&pack, &rule_lines);
+    if !errors.is_empty() {
+        return Ok(RuleVerifyReport {
+            ok: false,
+            pack_name: pack.name,
+            category: pack.category,
+            rule_count: pack.rules.len(),
+            errors,
+            dry_run_report: None,
+        });
+    }
+
+    let fixture_str = fixture_dir.to_string_lossy().to_string();
+    let fixture_norm = normalize_path_lower(&fixture_str);
+    let mut env_overrides = HashMap::new();
+    for key in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "PROGRAMDATA",
+    ] {
+        env_overrides.insert(key.to_string(), fixture_str.clone());
+    }
+
+    // Filter out any literal rule paths that resolve outside `fixture_dir` so host drives are never scanned.
+    for rule in &mut pack.rules {
+        rule.paths.retain(|raw_p| {
+            let Some(exp) = expand_env_vars(raw_p, Some(&env_overrides)) else {
+                return false;
+            };
+            let norm = normalize_path_lower(&exp);
+            norm == fixture_norm || norm.starts_with(&format!("{}\\", fixture_norm))
+        });
+    }
+
+    let dry_run = scan_rule_pack(&pack, &CleanerOptions::default(), Some(&env_overrides));
+    Ok(RuleVerifyReport {
+        ok: true,
+        pack_name: pack.name,
+        category: pack.category,
+        rule_count: pack.rules.len(),
+        errors: Vec::new(),
+        dry_run_report: Some(dry_run),
+    })
 }
 
 /// Validates a `.toml` rule pack file on disk (`atlas rules verify <file.toml>`).
@@ -1279,11 +1452,12 @@ pub fn verify_rule_file(path: &Path) -> RuleVerifyReport {
             pack_name: String::new(),
             category: String::new(),
             rule_count: 0,
-            errors: vec![RuleValidationError {
-                rule_id: "file".to_string(),
-                field: "path".to_string(),
-                message: format!("Failed to read '{}': {}", path.display(), e),
-            }],
+            errors: vec![rule_err(
+                "file",
+                "path",
+                format!("Failed to read '{}': {}", path.display(), e),
+                None,
+            )],
             dry_run_report: None,
         },
     }

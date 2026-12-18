@@ -122,6 +122,7 @@ pub struct GuardBlockReason {
     pub code: &'static str,
     pub message_en: String,
     pub message_ar: String,
+    pub offending_path: Option<PathBuf>,
 }
 
 impl GuardBlockReason {
@@ -134,15 +135,25 @@ impl GuardBlockReason {
             code,
             message_en: message_en.into(),
             message_ar: message_ar.into(),
+            offending_path: None,
         }
+    }
+
+    pub fn with_offending_path(mut self, path: PathBuf) -> Self {
+        self.offending_path = Some(path);
+        self
     }
 
     /// Converts into `safety::BlockReason` carrying both English and Arabic human-readable text.
     pub fn to_block_reason(&self) -> BlockReason {
-        BlockReason::new(
+        let br = BlockReason::new(
             self.code,
             format!("{} | {}", self.message_en, self.message_ar),
-        )
+        );
+        match &self.offending_path {
+            Some(p) => br.with_offending_path(p.to_string_lossy().to_string()),
+            None => br,
+        }
     }
 }
 
@@ -178,11 +189,17 @@ pub fn check_path_guard(
     if is_or_inside_git_dir(canonical_path)
         || (canonical_path.is_dir() && canonical_path.join(".git").exists())
     {
+        let off = if canonical_path.is_dir() && canonical_path.join(".git").exists() {
+            canonical_path.join(".git")
+        } else {
+            canonical_path.to_path_buf()
+        };
         return Err(GuardBlockReason::new(
             "git_metadata_protected",
             "Git repository metadata (.git) is protected and cannot be recycled",
             "بيانات مستودع Git (.git) محمية ولا يمكن نقلها إلى سلة المحذوفات",
-        ));
+        )
+        .with_offending_path(off));
     }
 
     // 2. Check whether this path is (or is inside) a build-artifact directory.
@@ -470,31 +487,42 @@ fn check_git_worktree(
     }
 
     let status_text = String::from_utf8_lossy(&status_out.stdout);
-    let mut has_uncommitted = false;
-    let mut has_untracked = false;
-    let mut has_ignored = false;
+    let mut first_uncommitted: Option<PathBuf> = None;
+    let mut first_untracked: Option<PathBuf> = None;
+    let mut first_ignored: Option<PathBuf> = None;
     for line in status_text.lines() {
         if line.len() < 3 {
             continue;
         }
-        if line.starts_with("!! ") {
-            has_ignored = true;
-        } else if line.starts_with("?? ") {
-            has_untracked = true;
+        let rel = line[3..].trim().trim_matches('"');
+        let resolved_rel = if !rel.is_empty() {
+            Some(repo_root.join(rel))
         } else {
-            has_uncommitted = true;
+            None
+        };
+        if line.starts_with("!! ") {
+            if first_ignored.is_none() {
+                first_ignored = resolved_rel;
+            }
+        } else if line.starts_with("?? ") {
+            if first_untracked.is_none() {
+                first_untracked = resolved_rel;
+            }
+        } else if first_uncommitted.is_none() {
+            first_uncommitted = resolved_rel;
         }
     }
 
-    if has_uncommitted {
+    if let Some(off) = first_uncommitted {
         return Err(GuardBlockReason::new(
             "git_uncommitted_changes",
             "Git working tree has uncommitted changes in this path — commit or stash before cleaning",
             "شجرة عمل Git تحتوي على تغييرات غير مُسجَّلة في هذا المسار — احفظها أو قم بعمل commit قبل التنظيف",
-        ));
+        )
+        .with_offending_path(off));
     }
 
-    if has_untracked {
+    if let Some(off) = first_untracked {
         let (en, ar) = if canonical_path.is_dir() {
             (
                 "Directory contains untracked, non-ignored files in a Git repository — commit, ignore, or move them first",
@@ -506,15 +534,16 @@ fn check_git_worktree(
                 "الملف غير متتبع وغير مستثنى في مستودع Git — قم بحفظه أو استثنائه أولاً",
             )
         };
-        return Err(GuardBlockReason::new("git_untracked_file", en, ar));
+        return Err(GuardBlockReason::new("git_untracked_file", en, ar).with_offending_path(off));
     }
 
-    if has_ignored {
+    if let Some(off) = first_ignored {
         return Err(GuardBlockReason::new(
             "git_ignored_user_file",
             "Path contains gitignored non-build-artifact file(s) (e.g. .env, secrets, local DB) in a Git repository — back up or move them before cleaning",
             "المسار يحتوي على ملفات مستثناة في Git ليست من ملفات البناء (مثل .env أو قواعد بيانات محلية) — انسخها أو انقلها قبل التنظيف",
-        ));
+        )
+        .with_offending_path(off));
     }
 
     // 2. Check unpushed commits (`git rev-list --count @{u}..HEAD` > 0, or no upstream while commits exist)
@@ -828,7 +857,8 @@ pub fn check_project_age(
                                 "مجلد البناء '{}' ينتمي لمشروع نشط (آخر تعديل لملف مصدر قبل {} يوم؛ يجب أن يكون أقدم من {} يومًا)",
                                 artifact_name, age_days, min_age_days
                             ),
-                        ));
+                        )
+                        .with_offending_path(child));
                     }
                 }
             }
@@ -1572,6 +1602,9 @@ mod tests {
                 reason: "test".to_string(),
                 exists_live: true,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 risk: "moderate".to_string(),
                 category: "git".to_string(),
                 excluded_by_rule: false,
@@ -1588,6 +1621,9 @@ mod tests {
                 reason: "test".to_string(),
                 exists_live: true,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 risk: "moderate".to_string(),
                 category: "git".to_string(),
                 excluded_by_rule: false,

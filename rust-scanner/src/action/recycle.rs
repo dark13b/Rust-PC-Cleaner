@@ -555,6 +555,8 @@ pub fn recycle_paths_with_journal(
                     "ok": false,
                     "error": err_msg,
                     "block_code": reason.code,
+                    "offending_path": reason.offending_path,
+                    "remediation_hint": reason.resolved_remediation_hint(),
                 }));
                 continue;
             }

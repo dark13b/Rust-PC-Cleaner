@@ -1352,6 +1352,9 @@ fn cleaner_plan_eligibility_is_consistent_for_recycle_and_info_items() {
         excluded_by_rule: false,
         exists_live: true,
         blocked_reason: blocked.map(str::to_string),
+        block_code: None,
+        offending_path: None,
+        remediation_hint: None,
         snapshot_size_bytes: None,
         snapshot_mtime_secs: None,
         duplicate_proof: None,
@@ -1576,6 +1579,63 @@ async fn notification_bootstrap_nonce_has_extended_ttl_and_is_single_use() {
         .unwrap();
     let resp2 = app.oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn strict_csp_and_frame_headers_enforced_across_spa_assets_and_api_routes() {
+    let (app, state) = test_app();
+
+    for (uri, with_token) in [
+        ("/", false),
+        ("/assets/nonexistent.js", false),
+        ("/api/health", false),
+        ("/api/settings", true),
+        ("/api/settings", false),
+    ] {
+        let mut req_builder = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8742");
+        if with_token {
+            req_builder = req_builder.header(&ATLAS_TOKEN_HEADER, state.session_token.as_str());
+        }
+        let resp = app
+            .clone()
+            .oneshot(req_builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let headers = resp.headers();
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("missing CSP header on {uri}"));
+        assert!(csp.contains("script-src 'self'"), "CSP={csp}");
+        assert!(csp.contains("object-src 'none'"), "CSP={csp}");
+        assert!(csp.contains("base-uri 'none'"), "CSP={csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "CSP={csp}");
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src"))
+            .unwrap();
+        assert!(!script_src.contains("'unsafe-inline'"), "CSP={csp}");
+        assert_eq!(
+            headers
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "missing X-Frame-Options: DENY on {uri}"
+        );
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "missing nosniff on {uri}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&state.data_dir);
 }

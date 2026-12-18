@@ -227,6 +227,9 @@ fn dry_run_default_never_deletes_without_apply() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(26),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -445,6 +448,9 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(5),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -461,6 +467,9 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(3),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -702,6 +711,9 @@ fn persisted_plan_rejects_tampering_and_is_single_use_on_consume() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(4),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -942,4 +954,238 @@ fn project_guard_literal_pathspecs_do_not_glob_match_bracket_siblings() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bench_json_flag_emits_structured_envelope_in_either_order() {
+    let dir = make_temp_dir("atlas_bench_json");
+    fs::write(dir.join("a.bin"), b"hello world").unwrap();
+    fs::write(dir.join("b.bin"), b"second file").unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+
+    assert!(!is_cli_invocation(&s(&["--bench", &dir_str])));
+    assert!(is_cli_invocation(&s(&["--bench", &dir_str, "--json"])));
+    assert!(is_cli_invocation(&s(&["--json", "--bench", &dir_str])));
+
+    for argv in [
+        s(&["--bench", &dir_str, "--json"]),
+        s(&["--json", "--bench", &dir_str]),
+    ] {
+        let parsed = parse_cli_args(&argv).expect("parse --bench --json");
+        assert!(parsed.json);
+        let outcome = execute_cli_command(&parsed.command, &dir, parsed.json);
+        assert_eq!(outcome.exit_code, 0);
+        let v: serde_json::Value =
+            serde_json::from_str(&outcome.envelope.to_json_pretty()).expect("valid json envelope");
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["data"]["target"], json!(dir_str));
+        assert!(v["data"]["rayon"]["files"].as_u64().unwrap_or(0) >= 2);
+        assert!(v["data"]["mft"]["status"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("skipped"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_backup_detects_identical_mutation_missing_extra_and_size() {
+    let root = make_temp_dir("atlas_verify_backup");
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::create_dir_all(dst.join("nested")).unwrap();
+
+    fs::write(src.join("root.txt"), b"abcdef").unwrap();
+    fs::write(dst.join("root.txt"), b"abcdef").unwrap();
+    fs::write(src.join("nested/data.bin"), b"0123456789").unwrap();
+    fs::write(dst.join("nested/data.bin"), b"0123456789").unwrap();
+
+    let parsed_ok = parse_cli_args(&s(&[
+        "verify-backup",
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let ok_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(ok_out.exit_code, 0);
+    assert_eq!(ok_out.envelope.data["bit_identical"], json!(true));
+    assert_eq!(ok_out.envelope.data["verified_files"], json!(2));
+
+    // 1-byte mutation
+    fs::write(dst.join("nested/data.bin"), b"0123456788").unwrap();
+    let mut_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(mut_out.exit_code, 1);
+    assert!(!mut_out.envelope.ok);
+    assert_eq!(
+        mut_out.envelope.data["hash_mismatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        mut_out.envelope.data["hash_mismatches"][0]["rel_path"],
+        json!("nested/data.bin")
+    );
+
+    // missing, extra, and size mismatch
+    fs::write(src.join("only_src.txt"), b"x").unwrap();
+    fs::write(dst.join("only_dst.txt"), b"y").unwrap();
+    fs::write(dst.join("root.txt"), b"abcdefg").unwrap();
+    let diff_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(diff_out.exit_code, 1);
+    assert_eq!(
+        diff_out.envelope.data["missing_in_dst"],
+        json!(["only_src.txt"])
+    );
+    assert_eq!(
+        diff_out.envelope.data["extra_in_dst"],
+        json!(["only_dst.txt"])
+    );
+    assert_eq!(
+        diff_out.envelope.data["size_mismatches"][0]["rel_path"],
+        json!("root.txt")
+    );
+
+    // Verify junction loop inside tree is skipped safely without hang
+    let loop_dir = src.join("loop_junc");
+    let _ = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &loop_dir.to_string_lossy(),
+            &src.to_string_lossy(),
+        ])
+        .output();
+    let loop_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(loop_out.exit_code, 1);
+    if loop_dir.exists() {
+        assert!(
+            loop_out.envelope.data["skipped_reparse_points"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        let _ = fs::remove_dir(&loop_dir);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn diff_directories_reports_added_removed_modified_and_merkle() {
+    let root = make_temp_dir("atlas_diff_dirs");
+    let a = root.join("dir_a");
+    let b = root.join("dir_b");
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::create_dir_all(b.join("sub")).unwrap();
+
+    fs::write(a.join("same.txt"), b"same").unwrap();
+    fs::write(b.join("same.txt"), b"same").unwrap();
+
+    let parsed = parse_cli_args(&s(&[
+        "diff",
+        &a.to_string_lossy(),
+        &b.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let same_out = execute_cli_command(&parsed.command, &root, true);
+    assert_eq!(same_out.exit_code, 0);
+    assert_eq!(same_out.envelope.data["identical_trees"], json!(true));
+    assert_eq!(
+        same_out.envelope.data["dir_a_merkle"],
+        same_out.envelope.data["dir_b_merkle"]
+    );
+
+    fs::write(a.join("removed.txt"), b"bye").unwrap();
+    fs::write(b.join("added.txt"), b"hi").unwrap();
+    fs::write(a.join("sub/mod.txt"), b"v1").unwrap();
+    fs::write(b.join("sub/mod.txt"), b"v2").unwrap();
+
+    let diff_out = execute_cli_command(&parsed.command, &root, true);
+    assert_eq!(diff_out.exit_code, 0);
+    assert_eq!(diff_out.envelope.data["identical_trees"], json!(false));
+    assert_ne!(
+        diff_out.envelope.data["dir_a_merkle"],
+        diff_out.envelope.data["dir_b_merkle"]
+    );
+    assert_eq!(diff_out.envelope.data["identical_count"], json!(1));
+    assert_eq!(diff_out.envelope.data["added"], json!(["added.txt"]));
+    assert_eq!(diff_out.envelope.data["removed"], json!(["removed.txt"]));
+    assert_eq!(
+        diff_out.envelope.data["modified"][0]["rel_path"],
+        json!("sub/mod.txt")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rules_validate_and_test_authoring_kit() {
+    let root = make_temp_dir("atlas_rules_kit");
+    let bad_pack = root.join("bad.toml");
+    fs::write(
+        &bad_pack,
+        "[pack]\nname = \"BadPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"bad-root-wild\"\napp = \"Demo\"\nsubcategory = \"cache\"\npaths = [\"C:\\\\*\"]\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"bad\"\n\n[[rule]]\nid = \"bad-known-folder\"\napp = \"Demo2\"\nsubcategory = \"cache\"\npaths = [\"%USERPROFILE%\\\\Documents\\\\*\"]\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"bad2\"\n",
+    )
+    .unwrap();
+
+    let parsed_bad = parse_cli_args(&s(&[
+        "rules",
+        "validate",
+        &bad_pack.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let bad_out = execute_cli_command(&parsed_bad.command, &root, true);
+    assert_eq!(bad_out.exit_code, EXIT_BLOCKED);
+    let errs = bad_out.envelope.data["errors"].as_array().unwrap();
+    assert!(errs
+        .iter()
+        .any(|e| e["rule_id"] == "bad-root-wild" && e["line"] == 5));
+    assert!(errs
+        .iter()
+        .any(|e| e["rule_id"] == "bad-known-folder" && e["line"] == 14));
+
+    let fixture = root.join("fixture");
+    let cache_dir = fixture.join("DemoApp").join("Cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let target_file = cache_dir.join("stale.tmp");
+    fs::write(&target_file, b"cache bytes").unwrap();
+
+    let good_pack = root.join("good.toml");
+    fs::write(
+        &good_pack,
+        "[pack]\nname = \"GoodPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"demo-cache\"\napp = \"DemoApp\"\nsubcategory = \"cache\"\npaths = [\"%LOCALAPPDATA%\\\\DemoApp\\\\Cache\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"temp cache\"\n",
+    )
+    .unwrap();
+
+    let parsed_test = parse_cli_args(&s(&[
+        "rules",
+        "test",
+        &good_pack.to_string_lossy(),
+        &format!("--dir={}", fixture.to_string_lossy()),
+        "--json",
+    ]))
+    .unwrap();
+    let test_out = execute_cli_command(&parsed_test.command, &root, true);
+    assert_eq!(test_out.exit_code, 0);
+    assert_eq!(test_out.envelope.data["ok"], json!(true));
+    assert!(
+        test_out.envelope.data["dry_run_report"]["item_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        target_file.exists(),
+        "rules test must be strictly read-only"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

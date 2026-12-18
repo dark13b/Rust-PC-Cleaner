@@ -15,6 +15,33 @@ pub(super) const ATLAS_INSTANCE_PROOF_HEADER: HeaderName =
     HeaderName::from_static("x-atlas-instance-proof");
 pub(super) const SEC_FETCH_SITE_HEADER: HeaderName = HeaderName::from_static("sec-fetch-site");
 pub(super) const SESSION_COOKIE_NAME: &str = "atlas_session";
+pub(super) const OFFLINE_CSP: &str = "default-src 'self'; script-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+fn attach_security_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(OFFLINE_CSP),
+        );
+    }
+    if !headers.contains_key(header::X_CONTENT_TYPE_OPTIONS) {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    if !headers.contains_key(header::X_FRAME_OPTIONS) {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
+    if !headers.contains_key(header::REFERRER_POLICY) {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
+    resp
+}
 
 pub(super) fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
@@ -119,11 +146,13 @@ pub(super) async fn security_middleware(
         .map(|h| is_allowed_host(h, state.port))
         .unwrap_or(false);
     if !host_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Forbidden Host header"})),
-        )
-            .into_response();
+        return attach_security_headers(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "Forbidden Host header"})),
+            )
+                .into_response(),
+        );
     }
 
     // 2. Fetch-Metadata check:
@@ -144,11 +173,13 @@ pub(super) async fn security_middleware(
             })
             .unwrap_or(false);
         if !allowed {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "Cross-origin requests are forbidden"})),
-            )
-                .into_response();
+            return attach_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "Cross-origin requests are forbidden"})),
+                )
+                    .into_response(),
+            );
         }
     }
 
@@ -165,18 +196,22 @@ pub(super) async fn security_middleware(
                 .map(|o| is_allowed_origin(o, state.port))
                 .unwrap_or(false);
             if !origin_ok {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "Forbidden Origin header"})),
-                )
-                    .into_response();
+                return attach_security_headers(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error": "Forbidden Origin header"})),
+                    )
+                        .into_response(),
+                );
             }
         } else if is_api && has_fetch_metadata {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "Missing Origin header on browser API mutation"})),
-            )
-                .into_response();
+            return attach_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "Missing Origin header on browser API mutation"})),
+                )
+                    .into_response(),
+            );
         }
     } else if is_api && path != "/api/health" {
         if let Some(origin_val) = origin_header {
@@ -186,11 +221,13 @@ pub(super) async fn security_middleware(
                 .map(|o| is_allowed_origin(o, state.port))
                 .unwrap_or(false);
             if !origin_ok {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "Forbidden Origin header"})),
-                )
-                    .into_response();
+                return attach_security_headers(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error": "Forbidden Origin header"})),
+                    )
+                        .into_response(),
+                );
             }
         }
     }
@@ -203,15 +240,17 @@ pub(super) async fn security_middleware(
             .map(|t| token_matches(t, &state.session_token))
             .unwrap_or(false);
         if !token_ok {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "Missing or invalid session token"})),
-            )
-                .into_response();
+            return attach_security_headers(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "Missing or invalid session token"})),
+                )
+                    .into_response(),
+            );
         }
     }
 
-    next.run(req).await
+    attach_security_headers(next.run(req).await)
 }
 
 #[derive(Deserialize)]

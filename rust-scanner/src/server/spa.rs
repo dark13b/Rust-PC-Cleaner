@@ -1,4 +1,4 @@
-use super::middleware::select_index_meta_token;
+use super::middleware::{select_index_meta_token, OFFLINE_CSP};
 use super::AppState;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -7,8 +7,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 include!(concat!(env!("OUT_DIR"), "/dashboard_assets.rs"));
-
-const OFFLINE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 fn inject_atlas_token(html_bytes: &[u8], token: &str) -> String {
     let html = String::from_utf8_lossy(html_bytes);
@@ -109,4 +107,49 @@ fn index_html_references_real_bundled_assets() {
     }
     assert!(scripts > 0);
     assert!(dashboard_asset("../index.html").is_none());
+
+    // #102: Enforce zero inline script bodies and zero inline on*= event handler attributes
+    let lower = index.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("<script") {
+        let after_tag = &rest[pos..];
+        let Some(gt) = after_tag.find('>') else {
+            panic!("unclosed <script> tag in index.html");
+        };
+        let open_tag = &after_tag[..gt];
+        assert!(
+            open_tag.contains("src="),
+            "inline <script> without src attribute forbidden: {open_tag}"
+        );
+        let body_start = &after_tag[gt + 1..];
+        let Some(close_pos) = body_start.find("</script>") else {
+            panic!("missing </script> in index.html");
+        };
+        assert!(
+            body_start[..close_pos].trim().is_empty(),
+            "inline <script> body content forbidden in index.html"
+        );
+        rest = &body_start[close_pos + "</script>".len()..];
+    }
+
+    let mut tag_scan = lower.as_str();
+    while let Some(lt) = tag_scan.find('<') {
+        let after_lt = &tag_scan[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let tag = &after_lt[..gt];
+        for tok in tag.split_whitespace().skip(1) {
+            if let Some((attr, _)) = tok.split_once('=') {
+                let attr_clean = attr.trim_start_matches(['/', '"', '\'']);
+                assert!(
+                    !(attr_clean.starts_with("on")
+                        && attr_clean.len() > 2
+                        && attr_clean[2..].bytes().all(|b| b.is_ascii_alphabetic())),
+                    "inline event handler attribute '{attr_clean}' forbidden in index.html"
+                );
+            }
+        }
+        tag_scan = &after_lt[gt + 1..];
+    }
 }
