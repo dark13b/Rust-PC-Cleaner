@@ -768,7 +768,13 @@ fn persisted_plan_store_caps_active_files_at_max() {
 
     for i in 0..(MAX_PERSISTED_PLANS + 8) {
         let plan_id = format!("plan_{:012x}", i + 1);
-        let stored = StoredPlan::new(plan_id, "storage".to_string(), "cap".to_string(), vec![], &ctx);
+        let stored = StoredPlan::new(
+            plan_id,
+            "storage".to_string(),
+            "cap".to_string(),
+            vec![],
+            &ctx,
+        );
         save_persisted_plan(&data_dir, &stored).unwrap();
     }
     assert!(count_active_persisted_plans(&data_dir) <= MAX_PERSISTED_PLANS);
@@ -783,9 +789,157 @@ fn cli_parser_rejects_flag_value_for_data_dir_and_mcp_ignores_notifications() {
     let base = make_temp_dir("atlas_mcp_notif");
     // Any JSON-RPC 2.0 request without an `id` is a notification and must return None
     assert!(handle_mcp_request(&json!({"jsonrpc": "2.0", "method": "ping"}), &base).is_none());
-    assert!(
-        handle_mcp_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &base)
-            .is_none()
+    assert!(handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        &base
+    )
+    .is_none());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn unknown_cli_flags_and_typos_route_to_cli_exit_2_and_data_dir_equals_works() {
+    // Unknown typos/flags must route into CLI (exit code 2), never silently launch GUI server
+    assert!(is_cli_invocation(&s(&["scna"])));
+    assert!(is_cli_invocation(&s(&["--foo"])));
+    assert!(is_cli_invocation(&s(&["--port", "8742", "--bogus"])));
+    assert_eq!(run_cli_from_args(&s(&["scna"])), EXIT_USAGE);
+    assert_eq!(run_cli_from_args(&s(&["--foo"])), EXIT_USAGE);
+
+    // Known server/hook flags stay non-CLI
+    assert!(!is_cli_invocation(&s(&[])));
+    assert!(!is_cli_invocation(&s(&["--tray", "--browser"])));
+    assert!(!is_cli_invocation(&s(&[
+        "--gpui",
+        "--focus-path",
+        r"C:\Work"
+    ])));
+    assert!(!is_cli_invocation(&s(&["--register-context-menu"])));
+    assert!(!is_cli_invocation(&s(&["--unregister-context-menu"])));
+    assert!(!is_cli_invocation(&s(&["--adb-devices"])));
+    assert!(!is_cli_invocation(&s(&["--adb-scan", "R58M123"])));
+    assert!(!is_cli_invocation(&s(&["--data-dir=C:\\tmp\\atlas"])));
+
+    // `--data-dir=<path>` works for CLI subcommands too
+    assert!(is_cli_invocation(&s(&[
+        "--data-dir=C:\\tmp\\atlas",
+        "status"
+    ])));
+    let parsed = parse_cli_args(&s(&["--data-dir=C:\\tmp\\atlas", "status", "--json"]))
+        .expect("parse --data-dir=<path>");
+    assert_eq!(parsed.command, CliCommand::Status);
+    assert_eq!(
+        parsed.data_dir_override,
+        Some(PathBuf::from(r"C:\tmp\atlas"))
     );
+
+    // usage_text documents all server & CLI flags
+    let help = usage_text();
+    for expected in [
+        "--tray",
+        "--browser",
+        "--gpui",
+        "--focus-path",
+        "--register-context-menu",
+        "--unregister-context-menu",
+        "--adb-devices",
+        "--adb-scan",
+        "rules verify",
+        "--simple",
+        "--data-dir=<PATH>",
+    ] {
+        assert!(help.contains(expected), "usage_text missing '{expected}'");
+    }
+}
+
+#[test]
+fn selftest_covers_pr92_security_invariants_in_temp_dir() {
+    let (passed, report) = run_selftest();
+    assert!(passed, "expanded selftest failed: {}", report);
+    assert!(
+        report["total_checks"].as_u64().unwrap_or(0) >= 16,
+        "expected >= 16 checks, got {}",
+        report
+    );
+}
+
+#[test]
+fn project_guard_literal_pathspecs_do_not_glob_match_bracket_siblings() {
+    use std::process::Command;
+
+    let base = make_temp_dir("atlas_literal_pathspec");
+    let bare = base.join("origin.git");
+    let repo = base.join("repo");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&bare, &["init", "--bare", "-q"]);
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    let bracket_dir = repo.join("app").join("[id]");
+    let sibling_dir = repo.join("app").join("i");
+    fs::create_dir_all(&bracket_dir).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+
+    let clean_page = bracket_dir.join("page.tsx");
+    fs::write(
+        &clean_page,
+        "export default function Page() { return 1; }\n",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["--literal-pathspecs", "add", "--", "app/[id]/page.tsx"],
+    );
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=test@atlas.local",
+            "-c",
+            "user.name=ATLAS Test",
+            "commit",
+            "-m",
+            "init bracket route",
+        ],
+    );
+    git(&repo, &["push", "-u", "origin", "HEAD"]);
+
+    // Add an untracked sibling `app/i/page.tsx`. Without `--literal-pathspecs`, Git expands
+    // `[id]` as a character class matching `i` and falsely treats `app/[id]/page.tsx` as dirty.
+    fs::write(sibling_dir.join("page.tsx"), "untracked sibling\n").unwrap();
+
+    let canonical_clean = crate::safety::canonicalize_with_winapi(&clean_page).unwrap();
+    let cfg = crate::project_guard::ProjectGuardConfig::default();
+    assert!(
+        crate::project_guard::check_path_guard(&canonical_clean, &cfg).is_ok(),
+        "Clean pushed app/[id]/page.tsx must be matched literally (not glob-matched to app/i/page.tsx)"
+    );
+
+    // Meanwhile an untracked file inside `app/[id]` MUST still be blocked.
+    let untracked_bracket = bracket_dir.join("draft.tsx");
+    fs::write(&untracked_bracket, "draft\n").unwrap();
+    let canonical_untracked = crate::safety::canonicalize_with_winapi(&untracked_bracket).unwrap();
+    assert!(
+        crate::project_guard::check_path_guard(&canonical_untracked, &cfg).is_err(),
+        "Untracked file inside app/[id] must still be blocked"
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

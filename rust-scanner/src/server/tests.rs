@@ -1048,9 +1048,7 @@ async fn path_endpoints_reject_unc_device_and_quoted_paths_and_cleaners_reject_s
         .header(header::HOST, "127.0.0.1:8742")
         .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({"exclusions": ["D:\\Keep"]}).to_string(),
-        ))
+        .body(Body::from(json!({"exclusions": ["D:\\Keep"]}).to_string()))
         .unwrap();
     assert_eq!(
         app.clone().oneshot(add_excl).await.unwrap().status(),
@@ -1154,4 +1152,214 @@ async fn open_folder_rejects_ntfs_directory_junction_hr02() {
         .args(["/C", "rmdir", &junction_dir.to_string_lossy()])
         .status();
     let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[test]
+fn unauthenticated_index_token_selector_never_discloses_session_token() {
+    let (_app, state) = test_app();
+    let empty_headers = axum::http::HeaderMap::new();
+    assert_eq!(
+        middleware::select_index_meta_token(&empty_headers, &state),
+        "",
+        "Unauthenticated GET / must NEVER disclose session_token"
+    );
+
+    let mut wrong_cookie = axum::http::HeaderMap::new();
+    wrong_cookie.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_static("atlas_session=wrongtoken"),
+    );
+    assert_eq!(
+        middleware::select_index_meta_token(&wrong_cookie, &state),
+        ""
+    );
+
+    let mut valid_cookie = axum::http::HeaderMap::new();
+    valid_cookie.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("atlas_session={}", state.session_cookie))
+            .unwrap(),
+    );
+    assert_eq!(
+        middleware::select_index_meta_token(&valid_cookie, &state),
+        state.session_token.as_str()
+    );
+}
+
+#[tokio::test]
+async fn put_settings_fails_closed_on_corrupt_settings_json() {
+    let (app, state) = test_app();
+    fs::write(state.data_dir.join("settings.json"), b"{corrupt json").unwrap();
+
+    let req = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"exclusions": []}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["code"], "CORRUPT_SETTINGS");
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn scan_cancel_endpoint_requires_auth_sets_flag_and_status_exposes_last_error() {
+    let (app, state) = test_app();
+
+    // Unauthenticated -> 401
+    let unauth = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/scan/cancel")
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Simulate active scan -> POST /api/scan/cancel flips scan_cancel + marks cancelled
+    {
+        let mut st = state.scan_state.lock().unwrap();
+        st.running = true;
+        st.category = Some("storage".to_string());
+    }
+    let cancel_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/scan/cancel")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let cancel_resp = app.clone().oneshot(cancel_req).await.unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cancel_json: Value =
+        serde_json::from_slice(&cancel_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(cancel_json["cancelled"], true);
+    assert!(state.scan_cancel.load(Ordering::Acquire));
+
+    // Verify GET /api/rescan/status includes last_error field
+    {
+        let mut st = state.scan_state.lock().unwrap();
+        st.running = false;
+        st.last_exit_code = Some(130);
+        st.last_error = Some("Scan cancelled by user".to_string());
+    }
+    let status_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/rescan/status")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status_json["last_error"], "Scan cancelled by user");
+    assert_eq!(status_json["cancelled"], true);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn inspect_path_and_index_children_do_not_follow_junctions() {
+    let (app, state) = test_app();
+    let target_dir = state.data_dir.join("real_secret_dir");
+    let junction_dir = state.data_dir.join("junc_inspect");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.txt"), b"must-not-leak").unwrap();
+
+    let status = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction_dir.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+        ])
+        .status()
+        .expect("mklink /J");
+    assert!(status.success());
+
+    // 1. /api/inspect-path on junction must NOT traverse into target_dir
+    let insp_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/inspect-path")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"path": junction_dir.to_string_lossy().to_string()}).to_string(),
+        ))
+        .unwrap();
+    let insp_resp = app.clone().oneshot(insp_req).await.unwrap();
+    assert_eq!(insp_resp.status(), StatusCode::OK);
+    let insp_json: Value =
+        serde_json::from_slice(&insp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(insp_json["is_reparse_point"], true);
+    assert_eq!(insp_json["is_dir"], false);
+    assert_eq!(insp_json["children"].as_array().unwrap().len(), 0);
+
+    // 2. /api/index/children on junction must return 400 BAD_REQUEST
+    let encoded = junction_dir
+        .to_string_lossy()
+        .replace('\\', "%5C")
+        .replace(':', "%3A");
+    let idx_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/index/children?path={encoded}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let idx_resp = app.oneshot(idx_req).await.unwrap();
+    assert_eq!(idx_resp.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args(["/C", "rmdir", &junction_dir.to_string_lossy()])
+        .status();
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[test]
+fn cleaner_plan_eligibility_is_consistent_for_recycle_and_info_items() {
+    use crate::action::PlannedItem;
+    use routes_cleaners::is_cleaner_plan_item_actionable;
+
+    let make = |kind: &str, blocked: Option<&str>| PlannedItem {
+        id: "id".to_string(),
+        kind: kind.to_string(),
+        label: "lbl".to_string(),
+        target: r"C:\tmp\a".to_string(),
+        size_mb: 1.0,
+        reason: "r".to_string(),
+        risk: "safe".to_string(),
+        category: "cat".to_string(),
+        excluded_by_rule: false,
+        exists_live: true,
+        blocked_reason: blocked.map(str::to_string),
+        snapshot_size_bytes: None,
+        snapshot_mtime_secs: None,
+        duplicate_proof: None,
+    };
+
+    assert!(is_cleaner_plan_item_actionable(&make("recycle_file", None)));
+    assert!(is_cleaner_plan_item_actionable(&make("recycle_dir", None)));
+    assert!(!is_cleaner_plan_item_actionable(&make("info", None)));
+    assert!(!is_cleaner_plan_item_actionable(&make(
+        "package_cache_cmd",
+        None
+    )));
+    assert!(!is_cleaner_plan_item_actionable(&make(
+        "recycle_file",
+        Some("protected")
+    )));
 }

@@ -97,7 +97,10 @@ fn is_silent_uninstall_arg(arg: &str) -> bool {
         return true;
     }
     // InstallShield /v"..." MSI passthrough flags carrying quiet/silent options
-    if let Some(rest) = lower.strip_prefix("/v").or_else(|| lower.strip_prefix("-v")) {
+    if let Some(rest) = lower
+        .strip_prefix("/v")
+        .or_else(|| lower.strip_prefix("-v"))
+    {
         let inner = rest.trim().trim_matches('"');
         if inner.split_whitespace().any(|tok| {
             matches!(
@@ -185,7 +188,10 @@ pub fn parse_uninstall_command(raw: &str) -> Result<(String, Vec<String>, Vec<St
     // ONLY when the first token starts with a drive path (`X:\`), never merging shell wrappers like `cmd /c ...`.
     let first_is_drive_path = {
         let b = tokens[0].as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+        b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
     };
     let (exe, raw_args) = if !trimmed.starts_with('"')
         && first_is_drive_path
@@ -260,8 +266,12 @@ pub fn validate_and_resolve_uninstall_exe(exe: &str) -> Result<PathBuf, String> 
             basename
         ));
     }
-    let meta = fs::symlink_metadata(p)
-        .map_err(|e| format!("Uninstaller executable '{}' is inaccessible: {}", trimmed, e))?;
+    let meta = fs::symlink_metadata(p).map_err(|e| {
+        format!(
+            "Uninstaller executable '{}' is inaccessible: {}",
+            trimmed, e
+        )
+    })?;
     if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(format!(
             "Blocked: uninstaller executable '{}' is not a regular non-reparse-point file",
@@ -285,7 +295,7 @@ fn is_safe_embedded_quoted_arg(arg: &str) -> bool {
         if ch == '\\' {
             backslashes += 1;
         } else if ch == '"' {
-            if backslashes % 2 == 0 {
+            if backslashes.is_multiple_of(2) {
                 in_quotes = !in_quotes;
                 quote_count += 1;
             }
@@ -460,6 +470,25 @@ fn spawn_deelevated_via_shell_token(exe: &Path, args: &[String]) -> Result<(), S
     }
 }
 
+/// Configures a Windows `Command` using `raw_arg(quote_win32_arg(arg))` so safe embedded-quote
+/// MSI properties (`PROP="a b"`) are transmitted verbatim to `msiexec.exe` without Rust's CRT
+/// backslash escaping (`\"`), while unsafe/smuggled arguments remain strictly quoted.
+pub(crate) fn configure_uninstall_command(exe: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        for arg in args {
+            cmd.raw_arg(quote_win32_arg(arg));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.args(args);
+    }
+    cmd
+}
+
 /// Looks up the app's `UninstallString` directly from the Windows Registry (never trusting
 /// commands from the client) and launches it visibly for the user.
 /// When ATLAS is running elevated, `HKCU` uninstallers are strictly de-elevated via the
@@ -497,8 +526,7 @@ pub fn launch_app_uninstall(
     if hive == UninstallHive::Hkcu && crate::mft::is_elevated() {
         spawn_deelevated_via_shell_token(&resolved_exe, &args)?;
     } else {
-        Command::new(&resolved_exe)
-            .args(&args)
+        configure_uninstall_command(&resolved_exe, &args)
             .spawn()
             .map_err(|e| {
                 format!(

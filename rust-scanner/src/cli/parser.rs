@@ -58,23 +58,55 @@ pub struct ParsedCli {
     pub data_dir_override: Option<PathBuf>,
 }
 
-/// Returns `true` if `args` (excluding `argv[0]`) starts with a CLI subcommand or CLI help/version flag.
-/// Server-mode flags (`--port`, `--no-browser`, `--portable`, `--bench`) return `false`.
+/// Returns `true` if `args` (excluding `argv[0]`) should be dispatched to the CLI parser:
+/// - Empty args or pure server/hook invocations (`--port`, `--no-browser`, `--portable`,
+///   `--data-dir`, `--tray`, `--browser`, `--gpui`, `--focus-path`, `--bench`,
+///   `--register-context-menu`, `--unregister-context-menu`, `--adb-devices`, `--adb-scan`)
+///   return `false`.
+/// - Known CLI subcommands, help/version flags, `--json`, AND unknown flags/typos
+///   (`atlas scna`, `atlas --foo`) return `true` so unknown invocations fail with exit code 2
+///   instead of silently launching the GUI server (#6 item 12).
 pub fn is_cli_invocation(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--portable" | "--json" => {
+            "--no-browser"
+            | "--portable"
+            | "--tray"
+            | "--browser"
+            | "--gpui"
+            | "--register-context-menu"
+            | "--unregister-context-menu"
+            | "--adb-devices" => {
                 i += 1;
             }
-            "--data-dir" => {
+            "--port" | "--data-dir" | "--focus-path" | "--adb-scan" => {
+                if i + 1 >= args.len() {
+                    return true;
+                }
                 i += 2;
             }
-            "scan" | "plan" | "clean" | "cleaners" | "completions" | "history" | "restore"
-            | "status" | "selftest" | "mcp" | "rules" | "help" | "-h" | "--help" | "-V"
-            | "--version" => return true,
-            _ => return false,
+            "--bench" => {
+                // `--bench` accepts an optional drive target (e.g. `atlas --bench C:\`)
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--port=")
+                || s.starts_with("--data-dir=")
+                || s.starts_with("--focus-path=")
+                || s.starts_with("--adb-scan=") =>
+            {
+                i += 1;
+            }
+            // Any CLI subcommand, `--json`, `-h`/`--help`, `-V`/`--version`, or unknown flag/typo
+            _ => return true,
         }
     }
     false
@@ -116,6 +148,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                 }
                 data_dir_override = Some(PathBuf::from(trimmed));
                 i += 2;
+            }
+            other if other.starts_with("--data-dir=") => {
+                let val = &other["--data-dir=".len()..];
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!("Invalid path value for --data-dir: '{}'", val),
+                        json_flag,
+                    ));
+                }
+                data_dir_override = Some(PathBuf::from(trimmed));
+                i += 1;
             }
             other => {
                 rest.push(other.to_string());
@@ -595,16 +641,20 @@ pub fn usage_text() -> String {
     format!(
         "ATLAS v{} — Local-first Windows PC Auditor & Safe Cleaner\n\
 \n\
-SERVER MODE (default when no subcommand is given):\n\
-  atlas [--port <PORT>] [--no-browser] [--portable]\n\
-  atlas --bench <DRIVE>\n\
+SERVER & DESKTOP MODE (default when no subcommand is given):\n\
+  atlas [--port <PORT>] [--no-browser] [--browser] [--gpui] [--tray] [--portable]\n\
+        [--data-dir <PATH> | --data-dir=<PATH>] [--focus-path <PATH>]\n\
+  atlas --bench [DRIVE]\n\
+  atlas --register-context-menu | --unregister-context-menu\n\
+  atlas --adb-devices | --adb-scan <SERIAL>\n\
 \n\
 CLI SUBCOMMANDS:\n\
-  atlas scan [--category <storage|system|git|software|classify|all>] [--json]\n\
+  atlas scan [--category <storage|system|git|software|classify|all>] [--simple] [--json]\n\
   atlas plan <section> \"<filter>\" [--min-age <days>] [--json]\n\
   atlas clean --plan <id> --items <id1,id2> [--dry-run | --apply] [--json]\n\
       (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
   atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
+  atlas rules verify <file.toml> [--json]\n\
   atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
   atlas restore (--last | --session <id>) [--json]\n\
@@ -616,7 +666,7 @@ CLI SUBCOMMANDS:\n\
 GLOBAL FLAGS:\n\
   --json             Emit structured JSON envelope {{ok, data, error}}\n\
   --portable         Use <exe_dir>/atlas-data\n\
-  --data-dir <PATH>  Override ATLAS data directory\n\
+  --data-dir <PATH>  Override ATLAS data directory (also supports --data-dir=<PATH>)\n\
 \n\
 EXIT CODES:\n\
   0  Success\n\

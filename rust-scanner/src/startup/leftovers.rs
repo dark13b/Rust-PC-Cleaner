@@ -110,6 +110,9 @@ fn measure_path_size_and_count(path: &Path) -> (u64, usize) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
+    if crate::platform::is_reparse_or_symlink(&meta) {
+        return (0, 0);
+    }
     if meta.is_file() {
         return (meta.len(), 1);
     }
@@ -130,9 +133,12 @@ fn measure_path_size_and_count(path: &Path) -> (u64, usize) {
             }
             let p = entry.path();
             if let Ok(m) = fs::symlink_metadata(&p) {
+                if crate::platform::is_reparse_or_symlink(&m) {
+                    continue;
+                }
                 if m.is_file() {
                     total_bytes = total_bytes.saturating_add(m.len());
-                } else if m.is_dir() && !m.file_type().is_symlink() {
+                } else if m.is_dir() {
                     stack.push(p);
                 }
             }

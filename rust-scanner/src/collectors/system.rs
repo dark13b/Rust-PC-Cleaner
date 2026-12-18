@@ -132,6 +132,65 @@ fn query_nvidia_gpus_detailed() -> Vec<Value> {
     gpus
 }
 
+/// Resolves the real filesystem name (e.g. `NTFS`, `ReFS`, `exFAT`, `FAT32`) for `root`
+/// using `sysinfo::Disks` first and Win32 `GetVolumeInformationW` as a fallback.
+pub(crate) fn detect_drive_filesystem(root: &str, sys_disks: &Disks) -> String {
+    let norm = root
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    for disk in sys_disks.list() {
+        let mp = disk
+            .mount_point()
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if mp == norm {
+            let fs = disk.file_system().to_string_lossy().trim().to_string();
+            if !fs.is_empty() {
+                return fs;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+        let mut vol_root = root.trim().replace('/', "\\");
+        if !vol_root.ends_with('\\') {
+            vol_root.push('\\');
+        }
+        let wide: Vec<u16> = OsStr::new(&vol_root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut fs_buf = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if ok != 0 {
+            let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+            let name = String::from_utf16_lossy(&fs_buf[..len]).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    "Unknown".to_string()
+}
+
 fn collect_system_impl(
     data_dir: &Path,
     samples: usize,
@@ -171,6 +230,7 @@ fn collect_system_impl(
     let total_ram_bytes = sys.total_memory();
     let total_ram_gb = round_dp((total_ram_bytes as f64) / 1_073_741_824.0, 2);
 
+    let sys_disks = Disks::new_with_refreshed_list();
     let drives = get_fixed_drives();
     let logical_disks: Vec<Value> = drives
         .iter()
@@ -180,11 +240,12 @@ fn collect_system_impl(
             } else {
                 0.0
             };
+            let filesystem = detect_drive_filesystem(root, &sys_disks);
             json!({
                 "DeviceID": root.trim_end_matches('\\'),
                 "Drive": root.trim_end_matches('\\'),
                 "Mountpoint": root,
-                "FileSystem": "NTFS",
+                "FileSystem": filesystem,
                 "Size": total,
                 "FreeSpace": free,
                 "TotalGB": fmt_gb(*total),
@@ -195,7 +256,6 @@ fn collect_system_impl(
         })
         .collect();
 
-    let sys_disks = Disks::new_with_refreshed_list();
     let physical_disks: Vec<Value> = sys_disks
         .list()
         .iter()
@@ -229,7 +289,7 @@ fn collect_system_impl(
         "generated_at": now,
         "hostname": hostname,
         "username": username,
-        "is_admin": false,
+        "is_admin": crate::mft::is_elevated(),
         "uptime_seconds": uptime_seconds,
         "uptime_hours": uptime_hours,
         "boot_time_utc": boot_iso,

@@ -29,29 +29,68 @@ pub(super) fn system_time_to_iso(st: Result<SystemTime, std::io::Error>) -> Stri
 
 fn inspect_local_path(target: &str) -> Value {
     let p = Path::new(target);
-    if !p.exists() {
+    let meta = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json!({
+                "path": target,
+                "exists": false,
+                "note": "File or folder no longer exists on disk (already deleted or moved).",
+            });
+        }
+        Err(e) => return json!({"path": target, "exists": false, "error": e.to_string()}),
+    };
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| target.to_string());
+    let parent = p
+        .parent()
+        .filter(|par| *par != p)
+        .map(|par| par.to_string_lossy().to_string());
+
+    // Never follow symlinks, NTFS directory junctions, or cloud reparse points (#7 item 7).
+    if crate::platform::is_reparse_or_symlink(&meta) {
         return json!({
             "path": target,
-            "exists": false,
-            "note": "File or folder no longer exists on disk (already deleted or moved).",
+            "name": name,
+            "parent": parent,
+            "exists": true,
+            "is_dir": false,
+            "is_reparse_point": true,
+            "size_bytes": 0,
+            "size_mb": 0.0,
+            "mtime": system_time_to_iso(meta.modified()),
+            "ctime": system_time_to_iso(meta.created()),
+            "note": "Symlink or reparse point (not followed for safety).",
+            "children": [],
         });
     }
-    let meta = match fs::metadata(p) {
-        Ok(m) => m,
-        Err(e) => return json!({"path": target, "exists": true, "error": e.to_string()}),
-    };
+
     let is_dir = meta.is_dir();
     let mut children: Vec<Value> = Vec::new();
     if is_dir {
         if let Ok(rd) = fs::read_dir(p) {
             for entry in rd.flatten().take(80) {
-                let Ok(em) = entry.metadata() else {
+                let child_path = entry.path();
+                let Ok(em) = fs::symlink_metadata(&child_path) else {
                     continue;
                 };
+                if crate::platform::is_reparse_or_symlink(&em) {
+                    children.push(json!({
+                        "name": entry.file_name().to_string_lossy().to_string(),
+                        "path": child_path.to_string_lossy().to_string(),
+                        "is_dir": false,
+                        "is_reparse_point": true,
+                        "size_bytes": 0,
+                        "mtime": system_time_to_iso(em.modified()),
+                    }));
+                    continue;
+                }
                 let c_is_dir = em.is_dir();
                 children.push(json!({
                     "name": entry.file_name().to_string_lossy().to_string(),
-                    "path": entry.path().to_string_lossy().to_string(),
+                    "path": child_path.to_string_lossy().to_string(),
                     "is_dir": c_is_dir,
                     "size_bytes": if c_is_dir { 0 } else { em.len() },
                     "mtime": system_time_to_iso(em.modified()),
@@ -78,15 +117,6 @@ fn inspect_local_path(target: &str) -> Value {
             children.truncate(50);
         }
     }
-
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| target.to_string());
-    let parent = p
-        .parent()
-        .filter(|par| *par != p)
-        .map(|par| par.to_string_lossy().to_string());
 
     json!({
         "path": target,
@@ -336,6 +366,14 @@ pub(super) async fn api_danger_plan(
     }
 }
 
+fn take_danger_plan_single_use(
+    state: &AppState,
+    plan_id: &str,
+) -> Result<crate::action::StoredPlan, String> {
+    let mut plans = state.plans.lock().unwrap_or_else(|e| e.into_inner());
+    plans.take_valid(plan_id)
+}
+
 /// Issue #60 / API-02: Strictly opt-in two-step Danger Mode permanent deletion endpoint.
 /// Requires `danger_mode_enabled: true`, `confirmed: true`, a server-issued `plan_id` from
 /// `/api/danger/plan`, exact `item_ids`, and the plan's random `challenge_code`.
@@ -404,12 +442,7 @@ pub(super) async fn api_danger_delete(
         .trim()
         .to_string();
 
-    let plan = match state
-        .plans
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_valid(&plan_id)
-    {
+    let plan = match take_danger_plan_single_use(&state, &plan_id) {
         Ok(p) => p,
         Err(msg) => {
             return (
@@ -425,16 +458,15 @@ pub(super) async fn api_danger_delete(
     let data_dir = state.data_dir.clone();
     let reason = req.reason;
     let res = tokio::task::spawn_blocking(move || {
-        let approval =
-            match plan.approve_danger(&plan_id, &item_ids, &typed_challenge, &data_dir) {
-                Ok(a) => a,
-                Err(err) => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        json!({"error": err.message, "code": err.code}),
-                    ));
-                }
-            };
+        let approval = match plan.approve_danger(&plan_id, &item_ids, &typed_challenge, &data_dir) {
+            Ok(a) => a,
+            Err(err) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": err.message, "code": err.code}),
+                ));
+            }
+        };
         let mut out = execute_approved_danger_delete(approval, reason.as_deref());
         let deleted_ok: Vec<String> = out["results"]
             .as_array()
@@ -562,7 +594,18 @@ pub(super) async fn api_put_settings(
 ) -> (StatusCode, Json<Value>) {
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let existing = load_settings(&data_dir);
+        // Fail closed when existing settings.json is corrupt or unreadable (#7 item 14)
+        // so corrupt policy can never silently bypass `confirm_clear_exclusions`.
+        let existing = crate::settings::SafetyPolicy::load(&data_dir)
+            .map_err(|e| {
+                (
+                    "CORRUPT_SETTINGS",
+                    format!(
+                        "Refusing to overwrite settings while existing settings.json is unreadable or corrupt: {e}"
+                    ),
+                )
+            })?
+            .settings;
         if !existing.danger_mode_enabled
             && req.settings.danger_mode_enabled
             && !req.confirm_danger_mode

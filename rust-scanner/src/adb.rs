@@ -6,8 +6,12 @@
 //!   and is restricted to user-accessible media/downloads subpaths under `/sdcard/` or
 //!   `/storage/emulated/0/` — NEVER touching `/system`, `/vendor`, `/data`, or app private storage.
 
+use crate::action::receipts::{with_receipt_classified, EffectError};
+use crate::journal::{append_record, new_item_id, new_session_id, now_rfc3339, JournalRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::path::Path;
 use std::process::Command;
 
 const ALLOWED_ANDROID_SUBDIRS: &[&str] = &[
@@ -471,13 +475,33 @@ fn parse_stat_lines(output: &str) -> Vec<AndroidMediaFile> {
     files
 }
 
-/// Evaluates (or executes, only when `confirm == true`) safe cleanup of user media/downloads files.
-/// Strictly dry-run by default; rejects any protected/system/unsafe path before touching ADB.
-pub fn clean_android_paths(
+fn verify_adb_audit_storage_writable(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Audit data directory unavailable (fail-closed): {e}"))?;
+    let journal_path = data_dir.join("journal.jsonl");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)
+        .map_err(|e| {
+            format!(
+                "Audit journal '{}' is not writable (fail-closed): {e}",
+                journal_path.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn clean_android_paths_with_runner<F>(
+    data_dir: &Path,
     serial: &str,
     paths: &[String],
     confirm: bool,
-) -> Result<AndroidCleanupOutcome, String> {
+    mut run_shell_rm: F,
+) -> Result<AndroidCleanupOutcome, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
     let clean_serial = validate_adb_serial(serial)?;
     let mut allowed_paths = Vec::new();
     let mut blocked_paths = Vec::new();
@@ -500,15 +524,70 @@ pub fn clean_android_paths(
         });
     }
 
+    if !allowed_paths.is_empty() {
+        // P0 #72: Fail closed BEFORE any irreversible `adb shell rm -f` if audit storage is unavailable.
+        verify_adb_audit_storage_writable(data_dir)?;
+    }
+
+    let session_id = new_session_id();
     let mut removed_count = 0usize;
     let mut errors = Vec::new();
     for target in &allowed_paths {
+        let audit_target = format!("adb://{clean_serial}{target}");
         // `validate_android_cleanup_path` rejects single quotes and all shell metacharacters,
         // so wrapping in single quotes preserves spaces safely across `adb shell`.
         let shell_cmd = format!("rm -f -- '{}'", target);
-        match run_adb(&["-s", &clean_serial, "shell", &shell_cmd]) {
-            Ok(_) => removed_count += 1,
-            Err(e) => errors.push(format!("{}: {}", target, e)),
+        let item_id = new_item_id();
+
+        let step_res = with_receipt_classified(
+            Some(data_dir),
+            "adb_permanent_delete",
+            &audit_target,
+            || {
+                verify_adb_audit_storage_writable(data_dir).map_err(EffectError::CleanAbort)?;
+
+                run_shell_rm(&clean_serial, &shell_cmd).map_err(EffectError::Uncertain)?;
+
+                append_record(
+                    data_dir,
+                    &JournalRecord {
+                        item_id: item_id.clone(),
+                        session_id: session_id.clone(),
+                        timestamp: now_rfc3339(),
+                        action_kind: "adb_permanent_delete".to_string(),
+                        original_path: audit_target.clone(),
+                        size: 0,
+                        mtime: None,
+                        plan_id: None,
+                        result: "ok".to_string(),
+                        error: None,
+                        restored_path: None,
+                        restored_item_id: None,
+                    },
+                )
+                .map_err(|e| {
+                    EffectError::Uncertain(format!(
+                        "ADB delete ran for '{}' but audit journal append failed: {e}",
+                        audit_target
+                    ))
+                })
+            },
+        );
+
+        match step_res {
+            Ok(()) => removed_count += 1,
+            Err(e) => {
+                // If audit storage or receipt creation failed before any mutation, abort the batch fail-closed.
+                if removed_count == 0
+                    && (e.contains("Audit ")
+                        || e.contains("Receipt ")
+                        || e.contains("receipt unavailable")
+                        || e.contains("Could not persist operation intent"))
+                {
+                    return Err(e);
+                }
+                errors.push(format!("{}: {}", target, e));
+            }
         }
     }
 
@@ -520,6 +599,34 @@ pub fn clean_android_paths(
         removed_count,
         errors,
     })
+}
+
+/// Evaluates (or executes, only when `confirm == true`) safe cleanup of user media/downloads files
+/// with fail-closed pre-effect operation receipts and audit journaling in `data_dir` (#72).
+pub fn clean_android_paths_audited(
+    data_dir: &Path,
+    serial: &str,
+    paths: &[String],
+    confirm: bool,
+) -> Result<AndroidCleanupOutcome, String> {
+    clean_android_paths_with_runner(
+        data_dir,
+        serial,
+        paths,
+        confirm,
+        |clean_serial, shell_cmd| run_adb(&["-s", clean_serial, "shell", shell_cmd]),
+    )
+}
+
+/// Evaluates (or executes, only when `confirm == true`) safe cleanup of user media/downloads files.
+/// Strictly dry-run by default; rejects any protected/system/unsafe path before touching ADB.
+pub fn clean_android_paths(
+    serial: &str,
+    paths: &[String],
+    confirm: bool,
+) -> Result<AndroidCleanupOutcome, String> {
+    let default_dir = crate::paths::resolve_data_dir_path(false);
+    clean_android_paths_audited(&default_dir, serial, paths, confirm)
 }
 
 #[cfg(test)]
@@ -648,5 +755,93 @@ R58M123456A            device product:beyond1 model:SM_G973F device:beyond1 tran
             ]
         );
         assert_eq!(verified[0].reclaimable_bytes, 1_500_000);
+    }
+
+    #[test]
+    fn simulated_audit_write_failure_blocks_adb_rm_with_zero_mutation_p0_72() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: journal.jsonl is obstructed by a directory
+        let bad_journal_dir = std::env::temp_dir().join(format!(
+            "atlas_adb_audit_fail_{}_{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        fs::create_dir_all(bad_journal_dir.join("journal.jsonl")).unwrap();
+
+        let adb_calls = AtomicUsize::new(0);
+        let res = clean_android_paths_with_runner(
+            &bad_journal_dir,
+            "R58M123456A",
+            &["/sdcard/Download/old.apk".to_string()],
+            true,
+            |_serial, _cmd| {
+                adb_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(String::new())
+            },
+        );
+        assert!(res.is_err(), "Unwritable audit journal must fail closed");
+        assert_eq!(
+            adb_calls.load(Ordering::SeqCst),
+            0,
+            "adb shell rm -f must NEVER run when audit journal is unwritable"
+        );
+
+        // Case 2: operation-receipts is obstructed by a regular file
+        let bad_receipt_dir = std::env::temp_dir().join(format!(
+            "atlas_adb_receipt_fail_{}_{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        fs::create_dir_all(&bad_receipt_dir).unwrap();
+        fs::write(bad_receipt_dir.join("operation-receipts"), b"blocked").unwrap();
+
+        let res2 = clean_android_paths_with_runner(
+            &bad_receipt_dir,
+            "R58M123456A",
+            &["/sdcard/Download/old.apk".to_string()],
+            true,
+            |_serial, _cmd| {
+                adb_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(String::new())
+            },
+        );
+        assert!(
+            res2.is_err(),
+            "Unwritable receipt directory must fail closed"
+        );
+        assert_eq!(
+            adb_calls.load(Ordering::SeqCst),
+            0,
+            "adb shell rm -f must NEVER run when receipt creation fails"
+        );
+
+        // Case 3: healthy audit dir executes once and appends journal record
+        let ok_dir = std::env::temp_dir().join(format!(
+            "atlas_adb_audit_ok_{}_{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let ok = clean_android_paths_with_runner(
+            &ok_dir,
+            "R58M123456A",
+            &["/sdcard/Download/old.apk".to_string()],
+            true,
+            |_serial, cmd| {
+                assert!(cmd.contains("rm -f -- '/sdcard/Download/old.apk'"));
+                adb_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(String::new())
+            },
+        )
+        .expect("healthy audit dir succeeds");
+        assert_eq!(ok.removed_count, 1);
+        assert_eq!(adb_calls.load(Ordering::SeqCst), 1);
+        let journal = fs::read_to_string(ok_dir.join("journal.jsonl")).unwrap();
+        assert!(journal.contains("adb_permanent_delete"));
+        assert!(journal.contains("adb://R58M123456A/sdcard/Download/old.apk"));
+
+        let _ = fs::remove_dir_all(&bad_journal_dir);
+        let _ = fs::remove_dir_all(&bad_receipt_dir);
+        let _ = fs::remove_dir_all(&ok_dir);
     }
 }

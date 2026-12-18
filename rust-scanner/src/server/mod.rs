@@ -14,6 +14,7 @@ mod tests;
 mod tests_data;
 mod volume_cache;
 
+pub(crate) use middleware::select_index_meta_token;
 #[allow(unused_imports)]
 pub(crate) use routes_data::load_dataset_cached;
 pub use telemetry::{broadcast_folder_deltas, compute_disk_throughput_mb_s};
@@ -43,6 +44,7 @@ use routes_cleaners::{
 };
 use routes_data::{
     api_bundle, api_data, api_index_children, api_overview, api_rescan_status, api_rescan_trigger,
+    api_scan_cancel,
 };
 use routes_system::{
     api_adb_clean, api_adb_devices, api_adb_scan, api_ai_analyze, api_ai_config_get,
@@ -113,6 +115,8 @@ pub struct ScanState {
     pub started_at: Option<f64>,
     pub finished_at: Option<f64>,
     pub last_exit_code: Option<i32>,
+    pub last_error: Option<String>,
+    pub cancelled: bool,
     pub log_tail: Vec<String>,
 }
 
@@ -129,6 +133,8 @@ pub struct AppState {
     pub(super) sse_permits: Arc<Semaphore>,
     pub(super) telemetry_cache: Mutex<Option<(Instant, Value)>>,
     pub scan_state: Mutex<ScanState>,
+    pub scan_cancel: Arc<AtomicBool>,
+    pub(super) scan_child: Mutex<Option<std::process::Child>>,
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
@@ -158,6 +164,8 @@ impl AppState {
             telemetry_cache: Mutex::default(),
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_child: Mutex::new(None),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
@@ -188,6 +196,8 @@ impl AppState {
             telemetry_cache: Mutex::default(),
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_child: Mutex::new(None),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
@@ -244,10 +254,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         nonces.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_NONCE_TTL);
-        let matched = nonces
-            .keys()
-            .find(|k| token_matches(provided, k))
-            .cloned();
+        let matched = nonces.keys().find(|k| token_matches(provided, k)).cloned();
         if let Some(key) = matched {
             nonces.remove(&key);
             true
@@ -281,6 +288,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(routes_search::api_search))
         .route("/api/rescan/status", get(api_rescan_status))
         .route("/api/rescan/{category}", post(api_rescan_trigger))
+        .route("/api/scan/cancel", post(api_scan_cancel))
+        .route("/api/rescan/cancel", post(api_scan_cancel))
         .route("/api/inspect-path", post(api_inspect_path))
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
@@ -374,10 +383,7 @@ pub(crate) fn validate_local_fs_path(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Missing path".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_ascii_control() || c == '"')
-    {
+    if trimmed.chars().any(|c| c.is_ascii_control() || c == '"') {
         return Err("Path contains invalid control or quote characters".to_string());
     }
 
@@ -445,7 +451,9 @@ async fn api_health(
     if let Some(challenge) = query.challenge.as_deref().map(str::trim) {
         if !challenge.is_empty()
             && challenge.len() <= 128
-            && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             body["proof"] = json!(compute_health_proof(&state.instance_secret, challenge));
         }

@@ -215,15 +215,9 @@ fn mcp_tool_result(payload: Value) -> Value {
 
 /// Handles a single JSON-RPC 2.0 MCP request. Returns `None` for notifications (no `id`).
 pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
     // Notifications (no id) must not receive a response per JSON-RPC 2.0
-    if id.is_none() {
-        return None;
-    }
-
-    let resp_id = id.unwrap_or(Value::Null);
+    let resp_id = req.get("id")?.clone();
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     match method {
         "initialize" => Some(jsonrpc_ok(
@@ -513,8 +507,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     if overflow {
         return Ok(BoundedLine::TooLong);
     }
-    let text = String::from_utf8(buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let text = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(BoundedLine::Line(text))
 }
 
