@@ -2,7 +2,9 @@ use super::{round_dp, AppState};
 use crate::collectors::query_nvidia_smi_live;
 use crate::index::FolderSizeDelta;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use futures_core::Stream;
@@ -11,9 +13,11 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
 use tokio::sync::{broadcast, mpsc};
+
+const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(1);
 pub(super) struct LiveTelemetryState {
     pub(super) sys: System,
     pub(super) networks: Networks,
@@ -166,10 +170,15 @@ fn storage_status(state: &AppState, reason: Option<&str>, reset: bool) -> Event 
 }
 
 /// WS12 #9: Live treemap SSE stream (`/api/storage/stream`), protected by WS1
-/// token, Host, and Origin/Sec-Fetch-Site middleware.
-pub(super) async fn api_storage_stream(
-    State(state): State<Arc<AppState>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+/// token, Host, and Origin/Sec-Fetch-Site middleware, with bounded concurrent streams.
+pub(super) async fn api_storage_stream(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = Arc::clone(&state.sse_permits).try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Too many concurrent storage stream connections"})),
+        )
+            .into_response();
+    };
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let mut delta_rx = state.storage_delta_tx.subscribe();
     let mut status_rx = state.volume_snapshots.subscribe();
@@ -177,6 +186,7 @@ pub(super) async fn api_storage_stream(
     let _ = tx.try_send(Ok(storage_status(&state, None, false)));
 
     tokio::spawn(async move {
+        let _permit = permit;
         loop {
             let event = tokio::select! {
                 biased;
@@ -216,7 +226,9 @@ pub(super) async fn api_storage_stream(
         }
     });
 
-    Sse::new(MpscSseStream(rx)).keep_alive(KeepAlive::default())
+    Sse::new(MpscSseStream(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 pub(super) async fn api_index_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -231,8 +243,33 @@ pub(super) async fn api_index_diagnostics(State(state): State<Arc<AppState>>) ->
 }
 
 pub(super) async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if let Some((captured_at, cached)) = state
+        .telemetry_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if captured_at.elapsed() < TELEMETRY_CACHE_TTL {
+            return Json(cached.clone());
+        }
+    }
+
+    let st = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
-        let mut tel = state.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tel = st.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        // Double-check cache under telemetry lock to coalesce concurrent requests and
+        // prevent spawning unbounded parallel `nvidia-smi` subprocesses.
+        if let Some((captured_at, cached)) = st
+            .telemetry_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if captured_at.elapsed() < TELEMETRY_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+
         let dt = tel.last_tick.elapsed().as_secs_f64().max(0.2);
         tel.sys.refresh_cpu_usage();
         tel.sys.refresh_memory();
@@ -258,16 +295,19 @@ pub(super) async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Js
 
         let (net_rx, net_tx): (u64, u64) =
             tel.networks.iter().fold((0u64, 0u64), |(rx, tx), (_, d)| {
-                (rx + d.received(), tx + d.transmitted())
+                (
+                    rx.saturating_add(d.received()),
+                    tx.saturating_add(d.transmitted()),
+                )
             });
 
         let recv_mb_s = round_dp((net_rx as f64) / 1_048_576.0 / dt, 3).max(0.0);
         let sent_mb_s = round_dp((net_tx as f64) / 1_048_576.0 / dt, 3).max(0.0);
 
-        drop(tel);
         let gpu = query_nvidia_smi_live();
+        drop(tel);
 
-        json!({
+        let payload = json!({
             "timestamp": Utc::now().to_rfc3339(),
             "cpu_percent": cpu_pct,
             "ram_percent": ram_pct,
@@ -279,7 +319,11 @@ pub(super) async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Js
             "net_recv_mb_s": recv_mb_s,
             "net_sent_mb_s": sent_mb_s,
             "gpu": gpu,
-        })
+        });
+        *st.telemetry_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), payload.clone()));
+        payload
     })
     .await
     .unwrap_or_else(|_| json!({}));

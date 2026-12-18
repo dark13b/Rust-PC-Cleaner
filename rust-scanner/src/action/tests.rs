@@ -797,3 +797,120 @@ fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn prompt_parser_enforces_word_boundaries_and_negations() {
+    // Substring traps must NOT match AI models, mutation verbs, temp, or branches
+    assert!(!super::prompt_parser::prompt_mentions_ai_models("clean daily cache"));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models("clean email cache"));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models("clean container cache"));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models("clean failed downloads"));
+    assert!(super::prompt_parser::prompt_mentions_ai_models("clean ai models"));
+    assert!(super::prompt_parser::prompt_mentions_ai_models("clean ollama cache"));
+
+    assert!(!prompt_wants_mutation("don't delete files over 100 MB"));
+    assert!(!prompt_wants_mutation("do not clean cache"));
+    assert!(!prompt_wants_mutation("never remove old files"));
+    assert!(!prompt_wants_mutation("keep files over 500 MB"));
+    assert!(!prompt_wants_mutation("show silent logs"));
+    assert!(!prompt_wants_mutation("find silver.zip"));
+    assert!(!prompt_mentions_branches("show modal files"));
+    assert!(!prompt_mentions_temp("show template files"));
+    assert!(super::prompt_parser::parse_thresholds("don't delete files over 100 MB").is_err());
+    assert!(super::prompt_parser::parse_thresholds("keep files > 200 MB").is_err());
+}
+
+#[test]
+fn plan_store_enforces_single_use_take_valid_and_max_capacity() {
+    let mut store = PlanStore::default();
+    let dir = env::temp_dir().join(format!("atlas_plan_cap_{}", crate::journal::new_item_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let ctx = crate::safety::SafetyContext::for_data_dir(Some(&dir));
+
+    for i in 0..(MAX_STORED_PLANS + 10) {
+        let plan = StoredPlan::new(
+            format!("plan_{i:04}"),
+            "recycle".to_string(),
+            "test".to_string(),
+            Vec::new(),
+            &ctx,
+        );
+        store.insert(plan);
+    }
+    let last_id = format!("plan_{:04}", MAX_STORED_PLANS + 9);
+    assert!(store.get_valid(&last_id).is_some());
+    assert!(store.get_valid("plan_0000").is_none(), "oldest plan should be evicted");
+
+    // Atomic single-use consumption
+    let taken = store.take_valid(&last_id).expect("first take succeeds");
+    assert_eq!(taken.plan_id(), last_id);
+    assert!(store.take_valid(&last_id).is_err(), "second take must fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn danger_mode_plan_requires_setting_random_challenge_and_executes_handle_verified() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+    let root = env::temp_dir().join(format!("atlas_danger_test_{}", crate::journal::new_item_id()));
+    let data_dir = root.join("data");
+    let target = root.join("ephemeral.tmp");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(&target, b"delete me permanently").unwrap();
+    let target_str = target.to_string_lossy().to_string();
+
+    // 1. Disabled by default -> plan and direct execution both refused
+    assert!(build_danger_delete_plan(std::slice::from_ref(&target_str), &data_dir).is_err());
+    let blocked_direct =
+        permanent_delete_paths_with_journal(std::slice::from_ref(&target_str), &data_dir, None, None);
+    assert_eq!(blocked_direct["code"], "DANGER_MODE_DISABLED");
+    assert!(target.exists());
+
+    // 2. Enable Danger Mode explicitly in settings.json
+    let settings = crate::settings::AtlasSettings {
+        danger_mode_enabled: true,
+        ..Default::default()
+    };
+    crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+    // 3. Build two-step Danger Mode plan with CSPRNG challenge
+    let (stored, body) =
+        build_danger_delete_plan(std::slice::from_ref(&target_str), &data_dir).expect("danger plan");
+    let challenge = body["challenge_code"]
+        .as_str()
+        .expect("random challenge")
+        .to_string();
+    assert_eq!(body["danger_challenge"].as_str(), Some(challenge.as_str()));
+    assert!(challenge.starts_with("DELETE-"));
+    let item_ids = vec![stored.items[0].id.clone()];
+
+    // Wrong challenge rejected
+    assert_eq!(
+        stored
+            .approve_danger(stored.plan_id(), &item_ids, "DELETE-00000000", &data_dir)
+            .err()
+            .expect("wrong challenge should fail")
+            .code,
+        "INVALID_CONFIRMATION_PHRASE"
+    );
+    // Wrong route rejected
+    assert_eq!(
+        stored
+            .approve(stored.plan_id(), &item_ids, PlanRoute::Recycle, &data_dir)
+            .err()
+            .expect("wrong route should fail")
+            .code,
+        "WRONG_ACTION_KIND"
+    );
+
+    // Correct challenge approves and executes cleanly via handle-based deletion
+    let selection = stored
+        .approve_danger(stored.plan_id(), &item_ids, &challenge, &data_dir)
+        .expect("approve danger");
+    let exec = execute_approved_danger_delete(selection, Some("unit test"));
+    assert_eq!(exec["ok"], true, "{exec}");
+    assert_eq!(exec["deleted_count"], 1);
+    assert!(!target.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

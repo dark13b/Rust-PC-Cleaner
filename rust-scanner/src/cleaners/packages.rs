@@ -3,13 +3,18 @@ use crate::cleaners::{
     CleanerItem, CleanerOptions, CleanerScanReport,
 };
 use std::env;
+use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_PACKAGE_CACHE_MIN_AGE_DAYS: u64 = 14;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_PKG_WALK_ENTRIES: usize = 100_000;
+const PACKAGE_CMD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Definition of a supported package manager cache.
 #[derive(Clone, Debug)]
@@ -270,7 +275,10 @@ pub fn scan_package_caches_with_specs(
         let native_available = spec.detect_bin.map(is_tool_on_path).unwrap_or(false);
 
         for dir in &spec.candidate_dirs {
-            if !dir.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(dir) else {
+                continue;
+            };
+            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                 continue;
             }
             scanned_roots.push(dir.to_string_lossy().to_string());
@@ -306,7 +314,11 @@ pub fn scan_package_caches_with_specs(
                     )
                 };
 
-            let preselected = spec.risk == "safe";
+            // Never preselect raw `recycle_dir` fallback on content-addressed/hardlinked stores
+            // (`pnpm/store`, `conda/pkgs`) when the native CLI is not on PATH (SYS-12).
+            let risky_store_fallback =
+                action_kind == "recycle_dir" && matches!(spec.key, "pnpm" | "conda");
+            let preselected = spec.risk == "safe" && !risky_store_fallback;
             items.push(CleanerItem {
                 id: format!("PKG-{}-{}", spec.key.to_uppercase(), next_id),
                 cleaner: "packages".to_string(),
@@ -395,11 +407,17 @@ pub fn execute_allowlisted_package_cmd(tool_key: &str) -> Result<String, String>
         program
     };
 
-    let output = Command::new(chosen_prog)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch '{}': {}", chosen_prog, e))?;
+    let mut cmd = Command::new(chosen_prog);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let output = crate::project_guard::run_command_with_timeout(&mut cmd, PACKAGE_CMD_TIMEOUT)
+        .ok_or_else(|| {
+            format!(
+                "Command `{} {}` timed out after {}s or failed to launch",
+                chosen_prog,
+                args.join(" "),
+                PACKAGE_CMD_TIMEOUT.as_secs()
+            )
+        })?;
 
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();

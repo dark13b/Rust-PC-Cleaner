@@ -136,9 +136,12 @@ pub fn validate_android_cleanup_path(raw: &str) -> Result<String, String> {
         return Err("Cleanup targets must be specific files, not directory roots".to_string());
     }
 
-    let allowed = ALLOWED_ANDROID_SUBDIRS
-        .iter()
-        .any(|prefix| rel.len() > prefix.len() && rel[..prefix.len()].eq_ignore_ascii_case(prefix));
+    let allowed = ALLOWED_ANDROID_SUBDIRS.iter().any(|prefix| {
+        rel.len() > prefix.len()
+            && rel
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
     if !allowed {
         return Err(format!(
             "Path '/sdcard/{}' is outside allowed user media/downloads cleanup folders",
@@ -276,6 +279,94 @@ pub fn find_duplicate_media_candidates(files: &[AndroidMediaFile]) -> Vec<Androi
     groups
 }
 
+/// Parses on-device `sha256sum` output (`<64-hex>  <path>` or `<64-hex> *<path>`) into `path -> digest`.
+pub fn parse_sha256sum_output(output: &str) -> HashMap<String, String> {
+    let mut hashes = HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 66 {
+            continue;
+        }
+        let Some(hex) = trimmed.get(..64) else {
+            continue;
+        };
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(rest) = trimmed.get(64..) else {
+            continue;
+        };
+        let path = if let Some(p) = rest.strip_prefix("  ") {
+            p
+        } else if let Some(p) = rest.strip_prefix(" *") {
+            p
+        } else if let Some(p) = rest.strip_prefix(' ') {
+            p.trim_start()
+        } else {
+            continue;
+        };
+        if !path.is_empty() {
+            hashes.insert(path.to_string(), hex.to_ascii_lowercase());
+        }
+    }
+    hashes
+}
+
+/// Filters candidate duplicate groups using verified content hashes (fail-closed: files without
+/// a matching hash are dropped so same-name/same-size distinct media is never flagged as duplicate).
+pub fn filter_verified_duplicates(
+    candidates: Vec<AndroidDuplicateGroup>,
+    hashes: &HashMap<String, String>,
+) -> Vec<AndroidDuplicateGroup> {
+    let mut verified = Vec::new();
+    for group in candidates {
+        let mut by_hash: HashMap<&str, Vec<String>> = HashMap::new();
+        for p in group.paths {
+            if let Some(digest) = hashes.get(&p) {
+                by_hash.entry(digest.as_str()).or_default().push(p);
+            }
+        }
+        for (_, mut paths) in by_hash {
+            if paths.len() < 2 {
+                continue;
+            }
+            paths.sort();
+            let reclaimable_bytes = group.size_bytes.saturating_mul((paths.len() - 1) as u64);
+            verified.push(AndroidDuplicateGroup {
+                name: group.name.clone(),
+                size_bytes: group.size_bytes,
+                paths,
+                reclaimable_bytes,
+            });
+        }
+    }
+    verified.sort_by_key(|a| std::cmp::Reverse(a.reclaimable_bytes));
+    verified
+}
+
+fn verify_android_duplicates_via_sha256(
+    clean_serial: &str,
+    candidates: Vec<AndroidDuplicateGroup>,
+) -> Vec<AndroidDuplicateGroup> {
+    let mut hashes = HashMap::new();
+    for group in &candidates {
+        let safe_paths: Vec<String> = group
+            .paths
+            .iter()
+            .filter_map(|p| validate_android_cleanup_path(p).ok())
+            .collect();
+        if safe_paths.len() < 2 {
+            continue;
+        }
+        let quoted: Vec<String> = safe_paths.iter().map(|p| format!("'{}'", p)).collect();
+        let shell_cmd = format!("sha256sum -- {} 2>/dev/null || true", quoted.join(" "));
+        if let Ok(out) = run_adb(&["-s", clean_serial, "shell", &shell_cmd]) {
+            hashes.extend(parse_sha256sum_output(&out));
+        }
+    }
+    filter_verified_duplicates(candidates, &hashes)
+}
+
 fn run_adb(args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("adb");
     cmd.args(args);
@@ -285,13 +376,13 @@ fn run_adb(args: &[&str]) -> Result<String, String> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "ADB (`adb`) not found on PATH. Install Android Platform-Tools to use ADB Companion Mode."
-                .to_string()
-        } else {
-            format!("Failed to run adb: {}", e)
-        }
+    let output = crate::project_guard::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(20),
+    )
+    .ok_or_else(|| {
+        "ADB (`adb`) not found on PATH or timed out after 20s. Install Android Platform-Tools and check USB authorization."
+            .to_string()
     })?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -340,7 +431,8 @@ pub fn scan_android_storage(serial: &str) -> Result<AndroidStorageReport, String
     ])
     .unwrap_or_default();
     let media_files = parse_stat_lines(&media_out);
-    let duplicate_media = find_duplicate_media_candidates(&media_files);
+    let duplicate_candidates = find_duplicate_media_candidates(&media_files);
+    let duplicate_media = verify_android_duplicates_via_sha256(&clean_serial, duplicate_candidates);
 
     Ok(AndroidStorageReport {
         serial: clean_serial,
@@ -513,5 +605,48 @@ R58M123456A            device product:beyond1 model:SM_G973F device:beyond1 tran
         assert_eq!(out.allowed_paths, vec!["/sdcard/Download/old.apk"]);
         assert_eq!(out.blocked_paths.len(), 1);
         assert_eq!(out.removed_count, 0);
+    }
+
+    #[test]
+    fn sys11_non_ascii_paths_do_not_panic_and_sha256_filters_false_duplicates() {
+        // Multi-byte UTF-8 paths where byte offsets split characters must never panic
+        assert!(validate_android_cleanup_path("/sdcard/下载/фото.jpg").is_err());
+        assert!(validate_android_cleanup_path("/sdcard/Download/фото_2026.jpg").is_ok());
+
+        let candidates = find_duplicate_media_candidates(&[
+            AndroidMediaFile {
+                path: "/sdcard/Download/IMG_0001.JPG".to_string(),
+                name: "IMG_0001.JPG".to_string(),
+                size_bytes: 1_500_000,
+            },
+            AndroidMediaFile {
+                path: "/sdcard/DCIM/IMG_0001.JPG".to_string(),
+                name: "IMG_0001.JPG".to_string(),
+                size_bytes: 1_500_000,
+            },
+            AndroidMediaFile {
+                path: "/sdcard/Pictures/IMG_0001.JPG".to_string(),
+                name: "IMG_0001.JPG".to_string(),
+                size_bytes: 1_500_000,
+            },
+        ]);
+        assert_eq!(candidates.len(), 1);
+
+        let sha_out = concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /sdcard/Download/IMG_0001.JPG\n",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /sdcard/DCIM/IMG_0001.JPG\n",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa */sdcard/Pictures/IMG_0001.JPG\n",
+        );
+        let hashes = parse_sha256sum_output(sha_out);
+        let verified = filter_verified_duplicates(candidates, &hashes);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(
+            verified[0].paths,
+            vec![
+                "/sdcard/Download/IMG_0001.JPG".to_string(),
+                "/sdcard/Pictures/IMG_0001.JPG".to_string(),
+            ]
+        );
+        assert_eq!(verified[0].reclaimable_bytes, 1_500_000);
     }
 }

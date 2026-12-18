@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles, RefreshCw, Trash2, ShieldCheck, Archive, RotateCcw,
   FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen, Download,
@@ -15,7 +15,8 @@ import {
   filterPrecisionItems,
 } from '../components/PrecisionFilterBar';
 import {
-  OrganizerFileInput, OrganizerMode, OrganizerPlannedMove, buildOrganizerMovePlan,
+  OrganizerFileInput, OrganizerMode, buildOrganizerMovePlan,
+  buildSafeOrganizerScript, isSafeOrganizerFolderName,
 } from '../utils/organizerPlan';
 
 interface CleanersPageProps {
@@ -58,15 +59,25 @@ export function CleanersPanel({
   const [plan, setPlan] = useState<(CleanupPlan & { total_mb: number }) | null>(null);
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState<any>(null);
+  const executingRef = useRef(false);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scanSeqRef = useRef(0);
 
   const scan = async (age = minAgeDays) => {
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const seq = ++scanSeqRef.current;
     setLoading(true);
     setError(null);
     setPlan(null);
     try {
-      const res = await apiFetch(`/api/cleaners/scan?min_age_days=${encodeURIComponent(age)}`);
+      const res = await apiFetch(`/api/cleaners/scan?min_age_days=${encodeURIComponent(age)}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: AllCleanersReport = await res.json();
+      if (controller.signal.aborted || seq !== scanSeqRef.current) return;
       setReport(data);
       onReportChange?.(data);
       const initial = new Set<string>();
@@ -79,14 +90,20 @@ export function CleanersPanel({
       });
       setSelectedIds(initial);
     } catch (e: any) {
+      if (controller.signal.aborted || seq !== scanSeqRef.current || e?.name === 'AbortError') return;
       setError(e?.message || 'Failed to scan cleaners');
     } finally {
-      setLoading(false);
+      if (seq === scanSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     void scan();
+    return () => {
+      scanAbortRef.current?.abort();
+    };
   }, []);
 
   const allItems: CleanerItem[] = useMemo(
@@ -116,6 +133,11 @@ export function CleanersPanel({
   const selectedItems = useMemo(
     () => allItems.filter((it) => selectedIds.has(it.id) && !it.info_only && !it.blocked_reason),
     [allItems, selectedIds]
+  );
+
+  const hiddenSelectedItems = useMemo(
+    () => selectedItems.filter((it) => !filteredItemIdSet.has(it.id)),
+    [selectedItems, filteredItemIdSet]
   );
 
   const selectedBytes = useMemo(
@@ -151,9 +173,10 @@ export function CleanersPanel({
   };
 
   const executePlan = async () => {
-    if (!plan || executing) return;
+    if (!plan || executing || executingRef.current) return;
     const approvedIds = plan.items.filter(isEligibleRecycleItem).map((item) => item.id);
     if (!approvedIds.length) return;
+    executingRef.current = true;
     setExecuting(true);
     setError(null);
     try {
@@ -178,6 +201,7 @@ export function CleanersPanel({
     } catch (e: any) {
       setError(e?.message || 'Cleanup execution failed');
     } finally {
+      executingRef.current = false;
       setExecuting(false);
     }
   };
@@ -286,18 +310,46 @@ export function CleanersPanel({
               items={precisionItems}
               selectedIds={selectedIds}
               filter={precisionFilter}
-              onChangeFilter={setPrecisionFilter}
+              onChangeFilter={(nextFilter) => {
+                setPlan(null);
+                setPrecisionFilter(nextFilter);
+              }}
               onSelectMatching={(ids) => {
+                setPlan(null);
                 const next = new Set(selectedIds);
                 ids.forEach((id) => next.add(id));
                 setSelectedIds(next);
               }}
               onDeselectMatching={(ids) => {
+                setPlan(null);
                 const next = new Set(selectedIds);
                 ids.forEach((id) => next.delete(id));
                 setSelectedIds(next);
               }}
             />
+
+            {hiddenSelectedItems.length > 0 && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+              >
+                <span>
+                  {hiddenSelectedItems.length} selected cleaner item(s) are currently hidden by your filter and would still be included in a cleanup plan.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlan(null);
+                    const next = new Set(selectedIds);
+                    hiddenSelectedItems.forEach((it) => next.delete(it.id));
+                    setSelectedIds(next);
+                  }}
+                  className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  Deselect hidden ({hiddenSelectedItems.length})
+                </button>
+              </div>
+            )}
 
             {/* Two-step Server Plan Confirmation Card */}
             {plan && (
@@ -660,12 +712,15 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
 /* ==================== #62 SMART FOLDER ORGANIZER PANEL ==================== */
 export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string) => void }) {
   const [targetDir, setTargetDir] = useState('');
+  const [inspectedDir, setInspectedDir] = useState('');
   const [mode, setMode] = useState<OrganizerMode>('category');
   const [keywordPrefix, setKeywordPrefix] = useState('');
   const [keywordFolder, setKeywordFolder] = useState('ProjectFiles');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<OrganizerFileInput[]>([]);
+  const [existingDestPaths, setExistingDestPaths] = useState<string[]>([]);
+  const keywordFolderValid = isSafeOrganizerFolderName(keywordFolder);
 
   const inspectFolder = async (dirPath: string) => {
     const trimmed = dirPath.trim();
@@ -682,7 +737,8 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
       if (!res.ok || !data.exists || !data.is_dir) {
         throw new Error(data.error || data.note || 'Folder not found or not a directory');
       }
-      const directFiles: OrganizerFileInput[] = (data.children || [])
+      const children = Array.isArray(data.children) ? data.children : [];
+      const directFiles: OrganizerFileInput[] = children
         .filter((c: any) => !c.is_dir)
         .map((c: any) => ({
           name: c.name,
@@ -690,9 +746,35 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           sizeBytes: Number(c.size_bytes || 0),
           mtime: c.mtime,
         }));
+      // Inspect existing direct subfolders (bounded to 20) so collision renaming accounts for
+      // files already inside destination buckets (Documents/, Images/, YYYY/MM/, etc.).
+      const subdirs = children.filter((c: any) => c.is_dir && c.path).slice(0, 20);
+      const subExisting: string[] = [];
+      await Promise.all(
+        subdirs.map(async (sub: any) => {
+          try {
+            const subRes = await apiFetch('/api/inspect-path', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: sub.path }),
+            });
+            if (!subRes.ok) return;
+            const subData = await subRes.json();
+            for (const entry of subData.children || []) {
+              if (entry?.path) subExisting.push(String(entry.path));
+            }
+          } catch {
+            // best-effort; runtime script also checks Test-Path -LiteralPath
+          }
+        })
+      );
+      setInspectedDir(trimmed);
       setFiles(directFiles);
+      setExistingDestPaths(subExisting);
     } catch (e: any) {
+      setInspectedDir('');
       setFiles([]);
+      setExistingDestPaths([]);
       setError(e?.message || 'Failed to inspect folder');
     } finally {
       setLoading(false);
@@ -700,37 +782,31 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
   };
 
   const plannedMoves = useMemo(() => {
-    if (!targetDir.trim() || files.length === 0) return [];
-    return buildOrganizerMovePlan(files, {
-      mode,
-      targetRoot: targetDir.trim(),
-      keywordPrefix,
-      keywordFolder,
-    });
-  }, [files, targetDir, mode, keywordPrefix, keywordFolder]);
+    if (!inspectedDir || files.length === 0) return [];
+    if (mode === 'keyword' && !keywordFolderValid) return [];
+    return buildOrganizerMovePlan(
+      files,
+      {
+        mode,
+        targetRoot: inspectedDir,
+        keywordPrefix,
+        keywordFolder,
+      },
+      existingDestPaths
+    );
+  }, [files, existingDestPaths, inspectedDir, mode, keywordPrefix, keywordFolder, keywordFolderValid]);
 
   const exportMoveScript = () => {
     if (plannedMoves.length === 0) return;
-    const lines = [
-      '# ATLAS Smart Folder Organizer — Dry-Run PowerShell Move Script',
-      '# Review before running. Uses -WhatIf by default; remove -WhatIf to apply.',
-      '',
-      ...plannedMoves.flatMap((m) => {
-        const destDir = m.destPath.replace(/[\\/][^\\/]+$/, '');
-        return [
-          `New-Item -ItemType Directory -Force -Path '${destDir.replace(/'/g, "''")}' | Out-Null`,
-          `Move-Item -LiteralPath '${m.sourcePath.replace(/'/g, "''")}' -Destination '${m.destPath.replace(/'/g, "''")}' -WhatIf`,
-        ];
-      }),
-    ];
-    const blob = new Blob([lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+    const script = buildSafeOrganizerScript(plannedMoves);
+    const blob = new Blob([script], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = 'atlas_organizer_plan.ps1';
     a.click();
     URL.revokeObjectURL(url);
-    onToast?.(`Exported PowerShell dry-run script for ${plannedMoves.length} move(s)`);
+    onToast?.(`Exported safe PowerShell dry-run script for ${plannedMoves.length} move(s)`);
   };
 
   return (
@@ -745,7 +821,13 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
             type="text"
             aria-label="Target folder to organize"
             value={targetDir}
-            onChange={(e) => setTargetDir(e.target.value)}
+            onChange={(e) => {
+              setTargetDir(e.target.value);
+              setInspectedDir('');
+              setFiles([]);
+              setExistingDestPaths([]);
+              setError(null);
+            }}
             placeholder="e.g. C:\Users\You\Downloads or C:\Users\You\Desktop"
             className="flex-1 min-w-[220px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
@@ -807,6 +889,11 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
               className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono"
               dir="ltr"
             />
+            {!keywordFolderValid && (
+              <span role="alert" className="w-full text-[11px] font-medium text-rose-700">
+                Subfolder must be a single folder name without path separators, colons, or &quot;..&quot;.
+              </span>
+            )}
           </div>
         )}
 

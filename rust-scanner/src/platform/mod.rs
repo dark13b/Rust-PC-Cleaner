@@ -8,6 +8,187 @@ pub mod tray;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Resolves a Windows built-in executable strictly under `%SystemRoot%\System32`
+/// via `GetSystemDirectoryW` to prevent PATH / application-directory hijacking.
+#[cfg(target_os = "windows")]
+pub fn resolve_system32_exe(rel_exe: &str) -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sys_dir = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else if len >= buf.len() {
+        let mut big = vec![0u16; len + 1];
+        let len2 = unsafe { GetSystemDirectoryW(big.as_mut_ptr(), big.len() as u32) } as usize;
+        if len2 > 0 && len2 < big.len() {
+            PathBuf::from(String::from_utf16_lossy(&big[..len2]))
+        } else {
+            fallback_system32_dir()
+        }
+    } else {
+        fallback_system32_dir()
+    };
+    sys_dir.join(rel_exe)
+}
+
+#[cfg(target_os = "windows")]
+fn fallback_system32_dir() -> PathBuf {
+    std::env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| PathBuf::from(v).join("System32"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+}
+
+/// Expands Windows `%VAR%` environment variables using `ExpandEnvironmentStringsW`.
+#[cfg(target_os = "windows")]
+pub fn expand_env_strings_win(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
+    }
+    let wide: Vec<u16> = input.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return input.to_string();
+    }
+    let mut dst = vec![0u16; needed as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), dst.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return input.to_string();
+    }
+    let end = dst
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or((written as usize).saturating_sub(1));
+    String::from_utf16_lossy(&dst[..end])
+}
+
+/// Decodes Windows ANSI (`CP_ACP`) bytes into a UTF-8 `String` via `MultiByteToWideChar`.
+#[cfg(target_os = "windows")]
+pub fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            CodePage: u32,
+            dwFlags: u32,
+            lpMultiByteStr: *const u8,
+            cbMultiByte: i32,
+            lpWideCharStr: *mut u16,
+            cchWideChar: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    let Ok(in_len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).to_string();
+    };
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), in_len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), in_len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+/// Runs a command with piped stdin bytes and a hard wall-clock timeout, killing hung children.
+pub(crate) fn run_command_with_stdin_timeout(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<Output, String> {
+    use std::io::{Read, Write};
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn process: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_bytes);
+    }
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Missing child stdout pipe".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Missing child stderr pipe".to_string())?;
+
+    const MAX_CAPTURE: u64 = 4 * 1024 * 1024;
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(MAX_CAPTURE).read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.take(MAX_CAPTURE).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("Process timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Process wait failed: {}", e));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

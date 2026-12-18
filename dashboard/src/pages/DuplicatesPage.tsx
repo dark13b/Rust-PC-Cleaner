@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronRight, ChevronDown, Trash2, RefreshCw, Eye, EyeOff, FolderOpen,
   ArrowUpDown, CheckSquare, Wand2, SlidersHorizontal,
@@ -46,6 +46,15 @@ export function DuplicatesPage({
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(80);
+
+  // Clear stale selections whenever duplicate scan data refreshes (UI-06)
+  useEffect(() => {
+    setSelectedCopies({});
+    setPreferredKeepers({});
+    setActiveSmartRule(null);
+    setLiveExists({});
+  }, [dups.generated_at, dups.verified_groups]);
 
   const dupFolderGroups: DuplicateFolderGroup[] = dups.duplicate_folders || [];
 
@@ -74,12 +83,18 @@ export function DuplicatesPage({
     return sorted;
   }, [dups.verified_groups, ignoredSet, sortBy, sortDir]);
 
+  const displayedGroups = useMemo(
+    () => visibleGroups.slice(0, visibleLimit),
+    [visibleGroups, visibleLimit]
+  );
+
   // A preset can retain a different copy than the scanner recommended. Every
-  // selection path and the final submitted list must use the same live keeper.
+  // selection path and the final submitted list must use the same live keeper,
+  // scoped strictly to displayedGroups so hidden groups beyond pagination are never silently selected (UI-06).
   const selectable = useMemo(() => {
     const candidates = new Set<string>();
     const protectedPaths = new Set<string>();
-    for (const group of visibleGroups) {
+    for (const group of displayedGroups) {
       const live = (group.files || []).filter((file: DuplicateFileEntry) => file.path && liveExists[file.path] !== false);
       const preferred = preferredKeepers[group.hash_sha256];
       const keeper = live.find((file: DuplicateFileEntry) => file.path === preferred)
@@ -91,16 +106,16 @@ export function DuplicatesPage({
     }
     for (const path of protectedPaths) candidates.delete(path);
     return candidates;
-  }, [visibleGroups, liveExists, preferredKeepers]);
+  }, [displayedGroups, liveExists, preferredKeepers]);
 
   const selectedCopies = useMemo(() => Object.fromEntries(
     Object.entries(requestedCopies).filter(([path, selected]) => selected && selectable.has(path))
   ), [requestedCopies, selectable]);
 
-  // Unique folders containing at least one selectable copy
+  // Unique folders containing at least one selectable copy (within displayed groups)
   const duplicateFolders = useMemo(() => {
     const counts = new Map<string, number>();
-    visibleGroups.forEach((g: any) => {
+    displayedGroups.forEach((g: any) => {
       (g.files || []).forEach((f: any) => {
         if (selectable.has(f.path)) {
           const dir = parentFolderOf(f.path);
@@ -111,14 +126,14 @@ export function DuplicatesPage({
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 60);
-  }, [visibleGroups, selectable]);
+  }, [displayedGroups, selectable]);
 
   const selectAllInFolder = () => {
     if (!folderPick) return;
     const prefix = folderPick.toLowerCase();
     const next = { ...selectedCopies };
     let added = 0;
-    visibleGroups.forEach((g: any) => {
+    displayedGroups.forEach((g: any) => {
       const files = g.files || [];
       // Safety invariant: always leave at least one copy unselected per group
       const candidates = files.filter((f: any) => {
@@ -142,7 +157,7 @@ export function DuplicatesPage({
   const selectedList = Object.entries(selectedCopies).filter(([, v]) => v).map(([k]) => k);
 
   const applySmartPreset = (rule: SmartDuplicateRule) => {
-    const res = applySmartDuplicateRule(visibleGroups, rule, {
+    const res = applySmartDuplicateRule(displayedGroups, rule, {
       preferredFolder: folderPick || undefined,
       liveExists,
     });
@@ -150,14 +165,14 @@ export function DuplicatesPage({
     setActiveSmartRule(rule);
     setSelectedCopies(res.selectedPaths);
     onToast?.(
-      `Smart rule "${rule.replace(/_/g, ' ')}" selected ${res.totalSelected} redundant copy/copies (~${res.totalRecoverableMb} MB); at least 1 copy kept per group.`
+      `Smart rule "${rule.replace(/_/g, ' ')}" selected ${res.totalSelected} redundant copy/copies (~${res.totalRecoverableMb} MB) across ${displayedGroups.length} visible group(s); at least 1 copy kept per group.`
     );
   };
 
   const dupPrecisionItems: PrecisionFilterItem[] = useMemo(() => {
     const now = Date.now();
     const list: PrecisionFilterItem[] = [];
-    visibleGroups.forEach((g: any) => {
+    displayedGroups.forEach((g: any) => {
       (g.files || []).forEach((f: any) => {
         if (selectable.has(f.path)) {
           const mtimeMs = f.mtime ? Date.parse(f.mtime) : NaN;
@@ -173,7 +188,7 @@ export function DuplicatesPage({
       });
     });
     return list;
-  }, [visibleGroups, selectable]);
+  }, [displayedGroups, selectable]);
 
   const selectedCopiesSet = useMemo(() => new Set(selectedList), [selectedList]);
 
@@ -452,7 +467,7 @@ export function DuplicatesPage({
           </div>
 
           <div className="space-y-3">
-            {visibleGroups.slice(0, 80).map((g: any) => {
+            {displayedGroups.map((g: any) => {
               const isOpen = !!expanded[g.hash_sha256];
               const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
               return (
@@ -498,7 +513,7 @@ export function DuplicatesPage({
                   </div>
                   {isOpen && (
                     <div className="border-t border-slate-100 bg-slate-50/40 p-4 space-y-2">
-                      {g.files.map((f: any) => {
+                      {(g.files || []).map((f: any) => {
                         const gone = liveExists[f.path] === false;
                         return (
                           <div
@@ -564,6 +579,29 @@ export function DuplicatesPage({
                 </div>
               );
             })}
+            {visibleGroups.length > displayedGroups.length && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
+                <span>
+                  Showing {displayedGroups.length} of {visibleGroups.length} duplicate groups (bulk actions apply only to visible groups).
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((n) => n + 80)}
+                    className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+                  >
+                    Show 80 more
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit(visibleGroups.length)}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Show all ({visibleGroups.length})
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </>
       )}

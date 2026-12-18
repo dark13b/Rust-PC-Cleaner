@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,10 +15,13 @@ import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import {
   BootDurationInfo,
+  CleanupPlan,
   LeftoverScanResult,
   RegBackupResult,
   StartupEntry,
   StartupOverview,
+  isEligibleRecycleItem,
+  parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
 
@@ -129,6 +132,7 @@ export function StartupManagerPanel({
           scope: entry.scope,
           name: entry.name,
           enable: nextEnabled,
+          confirmed: true,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -168,7 +172,7 @@ export function StartupManagerPanel({
       const res = await apiFetch('/api/startup/undo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item_id: lastToggle.itemId }),
+        body: JSON.stringify({ item_id: lastToggle.itemId, confirmed: true }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
@@ -388,11 +392,10 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const [scanResult, setScanResult] = useState<LeftoverScanResult | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [buildingPlan, setBuildingPlan] = useState(false);
-  const [plan, setPlan] = useState<{
-    plan_id: string;
-    items: Array<{ id: string; target: string; size_mb?: number }>;
-  } | null>(null);
+  const [plan, setPlan] = useState<CleanupPlan | null>(null);
   const [recycling, setRecycling] = useState(false);
+  const launchingRef = useRef(false);
+  const recyclingRef = useRef(false);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
     failed: number;
@@ -436,6 +439,9 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
     if (!target) return;
     setErrorMsg(null);
     setLaunchInfo(null);
+    setLaunching(false);
+    launchingRef.current = false;
+    recyclingRef.current = false;
     setScanResult(null);
     setSelectedPaths(new Set());
     setPlan(null);
@@ -444,34 +450,52 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
     setConfirmRemoveKey(null);
     setRemovedKeys({});
 
-    if (target.mode === 'uninstall' && target.registry_hive && target.registry_subkey) {
-      setLaunching(true);
-      apiFetch('/api/apps/uninstall', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          hive: target.registry_hive,
-          subkey: target.registry_subkey,
-        }),
-      })
-        .then(async (res) => {
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.error) {
-            throw new Error(data.error || `HTTP ${res.status}`);
-          }
-          setLaunchInfo({
-            display_name: data.display_name || target.name,
-            stripped_silent_flags: data.stripped_silent_flags || [],
-          });
-        })
-        .catch((e: any) => setErrorMsg(e?.message || 'Failed to launch uninstaller'))
-        .finally(() => setLaunching(false));
-    } else if (target.mode === 'leftovers') {
+    if (target.mode === 'leftovers') {
       runLeftoverScan(target.name, target.publisher);
     } else if (target.mode === 'orphans') {
       runLeftoverScan('', undefined);
     }
   }, [target, runLeftoverScan]);
+
+  const handleConfirmUninstall = async () => {
+    if (
+      !target ||
+      target.mode !== 'uninstall' ||
+      !target.registry_hive ||
+      !target.registry_subkey ||
+      launchingRef.current ||
+      launchInfo
+    ) {
+      return;
+    }
+    launchingRef.current = true;
+    setLaunching(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch('/api/apps/uninstall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hive: target.registry_hive,
+          subkey: target.registry_subkey,
+          confirmed: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setLaunchInfo({
+        display_name: data.display_name || target.name,
+        stripped_silent_flags: data.stripped_silent_flags || [],
+      });
+    } catch (e: any) {
+      setErrorMsg(e?.message || 'Failed to launch uninstaller');
+    } finally {
+      launchingRef.current = false;
+      setLaunching(false);
+    }
+  };
 
   useEffect(() => {
     if (!target) return;
@@ -485,6 +509,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   if (!target) return null;
 
   const togglePath = (p: string) => {
+    setPlan(null);
     setSelectedPaths((prev) => {
       const next = new Set(prev);
       if (next.has(p)) next.delete(p);
@@ -495,7 +520,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
 
   const handleBuildPlan = async () => {
     const paths = Array.from(selectedPaths);
-    if (paths.length === 0) return;
+    if (paths.length === 0 || buildingPlan) return;
     setBuildingPlan(true);
     setErrorMsg(null);
     try {
@@ -504,14 +529,12 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paths }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.error) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+      const raw = await res.json().catch(() => ({}));
+      if (!res.ok || raw.error) {
+        throw new Error(raw.error || `HTTP ${res.status}`);
       }
-      setPlan({
-        plan_id: data.plan_id,
-        items: data.items || [],
-      });
+      const parsed = parseCleanupPlan(raw);
+      setPlan(parsed);
     } catch (e: any) {
       setErrorMsg(e?.message || 'Failed to build recycle plan');
     } finally {
@@ -519,8 +542,11 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
     }
   };
 
+  const eligiblePlanItems = plan ? plan.items.filter(isEligibleRecycleItem) : [];
+
   const handleConfirmRecycle = async () => {
-    if (!plan || plan.items.length === 0) return;
+    if (!plan || eligiblePlanItems.length === 0 || recyclingRef.current) return;
+    recyclingRef.current = true;
     setRecycling(true);
     setErrorMsg(null);
     try {
@@ -530,7 +556,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
         body: JSON.stringify({
           confirmed: true,
           plan_id: plan.plan_id,
-          item_ids: plan.items.map((it) => it.id),
+          item_ids: eligiblePlanItems.map((it) => it.id),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -546,6 +572,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
     } catch (e: any) {
       setErrorMsg(e?.message || 'Recycle execution failed');
     } finally {
+      recyclingRef.current = false;
       setRecycling(false);
     }
   };
@@ -640,10 +667,43 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
             </div>
           )}
 
-          {/* Uninstall launched notice */}
-          {launching && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-blue-900">
-              {t('ws9.scanning')}
+          {/* Explicit Uninstall Confirmation Gate (UI-05) */}
+          {target.mode === 'uninstall' && !launchInfo && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3 text-amber-950">
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <div className="font-bold text-xs">
+                    Confirm launching native uninstaller for &ldquo;{target.name}&rdquo;
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    ATLAS will visibly run this application&apos;s Windows uninstaller (silent flags stripped). Review the registry source below before proceeding.
+                  </p>
+                  {target.registry_hive && target.registry_subkey && (
+                    <div className="font-mono text-[10px] text-amber-900 break-all" dir="ltr">
+                      {target.registry_hive}\...\Uninstall\{target.registry_subkey}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmUninstall}
+                  disabled={launching}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {launching ? t('ws9.scanning') : 'Confirm & Launch Uninstaller'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {t('ws9.cancel')}
+                </button>
+              </div>
             </div>
           )}
 
@@ -700,7 +760,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">
-                        {t('ws9.filesSectionTitle')} ({scanResult.files.length})
+                        {t('ws9.filesSectionTitle')} ({(scanResult.files || []).length})
                       </h3>
                       <p className="text-[11px] text-slate-500">{t('ws9.filesSectionSub')}</p>
                     </div>
@@ -728,13 +788,16 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                       <p className="text-[11px] text-amber-900">
                         {t('ws9.planReadySub', {
                           id: plan.plan_id,
-                          count: plan.items.length,
+                          count: eligiblePlanItems.length,
                         })}
                       </p>
                       <ul className="max-h-28 overflow-y-auto space-y-1 font-mono text-[10px] text-amber-950">
                         {plan.items.map((it) => (
                           <li key={it.id} dir="ltr" className="truncate rtl:text-right">
                             • {it.target}
+                            {!isEligibleRecycleItem(it) && (
+                              <span className="text-rose-700"> · {it.blocked_reason || 'Unavailable'}</span>
+                            )}
                           </li>
                         ))}
                       </ul>
@@ -742,7 +805,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                         <button
                           type="button"
                           onClick={handleConfirmRecycle}
-                          disabled={recycling}
+                          disabled={recycling || eligiblePlanItems.length === 0}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -759,13 +822,13 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                     </div>
                   )}
 
-                  {scanResult.files.length === 0 ? (
+                  {(scanResult.files || []).length === 0 ? (
                     <p className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-slate-500">
                       {t('ws9.filesEmpty')}
                     </p>
                   ) : (
                     <div className="space-y-2">
-                      {scanResult.files.map((f) => {
+                      {(scanResult.files || []).map((f) => {
                         const checked = selectedPaths.has(f.path);
                         return (
                           <label
@@ -823,18 +886,18 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
               <section className="space-y-2.5 pt-2 border-t border-slate-200">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    {t('ws9.regSectionTitle')} ({scanResult.registry_keys.length})
+                    {t('ws9.regSectionTitle')} ({(scanResult.registry_keys || []).length})
                   </h3>
                   <p className="text-[11px] text-slate-500">{t('ws9.regSectionSub')}</p>
                 </div>
 
-                {scanResult.registry_keys.length === 0 ? (
+                {(scanResult.registry_keys || []).length === 0 ? (
                   <p className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-slate-500">
                     {t('ws9.regEmpty')}
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {scanResult.registry_keys.map((rk) => {
+                    {(scanResult.registry_keys || []).map((rk) => {
                       const keyId = `${rk.hive}:${rk.subkey}`;
                       const backup = regBackups[keyId];
                       const removedBackupPath = removedKeys[keyId];
@@ -900,7 +963,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                 onClick={() =>
                                   downloadTextFile(
                                     backup.content,
-                                    `${rk.hive}_${rk.subkey}.reg`
+                                    `${rk.hive}_${rk.subkey}`.replace(/[^a-zA-Z0-9._-]/g, '_') + '.reg'
                                   )
                                 }
                                 className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"

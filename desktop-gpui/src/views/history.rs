@@ -1,5 +1,5 @@
 use super::primitives::{
-    bento_card, card_header, pill_badge, primary_button, subtle_button, BadgeTone,
+    bento_card, card_header, pill_badge, primary_button, secondary_button, subtle_button, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::theme::{format_bytes, ThemePalette};
@@ -24,8 +24,11 @@ pub(super) fn render_history(
     } else {
         for (s_idx, session) in h.sessions.iter().enumerate() {
             let sid = session.session_id.clone();
+            let sid_toggle = session.session_id.clone();
+            let is_expanded = app.history_expanded_sessions.contains(&session.session_id);
+            let item_limit = if is_expanded { session.items.len() } else { 10 };
             let mut items_box = div().flex().flex_col().gap(px(6.0));
-            for (i_idx, item) in session.items.iter().take(10).enumerate() {
+            for (i_idx, item) in session.items.iter().take(item_limit).enumerate() {
                 let iid = item.item_id.clone();
                 items_box = items_box.child(
                     div()
@@ -80,6 +83,39 @@ pub(super) fn render_history(
                                 )),
                             )
                         }),
+                );
+            }
+
+            if session.items.len() > 10 {
+                items_box = items_box.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(4.0))
+                        .child(div().text_xs().text_color(p.text_muted).child(if is_expanded {
+                            format!("Showing all {} items in session", session.items.len())
+                        } else {
+                            format!(
+                                "Showing 10 of {} items (expand to inspect or restore remaining items)",
+                                session.items.len()
+                            )
+                        }))
+                        .child(
+                            secondary_button(
+                                format!("hist-expand-{}", s_idx),
+                                if is_expanded {
+                                    "Show fewer".to_string()
+                                } else {
+                                    format!("Show all {} items", session.items.len())
+                                },
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_history_session_expanded(&sid_toggle, cx);
+                            })),
+                        ),
                 );
             }
 

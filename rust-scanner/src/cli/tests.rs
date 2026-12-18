@@ -677,3 +677,115 @@ fn mcp_compact_duplicates_keep_totals_and_reduce_bytes() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn persisted_plan_rejects_tampering_and_is_single_use_on_consume() {
+    let base = make_temp_dir("atlas_plan_tamper_consume");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+
+    let victim = base.join("junk.tmp");
+    fs::write(&victim, b"temp").unwrap();
+    let stored = StoredPlan::new(
+        "plan_aabbccdd1122".to_string(),
+        "storage".to_string(),
+        "test".to_string(),
+        vec![PlannedItem {
+            id: "item_1".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "junk.tmp".to_string(),
+            target: victim.to_string_lossy().to_string(),
+            size_mb: 0.01,
+            reason: "test".to_string(),
+            risk: "safe".to_string(),
+            category: "temp".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: Some(4),
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        }],
+        &crate::safety::SafetyContext::for_data_dir(Some(&data_dir)),
+    );
+    let path = save_persisted_plan(&data_dir, &stored).expect("save signed plan");
+    assert!(load_persisted_plan(&data_dir, "plan_aabbccdd1122").is_ok());
+
+    // Tamper with persisted JSON content -> must be rejected with PLAN_TAMPERED
+    let original = fs::read_to_string(&path).unwrap();
+    let tampered = original.replace("junk.tmp", "important.docx");
+    fs::write(&path, &tampered).unwrap();
+    assert!(matches!(
+        load_persisted_plan(&data_dir, "plan_aabbccdd1122"),
+        Err((EXIT_BLOCKED, "PLAN_TAMPERED", _))
+    ));
+
+    // Restore valid signed content -> consume_persisted_plan succeeds ONCE, second call fails
+    fs::write(&path, &original).unwrap();
+    assert!(consume_persisted_plan(&data_dir, "plan_aabbccdd1122").is_ok());
+    assert!(!path.exists());
+    assert!(matches!(
+        consume_persisted_plan(&data_dir, "plan_aabbccdd1122"),
+        Err((EXIT_NOT_FOUND, "PLAN_NOT_FOUND", _))
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn prune_and_status_never_delete_unrelated_json_in_plans_dir() {
+    let base = make_temp_dir("atlas_plan_safe_prune");
+    let data_dir = base.join("data");
+    let plans = data_dir.join("plans");
+    fs::create_dir_all(&plans).unwrap();
+
+    let unrelated = plans.join("architecture_notes.json");
+    let invalid_non_atlas = plans.join("plan_deadbeef01.json");
+    fs::write(&unrelated, br#"{"title":"do not delete"}"#).unwrap();
+    fs::write(&invalid_non_atlas, br#"{"not":"an atlas plan"}"#).unwrap();
+
+    assert_eq!(count_active_persisted_plans(&data_dir), 0);
+    assert_eq!(prune_expired_persisted_plans(&data_dir), 0);
+    assert!(unrelated.exists(), "unrelated JSON must never be deleted");
+    assert!(
+        invalid_non_atlas.exists(),
+        "non-ATLAS JSON without schema marker must never be deleted"
+    );
+
+    let out = execute_cli_command(&CliCommand::Status, &data_dir, true);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert!(unrelated.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn persisted_plan_store_caps_active_files_at_max() {
+    let base = make_temp_dir("atlas_plan_cap");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+    let ctx = crate::safety::SafetyContext::for_data_dir(Some(&data_dir));
+
+    for i in 0..(MAX_PERSISTED_PLANS + 8) {
+        let plan_id = format!("plan_{:012x}", i + 1);
+        let stored = StoredPlan::new(plan_id, "storage".to_string(), "cap".to_string(), vec![], &ctx);
+        save_persisted_plan(&data_dir, &stored).unwrap();
+    }
+    assert!(count_active_persisted_plans(&data_dir) <= MAX_PERSISTED_PLANS);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_parser_rejects_flag_value_for_data_dir_and_mcp_ignores_notifications() {
+    let bad = parse_cli_args(&s(&["--data-dir", "--json", "status"]));
+    assert!(matches!(bad, Err((EXIT_USAGE, "INVALID_ARGS", _, _))));
+
+    let base = make_temp_dir("atlas_mcp_notif");
+    // Any JSON-RPC 2.0 request without an `id` is a notification and must return None
+    assert!(handle_mcp_request(&json!({"jsonrpc": "2.0", "method": "ping"}), &base).is_none());
+    assert!(
+        handle_mcp_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &base)
+            .is_none()
+    );
+    let _ = fs::remove_dir_all(&base);
+}

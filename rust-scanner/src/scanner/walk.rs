@@ -21,6 +21,26 @@ use std::sync::Mutex;
 pub(super) type ForgottenFileEntry = (u64, u64, String, String, u64, bool);
 pub(super) type ProAssetBucket = (u64, u64, u64, HashSet<String>, Vec<serde_json::Value>);
 pub(super) type ProAssetsMap = DashMap<String, Mutex<ProAssetBucket>>;
+
+const MAX_WALK_DEPTH: usize = 64;
+const MAX_BUFFERED_TOP_ITEMS: usize = 2000;
+const MAX_DUP_SIZE_BUCKETS: usize = 200_000;
+
+fn has_uproject_sibling(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten().take(256) {
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("uproject"))
+        {
+            return true;
+        }
+    }
+    false
+}
 #[derive(Clone, Debug)]
 pub(super) struct FileEntryRec {
     pub(super) path: String,
@@ -78,6 +98,9 @@ pub(super) fn walk_dir(
     active_pro_cache: Option<String>,
     ctx: &WalkCtx,
 ) {
+    if depth >= MAX_WALK_DEPTH {
+        return;
+    }
     let entries = match fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(_) => {
@@ -95,6 +118,7 @@ pub(super) fn walk_dir(
     let dir_str = dir.to_string_lossy().to_string();
     let dir_lower = dir_str.to_lowercase();
     let in_recycle = is_recycle_bin(&dir_lower);
+    let mut is_unreal_root: Option<bool> = None;
 
     let mut subdirs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut local_bytes: u64 = 0;
@@ -124,18 +148,18 @@ pub(super) fn walk_dir(
             let fname_l = entry.file_name().to_string_lossy().to_lowercase();
             let next_cache = if active_pro_cache.is_some() {
                 active_pro_cache.clone()
-            } else if !is_system_path(&dir_lower)
-                && !in_recycle
-                && matches!(
-                    fname_l.as_str(),
-                    "intermediate"
-                        | "deriveddatacache"
-                        | "saved"
-                        | "mediacache"
-                        | "media cache files"
-                )
-            {
-                Some(path.to_string_lossy().to_string())
+            } else if !is_system_path(&dir_lower) && !in_recycle {
+                let is_unreal_cache = matches!(fname_l.as_str(), "intermediate" | "deriveddatacache")
+                    && *is_unreal_root.get_or_insert_with(|| has_uproject_sibling(&dir));
+                let is_adobe_media_cache = matches!(fname_l.as_str(), "mediacache" | "media cache files")
+                    && (dir_lower.contains("\\adobe\\")
+                        || dir_lower.contains("\\premiere")
+                        || dir_lower.contains("\\after effects"));
+                if is_unreal_cache || is_adobe_media_cache {
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -145,7 +169,7 @@ pub(super) fn walk_dir(
                     .entry(dir_str.clone())
                     .or_insert_with(|| Mutex::new(HashSet::new()))
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(path.to_string_lossy().to_string());
             }
             subdirs.push((path, next_cache));
@@ -244,7 +268,7 @@ pub(super) fn walk_dir(
             let ctime = sys_time_to_unix(meta.created());
             let is_sys = is_system_path(&plower);
 
-            // Top large files (active non-recycle files >= 50 MB)
+            // Top large files (active non-recycle files >= 50 MB), bounded to prevent OOM
             if alloc_sz >= 50 * 1024 * 1024 {
                 if let Ok(mut lf) = ctx.large_files.lock() {
                     lf.push(FileEntryRec {
@@ -256,6 +280,10 @@ pub(super) fn walk_dir(
                         ext: ext.clone(),
                         cat,
                     });
+                    if lf.len() >= MAX_BUFFERED_TOP_ITEMS {
+                        lf.sort_by_key(|a| std::cmp::Reverse(a.size));
+                        lf.truncate(400);
+                    }
                 }
             }
 
@@ -289,17 +317,19 @@ pub(super) fn walk_dir(
                     };
                 }
 
-                // Duplicate candidates (deep: >= 256 KB anywhere non-system, non-.git, non-node_modules)
-                if alloc_sz >= 256 * 1024
+                // Duplicate candidates keyed by logical size (`logical_sz`, not compressed `alloc_sz`)
+                if logical_sz >= 256 * 1024
                     && !plower.contains("\\node_modules\\")
                     && !plower.contains("\\.git\\")
                     && !plower.contains("\\appdata\\local\\temp\\")
+                    && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
+                        || ctx.dup_candidates.contains_key(&logical_sz))
                 {
                     ctx.dup_candidates
-                        .entry(alloc_sz)
+                        .entry(logical_sz)
                         .or_insert_with(|| Mutex::new(Vec::new()))
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .push((pstr.clone(), mtime, ctime));
                 }
 
@@ -343,6 +373,10 @@ pub(super) fn walk_dir(
                             mtime,
                             is_prot,
                         ));
+                        if fg.len() >= MAX_BUFFERED_TOP_ITEMS {
+                            fg.sort_by_key(|a| std::cmp::Reverse(a.0));
+                            fg.truncate(300);
+                        }
                     }
                 }
 
@@ -454,7 +488,7 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                         .entry(parent_str)
                         .or_insert_with(|| Mutex::new(HashSet::new()))
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(entry.path.clone());
                 }
             }
@@ -566,6 +600,10 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                     ext: ext.clone(),
                     cat,
                 });
+                if lf.len() >= MAX_BUFFERED_TOP_ITEMS {
+                    lf.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    lf.truncate(400);
+                }
             }
         }
 
@@ -602,12 +640,14 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                 && !plower.contains("\\node_modules\\")
                 && !plower.contains("\\.git\\")
                 && !plower.contains("\\appdata\\local\\temp\\")
+                && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
+                    || ctx.dup_candidates.contains_key(&alloc_sz))
             {
                 ctx.dup_candidates
                     .entry(alloc_sz)
                     .or_insert_with(|| Mutex::new(Vec::new()))
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push((entry.path.clone(), mtime, ctime));
             }
 
@@ -650,6 +690,10 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                         mtime,
                         is_prot,
                     ));
+                    if fg.len() >= MAX_BUFFERED_TOP_ITEMS {
+                        fg.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        fg.truncate(300);
+                    }
                 }
             }
 

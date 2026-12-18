@@ -89,6 +89,7 @@ pub struct RecyclePreview {
 pub struct RecycleExecutionOutcome {
     pub succeeded_paths: Vec<String>,
     pub summary_message: String,
+    pub sync_warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,4 +104,34 @@ pub struct AtlasSnapshot {
     pub settings: AtlasSettings,
     pub ai_config: AiConfig,
     pub server_connected: bool,
+}
+
+impl AtlasSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            summary: SummarySnapshot {
+                generated_at: "Loading...".to_string(),
+                machine_name: "Local Workstation".to_string(),
+                machine_model: String::new(),
+                os_caption: "Microsoft Windows".to_string(),
+                ..SummarySnapshot::default()
+            },
+            drives: Vec::new(),
+            categories: Vec::new(),
+            largest_dirs: Vec::new(),
+            largest_files: Vec::new(),
+            duplicate_groups: Vec::new(),
+            history: HistoryResponse {
+                total_sessions: 0,
+                returned_sessions: 0,
+                last_restorable_session_id: None,
+                last_restorable_item_count: 0,
+                last_restorable_bytes: 0,
+                sessions: Vec::new(),
+            },
+            settings: AtlasSettings::default(),
+            ai_config: AiConfig::default(),
+            server_connected: false,
+        }
+    }
 }

@@ -13,6 +13,14 @@ MUTATIONS = [
      "action::receipts::tests::uncertain_effect_blocks_new_plan_and_success_allows_new_effect"),
     ("search.rs", "whole\n        .checked_mul(multiplier)", "Some(whole.wrapping_mul(multiplier))",
      "search::tests::fixed_width_limits_and_fractional_comparisons_match_integer_reference"),
+    ("server/middleware.rs",
+     't.eq_ignore_ascii_case("same-origin") || t.eq_ignore_ascii_case("none")',
+     'true',
+     "server::tests::middleware_blocks_same_site_api_and_missing_origin_on_browser_mutations"),
+    ("cli/plan_store.rs",
+     "if !mac_matches(&plan.mac, &expected_mac) {",
+     "if false {",
+     "cli::tests::persisted_plan_rejects_tampering_and_is_single_use_on_consume"),
 ]
 
 

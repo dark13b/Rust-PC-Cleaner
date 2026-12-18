@@ -53,7 +53,7 @@ export const zh: Partial<TranslationDict> = {
   'app.refreshAudit': '刷新审计',
   'app.scanning': '扫描中...',
   'app.localOnly': '127.0.0.1 · 仅限本地',
-  'app.rustReadOnly': 'Rust + 只读模式',
+  'app.rustReadOnly': '本地 · 预览保护',
   'app.commandPalette': '命令面板 (Ctrl+K)',
   'app.muteSound': '静音触感音效',
   'app.enableSound': '启用触感音效',

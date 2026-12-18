@@ -42,7 +42,7 @@ Signing `atlas-windows-x64.exe` eliminates Windows SmartScreen "Unknown publishe
    ```powershell
    signtool.exe sign `
      /fd SHA256 `
-     /tr http://timestamp.digicert.com `
+     /tr https://timestamp.digicert.com `
      /td SHA256 `
      /d "ATLAS PC Auditor & Cleaner" `
      /du "https://github.com/dark13b/Rust-PC-Cleaner" `

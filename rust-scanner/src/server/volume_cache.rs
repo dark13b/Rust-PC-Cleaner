@@ -91,7 +91,10 @@ impl CachedVolumeIndex {
                 .filter(|id| visible_entry(volume, **id).is_some())
                 .count()
         };
-        let count = derived.count - count_in(&previous.volume) + count_in(&self.volume);
+        let count = derived
+            .count
+            .saturating_sub(count_in(&previous.volume))
+            .saturating_add(count_in(&self.volume));
         let serial = self.volume.volume_serial;
         let overlay = SearchIndex::new(
             changed

@@ -53,7 +53,7 @@ export const ar: TranslationDict = {
   'app.refreshAudit': 'تحديث التدقيق',
   'app.scanning': 'جارٍ الفحص...',
   'app.localOnly': '127.0.0.1 · محلي فقط',
-  'app.rustReadOnly': 'Rust · قراءة فقط',
+  'app.rustReadOnly': 'محلي · محمي بالمعاينة',
   'app.commandPalette': 'لوحة الأوامر (Ctrl+K)',
   'app.muteSound': 'كتم المؤثرات الصوتية',
   'app.enableSound': 'تفعيل المؤثرات الصوتية',

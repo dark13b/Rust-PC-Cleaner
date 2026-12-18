@@ -230,7 +230,7 @@ fn compute_non_overlapping_total(folders: &[SnapshotFolder]) -> u64 {
         .iter()
         .filter(|f| f.depth == 0)
         .map(|f| f.bytes)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if root_sum > 0 {
         return root_sum;
     }
@@ -383,17 +383,17 @@ pub fn compute_snapshot_diff(data_dir: &Path, baseline: DiffBaseline) -> Snapsho
     let (base, note) = match baseline {
         DiffBaseline::LastScan => (&prior[prior.len() - 1], None),
         DiffBaseline::LastWeek => {
-            let target = current.created_at_unix - WEEK_SECS;
+            let target = current.created_at_unix.saturating_sub(WEEK_SECS);
             // Pick the prior snapshot closest in time to 7 days before `current`
-            // (ties prefer the older snapshot).
+            // (ties prefer the older snapshot). Uses `abs_diff` so extreme timestamps never panic.
             let chosen = prior
                 .iter()
                 .min_by_key(|s| {
-                    let dist = (s.created_at_unix - target).abs();
+                    let dist = s.created_at_unix.abs_diff(target);
                     (dist, s.created_at_unix)
                 })
                 .expect("prior is non-empty when count >= 2");
-            let span_secs = current.created_at_unix - chosen.created_at_unix;
+            let span_secs = current.created_at_unix.saturating_sub(chosen.created_at_unix);
             let note = if span_secs < WEEK_SECS - 3600 {
                 Some("No snapshot is 7 days old yet; comparing against the oldest available snapshot.".to_string())
             } else {
@@ -477,8 +477,12 @@ fn compute_diff_between(
     });
     entries.truncate(TOP_DIFF_LIMIT);
 
-    let total_delta_bytes = current.total_bytes as i64 - base.total_bytes as i64;
-    let total_positive_delta_bytes = entries.iter().map(|e| e.delta_bytes).sum();
+    let total_delta_bytes = (i128::from(current.total_bytes) - i128::from(base.total_bytes))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let total_positive_delta_bytes = entries
+        .iter()
+        .map(|e| e.delta_bytes)
+        .fold(0u64, u64::saturating_add);
 
     SnapshotDiffResponse {
         baseline: baseline.as_str().to_string(),
@@ -678,5 +682,38 @@ mod tests {
         assert!(one_diff.baseline_timestamp.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_corrupted_timestamps_and_bytes_do_not_panic() {
+        let base = StorageSnapshot {
+            id: "snap_min".to_string(),
+            created_at: "1970-01-01T00:00:00Z".to_string(),
+            created_at_unix: i64::MIN,
+            total_bytes: u64::MAX,
+            folder_count: 1,
+            folders: vec![SnapshotFolder {
+                path: r"C:\Work".to_string(),
+                bytes: 10,
+                files: 1,
+                depth: 1,
+            }],
+        };
+        let current = StorageSnapshot {
+            id: "snap_max".to_string(),
+            created_at: "2099-01-01T00:00:00Z".to_string(),
+            created_at_unix: i64::MIN + 10,
+            total_bytes: 0,
+            folder_count: 1,
+            folders: vec![SnapshotFolder {
+                path: r"C:\Work".to_string(),
+                bytes: 20,
+                files: 2,
+                depth: 1,
+            }],
+        };
+        let diff = compute_diff_between(&base, &current, DiffBaseline::LastWeek, 2, None);
+        assert!(diff.available);
+        assert_eq!(diff.total_delta_bytes, i64::MIN);
     }
 }

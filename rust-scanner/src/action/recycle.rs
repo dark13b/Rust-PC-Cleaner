@@ -1,3 +1,5 @@
+use super::duplicate_proof::RecycleLock;
+use super::receipts::{with_receipt_classified, EffectError};
 use crate::journal::{self, JournalRecord};
 use crate::safety::{
     self, canonicalize_with_winapi, check_deletable, check_deletable_with_context,
@@ -232,7 +234,19 @@ pub fn recycle_path_native(path: &str) -> Result<(), String> {
     recycle_canonical_target(&target)
 }
 
+pub(super) fn target_still_intact(target: &safety::CanonicalTarget) -> bool {
+    let Some((vol, idx, _)) = crate::scanner::query_hardlink_identity(&target.canonical_path) else {
+        return false;
+    };
+    vol == target.volume_serial && idx == target.file_index
+}
+
 pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Result<(), String> {
+    if !target_still_intact(target) {
+        return Err(
+            "Target identity or reparse state changed before Recycle Bin operation".to_string(),
+        );
+    }
     let _com = ComGuard::init()?;
 
     let aborted_permanent = Arc::new(AtomicBool::new(false));
@@ -389,14 +403,27 @@ pub fn recycle_paths_with_journal(
     plan_id: Option<&str>,
 ) -> Value {
     let session_id = journal::new_session_id();
+    let _lock = match RecycleLock::acquire() {
+        Ok(l) => l,
+        Err(msg) => {
+            return json!({
+                "session_id": session_id,
+                "moved_count": 0,
+                "failed_count": paths.len(),
+                "freed_mb": 0.0,
+                "estimated_freed_bytes": 0,
+                "measured_freed_bytes": 0,
+                "measured_freed_mb": 0.0,
+                "results": [],
+                "error": msg,
+            });
+        }
+    };
     let mut results: Vec<Value> = Vec::with_capacity(paths.len());
     let mut estimated_freed_bytes: u64 = 0;
     let mut moved_count: usize = 0;
     let mut failed_count: usize = 0;
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
     // Snapshot free disk space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
@@ -452,15 +479,24 @@ pub fn recycle_paths_with_journal(
             "recycle_file"
         };
         let canon_str = target.canonical_path.to_string_lossy().to_string();
-        match super::receipts::with_receipt(data_dir, "recycle", &canon_str, || {
-            recycle_canonical_target(&target)?;
-            let dir = data_dir.ok_or("A data directory is required for the journal")?;
+        let before_ts = journal::now_rfc3339();
+        match with_receipt_classified(data_dir, "recycle", &canon_str, || {
+            if let Err(err) = recycle_canonical_target(&target) {
+                return Err(if target_still_intact(&target) {
+                    EffectError::CleanAbort(err)
+                } else {
+                    EffectError::Uncertain(err)
+                });
+            }
+            let dir = data_dir.ok_or_else(|| {
+                EffectError::Uncertain("A data directory is required for the journal".to_string())
+            })?;
             journal::append_record(
                 dir,
                 &JournalRecord {
                     item_id: journal::new_item_id(),
                     session_id: session_id.clone(),
-                    timestamp: journal::now_rfc3339(),
+                    timestamp: before_ts.clone(),
                     action_kind: kind.to_string(),
                     original_path: canon_str.clone(),
                     size: sz,
@@ -472,7 +508,11 @@ pub fn recycle_paths_with_journal(
                     restored_item_id: None,
                 },
             )
-            .map_err(|e| format!("Recycle completed but journal could not be persisted: {e}"))
+            .map_err(|e| {
+                EffectError::Uncertain(format!(
+                    "Recycle completed but journal could not be persisted: {e}"
+                ))
+            })
         }) {
             Ok(()) => {
                 moved_count += 1;

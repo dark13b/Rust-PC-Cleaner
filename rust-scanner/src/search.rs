@@ -507,7 +507,9 @@ impl SearchIndex {
             matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path_cmp(b.1)));
         }
         SearchPage {
-            next_offset: (limit != 0 && matches.len() >= wanted).then(|| offset + limit),
+            next_offset: (limit != 0 && matches.len() >= wanted)
+                .then(|| offset.checked_add(limit))
+                .flatten(),
             items: matches
                 .into_iter()
                 .skip(offset)
@@ -568,7 +570,7 @@ impl SearchIndex {
                 let matches_prefix = |entry: &&Entry| {
                     entry.name.len() > query.text.len()
                         && entry.name.starts_with(&query.text)
-                        && query.allows(entry)
+                        && allows(entry)
                 };
                 if let Some(posting) = smallest {
                     ranks[1].extend(
@@ -843,5 +845,27 @@ mod tests {
         ] {
             assert!(SearchQuery::parse(input, "").is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn common_prefix_respects_hidden_ids_and_offset_overflow_does_not_panic() {
+        let rows: Vec<SearchRow> = (0..400)
+            .map(|i| {
+                let name = format!("project-{:04}.txt", i);
+                row(i, &name, format!("E:\\work\\{name}"))
+            })
+            .collect();
+        let index = SearchIndex::new(rows);
+        let hidden: HashSet<String> = (0..10).map(|i| i.to_string()).collect();
+        let query = SearchQuery::parse("project", "").unwrap();
+        let page = SearchIndex::search_many([(&index, Some(&hidden))], &query, 0, 20);
+        assert!(
+            page.items.iter().all(|item| !hidden.contains(&item.id)),
+            "Hidden/deleted IDs must never leak on common-prefix fast path"
+        );
+        // Extreme offset must not panic on `offset + limit`
+        let end_page = index.search(&query, usize::MAX - 5, 20);
+        assert!(end_page.items.is_empty());
+        assert_eq!(end_page.next_offset, None);
     }
 }

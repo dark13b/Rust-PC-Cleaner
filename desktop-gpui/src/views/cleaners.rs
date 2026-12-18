@@ -2,6 +2,7 @@ use super::primitives::{
     bento_card, card_header, danger_button, pill_badge, secondary_button, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
+use crate::backend::CLEANER_INITIAL_LIMIT;
 use crate::theme::ThemePalette;
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 pub(super) fn render_cleaners(
@@ -91,12 +92,19 @@ pub(super) fn render_cleaners(
                 if cat.items.is_empty() && cat.info_items.is_empty() {
                     continue;
                 }
+                let is_expanded = app.cleaners_expanded_cats.contains(&cat.cleaner);
+                let visible_limit = if is_expanded {
+                    cat.items.len()
+                } else {
+                    CLEANER_INITIAL_LIMIT
+                };
                 let mut rows = div().flex().flex_col().gap(px(6.0));
-                for (i_idx, item) in cat.items.iter().take(15).enumerate() {
-                    let can_recycle = !item.info_only
+                for (i_idx, item) in cat.items.iter().take(visible_limit).enumerate() {
+                    let can_recycle = item.blocked_reason.is_none()
+                        && !item.info_only
                         && !item.requires_admin
                         && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
-                    let is_sel = app.selected_cleaner_paths.contains(&item.path);
+                    let is_sel = can_recycle && app.selected_cleaner_paths.contains(&item.path);
                     let path_clone = item.path.clone();
                     let risk_tone = match item.risk.as_str() {
                         "safe" => BadgeTone::Blue,
@@ -135,7 +143,9 @@ pub(super) fn render_cleaners(
                                         .text_color(p.text_primary)
                                         .child(format!(
                                             "{} {}",
-                                            if !can_recycle {
+                                            if item.blocked_reason.is_some() {
+                                                "[blocked]"
+                                            } else if !can_recycle {
                                                 "[info]"
                                             } else if is_sel {
                                                 "[x]"
@@ -147,7 +157,9 @@ pub(super) fn render_cleaners(
                                 )
                                 .child(div().text_xs().text_color(p.text_muted).child(format!(
                                     "{} · {:.1} MB · {}",
-                                    item.path, item.size_mb, item.reason
+                                    item.path,
+                                    item.size_mb,
+                                    item.blocked_reason.as_deref().unwrap_or(&item.reason)
                                 ))),
                         )
                         .child(pill_badge(item.risk.to_uppercase(), risk_tone, p));
@@ -160,6 +172,43 @@ pub(super) fn render_cleaners(
                             }));
                     }
                     rows = rows.child(row);
+                }
+
+                if cat.items.len() > CLEANER_INITIAL_LIMIT {
+                    let cleaner_name = cat.cleaner.clone();
+                    let hidden_count = cat.items.len().saturating_sub(CLEANER_INITIAL_LIMIT);
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(4.0))
+                            .child(div().text_xs().text_color(p.text_muted).child(if is_expanded {
+                                format!("Showing all {} items in {}", cat.items.len(), cat.cleaner)
+                            } else {
+                                format!(
+                                    "Showing {} of {} items ({} hidden — not preselected)",
+                                    CLEANER_INITIAL_LIMIT,
+                                    cat.items.len(),
+                                    hidden_count
+                                )
+                            }))
+                            .child(
+                                secondary_button(
+                                    format!("cln-expand-{}", c_idx),
+                                    if is_expanded {
+                                        "Show fewer".to_string()
+                                    } else {
+                                        format!("Show all {} items", cat.items.len())
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_cleaner_category_expanded(&cleaner_name, cx);
+                                })),
+                            ),
+                    );
                 }
 
                 body = body.child(

@@ -41,14 +41,18 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
       }
     }
   }, [query]);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const hasQuery = Boolean(query.trim());
   useEffect(() => {
     setPage(null); setError('');
-    if (!query.trim()) return;
+    snapshot.current = null;
+    if (!hasQuery) return;
     const timer = window.setTimeout(() => void load(), 25);
     return () => { window.clearTimeout(timer); controller.current?.abort(); controller.current = null; sequence.current++; };
-  }, [query, load]);
+  }, [query, hasQuery, load]);
   useEffect(() => {
-    if (!query.trim()) return;
+    if (!hasQuery) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Coalesce bursts without indefinitely postponing a refresh. A change
     // during the first request must be checked after its response arrives.
@@ -62,7 +66,7 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
       }
       const current = snapshot.current;
       if (current && (latest.generation !== current.generation || latest.revision > current.revision)) {
-        void load();
+        void loadRef.current();
       }
     };
     const callbacks = {
@@ -74,7 +78,7 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
     };
     const unsubscribe = subscribeStorageStream(callbacks);
     return () => { clearTimeout(timer); unsubscribe(); snapshot.current = null; };
-  }, [query, load]);
+  }, [hasQuery]);
   if (!query.trim()) return null;
   return <section aria-label={t('globalFiles.title')} className="border-t border-slate-100 p-2">
     <div className="text-xs font-semibold">{t('globalFiles.title')}</div>

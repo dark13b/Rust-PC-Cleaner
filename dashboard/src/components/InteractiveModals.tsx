@@ -97,25 +97,48 @@ export function InspectorDrawer({
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
 
   const load = async (target: string) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++seqRef.current;
     setLoading(true);
+    setInfo(null);
     try {
       const r = await apiFetch('/api/inspect-path', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: target }),
+        signal: controller.signal,
       });
-      setInfo(await r.json());
-    } catch {
-      setInfo({ path: target, exists: false, error: t('modal.inspectError') });
+      const data = await r.json();
+      if (!controller.signal.aborted && seq === seqRef.current) {
+        setInfo(data);
+      }
+    } catch (e: any) {
+      if (!controller.signal.aborted && seq === seqRef.current && e?.name !== 'AbortError') {
+        setInfo({ path: target, exists: false, error: t('modal.inspectError') });
+      }
     } finally {
-      setLoading(false);
+      if (seq === seqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (path) load(path);
+    if (path) {
+      void load(path);
+    } else {
+      abortRef.current?.abort();
+      setInfo(null);
+    }
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [path]);
 
   useModalFocusTrap(!!path, dialogRef, onClose);

@@ -121,12 +121,17 @@ pub fn xml_escape(input: &str) -> String {
 /// Dispatches a native Windows Toast notification using WinRT via PowerShell (no extra crates).
 /// Clicking the toast launches the ATLAS "What Grew" dashboard URL.
 pub fn send_growth_toast(alert: &GrowthAlertReport) -> Result<(), String> {
+    // Enforce loopback URL boundary before embedding into Toast protocol launch attribute (SYS-16).
+    crate::platform::desktop::validate_loopback_url(&alert.dashboard_url)?;
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
+        use std::time::Duration;
 
         const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const TOAST_TIMEOUT: Duration = Duration::from_secs(15);
 
         let title = xml_escape(&alert.title);
         let body = xml_escape(&alert.message);
@@ -149,23 +154,18 @@ $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNoti
 $notifier.Show($toast)
 "#;
 
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to spawn PowerShell for Toast notification: {}", e))?;
+        let ps_exe =
+            crate::platform::resolve_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = Command::new(ps_exe);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .creation_flags(CREATE_NO_WINDOW);
 
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(toast_xml.as_bytes());
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Toast notification process failed: {}", e))?;
+        let output = crate::platform::run_command_with_stdin_timeout(
+            &mut cmd,
+            toast_xml.as_bytes(),
+            TOAST_TIMEOUT,
+        )
+        .map_err(|e| format!("Toast notification process failed: {}", e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(

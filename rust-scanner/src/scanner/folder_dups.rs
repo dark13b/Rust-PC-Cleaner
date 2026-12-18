@@ -40,32 +40,56 @@ pub struct FolderDuplicateReport {
     pub similar_folders: Vec<SimilarFolderPair>,
 }
 
+const MAX_MERKLE_DEPTH: usize = 64;
+
 struct DirMerkleNode {
     path: String,
     merkle_hash: String,
     total_files: usize,
     total_bytes: u64,
     file_hashes: HashMap<String, u64>, // BLAKE3 hex -> size
+    /// Unique `(volume_serial, file_index)` identities contained in this folder tree.
+    /// Used to prevent hardlinked folder clones from being reported as reclaimable duplicates.
+    inodes: HashSet<(u32, u64)>,
 }
 
+/// Computes a fail-closed BLAKE3 Merkle tree for `dir`.
+/// Returns `None` if ANY entry is unreadable, locked, a reparse point, a cloud placeholder,
+/// VCS/package metadata (`.git`, `node_modules`, `$recycle.bin`), or exceeds `MAX_MERKLE_DEPTH`,
+/// so two folders with different skipped/unreadable contents can NEVER produce an identical hash.
 fn compute_dir_merkle(
     dir: &Path,
-    seen_hardlinks: &mut HashSet<(u32, u64)>,
+    depth: usize,
     out_nodes: &mut Vec<DirMerkleNode>,
 ) -> Option<DirMerkleNode> {
+    if depth >= MAX_MERKLE_DEPTH {
+        return None;
+    }
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
     let rd = fs::read_dir(dir).ok()?;
     let mut direct_files: Vec<(String, String, u64)> = Vec::new();
     let mut child_dirs: Vec<(String, DirMerkleNode)> = Vec::new();
     let mut file_hashes: HashMap<String, u64> = HashMap::new();
+    let mut inodes: HashSet<(u32, u64)> = HashSet::new();
     let mut total_files: usize = 0;
     let mut total_bytes: u64 = 0;
+    let mut complete = true;
 
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let Ok(entry) = entry_res else {
+            complete = false;
+            continue;
+        };
         let Ok(meta) = entry.metadata() else {
+            complete = false;
             continue;
         };
         let attrs = meta.file_attributes();
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            complete = false;
             continue;
         }
         let path = entry.path();
@@ -74,44 +98,63 @@ fn compute_dir_merkle(
         if meta.is_dir() {
             if matches!(
                 name_lower.as_str(),
-                ".git" | "node_modules" | "$recycle.bin"
+                ".git" | ".hg" | ".svn" | "node_modules" | "$recycle.bin"
             ) {
+                complete = false;
                 continue;
             }
-            if let Some(child) = compute_dir_merkle(&path, seen_hardlinks, out_nodes) {
+            if let Some(child) = compute_dir_merkle(&path, depth + 1, out_nodes) {
                 total_files += child.total_files;
                 total_bytes = total_bytes.saturating_add(child.total_bytes);
                 for (h, sz) in &child.file_hashes {
                     file_hashes.entry(h.clone()).or_insert(*sz);
                 }
+                inodes.extend(&child.inodes);
                 child_dirs.push((name_lower, child));
+            } else {
+                complete = false;
             }
         } else if meta.is_file() {
             if should_skip_cloud_placeholder(attrs) {
+                complete = false;
                 continue;
             }
-            if let Some((vs, fi, n_links)) = query_hardlink_identity(&path) {
-                if n_links > 1 && !seen_hardlinks.insert((vs, fi)) {
-                    continue;
-                }
-            }
+            let Some((vs, fi, _)) = query_hardlink_identity(&path) else {
+                complete = false;
+                continue;
+            };
+            let Some(hash) = full_blake3(&path.to_string_lossy()) else {
+                complete = false;
+                continue;
+            };
             let sz = meta.len();
-            if let Some(hash) = full_blake3(&path.to_string_lossy()) {
-                total_files += 1;
-                total_bytes = total_bytes.saturating_add(sz);
-                file_hashes.entry(hash.clone()).or_insert(sz);
-                direct_files.push((name_lower, hash, sz));
-            }
+            inodes.insert((vs, fi));
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(sz);
+            file_hashes.entry(hash.clone()).or_insert(sz);
+            direct_files.push((name_lower, hash, sz));
+        } else {
+            complete = false;
         }
+    }
+
+    // Emit valid child nodes regardless so complete sibling subtrees are still discovered,
+    // even if this parent folder itself is incomplete.
+    if !complete {
+        for (_, child) in child_dirs {
+            out_nodes.push(child);
+        }
+        return None;
     }
 
     direct_files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     child_dirs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.merkle_hash.cmp(&b.1.merkle_hash)));
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ATLAS_DIR_MERKLE_V1");
+    hasher.update(b"ATLAS_DIR_MERKLE_V2");
     for (fname, fhash, fsz) in &direct_files {
         hasher.update(b"F:");
+        hasher.update(&(fname.len() as u32).to_le_bytes());
         hasher.update(fname.as_bytes());
         hasher.update(b":");
         hasher.update(fhash.as_bytes());
@@ -119,6 +162,7 @@ fn compute_dir_merkle(
     }
     for (dname, child) in &child_dirs {
         hasher.update(b"D:");
+        hasher.update(&(dname.len() as u32).to_le_bytes());
         hasher.update(dname.as_bytes());
         hasher.update(b":");
         hasher.update(child.merkle_hash.as_bytes());
@@ -131,6 +175,7 @@ fn compute_dir_merkle(
         total_files,
         total_bytes,
         file_hashes,
+        inodes,
     };
 
     for (_, child) in child_dirs {
@@ -138,6 +183,21 @@ fn compute_dir_merkle(
     }
 
     Some(node)
+}
+
+/// Filters a Merkle-matched folder group so hardlink-only clones (folders sharing identical
+/// underlying NTFS file inodes with an earlier folder in the group) are collapsed.
+fn filter_independent_folder_copies<'a>(group: Vec<&'a DirMerkleNode>) -> Vec<&'a DirMerkleNode> {
+    let mut kept: Vec<&'a DirMerkleNode> = Vec::new();
+    for node in group {
+        let is_hardlink_clone = kept
+            .iter()
+            .any(|prev| !node.inodes.is_empty() && prev.inodes == node.inodes);
+        if !is_hardlink_clone {
+            kept.push(node);
+        }
+    }
+    kept
 }
 
 fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {
@@ -211,9 +271,8 @@ pub fn find_duplicate_folders_from_stats(
             if !p.is_dir() {
                 return None;
             }
-            let mut seen_hardlinks = HashSet::new();
             let mut ignored_children = Vec::new();
-            compute_dir_merkle(p, &mut seen_hardlinks, &mut ignored_children)
+            compute_dir_merkle(p, 0, &mut ignored_children)
         })
         .filter(|n| (n.total_files as u64) >= min_files && n.total_bytes >= min_bytes)
         .collect();
@@ -228,10 +287,11 @@ pub fn find_duplicate_folders_from_stats(
 
     let mut duplicate_folders: Vec<DuplicateFolderGroup> = Vec::new();
     for (merkle_hash, mut group) in by_merkle {
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let group = filter_independent_folder_copies(group);
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|a, b| a.path.cmp(&b.path));
         let folders: Vec<String> = group.iter().map(|n| n.path.clone()).collect();
         let total_bytes = group[0].total_bytes;
         let file_count = group[0].total_files;
@@ -274,9 +334,8 @@ pub fn find_duplicate_and_similar_folders(
 ) -> FolderDuplicateReport {
     let threshold = similarity_threshold.clamp(0.0, 1.0);
     let min_f = min_files.max(1);
-    let mut seen_hardlinks: HashSet<(u32, u64)> = HashSet::new();
     let mut nodes: Vec<DirMerkleNode> = Vec::new();
-    let _ = compute_dir_merkle(root, &mut seen_hardlinks, &mut nodes);
+    let _ = compute_dir_merkle(root, 0, &mut nodes);
 
     nodes.retain(|n| n.total_files >= min_f);
 
@@ -293,10 +352,11 @@ pub fn find_duplicate_and_similar_folders(
     let mut duplicate_folders: Vec<DuplicateFolderGroup> = Vec::new();
 
     for (merkle_hash, mut group) in by_merkle {
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let group = filter_independent_folder_copies(group);
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|a, b| a.path.cmp(&b.path));
         let folders: Vec<String> = group.iter().map(|n| n.path.clone()).collect();
         for f in &folders {
             exact_dup_paths.insert(f.to_lowercase());

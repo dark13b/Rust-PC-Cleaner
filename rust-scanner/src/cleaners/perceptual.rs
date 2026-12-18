@@ -21,10 +21,14 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 10;
 const MAX_MEDIA_FILES: usize = 20_000;
+const MAX_DECODE_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (SYS-15)
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IMAGE_EXTS: &[&str] = &[
@@ -340,7 +344,6 @@ mod gdiplus_decode {
             input: *const GdiplusStartupInput,
             output: *mut c_void,
         ) -> i32;
-        fn GdiplusShutdown(token: usize);
         fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut c_void) -> i32;
         fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
         fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
@@ -355,22 +358,36 @@ mod gdiplus_decode {
         fn GdipDisposeImage(image: *mut c_void) -> i32;
     }
 
+    static GDIPLUS_TOKEN: OnceLock<Result<usize, ()>> = OnceLock::new();
+
+    fn ensure_gdiplus_initialized() -> bool {
+        GDIPLUS_TOKEN
+            .get_or_init(|| {
+                let mut token = 0usize;
+                let input = GdiplusStartupInput {
+                    gdiplus_version: 1,
+                    debug_event_callback: ptr::null(),
+                    suppress_background_thread: 0,
+                    suppress_external_codecs: 0,
+                };
+                if unsafe { GdiplusStartup(&mut token, &input, ptr::null_mut()) } == 0 {
+                    Ok(token)
+                } else {
+                    Err(())
+                }
+            })
+            .is_ok()
+    }
+
     pub fn decode_with_gdiplus(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        if !ensure_gdiplus_initialized() {
+            return None;
+        }
         let wide: Vec<u16> = OsStr::new(path)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let mut token = 0usize;
-        let input = GdiplusStartupInput {
-            gdiplus_version: 1,
-            debug_event_callback: ptr::null(),
-            suppress_background_thread: 0,
-            suppress_external_codecs: 0,
-        };
         unsafe {
-            if GdiplusStartup(&mut token, &input, ptr::null_mut()) != 0 {
-                return None;
-            }
             let mut bmp: *mut c_void = ptr::null_mut();
             let result = (|| {
                 if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
@@ -411,12 +428,23 @@ mod gdiplus_decode {
                     return None;
                 }
 
+                // Strictly validate returned BitmapData dimensions, stride, and pixel format
+                // before any pointer arithmetic (SYS-15).
                 let uw = w as usize;
                 let uh = h as usize;
-                let mut luma = vec![0u8; uw * uh];
-                if !bdata.scan0.is_null() {
+                let min_stride = uw.checked_mul(4)?;
+                let stride_abs = bdata.stride.unsigned_abs() as usize;
+                let valid_buffer = !bdata.scan0.is_null()
+                    && bdata.pixel_format == PIXEL_FORMAT_32BPP_ARGB
+                    && (bdata.width as usize) >= uw
+                    && (bdata.height as usize) >= uh
+                    && stride_abs >= min_stride;
+
+                let decoded = if valid_buffer {
+                    let mut luma = vec![0u8; uw.checked_mul(uh)?];
                     for y in 0..uh {
-                        let row_ptr = bdata.scan0.offset((y as isize) * (bdata.stride as isize));
+                        let row_offset = (y as isize).checked_mul(bdata.stride as isize)?;
+                        let row_ptr = bdata.scan0.offset(row_offset);
                         for x in 0..uw {
                             let px = row_ptr.add(x * 4);
                             let b = *px;
@@ -425,14 +453,16 @@ mod gdiplus_decode {
                             luma[y * uw + x] = rgb_to_luma(r, g, b);
                         }
                     }
-                }
+                    Some((uw, uh, luma))
+                } else {
+                    None
+                };
                 let _ = GdipBitmapUnlockBits(bmp, &mut bdata);
-                Some((uw, uh, luma))
+                decoded
             })();
             if !bmp.is_null() {
                 let _ = GdipDisposeImage(bmp);
             }
-            GdiplusShutdown(token);
             result
         }
     }
@@ -440,6 +470,10 @@ mod gdiplus_decode {
 
 /// Decodes an image file into `(width, height, grayscale_luma)`.
 pub fn decode_image_luma(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.len() > MAX_DECODE_FILE_BYTES {
+        return None;
+    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -460,25 +494,24 @@ pub fn decode_image_luma(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 
 /// Computes a perceptual hash for a video by sampling a representative keyframe via `ffmpeg` (if installed).
 fn hash_video_keyframe(path: &Path, algo: PerceptualAlgo) -> Option<(usize, usize, u64)> {
-    let output = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-vf",
-            "scale=32:32",
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "ppm",
-            "-",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-i",
+        &path.to_string_lossy(),
+        "-vf",
+        "scale=32:32",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "ppm",
+        "-",
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    let output = crate::project_guard::run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT)?;
     if !output.status.success() || output.stdout.is_empty() {
         return None;
     }
@@ -601,51 +634,34 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
         }
     }
 
-    // Group visually similar items via Union-Find (same media kind & Hamming <= max_distance)
-    let n = entries.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    // Group visually similar items by direct distance to the highest-quality primary
+    // (eliminates transitive Union-Find chaining of unrelated photos — SYS-15).
+    entries.sort_by(|a, b| {
+        (b.width.saturating_mul(b.height))
+            .cmp(&a.width.saturating_mul(a.height))
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
 
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if entries[i].media_kind == entries[j].media_kind
-                && hamming_distance(entries[i].hash, entries[j].hash) <= cfg.max_distance
-            {
-                let ri = find(&mut parent, i);
-                let rj = find(&mut parent, j);
-                if ri != rj {
-                    parent[rj] = ri;
-                }
-            }
+    let mut raw_clusters: Vec<Vec<PerceptualMediaItem>> = Vec::new();
+    for item in entries {
+        if let Some(cluster) = raw_clusters.iter_mut().find(|cluster| {
+            let primary = &cluster[0];
+            primary.media_kind == item.media_kind
+                && hamming_distance(primary.hash, item.hash) <= cfg.max_distance
+        }) {
+            cluster.push(item);
+        } else {
+            raw_clusters.push(vec![item]);
         }
-    }
-
-    let mut buckets: std::collections::HashMap<usize, Vec<PerceptualMediaItem>> =
-        std::collections::HashMap::new();
-    for (idx, item) in entries.into_iter().enumerate() {
-        let root = find(&mut parent, idx);
-        buckets.entry(root).or_default().push(item);
     }
 
     let mut groups = Vec::new();
     let mut gid = 1usize;
-    for (_, mut members) in buckets {
+    for mut members in raw_clusters {
         if members.len() < 2 {
             continue;
         }
-        // Choose highest resolution, then largest file size, then deterministic path as primary (kept!)
-        members.sort_by(|a, b| {
-            (b.width * b.height)
-                .cmp(&(a.width * a.height))
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| a.path.cmp(&b.path))
-        });
         let primary_hash = members[0].hash;
         members[0].is_primary = true;
         members[0].distance_to_primary = 0;

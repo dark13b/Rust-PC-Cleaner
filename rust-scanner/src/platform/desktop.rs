@@ -310,7 +310,7 @@ pub fn launch_desktop_window(
 fn open_browser_fallback(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("rundll32.exe");
+        let mut c = Command::new(crate::platform::resolve_system32_exe("rundll32.exe"));
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     };

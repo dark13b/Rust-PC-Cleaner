@@ -53,7 +53,7 @@ export const de: Partial<TranslationDict> = {
   'app.refreshAudit': 'Audit aktualisieren',
   'app.scanning': 'Scanne...',
   'app.localOnly': '127.0.0.1 · Nur lokal',
-  'app.rustReadOnly': 'Rust + Schreibgeschützt',
+  'app.rustReadOnly': 'Lokal · Vorschau-geschützt',
   'app.commandPalette': 'Befehlspalette (Ctrl+K)',
   'app.muteSound': 'Taktile Soundeffekte stummschalten',
   'app.enableSound': 'Taktile Soundeffekte aktivieren',

@@ -8,6 +8,25 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+/// Evaluates Windows Defender Real-Time Protection status from both the standard
+/// registry key and Group Policy (`Policies\Microsoft\Windows Defender`) override key.
+/// Returns `Some(false)` if either explicitly disables RTP (`!= 0`), `Some(true)` only
+/// if at least one key was readable and neither disables it, and `None` when unreadable.
+pub(crate) fn evaluate_defender_realtime_status(
+    standard_key_readable: bool,
+    standard_disabled: Option<u32>,
+    policy_key_readable: bool,
+    policy_disabled: Option<u32>,
+) -> Option<bool> {
+    if standard_disabled.is_some_and(|v| v != 0) || policy_disabled.is_some_and(|v| v != 0) {
+        return Some(false);
+    }
+    if standard_key_readable || policy_key_readable {
+        return Some(true);
+    }
+    None
+}
+
 /// Native Rust Windows Software (Uninstall + Startup Run registry keys via `windows-sys`),
 /// OS Health (minidumps), and Security posture collector.
 pub fn collect_software_and_security(
@@ -250,22 +269,34 @@ pub fn collect_software_and_security(
     let mut sec_limitations: Vec<String> =
         vec!["Secure Boot and BitLocker status require Administrator privileges".to_string()];
 
-    // Check Windows Defender Real-Time Protection via Registry (best-effort)
-    let realtime_enabled: Option<bool> = if let Ok(def_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+    // Check Windows Defender Real-Time Protection via both standard & Group Policy registry keys.
+    // Never fabricate `Some(true)` when neither key is readable (fail honest -> `None`).
+    let (std_readable, std_disabled) = match RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection")
     {
-        let disabled: u32 = def_key.get_value("DisableRealtimeMonitoring").unwrap_or(0);
-        Some(disabled == 0)
-    } else {
-        Some(true)
+        Ok(def_key) => (true, def_key.get_value::<u32>("DisableRealtimeMonitoring").ok()),
+        Err(_) => (false, None),
     };
+    let (pol_readable, pol_disabled) = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")
+    {
+        Ok(pol_key) => (true, pol_key.get_value::<u32>("DisableRealtimeMonitoring").ok()),
+        Err(_) => (false, None),
+    };
+    let realtime_enabled =
+        evaluate_defender_realtime_status(std_readable, std_disabled, pol_readable, pol_disabled);
     if realtime_enabled == Some(false) {
         sec_issues.push(json!({
             "title": "Windows Defender Real-Time Protection is OFF",
             "severity": "Critical",
-            "evidence": "Registry DisableRealtimeMonitoring = 1",
+            "evidence": "Registry DisableRealtimeMonitoring != 0 (standard or Group Policy)",
             "recommendation": "Re-enable Real-Time Protection unless a verified third-party AV is active.",
         }));
+    } else if realtime_enabled.is_none() {
+        sec_limitations.push(
+            "Windows Defender Real-Time Protection registry keys unreadable; status unknown"
+                .to_string(),
+        );
     }
 
     // Check Windows Firewall profiles via Registry
@@ -305,10 +336,11 @@ pub fn collect_software_and_security(
         }
     }
 
-    // Best-effort listening ports via `netstat -ano -p tcp`
+    // Best-effort listening ports via System32 `netstat.exe -ano -p tcp`
     let mut listening_ports: Vec<Value> = Vec::new();
     let mut seen_ports: HashSet<(String, u16)> = HashSet::new();
-    if let Some(ns) = run_cmd_quiet("netstat", &["-ano", "-p", "tcp"]) {
+    let netstat_exe = crate::platform::resolve_system32_exe("netstat.exe");
+    if let Some(ns) = run_cmd_quiet(&netstat_exe, &["-ano", "-p", "tcp"]) {
         for ln in ns.lines() {
             let parts: Vec<&str> = ln.split_whitespace().collect();
             if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {

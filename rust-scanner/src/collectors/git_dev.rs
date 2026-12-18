@@ -859,7 +859,8 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
     all_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
 
     let docker_cli_present = run_cmd_quiet("docker", &["--version"]).is_some();
-    let wsl_cli_present = run_cmd_quiet("wsl", &["--version"]).is_some();
+    let wsl_exe = crate::platform::resolve_system32_exe("wsl.exe");
+    let wsl_cli_present = run_cmd_quiet(&wsl_exe, &["--version"]).is_some();
 
     let dev_out = json!({
         "generated_at": now,

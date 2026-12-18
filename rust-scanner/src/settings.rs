@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const MAX_EXCLUSIONS: usize = 500;
+pub const MAX_EXCLUSION_RULE_LEN: usize = 512;
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DEFAULT_MIN_PROJECT_AGE_DAYS: u64 = 14;
@@ -100,7 +101,11 @@ impl AtlasSettings {
             .exclusions
             .into_iter()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && seen_ex.insert(s.to_lowercase()))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= MAX_EXCLUSION_RULE_LEN
+                    && seen_ex.insert(s.to_lowercase())
+            })
             .collect();
 
         let mut seen_dup = HashSet::new();
@@ -132,6 +137,13 @@ fn validate_policy_fields(settings: &AtlasSettings) -> Result<(), String> {
         return Err(format!(
             "Settings support up to {MAX_EXCLUSIONS} exclusions"
         ));
+    }
+    for rule in &settings.exclusions {
+        if rule.trim().len() > MAX_EXCLUSION_RULE_LEN {
+            return Err(format!(
+                "Exclusion rule exceeds maximum length of {MAX_EXCLUSION_RULE_LEN} bytes"
+            ));
+        }
     }
     if !(1..=3650).contains(&settings.min_project_age_days) {
         return Err("Project age must be between 1 and 3650 days".to_string());
@@ -239,48 +251,69 @@ fn normalize_rule_lower(rule: &str) -> String {
 /// - `**` matches zero or more characters including `\`
 /// - `*` matches zero or more characters except `\`
 /// - `?` matches any single character except `\`
+/// Uses O(n) rolling 1D DP to avoid quadratic memory allocation.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     let (m, n) = (pat.len(), txt.len());
 
-    // Dynamic programming table: dp[i][j] = whether pat[i..] matches txt[j..]
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[m][n] = true;
-
-    // Trailing `*` / `**` can match empty text
-    let mut i = m;
-    while i > 0 {
-        i -= 1;
-        if pat[i] == '*' {
-            dp[i][n] = dp[i + 1][n];
-        } else {
-            break;
-        }
-    }
+    // Rolling DP rows: next1 = dp[i+1], next2 = dp[i+2], curr = dp[i]
+    let mut next2 = vec![false; n + 1];
+    let mut next1 = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    next1[n] = true;
 
     for i in (0..m).rev() {
+        curr.fill(false);
         let is_double_star = pat[i] == '*' && i + 1 < m && pat[i + 1] == '*';
+        if pat[i] == '*' {
+            curr[n] = next1[n];
+        }
         for j in (0..n).rev() {
             if is_double_star {
                 // `**` matches empty (skip both `*`) or consumes any char (including `\`)
-                dp[i][j] = dp[i + 2][j] || dp[i][j + 1];
+                curr[j] = next2[j] || curr[j + 1];
             } else if pat[i] == '*' {
                 // `*` matches empty or any single char except `\`
-                dp[i][j] = dp[i + 1][j] || (txt[j] != '\\' && dp[i][j + 1]);
+                curr[j] = next1[j] || (txt[j] != '\\' && curr[j + 1]);
             } else if pat[i] == '?' {
-                dp[i][j] = txt[j] != '\\' && dp[i + 1][j + 1];
+                curr[j] = txt[j] != '\\' && next1[j + 1];
             } else {
-                dp[i][j] = pat[i] == txt[j] && dp[i + 1][j + 1];
+                curr[j] = pat[i] == txt[j] && next1[j + 1];
             }
         }
+        std::mem::swap(&mut next2, &mut next1);
+        std::mem::swap(&mut next1, &mut curr);
     }
 
-    dp[0][0]
+    next1[0]
+}
+
+/// Resolves a non-wildcard exclusion path to its canonical normalized lowercase path when it exists
+/// on disk (handling junctions, symlinks, and 8.3 short paths — SAFE-05).
+fn canonicalize_exclusion_rule_lower(raw_rule: &str) -> Option<String> {
+    let trimmed = raw_rule.trim();
+    if trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('?') {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    #[cfg(target_os = "windows")]
+    let canon = crate::safety::canonicalize_with_winapi(p)
+        .ok()
+        .or_else(|| std::fs::canonicalize(p).ok())?;
+    #[cfg(not(target_os = "windows"))]
+    let canon = std::fs::canonicalize(p).ok()?;
+    let norm = normalize_path_lower(&canon.to_string_lossy());
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
 }
 
 /// Checks if a normalized Windows path matches a single user exclusion rule.
-/// - Rules with no wildcards (`*`, `?`) match exact paths OR any descendant inside that folder.
+/// - Rules with no wildcards (`*`, `?`) match exact paths OR any descendant inside that folder,
+///   checking both the raw normalized rule and its canonical target if it exists on disk.
 /// - Rules with wildcards match against the full normalized path; if the rule contains no `\`,
 ///   it also matches against the basename/filename (e.g. `*.bak` matches `C:\Temp\foo.bak`).
 pub fn path_matches_exclusion_rule(path_norm: &str, raw_rule: &str) -> bool {
@@ -291,7 +324,17 @@ pub fn path_matches_exclusion_rule(path_norm: &str, raw_rule: &str) -> bool {
 
     let has_wildcard = rule.contains('*') || rule.contains('?');
     if !has_wildcard {
-        return path_norm == rule || path_norm.starts_with(&format!("{}\\", rule));
+        if path_norm == rule || path_norm.starts_with(&format!("{}\\", rule)) {
+            return true;
+        }
+        if let Some(canon_rule) = canonicalize_exclusion_rule_lower(raw_rule) {
+            if canon_rule != rule
+                && (path_norm == canon_rule || path_norm.starts_with(&format!("{}\\", canon_rule)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     if glob_match(&rule, path_norm) {
@@ -338,10 +381,11 @@ pub fn check_exclusions_list(path: &str, exclusions: &[String]) -> Result<(), Bl
     Ok(())
 }
 
-/// Loads `settings.json` from `data_dir` and checks if `path` is excluded by user rules.
+/// Loads `settings.json` from `data_dir` fail-closed and checks if `path` is excluded by user rules.
 pub fn check_user_exclusions(path: &Path, data_dir: &Path) -> Result<(), BlockReason> {
-    let settings = load_settings(data_dir);
-    check_exclusions_list(&path.to_string_lossy(), &settings.exclusions)
+    let policy = SafetyPolicy::load(data_dir)
+        .map_err(|err| BlockReason::new("invalid_safety_policy", err))?;
+    check_exclusions_list(&path.to_string_lossy(), &policy.settings.exclusions)
 }
 
 #[cfg(test)]
@@ -506,6 +550,28 @@ mod policy_validation_tests {
         assert!(SafetyPolicy::load(&root).is_err());
         std::fs::write(settings_path(&root), "bad settings").unwrap();
         assert!(SafetyPolicy::load(&root).is_err());
+        // SYS-04: check_user_exclusions must fail closed on corrupt settings.json
+        let err = check_user_exclusions(Path::new(r"C:\Temp\file.txt"), &root)
+            .expect_err("corrupt settings must fail closed");
+        assert_eq!(err.code, "invalid_safety_policy");
+
+        // SYS-16: oversized exclusion rule rejected
+        let oversized = AtlasSettings {
+            exclusions: vec!["a".repeat(MAX_EXCLUSION_RULE_LEN + 1)],
+            ..AtlasSettings::default()
+        };
+        assert!(save_settings(&root, &oversized).is_err());
+
+        // SAFE-05: relative/unnormalized exclusion pointing to existing dir matches canonical path
+        let target_dir = root.join("KeepMe");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let dot_rule = format!("{}\\.\\KeepMe", root.to_string_lossy());
+        let child = target_dir.join("notes.txt");
+        assert!(
+            matches_any_exclusion(&child.to_string_lossy(), &[dot_rule]).is_some(),
+            "canonicalized exclusion rule must match child"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

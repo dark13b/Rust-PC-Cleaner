@@ -219,7 +219,7 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     // Notifications (no id) must not receive a response per JSON-RPC 2.0
-    if id.is_none() && method.starts_with("notifications/") {
+    if id.is_none() {
         return None;
     }
 
@@ -469,26 +469,86 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
     }
 }
 
+pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024; // 1 MiB
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=nl_pos];
+            if !overflow && buf.len() + chunk.len() <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                overflow = true;
+            }
+            let consume_len = chunk.len();
+            reader.consume(consume_len);
+            break;
+        } else {
+            let len = available.len();
+            if !overflow && buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                overflow = true;
+            }
+            total = total.saturating_add(len);
+            reader.consume(len);
+        }
+    }
+    if overflow {
+        return Ok(BoundedLine::TooLong);
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(text))
+}
+
 pub fn run_mcp_stdio(data_dir: &Path) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_mcp_request(&req, data_dir),
-            Err(e) => Some(jsonrpc_err(
+    loop {
+        let resp = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::TooLong) => Some(jsonrpc_err(
                 Value::Null,
-                -32700,
-                format!("JSON parse error: {}", e),
+                -32600,
+                format!(
+                    "MCP request exceeds maximum line size of {} bytes",
+                    MAX_MCP_LINE_BYTES
+                ),
             )),
+            Ok(BoundedLine::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(req) => handle_mcp_request(&req, data_dir),
+                    Err(e) => Some(jsonrpc_err(
+                        Value::Null,
+                        -32700,
+                        format!("JSON parse error: {}", e),
+                    )),
+                }
+            }
         };
 
         if let Some(reply) = resp {

@@ -12,6 +12,7 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_AI_MODEL_MIN_AGE_DAYS: u64 = 30;
 pub const HF_INCOMPLETE_MIN_AGE_SECS: u64 = 86_400; // 24 hours
+pub const OLLAMA_ORPHAN_MIN_AGE_SECS: u64 = 86_400; // 24 hours (protects active `ollama pull` — SYS-12)
 const MAX_MODEL_WALK_ENTRIES: usize = 50_000;
 const HASH_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -176,19 +177,30 @@ fn scan_ollama_dir(
                 }
                 let fname = entry.file_name().to_string_lossy().to_string();
                 let sz = meta.len();
-                push_model_item(
-                    items,
-                    "AI-OLLAMA",
-                    next_id,
-                    "ollama",
-                    format!("ollama:{}", fname),
-                    &p,
-                    sz,
+                // Raw Ollama blobs under `blobs/` must be removed via `ollama rm <model>` rather
+                // than direct file deletion so `manifests/` are never left dangling (SYS-12).
+                items.push(CleanerItem {
+                    id: format!("AI-OLLAMA-{}", *next_id),
+                    cleaner: "ai_models".to_string(),
+                    subcategory: "ollama".to_string(),
+                    label: format!("ollama:{}", fname),
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
                     age_days,
                     last_used,
-                    false,
-                    "Ollama cached model blob (config in ~/.ollama/ untouched)".to_string(),
-                );
+                    risk: "advanced".to_string(),
+                    preselected: false,
+                    action_kind: "info".to_string(),
+                    command_preview: Some("ollama list".to_string()),
+                    requires_admin: false,
+                    info_only: true,
+                    reason: "Ollama cached model blob — remove via `ollama rm <model>` so manifests stay intact (config in ~/.ollama/ untouched)".to_string(),
+                    blocked_reason: Some("Use `ollama rm <model>` instead of deleting raw blobs to avoid dangling manifests".to_string()),
+                    model_name: Some(format!("ollama:{}", fname)),
+                    is_dir: false,
+                });
+                *next_id += 1;
             }
         }
         return;
@@ -304,7 +316,67 @@ fn scan_hf_hub(
     }
 }
 
-/// Scans flat/nested model files or top-level model folders (LM Studio, ComfyUI, Torch Hub, Whisper).
+/// Scans individual model files inside `ComfyUI/models/<category>/...` so entire category
+/// folders (`checkpoints/`, `loras/`, etc.) are never flagged as one `recycle_dir` item (SYS-12).
+fn scan_comfyui_model_files(
+    root: &Path,
+    min_age_days: u64,
+    now_secs: u64,
+    items: &mut Vec<CleanerItem>,
+    next_id: &mut usize,
+) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 || seen > MAX_MODEL_WALK_ENTRIES {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > MAX_MODEL_WALK_ENTRIES {
+                break;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((p, depth + 1));
+                continue;
+            }
+            let (_mtime, age_days, last_used) = metadata_age_and_last_used(&meta, now_secs);
+            if age_days.unwrap_or(0) < min_age_days {
+                continue;
+            }
+            let rel_label = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            push_model_item(
+                items,
+                "AI-COMFY",
+                next_id,
+                "comfyui",
+                format!("ComfyUI/{}", rel_label),
+                &p,
+                meta.len(),
+                age_days,
+                last_used,
+                false,
+                "ComfyUI cached model weight file (advanced — never preselected)".to_string(),
+            );
+        }
+    }
+}
+
+/// Scans flat/nested model files or top-level model folders (LM Studio, Torch Hub, Whisper).
 #[allow(clippy::too_many_arguments)]
 fn scan_generic_model_dir(
     root: &Path,
@@ -418,16 +490,9 @@ pub fn scan_ai_models_with_roots(roots: &AiModelRoots, min_age_days: u64) -> Cle
     if let Some(ref p) = roots.comfyui_models {
         if p.is_dir() {
             scanned_roots.push(p.to_string_lossy().to_string());
-            scan_generic_model_dir(
-                p,
-                "comfyui",
-                "AI-COMFY",
-                "ComfyUI",
-                min_age_days,
-                now_secs,
-                &mut items,
-                &mut next_id,
-            );
+            // Scan individual model weight files inside ComfyUI category folders (checkpoints/,
+            // loras/, vae/, etc.) instead of flagging entire category directories (SYS-12).
+            scan_comfyui_model_files(p, min_age_days, now_secs, &mut items, &mut next_id);
         }
     }
 
@@ -546,7 +611,8 @@ fn collect_digests_from_json(val: &serde_json::Value, out: &mut HashSet<String>)
 }
 
 /// Walks `<ollama_models>/manifests/` and returns every referenced blob filename (`sha256-<hex>`).
-/// Returns `None` if `manifests/` does not exist (fail-closed: never orphan blobs without manifests).
+/// Fail-closed (SYS-12): returns `None` if `manifests/` is missing, unreadable, truncated, or if
+/// ANY manifest file fails to read or parse (prevents flagging live blobs as orphans).
 pub fn collect_ollama_referenced_blobs(manifests_dir: &Path) -> Option<HashSet<String>> {
     if !manifests_dir.is_dir() {
         return None;
@@ -555,27 +621,24 @@ pub fn collect_ollama_referenced_blobs(manifests_dir: &Path) -> Option<HashSet<S
     let mut stack = vec![manifests_dir.to_path_buf()];
     let mut seen = 0usize;
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
+        let rd = fs::read_dir(&dir).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
             seen += 1;
             if seen > MAX_MODEL_WALK_ENTRIES {
-                break;
+                return None;
             }
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&p).ok()?;
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(p);
-            } else if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    collect_digests_from_json(&val, &mut referenced);
-                }
+            } else {
+                let raw = fs::read_to_string(&p).ok()?;
+                let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+                collect_digests_from_json(&val, &mut referenced);
             }
         }
     }
@@ -619,8 +682,15 @@ fn scan_ai_model_hygiene_with_now(
                             continue;
                         }
                         if !referenced.contains(&fname_lower) {
-                            let (_mt, age_days, last_used) =
+                            let (mt_opt, age_days, last_used) =
                                 metadata_age_and_last_used(&meta, now_secs);
+                            // Require >= 24h unmodified before flagging an Ollama blob as orphaned
+                            // so blobs currently being downloaded by `ollama pull` are never flagged (SYS-12).
+                            let elapsed_secs =
+                                mt_opt.map(|m| now_secs.saturating_sub(m)).unwrap_or(0);
+                            if elapsed_secs < OLLAMA_ORPHAN_MIN_AGE_SECS {
+                                continue;
+                            }
                             push_model_item(
                                 &mut items,
                                 "AI-ORPHAN",
@@ -632,7 +702,7 @@ fn scan_ai_model_hygiene_with_now(
                                 age_days,
                                 last_used,
                                 false,
-                                "Orphaned Ollama blob not referenced by any manifest under manifests/"
+                                "Orphaned Ollama blob (> 24h unmodified, not referenced by any manifest under manifests/)"
                                     .to_string(),
                             );
                         }
@@ -796,22 +866,45 @@ fn scan_ai_model_hygiene_with_now(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "model-weight".to_string());
-            push_model_item(
-                &mut items,
-                "AI-DUP",
-                next_id,
-                "duplicate_model_weight",
-                format!("{} ({})", fname, cand.runtime),
-                &cand.path,
-                cand.size,
-                cand.age_days,
-                cand.last_used,
-                false,
-                format!(
+            // Cross-runtime duplicates are advisory/info-only: deleting a weight inside one
+            // runtime (e.g. Ollama or HuggingFace) breaks that runtime's manifests/symlinks (SYS-12).
+            let cross_runtime = cand.runtime != kept_runtime;
+            items.push(CleanerItem {
+                id: format!("AI-DUP-{}", *next_id),
+                cleaner: "ai_models".to_string(),
+                subcategory: "duplicate_model_weight".to_string(),
+                label: format!("{} ({})", fname, cand.runtime),
+                path: cand.path.to_string_lossy().to_string(),
+                size_bytes: cand.size,
+                size_mb: bytes_to_mb(cand.size),
+                age_days: cand.age_days,
+                last_used: cand.last_used,
+                risk: "advanced".to_string(),
+                preselected: false,
+                action_kind: if cross_runtime {
+                    "info".to_string()
+                } else {
+                    "recycle_file".to_string()
+                },
+                command_preview: None,
+                requires_admin: false,
+                info_only: cross_runtime,
+                reason: format!(
                     "Duplicate weight (BLAKE3 {}...) — primary copy kept in {} at '{}'",
                     short_hash, kept_runtime, kept_path
                 ),
-            );
+                blocked_reason: if cross_runtime {
+                    Some(
+                        "Cross-runtime duplicate: remove via that runtime's model manager or deduplicate via hardlink to avoid breaking manifests/symlinks"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                },
+                model_name: Some(format!("{} ({})", fname, cand.runtime)),
+                is_dir: false,
+            });
+            *next_id += 1;
         }
     }
 

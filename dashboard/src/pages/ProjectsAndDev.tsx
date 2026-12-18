@@ -159,7 +159,7 @@ export function GitRepositoriesPage({ bundle, favorites, onToggleFavorite }: Com
                   {dc.remote} <span className="font-sans">{t('git.clonesCount', { count: dc.count })}</span>
                 </div>
                 <div className="mt-1 space-y-1">
-                  {dc.paths.map((p: string) => (
+                  {(dc.paths || []).map((p: string) => (
                     <div key={p} className="font-mono text-[11px] text-slate-600" dir="ltr">• {p}</div>
                   ))}
                 </div>
@@ -372,7 +372,7 @@ export function AiWorkspacesPage({ bundle, favorites, onToggleFavorite }: Common
             <div className="rounded-xl border border-slate-100 bg-slate-50/60 p-3">
               <div className="font-semibold text-slate-800 mb-1">{t('ai.docker')}</div>
               {dev.docker?.running ? (
-                dev.docker.summary.map((d: any, i: number) => (
+                (dev.docker.summary || []).map((d: any, i: number) => (
                   <div key={i} className="flex justify-between text-[11px] py-0.5">
                     <span className="text-slate-600">{d.Type}</span>
                     <span className="font-mono text-slate-900">
@@ -389,7 +389,7 @@ export function AiWorkspacesPage({ bundle, favorites, onToggleFavorite }: Common
               {(dev.wsl?.distros || []).length === 0 ? (
                 <p className="text-[11px] text-slate-500">{t('ai.wslEmpty')}</p>
               ) : (
-                dev.wsl.distros.map((w: any) => (
+                (dev.wsl?.distros || []).map((w: any) => (
                   <div key={w.name} className="flex justify-between text-[11px] py-0.5">
                     <span className="font-medium text-slate-800" dir="ltr">{w.name}</span>
                     <Badge tone="blue"><span dir="ltr">WSL{w.version}</span> · {w.state}</Badge>

@@ -15,4 +15,5 @@ pub use settings::{
 };
 pub use snapshot::{
     load_snapshot, prune_cleaners_report, run_cleaners_scan, run_full_storage_scan,
+    select_visible_cleaner_paths, CLEANER_INITIAL_LIMIT,
 };

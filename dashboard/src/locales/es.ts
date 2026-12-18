@@ -53,7 +53,7 @@ export const es: Partial<TranslationDict> = {
   'app.refreshAudit': 'Actualizar Auditoría',
   'app.scanning': 'Escaneando...',
   'app.localOnly': '127.0.0.1 · Solo Local',
-  'app.rustReadOnly': 'Rust + Solo Lectura',
+  'app.rustReadOnly': 'Local · Con Vista Previa',
   'app.commandPalette': 'Paleta de Comandos (Ctrl+K)',
   'app.muteSound': 'Silenciar efectos de sonido',
   'app.enableSound': 'Activar efectos de sonido',

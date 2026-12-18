@@ -427,7 +427,7 @@ mod tests {
     async fn search_api_paginates_the_full_index_and_invalidates_modified_snapshots() {
         let fixture = Fixture::new();
         let mut index = VolumeIndex {
-            version: 1,
+            version: crate::index::INDEX_VERSION,
             volume_serial: 100,
             journal_id: 200,
             last_usn: 300,

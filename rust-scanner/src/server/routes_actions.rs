@@ -1,9 +1,9 @@
 use super::{round_dp, AppState};
 use crate::action::{
-    build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
-    build_section_plan_with_store, execute_approved_selection, expected_danger_confirmation_phrase,
-    permanent_delete_paths_with_journal, verify_danger_confirmation_phrase, ApprovedSelection,
-    PlanRoute,
+    build_danger_delete_plan, build_duplicate_recycle_plan,
+    build_recycle_plan_for_paths_with_data_dir, build_section_plan_with_store,
+    execute_approved_danger_delete, execute_approved_selection, ApprovedSelection, PlanRoute,
+    MAX_DANGER_PLAN_PATHS,
 };
 use crate::settings::{
     ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
@@ -103,13 +103,13 @@ fn inspect_local_path(target: &str) -> Value {
 }
 
 pub(super) async fn api_inspect_path(Json(payload): Json<Value>) -> (StatusCode, Json<Value>) {
-    let target = payload["path"].as_str().unwrap_or("").trim().to_string();
-    if target.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Missing path"})),
-        );
-    }
+    let raw = payload["path"].as_str().unwrap_or("");
+    let target = match super::validate_local_fs_path(raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
     let res = tokio::task::spawn_blocking(move || inspect_local_path(&target))
         .await
         .unwrap_or_else(|_| json!({"error": "Inspect failed"}));
@@ -130,7 +130,10 @@ pub(super) async fn api_verify_paths(Json(payload): Json<Value>) -> Json<Value> 
     let exists_map = tokio::task::spawn_blocking(move || {
         let mut map = serde_json::Map::with_capacity(paths.len());
         for p in paths {
-            let ex = Path::new(&p).exists();
+            // Never probe UNC/network or Win32 device paths (prevents outbound SMB/NTLM leak & thread hangs).
+            let ex = super::validate_local_fs_path(&p)
+                .map(|clean| Path::new(&clean).exists())
+                .unwrap_or(false);
             map.insert(p, Value::Bool(ex));
         }
         Value::Object(map)
@@ -175,6 +178,12 @@ pub(super) async fn api_recycle_plan(
             Json(json!({"error": "No paths provided"})),
         );
     }
+    if req.paths.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Too many paths in a single recycle plan (max 500)"})),
+        );
+    }
     let paths = req.paths;
     let data_dir = state.data_dir.clone();
     let Ok((stored, body)) = tokio::task::spawn_blocking(move || {
@@ -207,20 +216,20 @@ pub(super) fn resolve_approval_from_store(
     item_ids: &[String],
     route: PlanRoute,
 ) -> Result<ApprovedSelection, (StatusCode, Json<Value>)> {
-    let stored = state
+    let plan = state
         .plans
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_valid(plan_id);
-    let Some(plan) = stored else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": "Plan not found or expired; build a new preview",
-                "code": "PLAN_NOT_FOUND"
-            })),
-        ));
-    };
+        .take_valid(plan_id)
+        .map_err(|msg| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": msg,
+                    "code": "PLAN_NOT_FOUND"
+                })),
+            )
+        })?;
     plan.approve(plan_id, item_ids, route, &state.data_dir)
         .map_err(|err| {
             (
@@ -231,8 +240,18 @@ pub(super) fn resolve_approval_from_store(
 }
 
 #[derive(Deserialize)]
+pub(super) struct DangerPlanRequest {
+    paths: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct DangerDeleteRequest {
     confirmed: Option<bool>,
+    #[serde(default)]
+    challenge_code: Option<String>,
+    #[serde(default)]
     confirmation_phrase: Option<String>,
     paths: Option<Vec<String>>,
     plan_id: Option<String>,
@@ -240,15 +259,95 @@ pub(super) struct DangerDeleteRequest {
     reason: Option<String>,
 }
 
-/// Issue #60: Strictly opt-in Danger Mode permanent deletion endpoint.
-/// Disabled by default; requires explicit Settings unlock (`danger_mode_enabled: true`),
-/// `confirmed: true`, and exact typed confirmation phrase `PERMANENT DELETE <count> FILES`.
-/// Core OS/system/profile/Git-dirty protections remain enforced on every path.
+/// Two-step Danger Mode plan preview (`POST /api/danger/plan`).
+/// Disabled by default; requires `danger_mode_enabled: true` in Settings.
+/// Produces a server-side `StoredPlan` (`PlanRoute::DangerDelete`) with `PathEvidence`
+/// and a CSPRNG random per-plan `challenge_code` (`DELETE-<8-HEX>`).
+pub(super) async fn api_danger_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DangerPlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir))
+        .await
+        .unwrap_or_default();
+    if !settings.danger_mode_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Danger Mode is disabled. Enable it explicitly in Settings before planning permanent delete.",
+                "code": "DANGER_MODE_DISABLED"
+            })),
+        );
+    }
+
+    if req.paths.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "No target paths provided for permanent deletion"})),
+        );
+    }
+    if req.paths.len() > MAX_DANGER_PLAN_PATHS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Danger Mode batches are capped at {} paths", MAX_DANGER_PLAN_PATHS)
+            })),
+        );
+    }
+
+    let mut clean_paths = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        match super::validate_local_fs_path(raw) {
+            Ok(p) => clean_paths.push(p),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+            }
+        }
+    }
+
+    let data_dir = state.data_dir.clone();
+    let reason = req.reason;
+    let res = tokio::task::spawn_blocking(move || {
+        let (stored, mut body) = build_danger_delete_plan(&clean_paths, &data_dir)?;
+        if let Some(r) = reason {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("reason".to_string(), json!(r));
+            }
+        }
+        Ok::<_, String>((stored, body))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((stored, body))) => {
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+            (StatusCode::OK, Json(body))
+        }
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to build Danger Mode plan"})),
+        ),
+    }
+}
+
+/// Issue #60 / API-02: Strictly opt-in two-step Danger Mode permanent deletion endpoint.
+/// Requires `danger_mode_enabled: true`, `confirmed: true`, a server-issued `plan_id` from
+/// `/api/danger/plan`, exact `item_ids`, and the plan's random `challenge_code`.
+/// Consumes the plan atomically (single-use) and never echoes the expected challenge on error.
 pub(super) async fn api_danger_delete(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DangerDeleteRequest>,
 ) -> (StatusCode, Json<Value>) {
-    let settings = load_settings(&state.data_dir);
+    let data_dir_check = state.data_dir.clone();
+    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir_check))
+        .await
+        .unwrap_or_default();
     if !settings.danger_mode_enabled {
         return (
             StatusCode::FORBIDDEN,
@@ -266,49 +365,77 @@ pub(super) async fn api_danger_delete(
         );
     }
 
-    if req.plan_id.is_some() || req.item_ids.is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"error": "Cleanup plans only authorize their original action. Supply the explicit paths for Danger Mode."}),
-            ),
-        );
-    }
-    let targets: Vec<String> = req
-        .paths
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-
-    if targets.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "No target paths provided for permanent deletion"})),
-        );
-    }
-
-    let typed = req.confirmation_phrase.as_deref().unwrap_or("");
-    if !verify_danger_confirmation_phrase(typed, targets.len()) {
+    if req.paths.is_some() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "error": format!(
-                    "Invalid confirmation phrase. Type exactly: {}",
-                    expected_danger_confirmation_phrase(targets.len())
-                ),
-                "expected_phrase": expected_danger_confirmation_phrase(targets.len()),
-                "code": "INVALID_CONFIRMATION_PHRASE"
+                "error": "Preview target paths via /api/danger/plan before confirming permanent deletion."
             })),
         );
     }
 
+    let Some(plan_id) = req
+        .plan_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Provide {plan_id, item_ids, challenge_code} from /api/danger/plan."
+            })),
+        );
+    };
+    let item_ids = req.item_ids.unwrap_or_default();
+    if item_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Select at least one plan item for permanent deletion"})),
+        );
+    }
+
+    let typed_challenge = req
+        .challenge_code
+        .as_deref()
+        .or(req.confirmation_phrase.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let plan = match state
+        .plans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_valid(&plan_id)
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": msg,
+                    "code": "PLAN_NOT_FOUND"
+                })),
+            );
+        }
+    };
+
     let data_dir = state.data_dir.clone();
     let reason = req.reason;
     let res = tokio::task::spawn_blocking(move || {
-        let mut out =
-            permanent_delete_paths_with_journal(&targets, &data_dir, reason.as_deref(), None);
+        let approval =
+            match plan.approve_danger(&plan_id, &item_ids, &typed_challenge, &data_dir) {
+                Ok(a) => a,
+                Err(err) => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": err.message, "code": err.code}),
+                    ));
+                }
+            };
+        let mut out = execute_approved_danger_delete(approval, reason.as_deref());
         let deleted_ok: Vec<String> = out["results"]
             .as_array()
             .map(|arr| {
@@ -321,12 +448,18 @@ pub(super) async fn api_danger_delete(
         if !deleted_ok.is_empty() {
             out["sync"] = sync_after_recycle(&deleted_ok, &data_dir);
         }
-        out
+        Ok(out)
     })
-    .await
-    .unwrap_or_else(|_| json!({"ok": false, "error": "Permanent delete task failed"}));
+    .await;
 
-    (StatusCode::OK, Json(res))
+    match res {
+        Ok(Ok(out)) => (StatusCode::OK, Json(out)),
+        Ok(Err((code, err_body))) => (code, Json(err_body)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "Permanent delete task failed"})),
+        ),
+    }
 }
 
 pub(super) async fn api_recycle(
@@ -413,18 +546,54 @@ pub(super) async fn api_get_settings(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct SettingsUpdateRequest {
+    #[serde(flatten)]
+    settings: AtlasSettings,
+    #[serde(default)]
+    confirm_danger_mode: bool,
+    #[serde(default)]
+    confirm_clear_exclusions: bool,
+}
+
 pub(super) async fn api_put_settings(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<AtlasSettings>,
+    Json(req): Json<SettingsUpdateRequest>,
 ) -> (StatusCode, Json<Value>) {
     let data_dir = state.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || save_settings(&data_dir, &payload)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let existing = load_settings(&data_dir);
+        if !existing.danger_mode_enabled
+            && req.settings.danger_mode_enabled
+            && !req.confirm_danger_mode
+        {
+            return Err((
+                "DANGER_MODE_CONFIRM_REQUIRED",
+                "Enabling Danger Mode requires explicit confirm_danger_mode: true".to_string(),
+            ));
+        }
+        if !existing.exclusions.is_empty()
+            && req.settings.exclusions.is_empty()
+            && !req.confirm_clear_exclusions
+        {
+            return Err((
+                "EXCLUSIONS_CLEAR_CONFIRM_REQUIRED",
+                "Clearing all exclusion rules requires explicit confirm_clear_exclusions: true"
+                    .to_string(),
+            ));
+        }
+        save_settings(&data_dir, &req.settings).map_err(|e| ("INVALID_SETTINGS", e))
+    })
+    .await;
     match res {
         Ok(Ok(saved)) => (
             StatusCode::OK,
             Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
         ),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+        Ok(Err((code, e))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e, "code": code})),
+        ),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "Failed to save settings"})),

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { m, AnimatePresence } from 'framer-motion';
 import {
   Filter, Play, ShieldCheck, Trash2,
@@ -32,12 +32,22 @@ export function SectionPromptBar({
   const [plan, setPlan] = useState<any>(null);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [execResult, setExecResult] = useState<any>(null);
+  const planAbortRef = useRef<AbortController | null>(null);
+  const planSeqRef = useRef(0);
+  const executingRef = useRef(false);
 
-  // Reset panel when switching section
+  // Reset panel and abort in-flight plan when switching section (UI-07)
   useEffect(() => {
+    planAbortRef.current?.abort();
+    planSeqRef.current += 1;
     setPlan(null);
+    setSelectedIds({});
     setExecResult(null);
     setPrompt('');
+    setPlanning(false);
+    return () => {
+      planAbortRef.current?.abort();
+    };
   }, [section]);
 
   const presets = getSectionPresets(lang, section);
@@ -45,6 +55,10 @@ export function SectionPromptBar({
   const runPlan = async (customPrompt?: string) => {
     const q = (customPrompt ?? prompt).trim() || (presets[0] || 'Inspect section live');
     if (customPrompt) setPrompt(customPrompt);
+    planAbortRef.current?.abort();
+    const controller = new AbortController();
+    planAbortRef.current = controller;
+    const seq = ++planSeqRef.current;
     setPlanning(true);
     setExecResult(null);
     try {
@@ -52,27 +66,51 @@ export function SectionPromptBar({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ section, prompt: q }),
+        signal: controller.signal,
       });
       const data = await r.json();
+      if (controller.signal.aborted || seq !== planSeqRef.current) return;
+      if (!r.ok && !data.error) {
+        setPlan({ error: `HTTP ${r.status}` });
+        setSelectedIds({});
+        return;
+      }
       setPlan(data);
-      // WS5: Only `safe` items are preselected. Moderate and Advanced require explicit opt-in.
+      // WS5: Only `safe` items that exist live and aren't excluded are preselected.
       const initSel: Record<string, boolean> = {};
       (data.items || []).forEach((it: any) => {
-        if (!it.blocked_reason && it.kind !== 'info' && normalizeRiskTier(it.risk) === 'safe') {
+        if (
+          !it.blocked_reason &&
+          it.kind !== 'info' &&
+          it.exists_live !== false &&
+          it.excluded_by_rule !== true &&
+          normalizeRiskTier(it.risk) === 'safe'
+        ) {
           initSel[it.id] = true;
         }
       });
       setSelectedIds(initSel);
       onToast(t('prompt.analyzedToast', { section: getNavLabel(lang, section), ms: data.elapsed_ms ?? 0 }));
     } catch (e: any) {
+      if (controller.signal.aborted || seq !== planSeqRef.current || e?.name === 'AbortError') return;
       setPlan({ error: e.message || t('prompt.analyzeError') });
+      setSelectedIds({});
     } finally {
-      setPlanning(false);
+      if (seq === planSeqRef.current) {
+        setPlanning(false);
+      }
     }
   };
 
   const actionableItems: any[] = useMemo(
-    () => (plan?.items || []).filter((it: any) => !it.blocked_reason && it.kind !== 'info'),
+    () =>
+      (plan?.items || []).filter(
+        (it: any) =>
+          !it.blocked_reason &&
+          it.kind !== 'info' &&
+          it.exists_live !== false &&
+          it.excluded_by_rule !== true
+      ),
     [plan]
   );
 
@@ -104,7 +142,8 @@ export function SectionPromptBar({
   const selectedMB = selectedItems.reduce((acc: number, it: any) => acc + (it.size_mb || 0), 0);
 
   const executeConfirmed = async () => {
-    if (selectedItems.length === 0 || !plan?.plan_id) return;
+    if (selectedItems.length === 0 || !plan?.plan_id || executingRef.current) return;
+    executingRef.current = true;
     setExecuting(true);
     try {
       const r = await apiFetch('/api/section-prompt/execute', {
@@ -116,15 +155,21 @@ export function SectionPromptBar({
           item_ids: selectedItems.map((it: any) => it.id),
         }),
       });
-      const data = await r.json();
-      setExecResult(data);
-      if (data.succeeded > 0) {
-        onToast(t('prompt.executedToast', { count: data.succeeded, mb: data.freed_mb ?? 0 }));
-        onExecuted();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.error) {
+        setExecResult({ error: data.error || `HTTP ${r.status}` });
+      } else {
+        setExecResult(data);
+        setSelectedIds({});
+        if (data.succeeded > 0) {
+          onToast(t('prompt.executedToast', { count: data.succeeded, mb: data.freed_mb ?? 0 }));
+          onExecuted();
+        }
       }
     } catch (e: any) {
       setExecResult({ error: e.message || t('prompt.execError') });
     } finally {
+      executingRef.current = false;
       setExecuting(false);
     }
   };
@@ -268,8 +313,19 @@ export function SectionPromptBar({
                 </div>
               )}
 
-              {/* Honest UI: Estimated vs Measured disk freed */}
+              {/* Honest UI: Error alert vs Estimated vs Measured disk freed */}
               {execResult && (
+                execResult.error ? (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      <strong>{t('prompt.execError')}:</strong> {execResult.error}
+                    </span>
+                  </div>
+                ) : (
                 <div
                   role="status"
                   aria-live="polite"
@@ -279,23 +335,19 @@ export function SectionPromptBar({
                     <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
                     <span>
                       <strong>{t('prompt.execCompletePrefix')}</strong>{' '}
-                      {execResult.error
-                        ? execResult.error
-                        : t('prompt.execCompleteBody', {
-                            succeeded: execResult.succeeded || 0,
-                            failed: execResult.failed || 0,
-                            ms: execResult.elapsed_ms ?? 0,
-                          })}
+                      {t('prompt.execCompleteBody', {
+                        succeeded: execResult.succeeded || 0,
+                        failed: execResult.failed || 0,
+                        ms: execResult.elapsed_ms ?? 0,
+                      })}
                     </span>
                   </div>
-                  {!execResult.error && (
-                    <div className="ps-6 font-mono text-[11px] font-semibold text-blue-800">
-                      {t('prompt.estimatedVsMeasured', {
-                        estimated: estimatedExecDisplay,
-                        measured: measuredExecDisplay,
-                      })}
-                    </div>
-                  )}
+                  <div className="ps-6 font-mono text-[11px] font-semibold text-blue-800">
+                    {t('prompt.estimatedVsMeasured', {
+                      estimated: estimatedExecDisplay,
+                      measured: measuredExecDisplay,
+                    })}
+                  </div>
                   {(execResult.logs || []).some((l: any) => !l.ok) && (
                     <div className="ps-6 pt-1 space-y-1">
                       {(execResult.logs || [])
@@ -311,6 +363,7 @@ export function SectionPromptBar({
                     </div>
                   )}
                 </div>
+                )
               )}
 
               {(plan.items || []).length > 0 && (

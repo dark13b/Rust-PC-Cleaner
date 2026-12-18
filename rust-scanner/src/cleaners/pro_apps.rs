@@ -172,6 +172,9 @@ pub fn scan_pro_app_project_roots(
         }
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
+            if seen_entries > MAX_WALK_ENTRIES {
+                break;
+            }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -188,7 +191,10 @@ pub fn scan_pro_app_project_roots(
                     continue;
                 }
                 if meta.is_dir() {
-                    stack.push(path);
+                    let dir_lower = entry.file_name().to_string_lossy().to_lowercase();
+                    if !matches!(dir_lower.as_str(), ".git" | "node_modules" | "target") {
+                        stack.push(path);
+                    }
                     continue;
                 }
 
@@ -233,8 +239,18 @@ pub fn scan_pro_app_project_roots(
                                         dwg_meta.modified().ok().and_then(system_time_to_unix_secs);
                                     let (bak_mtime, age_days, last_used) =
                                         metadata_age_and_last_used(&meta, now_secs);
+                                    // AutoCAD `.dwl` / `.dwl2` lock files become older than `.dwg`
+                                    // whenever an open drawing is saved — require >= 1 day age so
+                                    // active session locks are never flagged (SYS-12).
+                                    let is_lock_file =
+                                        fname_lower.ends_with(".dwl") || fname_lower.ends_with(".dwl2");
+                                    let effective_min_age = if is_lock_file {
+                                        min_age_days.max(1)
+                                    } else {
+                                        min_age_days
+                                    };
                                     if let (Some(dm), Some(bm)) = (dwg_mtime, bak_mtime) {
-                                        if dm > bm && age_days.unwrap_or(0) >= min_age_days {
+                                        if dm > bm && age_days.unwrap_or(0) >= effective_min_age {
                                             let sz = meta.len();
                                             items.push(CleanerItem {
                                                 id: format!("PRO-CAD-{}", next_id),

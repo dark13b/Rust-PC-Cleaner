@@ -300,7 +300,6 @@ impl VolumeIndex {
         }
         let version = header.read_u32()?;
         let data = match version {
-            LEGACY_INDEX_VERSION => bytes,
             INDEX_VERSION => {
                 let end = bytes
                     .len()
@@ -311,6 +310,11 @@ impl VolumeIndex {
                     return Err("index checksum mismatch".to_string());
                 }
                 data
+            }
+            LEGACY_INDEX_VERSION => {
+                return Err(
+                    "unsigned legacy ATLAS index v1 rejected; rebuild MFT baseline".to_string(),
+                )
             }
             _ => return Err(format!("unsupported ATLAS index version {}", version)),
         };
@@ -460,7 +464,7 @@ impl VolumeIndex {
         resolve_meta: impl Fn(&Path, u32) -> Option<(u64, u64, u64)>,
     ) -> DeltaApplySummary {
         let mut summary = DeltaApplySummary::default();
-        let mut folder_delta_map: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut folder_delta_map: HashMap<String, (i128, i64)> = HashMap::new();
 
         for d in deltas {
             summary.applied_deltas += 1;
@@ -472,8 +476,8 @@ impl VolumeIndex {
                         if let Some(parent_path) = Path::new(&old.path).parent() {
                             let key = parent_path.to_string_lossy().to_string();
                             let acc = folder_delta_map.entry(key).or_insert((0, 0));
-                            acc.0 -= old.allocated_size as i64;
-                            acc.1 -= 1;
+                            acc.0 -= i128::from(old.allocated_size);
+                            acc.1 = acc.1.saturating_sub(1);
                         }
                     }
                 }
@@ -508,16 +512,16 @@ impl VolumeIndex {
                         if let Some(old_parent) = Path::new(&old.path).parent() {
                             let key = old_parent.to_string_lossy().to_string();
                             let acc = folder_delta_map.entry(key).or_insert((0, 0));
-                            acc.0 -= old.allocated_size as i64;
-                            acc.1 -= 1;
+                            acc.0 -= i128::from(old.allocated_size);
+                            acc.1 = acc.1.saturating_sub(1);
                         }
                     }
                     if !d.is_dir && !in_recycle_bin {
                         if let Some(new_parent) = Path::new(&new_path).parent() {
                             let key = new_parent.to_string_lossy().to_string();
                             let acc = folder_delta_map.entry(key).or_insert((0, 0));
-                            acc.0 += new_size as i64;
-                            acc.1 += 1;
+                            acc.0 += i128::from(new_size);
+                            acc.1 = acc.1.saturating_add(1);
                         }
                     }
                 }
@@ -527,8 +531,8 @@ impl VolumeIndex {
                         if let Some(new_parent) = Path::new(&new_path).parent() {
                             let key = new_parent.to_string_lossy().to_string();
                             let acc = folder_delta_map.entry(key).or_insert((0, 0));
-                            acc.0 += new_size as i64;
-                            acc.1 += 1;
+                            acc.0 += i128::from(new_size);
+                            acc.1 = acc.1.saturating_add(1);
                         }
                     }
                 }
@@ -574,9 +578,11 @@ impl VolumeIndex {
             for (folder, (delta_bytes, files_delta)) in folder_delta_map {
                 if delta_bytes != 0 || files_delta != 0 {
                     let new_total_bytes = folder_totals.get(&folder).copied().unwrap_or(0);
+                    let clamped_delta =
+                        delta_bytes.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
                     summary.folder_deltas.push(FolderSizeDelta {
                         folder,
-                        delta_bytes,
+                        delta_bytes: clamped_delta,
                         new_total_bytes,
                         files_delta,
                         timestamp: now_iso.clone(),
@@ -585,7 +591,7 @@ impl VolumeIndex {
             }
             summary
                 .folder_deltas
-                .sort_by_key(|a| std::cmp::Reverse(a.delta_bytes.abs()));
+                .sort_by_key(|a| std::cmp::Reverse(a.delta_bytes.unsigned_abs()));
         }
 
         summary
@@ -757,11 +763,13 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
-        if self.pos + len > self.data.len() {
-            return Err("unexpected EOF while decoding ATLAS index".to_string());
-        }
-        let slice = &self.data[self.pos..self.pos + len];
-        self.pos += len;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| "unexpected EOF while decoding ATLAS index".to_string())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
 

@@ -22,16 +22,20 @@ pub use live_index::spawn_usn_delta_producer;
 
 use crate::action::PlanStore;
 use crate::index::FolderSizeDelta;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::middleware as axum_middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dashmap::DashMap;
-use middleware::{generate_session_token, security_middleware, MAX_REQUEST_BODY_BYTES};
+use middleware::{
+    api_auth_bootstrap, api_auth_issue_bootstrap, api_auth_session, compute_instance_proof,
+    generate_session_token, security_middleware, token_matches, MAX_REQUEST_BODY_BYTES,
+};
 use routes_actions::{
-    api_danger_delete, api_duplicates_ignore, api_duplicates_unignore, api_get_settings,
-    api_history, api_inspect_path, api_put_settings, api_recycle, api_recycle_plan, api_restore,
-    api_section_prompt_execute, api_section_prompt_plan, api_snapshots_diff, api_verify_paths,
+    api_danger_delete, api_danger_plan, api_duplicates_ignore, api_duplicates_unignore,
+    api_get_settings, api_history, api_inspect_path, api_put_settings, api_recycle,
+    api_recycle_plan, api_restore, api_section_prompt_execute, api_section_prompt_plan,
+    api_snapshots_diff, api_verify_paths,
 };
 use routes_cleaners::{
     api_cleaners_compress_execute, api_cleaners_compress_preview, api_cleaners_compress_undo,
@@ -56,15 +60,21 @@ use spa::serve_embedded_spa;
 async fn serve_embedded_spa() -> axum::http::StatusCode {
     axum::http::StatusCode::NOT_FOUND
 }
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Networks, System};
 use telemetry::{
     api_index_diagnostics, api_live_telemetry, api_storage_stream, sample_windows_disk_io_bytes,
     LiveTelemetryState,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
+
+const BOOTSTRAP_NONCE_TTL: Duration = Duration::from_secs(120);
+const MAX_BOOTSTRAP_NONCES: usize = 32;
+pub(super) const MAX_SSE_CONNECTIONS: usize = 16;
 pub const DATASETS: &[&str] = &[
     "summary",
     "system_inventory",
@@ -112,6 +122,12 @@ pub struct AppState {
     pub port: u16,
     pub data_dir: PathBuf,
     pub session_token: String,
+    pub(crate) session_cookie: String,
+    pub(crate) instance_secret: String,
+    pub(crate) elevated_auth_lockdown: AtomicBool,
+    bootstrap_nonces: Mutex<HashMap<String, Instant>>,
+    pub(super) sse_permits: Arc<Semaphore>,
+    pub(super) telemetry_cache: Mutex<Option<(Instant, Value)>>,
     pub scan_state: Mutex<ScanState>,
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
@@ -134,6 +150,12 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            session_cookie: generate_session_token(),
+            instance_secret: generate_session_token(),
+            elevated_auth_lockdown: AtomicBool::new(crate::mft::is_elevated()),
+            bootstrap_nonces: Mutex::default(),
+            sse_permits: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+            telemetry_cache: Mutex::default(),
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
@@ -158,6 +180,12 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            session_cookie: generate_session_token(),
+            instance_secret: generate_session_token(),
+            elevated_auth_lockdown: AtomicBool::new(false),
+            bootstrap_nonces: Mutex::default(),
+            sse_permits: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+            telemetry_cache: Mutex::default(),
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
@@ -174,11 +202,75 @@ impl AppState {
             }),
         })
     }
+
+    pub fn instance_secret(&self) -> &str {
+        &self.instance_secret
+    }
+
+    pub(crate) fn is_elevated_auth_lockdown(&self) -> bool {
+        self.elevated_auth_lockdown.load(Ordering::Acquire)
+    }
+
+    pub fn issue_bootstrap_nonce(&self) -> String {
+        let mut nonces = self
+            .bootstrap_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        nonces.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_NONCE_TTL);
+        while nonces.len() >= MAX_BOOTSTRAP_NONCES {
+            if let Some(oldest_key) = nonces
+                .iter()
+                .min_by_key(|(_, issued)| *issued)
+                .map(|(k, _)| k.clone())
+            {
+                nonces.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let nonce = generate_session_token();
+        nonces.insert(nonce.clone(), now);
+        nonce
+    }
+
+    pub(crate) fn consume_bootstrap_nonce(&self, provided: &str) -> bool {
+        if provided.len() != 64 || !provided.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let mut nonces = self
+            .bootstrap_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        nonces.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_NONCE_TTL);
+        let matched = nonces
+            .keys()
+            .find(|k| token_matches(provided, k))
+            .cloned();
+        if let Some(key) = matched {
+            nonces.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn compute_health_proof(instance_secret: &str, challenge: &str) -> String {
+    compute_instance_proof(instance_secret, &format!("health:{challenge}"))
+}
+
+pub fn compute_issue_bootstrap_proof(instance_secret: &str, ts: u64) -> String {
+    compute_instance_proof(instance_secret, &format!("issue-bootstrap:{ts}"))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
+        .route("/api/auth/bootstrap", post(api_auth_bootstrap))
+        .route("/api/auth/session", post(api_auth_session))
+        .route("/api/auth/issue-bootstrap", post(api_auth_issue_bootstrap))
         .route("/api/live-telemetry", get(api_live_telemetry))
         .route("/api/storage/stream", get(api_storage_stream))
         .route("/api/index/diagnostics", get(api_index_diagnostics))
@@ -193,6 +285,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
+        .route("/api/danger/plan", post(api_danger_plan))
         .route("/api/danger/delete", post(api_danger_delete))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))
         .route(
@@ -273,10 +366,89 @@ pub(super) fn round_dp(v: f64, dp: i32) -> f64 {
     (v * f).round() / f
 }
 
-async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({
+/// Validates that a client-supplied filesystem path is strictly a local absolute path,
+/// rejecting UNC network shares (`\\server\share`, `\\?\UNC\...`), Win32 device paths
+/// (`\\.\...`, `\\?\Volume...`, `\\?\GLOBALROOT...`), control characters, and embedded quotes.
+pub(crate) fn validate_local_fs_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing path".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_ascii_control() || c == '"')
+    {
+        return Err("Path contains invalid control or quote characters".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let mut s = trimmed.replace('/', "\\");
+        let upper = s.to_ascii_uppercase();
+        if upper.starts_with(r"\\?\UNC\") {
+            return Err("UNC and network paths are not permitted".to_string());
+        }
+        if s.starts_with(r"\\.\") {
+            return Err("Device paths are not permitted".to_string());
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                s = rest.to_string();
+            } else {
+                return Err("Device and non-drive verbatim paths are not permitted".to_string());
+            }
+        } else if s.starts_with(r"\\") {
+            return Err("UNC and network paths are not permitted".to_string());
+        }
+
+        let b = s.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            s.push('\\');
+        } else if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
+            return Err("Path must be an absolute local drive path (e.g. C:\\...)".to_string());
+        }
+
+        if s.contains('?') {
+            return Err("Path contains invalid wildcard characters".to_string());
+        }
+
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        Ok(s)
+    }
+
+    #[cfg(not(windows))]
+    {
+        if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+            return Err("Path must be an absolute local path".to_string());
+        }
+        Ok(trimmed.to_string())
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct HealthQuery {
+    challenge: Option<String>,
+}
+
+async fn api_health(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HealthQuery>,
+) -> Json<Value> {
+    let mut body = json!({
         "status": "ok",
         "host": state.host,
         "port": state.port,
-    }))
+    });
+    if let Some(challenge) = query.challenge.as_deref().map(str::trim) {
+        if !challenge.is_empty()
+            && challenge.len() <= 128
+            && challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            body["proof"] = json!(compute_health_proof(&state.instance_secret, challenge));
+        }
+    }
+    Json(body)
 }

@@ -102,3 +102,26 @@ fn bootstrap_skips_tools_registry_in_simple_mode() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sys16_defender_realtime_status_checks_policy_and_never_fabricates_enabled() {
+    use super::software::evaluate_defender_realtime_status;
+
+    // Neither key readable -> None (unknown), NEVER fabricated Some(true)
+    assert_eq!(evaluate_defender_realtime_status(false, None, false, None), None);
+    // Group Policy override disables RTP even if standard key is readable and 0
+    assert_eq!(
+        evaluate_defender_realtime_status(true, Some(0), true, Some(1)),
+        Some(false)
+    );
+    // Standard key disables RTP
+    assert_eq!(
+        evaluate_defender_realtime_status(true, Some(1), false, None),
+        Some(false)
+    );
+    // Standard key readable with value absent (default enabled) and policy absent -> Some(true)
+    assert_eq!(
+        evaluate_defender_realtime_status(true, None, false, None),
+        Some(true)
+    );
+}

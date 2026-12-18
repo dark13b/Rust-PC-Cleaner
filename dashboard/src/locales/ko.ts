@@ -53,7 +53,7 @@ export const ko: Partial<TranslationDict> = {
   'app.refreshAudit': '감사 새로고침',
   'app.scanning': '스캔 중...',
   'app.localOnly': '127.0.0.1 · 로컬 전용',
-  'app.rustReadOnly': 'Rust + 읽기 전용',
+  'app.rustReadOnly': '로컬 · 드라이런 보호',
   'app.commandPalette': '명령 팔레트 (Ctrl+K)',
   'app.muteSound': '촉각 사운드 끄기',
   'app.enableSound': '촉각 사운드 켜기',

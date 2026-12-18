@@ -53,7 +53,7 @@ export const tr: Partial<TranslationDict> = {
   'app.refreshAudit': 'Denetimi Yenile',
   'app.scanning': 'Taranıyor...',
   'app.localOnly': '127.0.0.1 · Yalnızca Yerel',
-  'app.rustReadOnly': 'Rust + Salt Okunur',
+  'app.rustReadOnly': 'Yerel · Önizleme Korumalı',
   'app.commandPalette': 'Komut Paleti (Ctrl+K)',
   'app.muteSound': 'Dokunsal Ses Efektlerini Kapat',
   'app.enableSound': 'Dokunsal Ses Efektlerini Aç',

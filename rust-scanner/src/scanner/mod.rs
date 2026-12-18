@@ -334,7 +334,12 @@ pub fn run_storage_scan_with_summary(
         let mut children = Vec::new();
         if depth < 4 {
             if let Some(set_m) = fc.get(path) {
-                let mut kids: Vec<String> = set_m.lock().unwrap().iter().cloned().collect();
+                let mut kids: Vec<String> = set_m
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect();
                 kids.sort_by(|a, b| {
                     fb.get(b)
                         .map(|v| *v)
@@ -365,7 +370,7 @@ pub fn run_storage_scan_with_summary(
         .collect();
 
     // Top 200 largest ACTIVE files (verified to exist on disk!)
-    let mut lf_vec = large_files.into_inner().unwrap();
+    let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
     lf_vec.retain(|f| Path::new(&f.path).exists());
     lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
     lf_vec.truncate(200);
@@ -461,7 +466,7 @@ pub fn run_storage_scan_with_summary(
         "largest_files": largest_files_json,
         "largest_dirs": top_dirs,
         "hierarchy": hierarchy,
-        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap(),
+        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
     });
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;
@@ -519,7 +524,7 @@ pub fn run_storage_scan_with_summary(
         .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
 
     // Forgotten files (verified existing)
-    let mut fg_vec = forgotten_files.into_inner().unwrap();
+    let mut fg_vec = forgotten_files.into_inner().unwrap_or_else(|e| e.into_inner());
     fg_vec.retain(|f| Path::new(&f.2).exists());
     fg_vec.sort_by_key(|a| std::cmp::Reverse(a.0));
     fg_vec.truncate(150);
@@ -565,7 +570,7 @@ pub fn run_storage_scan_with_summary(
     let mut total_pro_bytes = 0u64;
     for item in pro_assets.into_iter() {
         let (ext, m) = item;
-        let (cnt, bytes, latest, folders, samples) = m.into_inner().unwrap();
+        let (cnt, bytes, latest, folders, samples) = m.into_inner().unwrap_or_else(|e| e.into_inner());
         total_pro_files += cnt;
         total_pro_bytes += bytes;
         assets_list.push(serde_json::json!({

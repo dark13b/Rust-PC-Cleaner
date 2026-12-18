@@ -288,3 +288,142 @@ fn benchmark_drive_runs_on_temp_dir_without_requiring_elevation() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn folder_dups_fails_closed_when_directory_contains_skipped_git_or_cloud_entries() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_merkle_fail_closed_{}",
+        crate::journal::new_item_id()
+    ));
+    let dir_a = root.join("folder_with_git");
+    let dir_b = root.join("folder_without_git");
+    fs::create_dir_all(dir_a.join(".git")).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    for i in 0..3 {
+        let body = format!("shared-content-{i}");
+        fs::write(dir_a.join(format!("f{i}.txt")), &body).unwrap();
+        fs::write(dir_b.join(format!("f{i}.txt")), &body).unwrap();
+    }
+    fs::write(dir_a.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // Folder A contains `.git` (unverified/skipped) -> MUST NOT match Folder B as an exact duplicate!
+    let report = find_duplicate_and_similar_folders(&root, 0.70, 2);
+    assert!(
+        report.duplicate_folders.is_empty(),
+        "Folder containing .git must never match folder without .git: {:?}",
+        report.duplicate_folders
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn non_unreal_saved_and_intermediate_folders_are_not_flagged_as_project_caches() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_pro_cache_fp_{}",
+        crate::journal::new_item_id()
+    ));
+    let photos_saved = root.join("Photos").join("Saved");
+    let courses_intermediate = root.join("Courses").join("Intermediate");
+    let unreal_proj = root.join("MyGame");
+    let unreal_intermediate = unreal_proj.join("Intermediate");
+    fs::create_dir_all(&photos_saved).unwrap();
+    fs::create_dir_all(&courses_intermediate).unwrap();
+    fs::create_dir_all(&unreal_intermediate).unwrap();
+
+    fs::write(photos_saved.join("family.jpg"), vec![1u8; 4096]).unwrap();
+    fs::write(courses_intermediate.join("lesson1.pdf"), vec![2u8; 4096]).unwrap();
+    fs::write(unreal_proj.join("MyGame.uproject"), "{}").unwrap();
+    fs::write(unreal_intermediate.join("shader.bin"), vec![3u8; 4096]).unwrap();
+
+    let total_files = AtomicU64::new(0);
+    let total_dirs = AtomicU64::new(0);
+    let total_alloc_bytes = AtomicU64::new(0);
+    let d_files = AtomicU64::new(0);
+    let d_dirs = AtomicU64::new(0);
+    let d_bytes = AtomicU64::new(0);
+    let d_inacc = AtomicUsize::new(0);
+    let cloud_skipped = AtomicU64::new(0);
+    let reparse_skipped = AtomicU64::new(0);
+    let hardlinks_deduplicated = AtomicU64::new(0);
+    let seen_hardlinks = DashMap::new();
+    let recycle_bin_bytes = AtomicU64::new(0);
+    let recycle_bin_files = AtomicU64::new(0);
+    let inaccessible_count = AtomicUsize::new(0);
+    let inaccessible_sample = Mutex::new(Vec::new());
+    let cat_stats = DashMap::new();
+    let ext_stats = DashMap::new();
+    let special_stats = DashMap::new();
+    let folder_bytes = DashMap::new();
+    let folder_files = DashMap::new();
+    let folder_children = DashMap::new();
+    let large_files = Mutex::new(Vec::new());
+    let dup_candidates = DashMap::new();
+    let age_buckets = DashMap::new();
+    let forgotten_files = Mutex::new(Vec::new());
+    let pro_assets = DashMap::new();
+    let pro_caches = DashMap::new();
+    let temp_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let dump_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let installer_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let incomplete_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let large_log_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let old_arch_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let empty_dirs_count = AtomicU64::new(0);
+
+    let ctx = WalkCtx {
+        now_unix: 1_750_000_000,
+        d_files: &d_files,
+        d_dirs: &d_dirs,
+        d_bytes: &d_bytes,
+        d_inacc: &d_inacc,
+        total_files: &total_files,
+        total_dirs: &total_dirs,
+        total_alloc_bytes: &total_alloc_bytes,
+        cloud_skipped: &cloud_skipped,
+        reparse_skipped: &reparse_skipped,
+        hardlinks_deduplicated: &hardlinks_deduplicated,
+        seen_hardlinks: &seen_hardlinks,
+        recycle_bin_bytes: &recycle_bin_bytes,
+        recycle_bin_files: &recycle_bin_files,
+        inaccessible_count: &inaccessible_count,
+        inaccessible_sample: &inaccessible_sample,
+        cat_stats: &cat_stats,
+        ext_stats: &ext_stats,
+        special_stats: &special_stats,
+        folder_bytes: &folder_bytes,
+        folder_files: &folder_files,
+        folder_children: &folder_children,
+        large_files: &large_files,
+        dup_candidates: &dup_candidates,
+        age_buckets: &age_buckets,
+        forgotten_files: &forgotten_files,
+        pro_assets: &pro_assets,
+        pro_caches: &pro_caches,
+        temp_stats: &temp_stats,
+        dump_stats: &dump_stats,
+        installer_stats: &installer_stats,
+        incomplete_stats: &incomplete_stats,
+        large_log_stats: &large_log_stats,
+        old_arch_stats: &old_arch_stats,
+        empty_dirs_count: &empty_dirs_count,
+    };
+
+    walk_dir(root.clone(), 0, None, &ctx);
+
+    assert!(
+        !pro_caches.contains_key(&photos_saved.to_string_lossy().to_string()),
+        "Photos\\Saved without .uproject must NOT be flagged as project cache"
+    );
+    assert!(
+        !pro_caches.contains_key(&courses_intermediate.to_string_lossy().to_string()),
+        "Courses\\Intermediate without .uproject must NOT be flagged as project cache"
+    );
+    assert!(
+        pro_caches.contains_key(&unreal_intermediate.to_string_lossy().to_string()),
+        "Unreal MyGame\\Intermediate WITH sibling .uproject SHOULD be flagged as project cache"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
