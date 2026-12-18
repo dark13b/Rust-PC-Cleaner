@@ -1,0 +1,93 @@
+name: Build ATLAS portable Windows binary
+
+on:
+  push:
+    branches: ['build/atlas-windows-734840e96c']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/atlas-portable-build.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Check and package ATLAS Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      SOURCE_COMMIT: 734840e96c2c6e97c789b943909a281bd49c5ae4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 734840e96c2c6e97c789b943909a281bd49c5ae4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - name: Build the embedded dashboard
+        working-directory: dashboard
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { throw 'npm ci failed' }
+          npm run build
+          if ($LASTEXITCODE) { throw 'Dashboard build failed' }
+      - name: Build a locked release binary
+        working-directory: rust-scanner
+        run: cargo build --locked --release --bin atlas
+      - name: Check the executable and its embedded files
+        shell: python
+        run: |
+          import hashlib, json, os, shutil, struct, subprocess, tempfile
+          from pathlib import Path
+          def check(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+          source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          check(source == os.environ["SOURCE_COMMIT"], "Unexpected source commit")
+          subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True)
+          out = Path("portable-output")
+          out.mkdir()
+          exe = (out / "atlas-windows-x64.exe").resolve()
+          shutil.copyfile("rust-scanner/target/release/atlas.exe", exe)
+          binary = exe.read_bytes()
+          nt = struct.unpack_from("<I", binary, 60)[0]
+          check(binary[:2] == b"MZ" and binary[nt:nt+6] == b"PE\x00\x00\x64\x86", "Expected Windows AMD64")
+          dist = Path("dashboard/dist")
+          assets = {}
+          for asset in sorted(dist.rglob("*")):
+              if asset.is_file():
+                  data = asset.read_bytes()
+                  check(data and data in binary, "Missing embedded asset " + asset.name)
+                  assets[asset.relative_to(dist).as_posix()] = hashlib.sha256(data).hexdigest()
+          check("index.html" in assets and any(name.endswith(".js") for name in assets), "No SPA")
+          with tempfile.TemporaryDirectory() as temp:
+              folder = Path(temp).resolve()
+              app = folder / "atlas.exe"
+              shutil.copyfile(exe, app)
+              def cli(*args):
+                  result = subprocess.run([str(app), *args, "--json"], cwd=folder, check=True, stdout=subprocess.PIPE, timeout=30)
+                  payload = json.loads(result.stdout)
+                  check(payload["ok"] is True, "CLI returned an error")
+                  return payload["data"]
+              version = cli("--version")["version"]
+              status = cli("status", "--portable")
+              check(status["version"] == version, "Version mismatch")
+              check(Path(status["data_dir"]).resolve() == folder / "atlas-data", "Portable path mismatch")
+          digest = hashlib.sha256(binary).hexdigest()
+          record = dict(source=source, version=version, sha256=digest, size=len(binary), embedded=assets)
+          (out / "build.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+          (out / "SHA256SUMS.txt").write_text(digest + "  " + exe.name + "\n", encoding="ascii")
+          print("ATLAS", version, source, digest, len(binary), len(assets), "embedded assets")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atlas-windows-x64
+          path: portable-output/
+          if-no-files-found: error
+          retention-days: 14
