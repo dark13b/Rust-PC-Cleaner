@@ -61,15 +61,19 @@ fn parse_loopback_target(url: &str) -> Option<(SocketAddr, String)> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (ip_str, rest, is_v6) = if let Some(r) = lower.strip_prefix("http://127.0.0.1:") {
-        ("127.0.0.1", r, false)
-    } else if let Some(r) = lower.strip_prefix("http://localhost:") {
-        ("127.0.0.1", r, false)
-    } else if let Some(r) = lower.strip_prefix("http://[::1]:") {
-        ("[::1]", r, true)
-    } else {
-        return None;
-    };
+    let (ip_str, rest, is_v6) = lower
+        .strip_prefix("http://127.0.0.1:")
+        .map(|r| ("127.0.0.1", r, false))
+        .or_else(|| {
+            lower
+                .strip_prefix("http://localhost:")
+                .map(|r| ("127.0.0.1", r, false))
+        })
+        .or_else(|| {
+            lower
+                .strip_prefix("http://[::1]:")
+                .map(|r| ("[::1]", r, true))
+        })?;
     let port_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let port_part = &rest[..port_end];
     if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {

@@ -24,6 +24,7 @@ import {
   parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
+import { useModalFocusTrap } from './InteractiveModals';
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -396,6 +397,8 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const [recycling, setRecycling] = useState(false);
   const launchingRef = useRef(false);
   const recyclingRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(!!target, dialogRef, onClose);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
     failed: number;
@@ -496,15 +499,6 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
       setLaunching(false);
     }
   };
-
-  useEffect(() => {
-    if (!target) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [target, onClose]);
 
   if (!target) return null;
 
@@ -629,7 +623,11 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
       aria-modal="true"
       aria-labelledby="ws9-leftovers-modal-title"
     >
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div>

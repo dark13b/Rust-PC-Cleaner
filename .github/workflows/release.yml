@@ -69,20 +69,21 @@ jobs:
         with:
           workspaces: rust-scanner
 
-      - name: Run Rust tests and build release binary
+      - name: Run Rust tests and build release binaries
         working-directory: rust-scanner
         shell: pwsh
         run: |
           cargo test --locked
           if ($LASTEXITCODE) { throw 'Scanner tests failed' }
-          cargo build --locked --release --bin atlas
+          cargo build --locked --release --bin atlas --bin atlas-gui
           if ($LASTEXITCODE) { throw 'Release build failed' }
 
-      - name: Stage release binary
+      - name: Stage release binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item rust-scanner/target/release/atlas.exe dist/atlas-windows-x64.exe
+          Copy-Item rust-scanner/target/release/atlas-gui.exe dist/atlas-gui-windows-x64.exe
 
       - name: Check SignPath configuration
         id: signpath-config
@@ -94,13 +95,15 @@ jobs:
           $enabled = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID))
           "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload unsigned binary for SignPath
+      - name: Upload unsigned binaries for SignPath
         id: upload-unsigned
         if: steps.signpath-config.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: atlas-unsigned-windows-x64
-          path: dist/atlas-windows-x64.exe
+          path: |
+            dist/atlas-windows-x64.exe
+            dist/atlas-gui-windows-x64.exe
           retention-days: 1
           if-no-files-found: error
 
@@ -116,17 +119,22 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: dist-signed
 
-      - name: Install and verify SignPath-signed binary
+      - name: Install and verify SignPath-signed binaries
         if: steps.signpath-config.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          $signed = Get-ChildItem -Path dist-signed -Filter '*.exe' -Recurse | Select-Object -First 1
-          if (-not $signed) { throw "No signed .exe found in dist-signed" }
-          Copy-Item -Force $signed.FullName dist/atlas-windows-x64.exe
-          $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
-          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
-          if ($sig.Status -ne 'Valid') {
-            throw "SignPath Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+          $signedFiles = @(Get-ChildItem -Path dist-signed -Filter '*.exe' -Recurse)
+          if ($signedFiles.Count -eq 0) { throw "No signed .exe found in dist-signed" }
+          foreach ($targetName in @('atlas-windows-x64.exe', 'atlas-gui-windows-x64.exe')) {
+            $signed = $signedFiles | Where-Object { $_.Name -ieq $targetName } | Select-Object -First 1
+            if (-not $signed) { throw "Missing signed $targetName in dist-signed" }
+            $destPath = Join-Path dist $targetName
+            Copy-Item -Force $signed.FullName $destPath
+            $sig = Get-AuthenticodeSignature $destPath
+            $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+            if ($sig.Status -ne 'Valid') {
+              throw "SignPath Authenticode verification failed for $targetName: $($sig.Status) ($($sig.StatusMessage))"
+            }
           }
 
       - name: Optional Authenticode code signing (PFX fallback)
@@ -146,16 +154,18 @@ jobs:
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
               Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw "signtool.exe not found on runner" }
-            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
-              /d "ATLAS PC Auditor & Cleaner" `
-              /du "https://github.com/dark13b/Rust-PC-Cleaner" `
-              /f $pfxPath /p $env:CERT_PASS dist/atlas-windows-x64.exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
-            & $signtool verify /pa /v dist/atlas-windows-x64.exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
-            $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
-            if ($sig.Status -ne 'Valid') {
-              throw "Authenticode signature verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            foreach ($exe in @('dist/atlas-windows-x64.exe', 'dist/atlas-gui-windows-x64.exe')) {
+              & $signtool sign /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 `
+                /d "ATLAS PC Auditor & Cleaner" `
+                /du "https://github.com/dark13b/Rust-PC-Cleaner" `
+                /f $pfxPath /p $env:CERT_PASS $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $exe with exit code $LASTEXITCODE" }
+              & $signtool verify /pa /v $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe with exit code $LASTEXITCODE" }
+              $sig = Get-AuthenticodeSignature $exe
+              if ($sig.Status -ne 'Valid') {
+                throw "Authenticode signature verification failed for $exe: $($sig.Status) ($($sig.StatusMessage))"
+              }
             }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
@@ -166,15 +176,19 @@ jobs:
         shell: pwsh
         run: |
           $hash = (Get-FileHash -Path dist/atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
-          $line = "$hash  atlas-windows-x64.exe`n"
-          [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $line, (New-Object System.Text.UTF8Encoding($false)))
+          $guiHash = (Get-FileHash -Path dist/atlas-gui-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          $lines = "$hash  atlas-windows-x64.exe`n$guiHash  atlas-gui-windows-x64.exe`n"
+          [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
           "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "gui_sha256=$guiHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Content dist/SHA256SUMS.txt
 
       - name: Attest SLSA build provenance
         uses: actions/attest@v4
         with:
-          subject-path: dist/atlas-windows-x64.exe
+          subject-path: |
+            dist/atlas-windows-x64.exe
+            dist/atlas-gui-windows-x64.exe
 
       - name: Prepare WinGet & Scoop manifests for release
         id: packaging
@@ -200,9 +214,9 @@ jobs:
           $scoop.architecture.'64bit'.hash = $shaLower
           $scoop | ConvertTo-Json -Depth 10 | Set-Content -Path "$scoopOutDir/atlas.json" -Encoding utf8
 
-          # Generate updated WinGet manifests from latest template in repo
+          # Generate updated WinGet manifests from latest template in repo (semver sort)
           $templateDir = Get-ChildItem packaging/winget/manifests/d/dark13b/ATLAS -Directory |
-            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+            Sort-Object { [version]($_.Name -replace '[-+].*$', '') } -Descending | Select-Object -First 1 -ExpandProperty FullName
           $wingetOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS/$version"
           New-Item -ItemType Directory -Force -Path $wingetOutDir | Out-Null
           foreach ($file in Get-ChildItem $templateDir -Filter '*.yaml') {
@@ -246,6 +260,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/atlas-windows-x64.exe
+            dist/atlas-gui-windows-x64.exe
             dist/SHA256SUMS.txt
 
       - name: Publish updated manifest to winget-pkgs

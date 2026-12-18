@@ -165,7 +165,12 @@ export function DuplicatesPage({
     setActiveSmartRule(rule);
     setSelectedCopies(res.selectedPaths);
     onToast?.(
-      `Smart rule "${rule.replace(/_/g, ' ')}" selected ${res.totalSelected} redundant copy/copies (~${res.totalRecoverableMb} MB) across ${displayedGroups.length} visible group(s); at least 1 copy kept per group.`
+      t('duplicates.smartRuleToast', {
+        rule: rule.replace(/_/g, ' '),
+        count: res.totalSelected,
+        mb: res.totalRecoverableMb,
+        groups: displayedGroups.length,
+      })
     );
   };
 
@@ -254,7 +259,7 @@ export function DuplicatesPage({
       </div>
 
       {/* #25 Tabs: Duplicate Files vs Duplicate Folders */}
-      <div role="tablist" aria-label="Duplicate view mode" className="flex flex-wrap items-center gap-2">
+      <div role="tablist" aria-label={t('duplicates.viewModeAria')} className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           role="tab"
@@ -266,7 +271,7 @@ export function DuplicatesPage({
               : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
           }`}
         >
-          Duplicate Files ({visibleGroups.length})
+          {t('duplicates.tabFiles', { count: visibleGroups.length })}
         </button>
         <button
           type="button"
@@ -279,7 +284,7 @@ export function DuplicatesPage({
               : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
           }`}
         >
-          Duplicate Folders ({dupFolderGroups.length})
+          {t('duplicates.tabFolders', { count: dupFolderGroups.length })}
         </button>
       </div>
 
@@ -294,15 +299,15 @@ export function DuplicatesPage({
           <div className="bento-card p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700">
-                <Wand2 className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" /> Smart Auto-Select:
+                <Wand2 className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" /> {t('duplicates.smartAutoSelect')}
               </span>
               {(
                 [
-                  { id: 'keep_newest', label: 'Keep Newest' },
-                  { id: 'keep_oldest', label: 'Keep Oldest' },
-                  { id: 'keep_shortest_path', label: 'Keep Shortest Path' },
-                  { id: 'keep_highest_resolution', label: 'Keep Highest Resolution' },
-                  { id: 'prefer_folder', label: 'Prefer Folder Priority' },
+                  { id: 'keep_newest', label: t('duplicates.presetNewest') },
+                  { id: 'keep_oldest', label: t('duplicates.presetOldest') },
+                  { id: 'keep_shortest_path', label: t('duplicates.presetShortest') },
+                  { id: 'keep_highest_resolution', label: t('duplicates.presetHighestRes') },
+                  { id: 'prefer_folder', label: t('duplicates.presetPreferFolder') },
                 ] as const
               ).map((preset) => (
                 <button
@@ -330,7 +335,7 @@ export function DuplicatesPage({
                   }}
                   className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
                 >
-                  Clear Selection
+                  {t('duplicates.clearSelection')}
                 </button>
               )}
             </div>
@@ -354,7 +359,7 @@ export function DuplicatesPage({
               )}
               {(isAdvanced || showAdvancedFilter) && (
                 <PrecisionFilterBar
-                  title="Precision Duplicate Filter"
+                  title={t('duplicates.precisionTitle')}
                   items={dupPrecisionItems}
                   selectedIds={selectedCopiesSet}
                   filter={precisionFilter}
@@ -582,7 +587,7 @@ export function DuplicatesPage({
             {visibleGroups.length > displayedGroups.length && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
                 <span>
-                  Showing {displayedGroups.length} of {visibleGroups.length} duplicate groups (bulk actions apply only to visible groups).
+                  {t('duplicates.showingCount', { shown: displayedGroups.length, total: visibleGroups.length })}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -590,14 +595,14 @@ export function DuplicatesPage({
                     onClick={() => setVisibleLimit((n) => n + 80)}
                     className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
                   >
-                    Show 80 more
+                    {t('duplicates.showMore')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setVisibleLimit(visibleGroups.length)}
                     className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    Show all ({visibleGroups.length})
+                    {t('duplicates.showAll', { count: visibleGroups.length })}
                   </button>
                 </div>
               </div>

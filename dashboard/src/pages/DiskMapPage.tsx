@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { HorizontalBarChart, SquarifiedTreemap } from '../components/Charts';
 import {
   FolderTree, ChevronRight, ArrowLeft, Download, Trash2, Eye,
-  Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2,
+  Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2, X,
 } from 'lucide-react';
 import { IndexChildEntry, fetchIndexChildren } from '../api';
 import { CommonProps, StorageDeltaEvent, fmtGB } from '../types';
@@ -13,8 +13,38 @@ import {
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
+import { WhatGrewPanel } from '../components/WhatGrewPanel';
 import { exportAuditReport } from '../utils/exportReport';
 import { StreamConnectionState, subscribeStorageStream } from '../utils/storageStream';
+
+function normalizeWindowsPath(raw: string): string {
+  const s = raw.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  if (/^[a-zA-Z]:$/.test(s)) return `${s.toUpperCase()}\\`;
+  return s;
+}
+
+function findHierarchyTrailForPath(hierarchy: any[], targetPath: string): any[] {
+  const normTarget = normalizeWindowsPath(targetPath).toLowerCase();
+  if (!normTarget) return [];
+
+  const matchNode = (nodes: any[]): any[] => {
+    for (const node of nodes) {
+      const nodePath = normalizeWindowsPath(String(node?.path || node?.name || '')).toLowerCase();
+      if (!nodePath) continue;
+      if (nodePath === normTarget) {
+        return [node];
+      }
+      const prefix = nodePath.endsWith('\\') ? nodePath : `${nodePath}\\`;
+      if (normTarget.startsWith(prefix)) {
+        const sub = Array.isArray(node.children) && node.children.length > 0 ? matchNode(node.children) : [];
+        return [node, ...sub];
+      }
+    }
+    return [];
+  };
+
+  return matchNode(hierarchy);
+}
 
 export function DiskMapPage({
   bundle,
@@ -22,8 +52,13 @@ export function DiskMapPage({
   onToggleFavorite,
   onInspectPath,
   onRequestRecycle,
+  onTriggerRescan,
+  scanStatus,
   settings,
   onToast,
+  focusPath,
+  onClearFocusPath,
+  initialView,
 }: CommonProps) {
   const { t } = useI18n();
   const palette = getChartPalette(settings?.chart_palette);
@@ -31,6 +66,7 @@ export function DiskMapPage({
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
   const largestDirs = (st.largest_dirs || []).slice(0, 10);
+  const whatGrewRef = useRef<HTMLDivElement | null>(null);
 
   const defaultDriveNode = useMemo(() => {
     const populated = hierarchy.filter((n: any) => Array.isArray(n.children) && n.children.length > 0);
@@ -71,10 +107,56 @@ export function DiskMapPage({
 
   // Auto-drill into largest populated drive once hierarchy loads if user has not navigated
   useEffect(() => {
-    if (!userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
+    if (!focusPath && !userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
       setTrail([defaultDriveNode]);
     }
-  }, [defaultDriveNode, trail.length, userNavigatedRoot]);
+  }, [defaultDriveNode, trail.length, userNavigatedRoot, focusPath]);
+
+  // Deep-link or drive-card focus handling (?focus=<path>#storage or clicking drive card in QuickCleanPage)
+  useEffect(() => {
+    if (!focusPath) return;
+    const normalized = normalizeWindowsPath(focusPath);
+    if (!normalized) return;
+
+    const matchedTrail = findHierarchyTrailForPath(hierarchy, normalized);
+    if (matchedTrail.length > 0) {
+      setUserNavigatedRoot(false);
+      setTrail(matchedTrail);
+      const deepest = matchedTrail[matchedTrail.length - 1];
+      const deepestNorm = normalizeWindowsPath(String(deepest?.path || '')).toLowerCase();
+      if (deepestNorm === normalized.toLowerCase()) {
+        return;
+      }
+    }
+
+    // If focusPath is deeper than in-memory hierarchy, try live index drilldown
+    const controller = new AbortController();
+    void fetchIndexChildren(normalized, 100, controller.signal).then((res) => {
+      if (controller.signal.aborted) return;
+      if (res && res.children.length > 0) {
+        const name = normalized.split('\\').filter(Boolean).pop() || normalized;
+        const focusNode = {
+          name,
+          path: normalized,
+          bytes: res.children.reduce((acc, c) => acc + c.bytes, 0),
+          gb: res.children.reduce((acc, c) => acc + c.gb, 0),
+          files: res.children.reduce((acc, c) => acc + c.files, 0),
+          is_dir: true,
+          children: res.children,
+        };
+        setUserNavigatedRoot(false);
+        setTrail(matchedTrail.length > 0 ? [...matchedTrail, focusNode] : [focusNode]);
+      }
+    });
+    return () => controller.abort();
+  }, [focusPath, hierarchy]);
+
+  // Scroll to What Grew panel when deep-linked via ?view=what-grew#storage
+  useEffect(() => {
+    if (initialView === 'what-grew') {
+      whatGrewRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    }
+  }, [initialView]);
 
   useEffect(() => {
     let pending: ReturnType<typeof setTimeout> | undefined;
@@ -286,11 +368,52 @@ export function DiskMapPage({
         </div>
       </div>
 
+      {focusPath && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-900"
+        >
+          <span className="font-medium break-all">
+            {t('storage.focusedBanner', { path: normalizeWindowsPath(focusPath) })}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onInspectPath(normalizeWindowsPath(focusPath))}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+            >
+              <Eye className="h-3 w-3" aria-hidden="true" /> {t('common.liveInspect')}
+            </button>
+            {onClearFocusPath && (
+              <button
+                type="button"
+                onClick={onClearFocusPath}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <X className="h-3 w-3" aria-hidden="true" /> {t('storage.clearFocus')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {initialView === 'what-grew' && (
+        <div ref={whatGrewRef} id="what-grew-section">
+          <WhatGrewPanel
+            onInspectPath={onInspectPath}
+            onRequestRecycle={onRequestRecycle}
+            onTriggerRescan={onTriggerRescan}
+            isScanning={!!scanStatus?.running}
+            scanTimestamp={st.generated_at}
+          />
+        </div>
+      )}
+
       {/* #65 Precision Filter & Selection Builder for Storage */}
       {storagePrecisionItems.length > 0 && (isAdvanced || showFilterExport) && (
         <div className="space-y-2">
           <PrecisionFilterBar
-            title="Storage Precision Filter & Selection Builder"
+            title={t('storage.precisionTitle')}
             items={storagePrecisionItems}
             selectedIds={selectedStorageFiles}
             filter={precisionFilter}
@@ -310,7 +433,7 @@ export function DiskMapPage({
             <div className="rounded-2xl border border-rose-200/80 bg-rose-50/40 p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-rose-900">
-                  Selected largest files ({selectedStorageFiles.size}) — review before recycling:
+                  {t('storage.selectedLargestTitle', { count: selectedStorageFiles.size })}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -318,14 +441,14 @@ export function DiskMapPage({
                     onClick={() => setSelectedStorageFiles(new Set())}
                     className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    Clear Selection
+                    {t('storage.clearSelection')}
                   </button>
                   <button
                     type="button"
                     onClick={() => onRequestRecycle(Array.from(selectedStorageFiles))}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Move {selectedStorageFiles.size} Selected to Recycle Bin
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('storage.moveSelectedBtn', { count: selectedStorageFiles.size })}
                   </button>
                 </div>
               </div>
@@ -342,7 +465,7 @@ export function DiskMapPage({
                       }}
                       className="text-[10px] font-sans font-semibold text-rose-700 hover:underline shrink-0 cursor-pointer"
                     >
-                      Remove
+                      {t('storage.removeItem')}
                     </button>
                   </li>
                 ))}
@@ -518,11 +641,20 @@ export function DiskMapPage({
             return (
               <div
                 key={n.path}
+                tabIndex={canDrill ? 0 : undefined}
+                aria-label={canDrill ? t('storage.drillFolderAria', { name: n.name }) : undefined}
                 onClick={() => {
                   if (canDrill) void drillIntoNode(n);
                 }}
+                onKeyDown={(e) => {
+                  if (!canDrill || e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void drillIntoNode(n);
+                  }
+                }}
                 className={`flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 ${
-                  canDrill ? 'cursor-pointer hover:border-blue-200 hover:bg-blue-50/30' : ''
+                  canDrill ? 'cursor-pointer hover:border-blue-200 hover:bg-blue-50/30 focus-visible:border-blue-400' : ''
                 }`}
               >
                 <div className="min-w-0 pe-2">
