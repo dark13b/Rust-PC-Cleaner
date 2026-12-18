@@ -35,7 +35,7 @@ jobs:
       - run: python verification/check_recovery.py
       - name: Focused tests without a dashboard build
         working-directory: rust-scanner
-        run: cargo test --locked --lib --no-default-features -- mcp_guides_match_discovery mcp_compact_duplicates approval_tests bin_fixture::
+        run: cargo test --locked --lib --no-default-features -- mcp_guides_match_discovery mcp_compact_duplicates approval_tests bin_fixture
       - name: Detect seeded regressions in a disposable checkout
         run: python verification/seeded_mutations.py
 
