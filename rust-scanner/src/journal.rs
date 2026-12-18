@@ -936,7 +936,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+        // TEMP can use an 8.3 alias. Record the same long path as the
+        // production executor before the item leaves the filesystem.
+        crate::safety::canonicalize_with_winapi(&dir).expect("canonical test directory")
     }
 
     #[test]
