@@ -427,3 +427,170 @@ fn non_unreal_saved_and_intermediate_folders_are_not_flagged_as_project_caches()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn win32_long_path_handles_drive_unc_short_and_prefixed_paths() {
+    use super::fs_meta::win32_long_path;
+
+    let short = Path::new(r"C:\short\file.txt");
+    assert_eq!(win32_long_path(short), short);
+
+    let long_seg = "a".repeat(130);
+    let long_drive = PathBuf::from(format!(r"C:\{}\{}", long_seg, long_seg));
+    assert!(long_drive.to_string_lossy().len() >= 260);
+    assert_eq!(
+        win32_long_path(&long_drive),
+        PathBuf::from(format!(r"\\?\C:\{}\{}", long_seg, long_seg))
+    );
+
+    let long_forward = PathBuf::from(format!("C:/{}/{}", long_seg, long_seg));
+    assert_eq!(
+        win32_long_path(&long_forward),
+        PathBuf::from(format!(r"\\?\C:\{}\{}", long_seg, long_seg))
+    );
+
+    let long_unc = PathBuf::from(format!(r"\\server\share\{}\{}", long_seg, long_seg));
+    assert_eq!(
+        win32_long_path(&long_unc),
+        PathBuf::from(format!(r"\\?\UNC\server\share\{}\{}", long_seg, long_seg))
+    );
+
+    let already_prefixed = PathBuf::from(format!(r"\\?\C:\{}\{}", long_seg, long_seg));
+    assert_eq!(win32_long_path(&already_prefixed), already_prefixed);
+
+    let relative = PathBuf::from(format!(r"rel\{}\{}", long_seg, long_seg));
+    assert_eq!(win32_long_path(&relative), relative);
+}
+
+#[test]
+fn long_path_over_260_chars_walk_and_metadata_succeed() {
+    use super::fs_meta::{allocated_file_size, win32_long_path};
+
+    let root =
+        std::env::temp_dir().join(format!("atlas_longpath_{}", crate::journal::new_item_id()));
+    let mut deep_dir = root.clone();
+    for i in 0..8 {
+        deep_dir = deep_dir.join(format!("segment_{:02}_{}", i, "x".repeat(32)));
+    }
+    let long_file = deep_dir.join("payload_long_filename.bin");
+    assert!(
+        long_file.to_string_lossy().len() > 270,
+        "Test path must exceed 260 chars, got {}",
+        long_file.to_string_lossy().len()
+    );
+
+    fs::create_dir_all(win32_long_path(&deep_dir)).expect("create long nested dir");
+    let payload = vec![0x42u8; 70_000];
+    fs::write(win32_long_path(&long_file), &payload).expect("write long file");
+
+    // 1. Win32 metadata helpers succeed on >260-char paths
+    assert!(
+        query_hardlink_identity(&long_file).is_some(),
+        "query_hardlink_identity must succeed on >260-char path"
+    );
+    let alloc = allocated_file_size(&long_file, payload.len() as u64);
+    assert!(alloc <= payload.len() as u64 && alloc > 0);
+
+    // 2. Recursive `walk_dir` traverses >260-char directories without inaccessible errors
+    let total_files = AtomicU64::new(0);
+    let total_dirs = AtomicU64::new(0);
+    let total_alloc_bytes = AtomicU64::new(0);
+    let d_files = AtomicU64::new(0);
+    let d_dirs = AtomicU64::new(0);
+    let d_bytes = AtomicU64::new(0);
+    let d_inacc = AtomicUsize::new(0);
+    let cloud_skipped = AtomicU64::new(0);
+    let reparse_skipped = AtomicU64::new(0);
+    let hardlinks_deduplicated = AtomicU64::new(0);
+    let seen_hardlinks = DashMap::new();
+    let recycle_bin_bytes = AtomicU64::new(0);
+    let recycle_bin_files = AtomicU64::new(0);
+    let inaccessible_count = AtomicUsize::new(0);
+    let inaccessible_sample = Mutex::new(Vec::new());
+    let cat_stats = DashMap::new();
+    let ext_stats = DashMap::new();
+    let special_stats = DashMap::new();
+    let folder_bytes = DashMap::new();
+    let folder_files = DashMap::new();
+    let folder_children = DashMap::new();
+    let large_files = Mutex::new(Vec::new());
+    let dup_candidates = DashMap::new();
+    let age_buckets = DashMap::new();
+    let forgotten_files = Mutex::new(Vec::new());
+    let pro_assets = DashMap::new();
+    let pro_caches = DashMap::new();
+    let temp_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let dump_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let installer_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let incomplete_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let large_log_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let old_arch_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let empty_dirs_count = AtomicU64::new(0);
+
+    let ctx = WalkCtx {
+        now_unix: 1_750_000_000,
+        d_files: &d_files,
+        d_dirs: &d_dirs,
+        d_bytes: &d_bytes,
+        d_inacc: &d_inacc,
+        total_files: &total_files,
+        total_dirs: &total_dirs,
+        total_alloc_bytes: &total_alloc_bytes,
+        cloud_skipped: &cloud_skipped,
+        reparse_skipped: &reparse_skipped,
+        hardlinks_deduplicated: &hardlinks_deduplicated,
+        seen_hardlinks: &seen_hardlinks,
+        recycle_bin_bytes: &recycle_bin_bytes,
+        recycle_bin_files: &recycle_bin_files,
+        inaccessible_count: &inaccessible_count,
+        inaccessible_sample: &inaccessible_sample,
+        cat_stats: &cat_stats,
+        ext_stats: &ext_stats,
+        special_stats: &special_stats,
+        folder_bytes: &folder_bytes,
+        folder_files: &folder_files,
+        folder_children: &folder_children,
+        large_files: &large_files,
+        dup_candidates: &dup_candidates,
+        age_buckets: &age_buckets,
+        forgotten_files: &forgotten_files,
+        pro_assets: &pro_assets,
+        pro_caches: &pro_caches,
+        temp_stats: &temp_stats,
+        dump_stats: &dump_stats,
+        installer_stats: &installer_stats,
+        incomplete_stats: &incomplete_stats,
+        large_log_stats: &large_log_stats,
+        old_arch_stats: &old_arch_stats,
+        empty_dirs_count: &empty_dirs_count,
+    };
+
+    walk_dir(root.clone(), 0, None, &ctx);
+    assert_eq!(d_inacc.load(Ordering::Relaxed), 0);
+    assert_eq!(total_files.load(Ordering::Relaxed), 1);
+    assert_eq!(total_alloc_bytes.load(Ordering::Relaxed), alloc);
+    assert!(
+        folder_bytes.contains_key(&root.to_string_lossy().to_string()),
+        "Ancestor rollup keys must stay normalized without \\\\?\\ prefix"
+    );
+
+    // 3. Duplicate scanning also succeeds on >260-char files
+    let long_copy = deep_dir.join("payload_long_filename_copy.bin");
+    fs::write(win32_long_path(&long_copy), &payload).expect("write long copy");
+    let (dups, _, _) = scan_dir_hardlinks_and_duplicates(&root, 1);
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].len(), 2);
+
+    // Clean up nested long directories bottom-up via extended-length paths
+    let _ = fs::remove_file(win32_long_path(&long_file));
+    let _ = fs::remove_file(win32_long_path(&long_copy));
+    let mut cur = deep_dir.as_path();
+    while cur != root {
+        let _ = fs::remove_dir(win32_long_path(cur));
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}

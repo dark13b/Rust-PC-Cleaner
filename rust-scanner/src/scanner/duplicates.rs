@@ -1,7 +1,7 @@
 use super::classify::file_category;
 use super::fs_meta::{
-    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, CLOUD_FLAGS,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, win32_long_path,
+    CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use dashmap::DashMap;
 use rayon::prelude::*;
@@ -19,8 +19,8 @@ pub(super) type DupCandidatesMap = DashMap<u64, Mutex<Vec<DupCandidateEntry>>>;
 
 /// Opens a regular, local, non-reparse, non-cloud-placeholder file and returns `(File, logical_size)`.
 fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
-    let p = Path::new(path);
-    let sym = fs::symlink_metadata(p).ok()?;
+    let long_p = win32_long_path(Path::new(path));
+    let sym = fs::symlink_metadata(&long_p).ok()?;
     let sym_attrs = sym.file_attributes();
     if !sym.is_file()
         || (sym_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -31,7 +31,7 @@ fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(p)
+        .open(&long_p)
         .ok()?;
     let meta = f.metadata().ok()?;
     let attrs = meta.file_attributes();
@@ -97,7 +97,7 @@ pub(super) fn verify_exact_duplicates(
         .into_par_iter()
         .take(3000)
         .flat_map(|(sz, files)| {
-            let mut qmap: HashMap<(String, u64), Vec<(String, u64, u64)>> = HashMap::new();
+            let mut qmap: HashMap<(String, u64), Vec<DupCandidateEntry>> = HashMap::new();
             for item in files.into_iter().take(40) {
                 if let Some((qh, logical_sz)) = quick_blake3(&item.0, sz) {
                     qmap.entry((qh, logical_sz)).or_default().push(item);
@@ -108,7 +108,7 @@ pub(super) fn verify_exact_duplicates(
                 if qitems.len() < 2 {
                     continue;
                 }
-                let mut fmap: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
+                let mut fmap: HashMap<String, Vec<DupCandidateEntry>> = HashMap::new();
                 for item in qitems {
                     if let Some(fh) = full_blake3(&item.0) {
                         fmap.entry(fh).or_default().push(item);
@@ -223,7 +223,8 @@ pub(super) fn scan_with_identity(
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let long_dir = win32_long_path(&dir);
+        let Ok(rd) = fs::read_dir(&long_dir) else {
             continue;
         };
         for entry in rd.flatten() {
@@ -234,7 +235,7 @@ pub(super) fn scan_with_identity(
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
-            let path = entry.path();
+            let path = dir.join(entry.file_name());
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() {

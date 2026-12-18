@@ -4,7 +4,7 @@ use super::classify::{
 use super::duplicates::DupCandidatesMap;
 use super::fs_meta::{
     allocated_file_size, fmt_mb, query_hardlink_identity, should_skip_cloud_placeholder,
-    sys_time_to_unix, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
+    sys_time_to_unix, win32_long_path, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::index_delta::JournalPatch;
@@ -27,7 +27,8 @@ const MAX_BUFFERED_TOP_ITEMS: usize = 2000;
 const MAX_DUP_SIZE_BUCKETS: usize = 200_000;
 
 fn has_uproject_sibling(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
+    let long_dir = win32_long_path(dir);
+    let Ok(rd) = fs::read_dir(&long_dir) else {
         return false;
     };
     for entry in rd.flatten().take(256) {
@@ -101,7 +102,8 @@ pub(super) fn walk_dir(
     if depth >= MAX_WALK_DEPTH {
         return;
     }
-    let entries = match fs::read_dir(&dir) {
+    let read_dir_path = win32_long_path(&dir);
+    let entries = match fs::read_dir(&read_dir_path) {
         Ok(rd) => rd,
         Err(_) => {
             ctx.d_inacc.fetch_add(1, Ordering::Relaxed);
@@ -141,7 +143,9 @@ pub(super) fn walk_dir(
             continue;
         }
 
-        let path = entry.path();
+        // Join onto `dir` rather than `entry.path()` so extended `\\?\` prefixes used for
+        // long-path `read_dir` never leak into rollup keys or reported paths.
+        let path = dir.join(entry.file_name());
         if meta.is_dir() {
             ctx.d_dirs.fetch_add(1, Ordering::Relaxed);
             ctx.total_dirs.fetch_add(1, Ordering::Relaxed);
@@ -149,12 +153,14 @@ pub(super) fn walk_dir(
             let next_cache = if active_pro_cache.is_some() {
                 active_pro_cache.clone()
             } else if !is_system_path(&dir_lower) && !in_recycle {
-                let is_unreal_cache = matches!(fname_l.as_str(), "intermediate" | "deriveddatacache")
-                    && *is_unreal_root.get_or_insert_with(|| has_uproject_sibling(&dir));
-                let is_adobe_media_cache = matches!(fname_l.as_str(), "mediacache" | "media cache files")
-                    && (dir_lower.contains("\\adobe\\")
-                        || dir_lower.contains("\\premiere")
-                        || dir_lower.contains("\\after effects"));
+                let is_unreal_cache =
+                    matches!(fname_l.as_str(), "intermediate" | "deriveddatacache")
+                        && *is_unreal_root.get_or_insert_with(|| has_uproject_sibling(&dir));
+                let is_adobe_media_cache =
+                    matches!(fname_l.as_str(), "mediacache" | "media cache files")
+                        && (dir_lower.contains("\\adobe\\")
+                            || dir_lower.contains("\\premiere")
+                            || dir_lower.contains("\\after effects"));
                 if is_unreal_cache || is_adobe_media_cache {
                     Some(path.to_string_lossy().to_string())
                 } else {

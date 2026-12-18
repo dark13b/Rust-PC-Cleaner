@@ -198,7 +198,9 @@ impl JournalPatch {
             })
             .collect::<Result<_, _>>()?;
         for (frn, path) in paths {
-            let entry = entries.get_mut(&frn).and_then(Option::as_mut).unwrap();
+            let Some(entry) = entries.get_mut(&frn).and_then(Option::as_mut) else {
+                return Err(ApplyGap::Metadata);
+            };
             let is_excluded = excluded(&path);
             if is_excluded && !entry.is_dir {
                 entries.insert(frn, None);

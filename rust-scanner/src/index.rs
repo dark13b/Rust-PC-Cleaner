@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+#[cfg(test)]
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,6 +178,7 @@ impl VolumeEntries {
     }
 }
 
+#[cfg(test)]
 impl Index<&u64> for VolumeEntries {
     type Output = IndexedEntry;
 

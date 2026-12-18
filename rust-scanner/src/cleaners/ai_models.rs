@@ -529,7 +529,11 @@ pub fn scan_ai_models_with_roots(roots: &AiModelRoots, min_age_days: u64) -> Cle
     }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only)
+        .map(|i| i.size_bytes)
+        .sum();
 
     CleanerScanReport {
         cleaner: "ai_models".to_string(),
@@ -555,7 +559,11 @@ pub fn scan_ai_model_hygiene_report(opts: &CleanerOptions) -> CleanerScanReport 
     let roots = AiModelRoots::from_env();
     let mut items = scan_ai_model_hygiene(&roots);
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only)
+        .map(|i| i.size_bytes)
+        .sum();
     CleanerScanReport {
         cleaner: "ai_hygiene".to_string(),
         min_age_days: opts.min_age_days.unwrap_or(0),
