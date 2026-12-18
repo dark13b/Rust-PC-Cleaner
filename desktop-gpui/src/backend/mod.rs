@@ -4,16 +4,39 @@ mod models;
 mod settings;
 mod snapshot;
 
+#[allow(unused_imports)]
 pub use actions::{
-    can_select_duplicate_copy, execute_recycle_preview, preview_duplicate_group_recycle,
-    preview_duplicate_groups_recycle, preview_recycle_paths, undo_session, undo_single_item,
+    can_select_duplicate_copy, execute_folder_compress, execute_recycle_preview,
+    execute_recycle_preview_with_report, export_cleanup_plan_csv, export_files_csv,
+    export_organizer_powershell_script, export_reg_key_backup, export_snapshot_json,
+    export_standalone_html, inspect_live_path, launch_uninstaller, load_snapshot_diff,
+    load_startup_overview, open_in_explorer, preview_cleaners_plan,
+    preview_duplicate_group_recycle, preview_duplicate_groups_recycle, preview_folder_compress,
+    preview_recycle_paths, remove_reg_key_with_backup, sanitize_csv_formula,
+    scan_leftovers_for_app, scan_orphaned_registry_keys, scan_perceptual_media,
+    toggle_startup_item, undo_folder_compress, undo_session, undo_single_item, undo_startup_item,
 };
 pub use config::LaunchConfig;
-pub use models::{AtlasSnapshot, RecyclePreview};
-pub use settings::{
-    generate_ai_metadata_preview, ignore_dup_group, persist_settings, toggle_ai_advisor,
+#[allow(unused_imports)]
+pub use models::{
+    AgeBucketItem, ApplicationsDataset, AtlasSnapshot, AuditHistoryEntry, CategoryItem,
+    ClassificationItem, CleanupPlanActionItem, CleanupPlanDataset, ClutterCategorySummary,
+    DriveItem, DuplicateFileEntry, DuplicateFolderItem, DuplicateGroupItem, FolderItem,
+    ForgottenFileItem, ForgottenFilesDataset, InstalledAppItem, LargeFileItem, LivePathChild,
+    LivePathInspection, OverlappingSoftwareItem, RecycleExecutionOutcome, RecycleLogEntry,
+    RecyclePreview, SpecialBucketItem, StorageTreeNode, SummarySnapshot, UiPrefs,
+    UnnecessaryFilesSummary,
 };
+#[allow(unused_imports)]
+pub use settings::{
+    disable_explorer_context_menu, enable_explorer_context_menu, generate_ai_metadata_preview,
+    get_context_menu_status, ignore_dup_group, is_process_elevated, load_ui_prefs,
+    persist_settings, run_growth_check_now, save_ui_prefs, toggle_ai_advisor, unignore_dup_group,
+};
+#[allow(unused_imports)]
 pub use snapshot::{
-    load_snapshot, prune_cleaners_report, run_cleaners_scan, run_full_storage_scan,
+    executable_safe_cleaners_bytes, is_executable_cleaner_item, is_guided_cli_cleaner_item,
+    load_snapshot, prune_cleaners_report, run_category_rescan, run_cleaners_scan,
+    run_cleaners_scan_with_age, run_full_storage_scan, run_full_storage_scan_cancellable,
     select_visible_cleaner_paths, CLEANER_INITIAL_LIMIT,
 };

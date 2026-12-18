@@ -1,5 +1,7 @@
 mod app;
 mod backend;
+mod i18n;
+mod locales;
 mod nav;
 mod theme;
 mod views;
@@ -11,8 +13,9 @@ use gpui::{
     WindowOptions,
 };
 use nav::{
-    DismissModal, NavCleaners, NavDuplicates, NavHistory, NavOverview, NavSettings, NavStorage,
-    QuitApp, ReloadData, ToggleHighContrast,
+    DismissModal, NavAppsStartup, NavCleaners, NavDuplicates, NavFiles, NavForgotten, NavHistory,
+    NavOverview, NavSettings, NavStorage, QuitApp, ReloadData, ToggleCommandPalette,
+    ToggleDarkMode, ToggleHighContrast, TreemapUp,
 };
 use std::env;
 
@@ -37,8 +40,8 @@ fn harden_dll_search_order() {
 #[cfg(not(windows))]
 fn harden_dll_search_order() {}
 
-const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 700.0;
+const DEFAULT_WINDOW_WIDTH: f32 = 1220.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
 
 fn main() {
     harden_dll_search_order();
@@ -54,8 +57,14 @@ fn main() {
             KeyBinding::new("ctrl-4", NavCleaners, None),
             KeyBinding::new("ctrl-5", NavHistory, None),
             KeyBinding::new("ctrl-6", NavSettings, None),
+            KeyBinding::new("ctrl-7", NavFiles, None),
+            KeyBinding::new("ctrl-8", NavForgotten, None),
+            KeyBinding::new("ctrl-9", NavAppsStartup, None),
+            KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-d", ToggleDarkMode, None),
             KeyBinding::new("ctrl-h", ToggleHighContrast, None),
             KeyBinding::new("ctrl-r", ReloadData, None),
+            KeyBinding::new("alt-left", TreemapUp, None),
             KeyBinding::new("escape", DismissModal, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ]);
