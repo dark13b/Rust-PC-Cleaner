@@ -1,5 +1,5 @@
 use super::primitives::{
-    bento_card, card_header, mono_text, pill_badge, render_freshness_bar,
+    bento_card, card_header, estimate_age_days, mono_text, pill_badge, render_freshness_bar,
     render_precision_filter_bar, rtl_row, secondary_button, subtle_button, tab_bar_container,
     tab_pill, text_input, truncate_str, BadgeTone,
 };
@@ -9,33 +9,6 @@ use crate::i18n::{t, t_fmt, Lang};
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Converts civil date (YYYY, MM, DD) to days since 1970-01-01 (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = m as u64;
-    let d = d as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
-fn estimate_age_days(mtime: &str) -> Option<u64> {
-    let date_part = mtime.trim().get(0..10)?;
-    let mut parts = date_part.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let now_days = (SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() / 86_400) as i64;
-    let file_days = days_from_civil(y, m, d);
-    Some(now_days.saturating_sub(file_days).max(0) as u64)
-}
 
 fn localized_clutter_label(lang: Lang, key: &str, fallback: &str) -> String {
     let lower = key.to_ascii_lowercase();
@@ -161,7 +134,7 @@ pub(super) fn render_files(
     categories.extend(category_set);
 
     // Filter + Sort
-    let search_q = app.input_value("files.search").trim().to_ascii_lowercase();
+    let search_q = app.input_value("files.search").trim().to_lowercase();
     let precision = app.read_precision_filter("files");
     let verified_missing = all_files
         .iter()
@@ -178,9 +151,9 @@ pub(super) fn render_files(
                 return false;
             }
             if !search_q.is_empty() {
-                let name_l = f.name.to_ascii_lowercase();
-                let path_l = f.path.to_ascii_lowercase();
-                let ext_l = f.ext.to_ascii_lowercase();
+                let name_l = f.name.to_lowercase();
+                let path_l = f.path.to_lowercase();
+                let ext_l = f.ext.to_lowercase();
                 if !name_l.contains(&search_q)
                     && !path_l.contains(&search_q)
                     && !ext_l.contains(&search_q)
@@ -199,11 +172,7 @@ pub(super) fn render_files(
         .collect();
 
     match app.files_sort_by.as_str() {
-        "name" => filtered.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        }),
+        "name" => filtered.sort_by_key(|a| a.name.to_lowercase()),
         "mtime" => filtered.sort_by(|a, b| b.mtime.cmp(&a.mtime)),
         _ => filtered.sort_by_key(|a| std::cmp::Reverse(a.bytes)),
     }
@@ -712,6 +681,7 @@ pub(super) fn render_files(
 
 #[cfg(test)]
 mod tests {
+    use super::super::primitives::days_from_civil;
     use super::*;
 
     #[test]

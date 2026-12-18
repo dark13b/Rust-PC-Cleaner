@@ -1,6 +1,6 @@
 use super::primitives::{
-    danger_button, pill_badge, primary_button, rtl_row, score_color, secondary_button,
-    subtle_button, tab_pill, BadgeTone,
+    danger_button, finite_clamp_f32, finite_clamp_f64, pill_badge, primary_button, rtl_row,
+    score_color, secondary_button, subtle_button, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
@@ -132,7 +132,9 @@ pub fn render_sidebar(
         .iter()
         .find(|d| d.root.to_uppercase().starts_with('C'))
         .or_else(|| app.snapshot.drives.first());
-    let c_used_pct = c_drive.map(|d| d.used_pct.clamp(0.0, 100.0)).unwrap_or(0.0);
+    let c_used_pct = c_drive
+        .map(|d| finite_clamp_f64(d.used_pct, 0.0, 100.0))
+        .unwrap_or(0.0);
     let c_root = c_drive
         .map(|d| d.root.clone())
         .unwrap_or_else(|| "C:\\".to_string());
@@ -232,7 +234,11 @@ pub fn render_sidebar(
                 .overflow_hidden()
                 .child(
                     div()
-                        .w(gpui::relative((c_used_pct as f32 / 100.0).clamp(0.02, 1.0)))
+                        .w(gpui::relative(finite_clamp_f32(
+                            c_used_pct as f32 / 100.0,
+                            0.02,
+                            1.0,
+                        )))
                         .h_full()
                         .rounded(px(999.0))
                         .bg(bar_col),
@@ -375,7 +381,8 @@ pub fn render_topbar(
 ) -> Div {
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
-    let is_scanning = app.busy_label.is_some();
+    let is_busy = app.busy_label.is_some();
+    let is_cancellable_scan = app.active_scan_cancellable;
 
     let drive_label = match &app.focused_drive {
         Some(drv) => t_fmt(lang, "app.driveFocus", &[("drive", drv.clone())]),
@@ -403,15 +410,17 @@ pub fn render_topbar(
     };
 
     let bar = rtl_row(is_rtl)
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .px(px(24.0))
-        .py(px(12.0))
+        .gap(px(10.0))
+        .px(px(20.0))
+        .py(px(10.0))
         .bg(p.bg_topbar)
         .border_color(p.border)
         .child(
             rtl_row(is_rtl)
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
                 .min_w_0()
@@ -447,6 +456,7 @@ pub fn render_topbar(
         )
         .child(
             rtl_row(is_rtl)
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(
@@ -475,7 +485,7 @@ pub fn render_topbar(
                         cx.notify();
                     })),
                 )
-                .when(is_scanning, |el| {
+                .when(is_cancellable_scan, |el| {
                     el.child(
                         subtle_button(
                             "btn-cancel-scan",
@@ -489,7 +499,7 @@ pub fn render_topbar(
                 .child(
                     primary_button(
                         "btn-scan",
-                        if is_scanning {
+                        if is_busy {
                             t(lang, "topbar.scanning")
                         } else {
                             t(lang, "topbar.refreshAudit")
@@ -507,17 +517,22 @@ pub fn render_topbar(
     }
 }
 
-/// Floating 8-language selector popover anchored below the topbar language button.
+/// Floating 8-language selector popover anchored below the topbar language button,
+/// wrapped in a click-outside transparent backdrop so clicking anywhere dismisses it.
 pub fn render_language_popover(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
-) -> Option<Div> {
+) -> Option<gpui::Stateful<Div>> {
     if !app.lang_menu_open {
         return None;
     }
     let is_rtl = app.lang.is_rtl();
     let mut menu = div()
+        .id("lang-popover-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -578,11 +593,25 @@ pub fn render_language_popover(
         menu.border_1()
     };
     let anchor = div().absolute().top(px(62.0)).child(styled);
-    Some(if is_rtl {
+    let positioned = if is_rtl {
         anchor.left(px(140.0))
     } else {
         anchor.right(px(140.0))
-    })
+    };
+    Some(
+        div()
+            .id("lang-popover-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.lang_menu_open = false;
+                cx.notify();
+            }))
+            .child(positioned),
+    )
 }
 
 /// Live scan progress bar rendered inline beneath the topbar only while an operation is running.
@@ -633,15 +662,17 @@ pub fn render_status_banners(
                             )
                         }),
                 )
-                .child(
-                    subtle_button(
-                        "banner-cancel-scan",
-                        t(lang, "topbar.cancelScan"),
-                        BadgeTone::Coral,
-                        p,
+                .when(app.active_scan_cancellable, |el| {
+                    el.child(
+                        subtle_button(
+                            "banner-cancel-scan",
+                            t(lang, "topbar.cancelScan"),
+                            BadgeTone::Coral,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx))),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx))),
-                ),
+                }),
         );
     }
 
@@ -675,7 +706,19 @@ pub fn render_selection_action_bar(
             )
         }
         NavTab::Duplicates => {
-            let (n, groups) = app.total_selected_duplicates();
+            let (exact_n, exact_groups) = app.total_selected_duplicates();
+            let perc_n: usize = app
+                .selected_perceptual_paths
+                .values()
+                .map(std::collections::HashSet::len)
+                .sum();
+            let perc_groups = app
+                .selected_perceptual_paths
+                .values()
+                .filter(|s| !s.is_empty())
+                .count();
+            let n = exact_n + perc_n;
+            let groups = exact_groups + perc_groups;
             if n == 0 {
                 return None;
             }
@@ -730,6 +773,17 @@ pub fn render_selection_action_bar(
                 NavTab::Forgotten,
             )
         }
+        NavTab::AppsStartup => {
+            let n = app.selected_leftover_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                t_fmt(lang, "common.items", &[("count", n.to_string())]),
+                NavTab::AppsStartup,
+            )
+        }
         _ => return None,
     };
 
@@ -777,6 +831,10 @@ pub fn render_selection_action_bar(
                                 this.selected_forgotten_paths.clear();
                                 cx.notify();
                             }
+                            NavTab::AppsStartup => {
+                                this.selected_leftover_paths.clear();
+                                cx.notify();
+                            }
                             _ => {}
                         })),
                 )
@@ -813,6 +871,11 @@ pub fn render_selection_action_bar(
                             let paths: Vec<String> =
                                 this.selected_forgotten_paths.iter().cloned().collect();
                             this.open_dry_run_preview(paths, "Forgotten Files", cx);
+                        }
+                        NavTab::AppsStartup => {
+                            let paths: Vec<String> =
+                                this.selected_leftover_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "App Leftovers", cx);
                         }
                         _ => {}
                     })),

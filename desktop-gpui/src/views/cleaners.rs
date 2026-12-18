@@ -1,5 +1,5 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, mono_text, pill_badge, primary_button,
+    bento_card, card_header, danger_button, disabled_button, mono_text, pill_badge, primary_button,
     render_precision_filter_bar, rtl_row, secondary_button, subtle_button, tab_bar_container,
     tab_pill, text_input, truncate_str, BadgeTone, ToastVariant,
 };
@@ -14,20 +14,21 @@ use atlas_scanner::cleaners::CleanerItem;
 use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, SharedString};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct OrganizerCachedFile {
-    name: String,
-    path: String,
-    size_bytes: u64,
-    modified: Option<String>,
+pub struct OrganizerCachedFile {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct OrganizerCachedScan {
-    target_dir: String,
-    files: Vec<OrganizerCachedFile>,
-    existing_dest_paths: Vec<String>,
+pub struct OrganizerCachedScan {
+    pub target_dir: String,
+    pub files: Vec<OrganizerCachedFile>,
+    pub existing_dest_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,11 +94,12 @@ fn format_year_month(modified: Option<&str>) -> String {
     let Some(s) = modified else {
         return "Undated".to_string();
     };
-    // Expects ISO-8601 prefix YYYY-MM
-    if s.len() >= 7
-        && s.as_bytes()[4] == b'-'
-        && s[0..4].chars().all(|c| c.is_ascii_digit())
-        && s[5..7].chars().all(|c| c.is_ascii_digit())
+    // Expects ASCII ISO-8601 prefix YYYY-MM (byte-validated before slicing so multi-byte UTF-8 never panics)
+    let b = s.as_bytes();
+    if b.len() >= 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
     {
         format!("{}\\{}", &s[0..4], &s[5..7])
     } else {
@@ -269,6 +271,15 @@ fn trigger_organizer_inspect(
         cx.notify();
         return;
     }
+    if app.busy_label.is_some() {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Another operation is currently in progress. Wait for it to finish.",
+            cx,
+        );
+        cx.notify();
+        return;
+    }
     app.busy_label = Some("Inspecting folder for Smart Organizer preview...".into());
     cx.notify();
 
@@ -276,64 +287,68 @@ fn trigger_organizer_inspect(
         let result = cx
             .background_executor()
             .spawn(async move {
-                let info = inspect_live_path(&trimmed);
-                if !info.exists || !info.is_dir {
-                    return Err(info
-                        .error
-                        .unwrap_or_else(|| "Folder not found or not a directory.".to_string()));
-                }
-                let mut files = Vec::new();
-                let mut existing_dest_paths = Vec::new();
-                let mut subdirs = Vec::new();
-                for ch in info.children {
-                    if ch.is_dir {
-                        if subdirs.len() < 20 {
-                            subdirs.push(ch.path);
+                catch_unwind(AssertUnwindSafe(|| {
+                    let info = inspect_live_path(&trimmed);
+                    if !info.exists || !info.is_dir {
+                        return Err(info.error.unwrap_or_else(|| {
+                            "Folder not found or not a directory.".to_string()
+                        }));
+                    }
+                    let mut files = Vec::new();
+                    let mut existing_dest_paths = Vec::new();
+                    let mut subdirs = Vec::new();
+                    for ch in info.children {
+                        if ch.is_dir {
+                            if subdirs.len() < 20 {
+                                subdirs.push(ch.path);
+                            }
+                        } else {
+                            files.push(OrganizerCachedFile {
+                                name: ch.name,
+                                path: ch.path,
+                                size_bytes: ch.size_bytes,
+                                modified: ch.modified,
+                            });
                         }
-                    } else {
-                        files.push(OrganizerCachedFile {
-                            name: ch.name,
-                            path: ch.path,
-                            size_bytes: ch.size_bytes,
-                            modified: ch.modified,
-                        });
                     }
-                }
-                for sub in subdirs {
-                    let sub_info = inspect_live_path(&sub);
-                    for entry in sub_info.children {
-                        existing_dest_paths.push(entry.path);
+                    for sub in subdirs {
+                        let sub_info = inspect_live_path(&sub);
+                        for entry in sub_info.children {
+                            existing_dest_paths.push(entry.path);
+                        }
                     }
-                }
-                Ok(OrganizerCachedScan {
-                    target_dir: trimmed,
-                    files,
-                    existing_dest_paths,
-                })
+                    Ok(OrganizerCachedScan {
+                        target_dir: trimmed,
+                        files,
+                        existing_dest_paths,
+                    })
+                }))
             })
             .await;
 
         let _ = this.update(cx, |app, cx| {
             app.busy_label = None;
             match result {
-                Ok(scan) => {
+                Ok(Ok(scan)) => {
                     let count = scan.files.len();
-                    if let Ok(json) = serde_json::to_string(&scan) {
-                        app.input_values
-                            .insert("organizer._cache_json".to_string(), json);
-                        app.input_values.remove("organizer._error");
-                    }
+                    app.organizer_cached_scan = Some(scan);
+                    app.organizer_cached_error = None;
                     app.push_toast(
                         ToastVariant::Success,
                         format!("Inspected {count} direct file(s) for Smart Organizer preview."),
                         cx,
                     );
                 }
-                Err(err) => {
-                    app.input_values.remove("organizer._cache_json");
-                    app.input_values
-                        .insert("organizer._error".to_string(), err.clone());
+                Ok(Err(err)) => {
+                    app.organizer_cached_scan = None;
+                    app.organizer_cached_error = Some(err.clone());
                     app.push_toast(ToastVariant::Error, err, cx);
+                }
+                Err(_) => {
+                    app.organizer_cached_scan = None;
+                    let msg = "Unexpected background panic while inspecting folder.".to_string();
+                    app.organizer_cached_error = Some(msg.clone());
+                    app.push_toast(ToastVariant::Error, msg, cx);
                 }
             }
             cx.notify();
@@ -699,12 +714,13 @@ fn render_safe_cleaners_tab(
                                     this.selected_cleaner_paths.iter().cloned().collect();
                                 this.open_dry_run_preview(paths, "Safe Cleaners Selection", cx);
                             }))
+                            .into_any_element()
                         } else {
-                            secondary_button(
-                                "cln-preview-sel-zero",
+                            disabled_button(
                                 t_fmt(lang, "common.previewRecycle", &[("count", "0".to_string())]),
                                 p,
                             )
+                            .into_any_element()
                         }),
                 ),
         ),
@@ -976,11 +992,77 @@ fn render_safe_cleaners_tab(
             let path_toggle = item.path.clone();
             let path_insp = item.path.clone();
 
-            let mut row = div()
+            let mut info_block = div()
                 .id(SharedString::from(format!("cln-{c_idx}-{i_idx}")))
                 .flex()
-                .when(is_rtl, |d| d.flex_row_reverse())
-                .when(!is_rtl, |d| d.flex_row())
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "{} {}",
+                                    if item.blocked_reason.is_some() {
+                                        "[blocked]"
+                                    } else if is_sel {
+                                        "[x]"
+                                    } else {
+                                        "[ ]"
+                                    },
+                                    item.label
+                                )),
+                        )
+                        .child(pill_badge(
+                            item.risk.to_uppercase(),
+                            risk_badge_tone(&item.risk),
+                            p,
+                        ))
+                        .when(item.requires_admin, |el| {
+                            el.child(pill_badge(
+                                t(lang, "common.adminRequired"),
+                                BadgeTone::Amber,
+                                p,
+                            ))
+                        })
+                        .when(item.blocked_reason.is_some(), |el| {
+                            el.child(pill_badge("Blocked", BadgeTone::Coral, p))
+                        }),
+                )
+                .child(
+                    mono_text(p)
+                        .text_color(p.text_muted)
+                        .child(item.path.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_secondary)
+                        .child(
+                            item.blocked_reason
+                                .as_deref()
+                                .map(|b| format!("{} — {b}", item.reason))
+                                .unwrap_or_else(|| item.reason.clone()),
+                        ),
+                );
+            if is_exec {
+                info_block =
+                    info_block
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_cleaner_path(&path_toggle, cx);
+                        }));
+            }
+
+            let row = rtl_row(is_rtl)
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -993,68 +1075,7 @@ fn render_safe_cleaners_tab(
                 })
                 .border_1()
                 .border_color(if is_sel { p.border_strong } else { p.border })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.0))
-                        .child(
-                            rtl_row(is_rtl)
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(p.text_xs_px())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format!(
-                                            "{} {}",
-                                            if item.blocked_reason.is_some() {
-                                                "[blocked]"
-                                            } else if is_sel {
-                                                "[x]"
-                                            } else {
-                                                "[ ]"
-                                            },
-                                            item.label
-                                        )),
-                                )
-                                .child(pill_badge(
-                                    item.risk.to_uppercase(),
-                                    risk_badge_tone(&item.risk),
-                                    p,
-                                ))
-                                .when(item.requires_admin, |el| {
-                                    el.child(pill_badge(
-                                        t(lang, "common.adminRequired"),
-                                        BadgeTone::Amber,
-                                        p,
-                                    ))
-                                })
-                                .when(item.blocked_reason.is_some(), |el| {
-                                    el.child(pill_badge("Blocked", BadgeTone::Coral, p))
-                                }),
-                        )
-                        .child(
-                            mono_text(p)
-                                .text_color(p.text_muted)
-                                .child(item.path.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(p.text_xs_px())
-                                .text_color(p.text_secondary)
-                                .child(
-                                    item.blocked_reason
-                                        .as_deref()
-                                        .map(|b| format!("{} — {b}", item.reason))
-                                        .unwrap_or_else(|| item.reason.clone()),
-                                ),
-                        ),
-                )
+                .child(info_block)
                 .child(
                     rtl_row(is_rtl)
                         .items_center()
@@ -1073,19 +1094,12 @@ fn render_safe_cleaners_tab(
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.open_inspector(path_insp.clone(), cx);
                                 },
                             )),
                         ),
                 );
-
-            if is_exec {
-                row = row
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_cleaner_path(&path_toggle, cx);
-                    }));
-            }
             rows = rows.child(row);
         }
 
@@ -1524,19 +1538,13 @@ fn render_organizer_tab(
     let kw_prefix = app.input_value("organizer.keyword_prefix").to_string();
     let kw_folder = app.input_value("organizer.keyword_folder").to_string();
     let kw_folder_valid = is_safe_organizer_folder_name(&kw_folder);
-    let org_error = app.input_value("organizer._error").to_string();
+    let org_error = app.organizer_cached_error.clone().unwrap_or_default();
 
-    let cached_scan: Option<OrganizerCachedScan> = {
-        let raw = app.input_value("organizer._cache_json");
-        if raw.is_empty() {
-            None
-        } else {
-            serde_json::from_str::<OrganizerCachedScan>(raw)
-                .ok()
-                .filter(|s| s.target_dir.eq_ignore_ascii_case(target_dir.trim()))
-        }
-    };
-    let planned_moves: Vec<OrganizerPlannedMove> = match &cached_scan {
+    let cached_scan: Option<&OrganizerCachedScan> = app
+        .organizer_cached_scan
+        .as_ref()
+        .filter(|s| s.target_dir.eq_ignore_ascii_case(target_dir.trim()));
+    let planned_moves: Vec<OrganizerPlannedMove> = match cached_scan {
         Some(scan) if app.organizer_mode != "keyword" || kw_folder_valid => {
             build_organizer_moves(scan, &app.organizer_mode, &kw_prefix, &kw_folder)
         }
@@ -1655,10 +1663,9 @@ fn render_organizer_tab(
 
     if !planned_moves.is_empty() {
         let open_dir = cached_scan
-            .as_ref()
             .map(|s| s.target_dir.clone())
             .unwrap_or_else(|| target_dir.clone());
-        let ps1_script = build_safe_organizer_ps1(&planned_moves);
+        let moves_for_export = planned_moves.clone();
 
         let mut table_rows = div().flex().flex_col().gap(px(6.0));
         table_rows = table_rows.child(
@@ -1771,7 +1778,9 @@ fn render_organizer_tab(
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.export_organizer_script(ps1_script.clone(), cx);
+                                            // Build & base64-encode PowerShell manifest lazily on click, never per frame
+                                            let ps1 = build_safe_organizer_ps1(&moves_for_export);
+                                            this.export_organizer_script(ps1, cx);
                                         },
                                     )),
                                 ),
@@ -1881,5 +1890,14 @@ mod tests {
         assert!(script.contains("param([switch]$Apply)"));
         assert!(script.contains("-WhatIf:(-not $Apply)"));
         assert!(script.contains("ConvertFrom-Json"));
+    }
+
+    #[test]
+    fn format_year_month_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(format_year_month(Some("2026-04-12T10:00:00Z")), "2026\\04");
+        assert_eq!(format_year_month(Some("2026-日本語")), "Undated");
+        assert_eq!(format_year_month(Some("日本語-04-12")), "Undated");
+        assert_eq!(format_year_month(Some("2026-4")), "Undated");
+        assert_eq!(format_year_month(None), "Undated");
     }
 }

@@ -18,6 +18,7 @@ pub use chrome::{
     render_language_popover, render_selection_action_bar, render_sidebar, render_status_banners,
     render_topbar,
 };
+pub use cleaners::OrganizerCachedScan;
 pub use modals::{
     filtered_palette_commands, render_command_palette_modal, render_dry_run_modal,
     render_inspector_drawer, render_restore_confirm_modal, PaletteAction,

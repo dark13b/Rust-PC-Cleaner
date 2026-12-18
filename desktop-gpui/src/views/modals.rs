@@ -31,7 +31,7 @@ pub struct PaletteCommand {
 /// Computes the live filtered list of Command Palette entries for the current query.
 pub fn filtered_palette_commands(app: &AtlasDesktopApp) -> Vec<PaletteCommand> {
     let lang = app.lang;
-    let query = app.input_value("palette.query").trim().to_ascii_lowercase();
+    let query = app.input_value("palette.query").trim().to_lowercase();
     let mut all: Vec<PaletteCommand> = Vec::with_capacity(24);
 
     for tab in NavTab::ALL {
@@ -102,9 +102,9 @@ pub fn filtered_palette_commands(app: &AtlasDesktopApp) -> Vec<PaletteCommand> {
     }
     all.into_iter()
         .filter(|c| {
-            c.label.to_ascii_lowercase().contains(&query)
-                || c.group.to_ascii_lowercase().contains(&query)
-                || c.hint.to_ascii_lowercase().contains(&query)
+            c.label.to_lowercase().contains(&query)
+                || c.group.to_lowercase().contains(&query)
+                || c.hint.to_lowercase().contains(&query)
         })
         .collect()
 }
@@ -476,16 +476,28 @@ pub fn render_dry_run_modal(
     };
 
     let modal_card = div()
+        .id("dry-run-modal-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .flex()
         .flex_col()
         .w(px(640.0))
-        .max_h(px(680.0))
+        .max_h(px(640.0))
         .p(px(24.0))
         .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
         .shadow(p.modal_shadows())
-        .child(modal_body);
+        .child(
+            div()
+                .id("dry-run-modal-body-scroll")
+                .flex()
+                .flex_col()
+                .max_h(px(580.0))
+                .overflow_y_scroll()
+                .child(modal_body),
+        );
 
     Some(
         div()
@@ -499,6 +511,11 @@ pub fn render_dry_run_modal(
             .flex()
             .items_center()
             .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.busy_label.is_none() {
+                    this.close_recycle_modal(cx);
+                }
+            }))
             .child(if p.high_contrast {
                 modal_card.border_2()
             } else {
@@ -569,6 +586,9 @@ pub fn render_restore_confirm_modal(
             .when(!renamed_items.is_empty(), |el| {
                 el.child(
                     div()
+                        .id("restore-renamed-items-scroll")
+                        .max_h(px(170.0))
+                        .overflow_y_scroll()
                         .p(px(12.0))
                         .rounded(px(12.0))
                         .bg(p.warning_soft)
@@ -596,6 +616,9 @@ pub fn render_restore_confirm_modal(
             .when(!failed_items.is_empty(), |el| {
                 el.child(
                     div()
+                        .id("restore-failed-items-scroll")
+                        .max_h(px(170.0))
+                        .overflow_y_scroll()
                         .p(px(12.0))
                         .rounded(px(12.0))
                         .bg(p.danger_soft)
@@ -726,6 +749,10 @@ pub fn render_restore_confirm_modal(
     };
 
     let card = div()
+        .id("restore-modal-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .flex()
         .flex_col()
         .w(px(580.0))
@@ -735,7 +762,15 @@ pub fn render_restore_confirm_modal(
         .bg(p.bg_surface)
         .border_color(p.border)
         .shadow(p.modal_shadows())
-        .child(body);
+        .child(
+            div()
+                .id("restore-modal-body-scroll")
+                .flex()
+                .flex_col()
+                .max_h(px(560.0))
+                .overflow_y_scroll()
+                .child(body),
+        );
 
     Some(
         div()
@@ -749,6 +784,11 @@ pub fn render_restore_confirm_modal(
             .flex()
             .items_center()
             .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.busy_label.is_none() {
+                    this.close_restore_modal(cx);
+                }
+            }))
             .child(if p.high_contrast {
                 card.border_2()
             } else {
@@ -851,6 +891,10 @@ pub fn render_command_palette_modal(
     }
 
     let card = div()
+        .id("command-palette-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -901,6 +945,9 @@ pub fn render_command_palette_modal(
             .items_start()
             .justify_center()
             .pt(px(88.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_command_palette(cx);
+            }))
             .child(if p.high_contrast {
                 card.border_2()
             } else {
@@ -1136,6 +1183,10 @@ pub fn render_inspector_drawer(
     };
 
     let drawer = div()
+        .id("inspector-drawer-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -1200,6 +1251,9 @@ pub fn render_inspector_drawer(
             .flex_row()
             .when(is_rtl, |el| el.justify_start())
             .when(!is_rtl, |el| el.justify_end())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_inspector(cx);
+            }))
             .child(styled_drawer),
     )
 }

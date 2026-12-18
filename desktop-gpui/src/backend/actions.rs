@@ -12,7 +12,7 @@ use atlas_scanner::cleaners::compress::{
 use atlas_scanner::cleaners::perceptual::{
     find_perceptual_groups, PerceptualConfig, PerceptualGroup,
 };
-use atlas_scanner::cleaners::{build_cleaner_plan, CleanerOptions};
+use atlas_scanner::cleaners::{build_cleaner_plan, scan_cleaners, CleanerOptions};
 use atlas_scanner::journal::{restore_items, RestoreSummary};
 use atlas_scanner::snapshots::{compute_snapshot_diff, DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
@@ -56,6 +56,59 @@ pub fn preview_cleaners_plan(
         .map(|c| format!("Cleaners ({c})"))
         .unwrap_or_else(|| "Safe Cleaners Plan".to_string());
     Ok(summarize_recycle_preview(plan, &label))
+}
+
+/// Builds a scoped dry-run preview strictly from the requested cleaner categories and/or
+/// explicit file paths (e.g. from checked Cleanup Planner actions).
+pub fn preview_planner_selection(
+    data_dir: &Path,
+    cleaner_categories: &[String],
+    extra_paths: &[String],
+    min_age_days: Option<u64>,
+    source_label: &str,
+) -> Result<RecyclePreview, String> {
+    if cleaner_categories.is_empty() && extra_paths.is_empty() {
+        return Err("Select at least one actionable item to preview.".to_string());
+    }
+    if cleaner_categories.len() == 1 && extra_paths.is_empty() {
+        return preview_cleaners_plan(data_dir, Some(&cleaner_categories[0]), min_age_days);
+    }
+
+    let opts = CleanerOptions {
+        min_age_days,
+        scan_roots: Vec::new(),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    for cat in cleaner_categories {
+        if let Ok(report) = scan_cleaners(Some(cat.as_str()), &opts) {
+            for group in &report.reports {
+                for item in &group.items {
+                    if !item.info_only
+                        && item.blocked_reason.is_none()
+                        && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
+                    {
+                        let key = item.path.trim().to_ascii_lowercase();
+                        if seen.insert(key) {
+                            paths.push(item.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for p in extra_paths {
+        let key = p.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            paths.push(p.clone());
+        }
+    }
+    if paths.is_empty() {
+        return Err(
+            "No eligible executable files matched the selected planner actions.".to_string(),
+        );
+    }
+    preview_recycle_paths(data_dir, &paths, source_label)
 }
 
 fn summarize_recycle_preview(stored_plan: StoredPlan, source_label: &str) -> RecyclePreview {
@@ -127,6 +180,41 @@ pub fn preview_duplicate_groups_recycle(
     paths.dedup();
     let (plan, _) = build_duplicate_recycle_plan(data_dir, &paths, None);
     summarize_duplicate_preview(plan, &format!("Duplicate Selection ({group_count} groups)"))
+}
+
+/// Previews exact duplicate selections (enforcing keep-at-least-1 via `build_duplicate_recycle_plan`)
+/// combined with any selected perceptual duplicate paths.
+pub fn preview_combined_duplicates_recycle(
+    data_dir: &Path,
+    exact_selections: &HashMap<String, HashSet<String>>,
+    perceptual_selections: &HashMap<String, HashSet<String>>,
+) -> Result<RecyclePreview, String> {
+    let exact_count: usize = exact_selections.values().map(HashSet::len).sum();
+    let perc_paths: Vec<String> = perceptual_selections.values().flatten().cloned().collect();
+
+    if exact_count > 0 && perc_paths.is_empty() {
+        return preview_duplicate_groups_recycle(data_dir, exact_selections);
+    }
+    if exact_count == 0 && !perc_paths.is_empty() {
+        return preview_recycle_paths(data_dir, &perc_paths, "Perceptual Duplicates");
+    }
+    if exact_count == 0 && perc_paths.is_empty() {
+        return Err("Select at least one duplicate copy to recycle.".to_string());
+    }
+
+    // Validate exact duplicates through the keep-at-least-1 duplicate plan first, then combine allowed paths.
+    let exact_preview = preview_duplicate_groups_recycle(data_dir, exact_selections)?;
+    let mut combined: Vec<String> = exact_preview.preview_paths;
+    let mut seen: HashSet<String> = combined
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .collect();
+    for p in perc_paths {
+        if seen.insert(p.trim().to_ascii_lowercase()) {
+            combined.push(p);
+        }
+    }
+    preview_recycle_paths(data_dir, &combined, "Exact & Perceptual Duplicates")
 }
 
 fn summarize_duplicate_preview(plan: StoredPlan, label: &str) -> Result<RecyclePreview, String> {

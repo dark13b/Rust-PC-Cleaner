@@ -21,17 +21,20 @@ use std::env;
 
 #[cfg(windows)]
 fn harden_dll_search_order() {
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000) restricts implicit DLL searches to
+    // APPLICATION_DIR, SYSTEM32, and USER_DIRS — blocking CWD and PATH hijacking
+    // while keeping portable companion DLLs (d3dcompiler_47, vcruntime) and GPU drivers loadable.
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     #[link(name = "kernel32")]
     extern "system" {
         fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
         fn SetDllDirectoryW(path_name: *const u16) -> i32;
     }
-    // SAFETY: Both Win32 APIs take process-global constants / a valid NUL-terminated
-    // empty UTF-16 string to remove the current working directory from the default
-    // DLL search path (#100) while remaining compatible with GPUI GPU drivers.
+    // SAFETY: Both Win32 APIs take a process-global constant / a valid NUL-terminated
+    // empty UTF-16 string to remove CWD from the DLL search path without breaking
+    // application-directory or GPU driver DLLs loaded by GPUI.
     unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         let empty_wide: [u16; 1] = [0];
         let _ = SetDllDirectoryW(empty_wide.as_ptr());
     }

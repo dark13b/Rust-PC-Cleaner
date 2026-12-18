@@ -2,7 +2,36 @@ use super::primitives::truncate_str;
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{format_bytes, format_gb, ThemePalette};
-use gpui::{div, prelude::*, px, relative, rgb, rgba, Context, Div, FontWeight, SharedString};
+use gpui::{
+    div, prelude::*, px, relative, rgb, rgba, Context, Div, FontWeight, Rgba, SharedString,
+};
+
+/// Computes WCAG 2.1 relative luminance for an sRGB `Rgba` color (`0.0` black .. `1.0` white).
+pub(crate) fn relative_luminance(c: Rgba) -> f32 {
+    let linearize = |v: f32| -> f32 {
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+}
+
+/// Picks crisp dark (`#0f172a` / `#1e293b`) labels on bright tiles (e.g. yellow Okabe-Ito/Viridis/Cividis)
+/// and crisp white (`#ffffff` / `#f8fafc`) labels on darker tiles.
+pub(crate) fn treemap_label_colors(fill: Rgba) -> (Rgba, Rgba) {
+    if relative_luminance(fill) > 0.45 {
+        (rgb(0x0f172a), rgb(0x1e293b))
+    } else {
+        (rgb(0xffffff), rgb(0xf8fafc))
+    }
+}
 
 /// Backwards-compatible 2D Squarified Treemap rectangle matching `dashboard/src/components/Charts.tsx`.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +111,7 @@ pub fn aggregate_and_layout_treemap(
 
     let valid: Vec<&TreemapEntry> = entries
         .iter()
-        .filter(|e| e.bytes > 0 || e.gb > 0.0)
+        .filter(|e| e.bytes > 0 || (e.gb.is_finite() && e.gb > 0.0))
         .collect();
     if valid.is_empty() {
         return Vec::new();
@@ -91,12 +120,22 @@ pub fn aggregate_and_layout_treemap(
     let eff_bytes = |e: &TreemapEntry| -> u64 {
         if e.bytes > 0 {
             e.bytes
+        } else if e.gb.is_finite() && e.gb > 0.0 {
+            let scaled = (e.gb * 1_073_741_824.0).round();
+            if scaled.is_finite() && scaled >= 1.0 {
+                scaled.min(u64::MAX as f64) as u64
+            } else {
+                1
+            }
         } else {
-            ((e.gb.max(0.0)) * 1_073_741_824.0).round().max(1.0) as u64
+            0
         }
     };
 
-    let total_bytes: u64 = valid.iter().map(|e| eff_bytes(e)).sum();
+    let total_bytes: u64 = valid
+        .iter()
+        .map(|e| eff_bytes(e))
+        .fold(0u64, u64::saturating_add);
     if total_bytes == 0 {
         return Vec::new();
     }
@@ -142,9 +181,15 @@ pub fn aggregate_and_layout_treemap(
     }
 
     if tail_items.len() >= 2 {
-        let tail_bytes: u64 = tail_items.iter().map(|(_, _, b)| *b).sum();
+        let tail_bytes: u64 = tail_items
+            .iter()
+            .map(|(_, _, b)| *b)
+            .fold(0u64, u64::saturating_add);
         let tail_gb: f64 = (tail_bytes as f64) / 1_073_741_824.0;
-        let tail_files: u64 = tail_items.iter().map(|(_, it, _)| it.files).sum();
+        let tail_files: u64 = tail_items
+            .iter()
+            .map(|(_, it, _)| it.files)
+            .fold(0u64, u64::saturating_add);
         main_items.push(AggregatedItem {
             color_idx: main_items.len(),
             name: other_label_fn(tail_items.len()),
@@ -479,12 +524,15 @@ pub(super) fn render_squarified_treemap(
                 }));
         }
 
+        let (title_fg, sub_fg) = treemap_label_colors(fill);
+        let is_rtl = lang.is_rtl();
+
         if show_title {
             tile_el = tile_el.child(
                 div()
                     .text_size(p.text_xs_px())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff))
+                    .text_color(title_fg)
                     .child(truncate_str(&tile.name, max_chars)),
             );
         }
@@ -496,14 +544,18 @@ pub(super) fn render_squarified_treemap(
                 format_bytes(tile.bytes)
             };
             let suffix = if tile.has_children || tile.is_dir {
-                " ▸"
+                if is_rtl {
+                    " ◂"
+                } else {
+                    " ▸"
+                }
             } else {
                 ""
             };
             tile_el = tile_el.child(
                 div()
                     .text_size(p.font_px(10.0))
-                    .text_color(rgb(0xf8fafc))
+                    .text_color(sub_fg)
                     .child(format!("{size_label}{suffix}")),
             );
         }
@@ -531,10 +583,12 @@ pub(super) fn render_squarified_treemap(
                 rgb(0x334155)
             };
 
+            let is_rtl = lang.is_rtl();
             let mut tip = div()
                 .absolute()
                 .top(px(10.0))
-                .right(px(10.0))
+                .when(is_rtl, |el| el.left(px(10.0)))
+                .when(!is_rtl, |el| el.right(px(10.0)))
                 .max_w(px(280.0))
                 .px(px(12.0))
                 .py(px(9.0))
@@ -730,5 +784,59 @@ mod tests {
         assert_eq!(tiles.len(), 2);
         assert!(tiles.iter().all(|t| !t.is_other));
         assert!(tiles.iter().any(|t| t.name == "SmallSolo"));
+    }
+
+    #[test]
+    fn bright_yellow_palette_tiles_use_dark_contrast_labels() {
+        let (okabe_title, _) = treemap_label_colors(rgb(0xf0e442));
+        let (viridis_title, _) = treemap_label_colors(rgb(0xfde725));
+        let (cividis_title, _) = treemap_label_colors(rgb(0xfdea45));
+        assert_eq!(okabe_title, rgb(0x0f172a));
+        assert_eq!(viridis_title, rgb(0x0f172a));
+        assert_eq!(cividis_title, rgb(0x0f172a));
+
+        let (dark_blue_title, _) = treemap_label_colors(rgb(0x2563eb));
+        let (dark_purple_title, _) = treemap_label_colors(rgb(0x440154));
+        let (dark_navy_title, _) = treemap_label_colors(rgb(0x00224e));
+        assert_eq!(dark_blue_title, rgb(0xffffff));
+        assert_eq!(dark_purple_title, rgb(0xffffff));
+        assert_eq!(dark_navy_title, rgb(0xffffff));
+    }
+
+    #[test]
+    fn treemap_handles_nan_gb_and_u64_saturation_safely() {
+        let entries = vec![
+            TreemapEntry {
+                name: "NanItem".into(),
+                path: r"C:\Nan".into(),
+                bytes: 0,
+                gb: f64::NAN,
+                files: 0,
+                is_dir: true,
+                has_children: false,
+            },
+            TreemapEntry {
+                name: "HugeA".into(),
+                path: r"C:\HugeA".into(),
+                bytes: u64::MAX - 10,
+                gb: 100.0,
+                files: u64::MAX - 1,
+                is_dir: true,
+                has_children: false,
+            },
+            TreemapEntry {
+                name: "HugeB".into(),
+                path: r"C:\HugeB".into(),
+                bytes: 1_000,
+                gb: 1.0,
+                files: 10,
+                is_dir: true,
+                has_children: false,
+            },
+        ];
+        let tiles =
+            aggregate_and_layout_treemap(&entries, 1000.0, 300.0, |n| format!("Other ({n})"));
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|t| t.w.is_finite() && t.h.is_finite()));
     }
 }

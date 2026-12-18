@@ -1,6 +1,6 @@
 use super::primitives::{
-    bento_card, card_header, mono_text, pill_badge, primary_button, rtl_row, secondary_button,
-    subtle_button, tab_bar_container, tab_pill, BadgeTone,
+    bento_card, card_header, disabled_button, mono_text, pill_badge, primary_button, rtl_row,
+    secondary_button, subtle_button, tab_bar_container, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
@@ -226,7 +226,13 @@ fn render_undo_journal_tab(
                                     .justify_center()
                                     .text_size(p.text_xs_px())
                                     .text_color(p.text_secondary)
-                                    .child(if is_open { "▾" } else { "▸" }),
+                                    .child(if is_open {
+                                        "▾"
+                                    } else if is_rtl {
+                                        "◂"
+                                    } else {
+                                        "▸"
+                                    }),
                             )
                             .child(
                                 div()
@@ -314,8 +320,9 @@ fn render_undo_journal_tab(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_restore_session_modal(sid_restore.clone(), cx);
                         }))
+                        .into_any_element()
                     } else {
-                        secondary_button(format!("undo-sess-done-{s_idx}"), "Nothing Restorable", p)
+                        disabled_button("Nothing Restorable", p).into_any_element()
                     }),
             );
 
@@ -634,7 +641,7 @@ pub(super) fn render_history(
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
 
-    let sub_tabs = tab_bar_container(is_rtl, p)
+    let mut sub_tabs = tab_bar_container(is_rtl, p)
         .child(
             tab_pill(
                 "hist-tab-undo",
@@ -668,7 +675,24 @@ pub(super) fn render_history(
             })),
         );
 
-    let body = if app.history_sub_tab == 1 {
+    if !app.advanced_mode {
+        sub_tabs = sub_tabs.child(
+            tab_pill(
+                "hist-tab-settings",
+                t(lang, "nav.settings"),
+                app.history_sub_tab == 2,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.history_sub_tab = 2;
+                cx.notify();
+            })),
+        );
+    }
+
+    let body = if !app.advanced_mode && app.history_sub_tab == 2 {
+        super::settings::render_settings(app, p, cx)
+    } else if app.history_sub_tab == 1 {
         render_audit_snapshots_tab(app, p, cx)
     } else {
         render_undo_journal_tab(app, p, cx)

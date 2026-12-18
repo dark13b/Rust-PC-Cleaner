@@ -1,6 +1,6 @@
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, mono_text, pill_badge, render_freshness_bar,
-    rtl_row, secondary_button, subtle_button, truncate_str, BadgeTone,
+    bento_card, card_header, chart_table_toggle, finite_clamp_f64, mono_text, pill_badge,
+    render_freshness_bar, rtl_row, secondary_button, subtle_button, truncate_str, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
@@ -51,7 +51,7 @@ pub(super) fn render_forgotten(
         let max_gb = fg
             .age_buckets
             .iter()
-            .map(|b| b.gb)
+            .map(|b| if b.gb.is_finite() { b.gb } else { 0.0 })
             .fold(0.0_f64, f64::max)
             .max(0.01);
         let max_bar_h = 164.0_f32;
@@ -70,7 +70,7 @@ pub(super) fn render_forgotten(
             .border_color(p.border_subtle);
 
         for (idx, bucket) in fg.age_buckets.iter().enumerate() {
-            let ratio = (bucket.gb / max_gb).clamp(0.0, 1.0) as f32;
+            let ratio = finite_clamp_f64(bucket.gb / max_gb, 0.0, 1.0) as f32;
             let bar_h = (ratio * max_bar_h).max(if bucket.bytes > 0 { 10.0 } else { 4.0 });
             let bar_color = p.treemap_bars[idx % p.treemap_bars.len()];
 

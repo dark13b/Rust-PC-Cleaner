@@ -1,8 +1,8 @@
 use super::overview::render_category_bars;
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, mono_text, pill_badge, render_freshness_bar,
-    render_precision_filter_bar, rtl_row, secondary_button, short_folder_name, subtle_button,
-    tab_pill, truncate_str, BadgeTone,
+    bento_card, card_header, chart_table_toggle, estimate_age_days, mono_text, pill_badge,
+    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
+    short_folder_name, subtle_button, tab_pill, truncate_str, BadgeTone,
 };
 use super::treemap::{render_squarified_treemap, TreemapEntry};
 use super::what_grew::render_what_grew_panel;
@@ -799,7 +799,10 @@ pub(super) fn render_storage(
         .child(drive_pills)
         .child(breadcrumb_row)
         .child(treemap_or_table)
-        .when(!current_entries.is_empty(), |el| el.child(drill_cards));
+        .when(
+            !app.storage_view_table && !current_entries.is_empty(),
+            |el| el.child(drill_cards),
+        );
 
     // Precision Filter Bar + Filtered Largest Files
     let precision = app.read_precision_filter("storage");
@@ -821,7 +824,9 @@ pub(super) fn render_storage(
                     return false;
                 }
             }
-            if !precision.is_empty() && !precision.matches(&f.name, &f.path, f.bytes, None) {
+            if !precision.is_empty()
+                && !precision.matches(&f.name, &f.path, f.bytes, estimate_age_days(&f.mtime))
+            {
                 return false;
             }
             true
