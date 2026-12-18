@@ -1,7 +1,7 @@
 use super::models::{RecycleExecutionOutcome, RecyclePreview};
 use atlas_scanner::action::{
     build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
-    execute_plan_items_with_journal, StoredPlan,
+    execute_approved_selection, PlanRoute, StoredPlan,
 };
 use atlas_scanner::journal::{restore_items, RestoreSummary};
 use atlas_scanner::sync::sync_after_recycle;
@@ -40,14 +40,12 @@ fn summarize_recycle_preview(stored_plan: StoredPlan, source_label: &str) -> Rec
         .items
         .iter()
         .filter(|i| is_allowed(i))
-        .take(50)
         .map(|i| i.target.clone())
         .collect();
     let blocked_reasons = stored_plan
         .items
         .iter()
         .filter(|i| !is_allowed(i))
-        .take(20)
         .map(|i| {
             let reason = i.blocked_reason.as_deref().unwrap_or(if !i.exists_live {
                 "File no longer exists"
@@ -112,23 +110,31 @@ pub fn execute_recycle_preview(
     data_dir: &Path,
     preview: &RecyclePreview,
 ) -> Result<RecycleExecutionOutcome, String> {
-    let allowed_items: Vec<_> = preview
+    let item_ids: Vec<_> = preview
         .stored_plan
         .items
         .iter()
         .filter(|i| i.blocked_reason.is_none() && i.exists_live && !i.excluded_by_rule)
-        .cloned()
+        .map(|item| item.id.clone())
         .collect();
-    if allowed_items.is_empty() {
+    if item_ids.is_empty() {
         return Err(
             "No eligible items in this plan (all paths blocked by safety rules).".to_string(),
         );
     }
-    let result = execute_plan_items_with_journal(
-        allowed_items,
-        Some(data_dir),
-        Some(&preview.stored_plan.plan_id),
-    );
+    let approval = preview
+        .stored_plan
+        .approve(
+            preview.stored_plan.plan_id(),
+            &item_ids,
+            PlanRoute::Recycle,
+            data_dir,
+        )
+        .map_err(|err| err.message)?;
+    let result = execute_approved_selection(approval);
+    if let Some(message) = result["error"].as_str() {
+        return Err(message.to_string());
+    }
     let succeeded = result["succeeded"].as_u64().unwrap_or(0);
     let failed = result["failed"].as_u64().unwrap_or(0);
     let freed_mb = result["freed_mb"].as_f64().unwrap_or(0.0);

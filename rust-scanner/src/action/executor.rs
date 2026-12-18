@@ -16,18 +16,18 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-pub fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
-    execute_plan_items_with_journal(items, None, None)
+#[cfg(test)]
+pub(crate) fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
+    execute_plan_items_with_journal(items, None, None, None)
 }
 
-pub fn execute_plan_items_with_data_dir(items: Vec<PlannedItem>, data_dir: Option<&Path>) -> Value {
-    execute_plan_items_with_journal(items, data_dir, None)
-}
+type ApprovalCheck<'a> = &'a dyn Fn(&PlannedItem) -> Option<String>;
 
-pub fn execute_plan_items_with_journal(
+pub(super) fn execute_plan_items_with_journal(
     items: Vec<PlannedItem>,
     data_dir: Option<&Path>,
     plan_id: Option<&str>,
+    check_approval: Option<ApprovalCheck<'_>>,
 ) -> Value {
     let t0 = Instant::now();
     let session_id = journal::new_session_id();
@@ -36,10 +36,7 @@ pub fn execute_plan_items_with_journal(
     let mut freed_mb = 0.0f64;
     let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
     let recycle_lock = items
         .iter()
@@ -105,6 +102,28 @@ pub fn execute_plan_items_with_journal(
     // WS12 item 2: Each item runs isolated; a failure on one item NEVER aborts the remaining items.
     for it in items {
         if it.kind == "info" {
+            continue;
+        }
+
+        if let Some(msg) = it
+            .blocked_reason
+            .clone()
+            .or_else(|| check_approval.and_then(|check| check(&it)))
+            .or_else(|| {
+                (it.excluded_by_rule || !it.exists_live)
+                    .then(|| "Item was excluded or missing in the reviewed preview".to_string())
+            })
+        {
+            failed += 1;
+            log_journal(
+                &it.kind,
+                it.target.clone(),
+                0,
+                None,
+                "blocked",
+                Some(msg.clone()),
+            );
+            logs.push(json!({"id": it.id, "target": it.target, "ok": false, "message": msg}));
             continue;
         }
 

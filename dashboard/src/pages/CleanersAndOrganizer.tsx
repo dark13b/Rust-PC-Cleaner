@@ -6,7 +6,8 @@ import {
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import {
-  AllCleanersReport, AtlasBundle, CleanerItem, CompressPreview, fmtGB, openLocalFolder,
+  AllCleanersReport, AtlasBundle, CleanerItem, CleanupPlan, CompressPreview, fmtGB,
+  isEligibleRecycleItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard, RiskBadge } from '../components/UiPrimitives';
 import {
@@ -54,7 +55,7 @@ export function CleanersPanel({
 
   // Two-step server plan state
   const [planning, setPlanning] = useState(false);
-  const [plan, setPlan] = useState<{ plan_id: string; items: any[]; total_mb: number } | null>(null);
+  const [plan, setPlan] = useState<(CleanupPlan & { total_mb: number }) | null>(null);
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState<any>(null);
 
@@ -132,22 +133,16 @@ export function CleanersPanel({
       const res = await apiFetch('/api/cleaners/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ min_age_days: minAgeDays }),
+        body: JSON.stringify({ min_age_days: minAgeDays, selected_candidate_ids: selectedItems.map((item) => item.id) }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.plan_id) {
-        throw new Error(data.error || 'Failed to build cleaner plan');
+      const data = parseCleanupPlan(await res.json());
+      if (!res.ok) throw new Error('Failed to build cleaner plan.');
+      const wanted = new Set(selectedItems.map((item) => item.id));
+      if (data.items.length !== wanted.size || data.items.some((item) => !wanted.has(item.id))) {
+        throw new Error('Cleaner selection changed since the scan. Refresh the scan and review the selection.');
       }
-      // Match selected paths against server-validated plan items (never silently include unselected items)
-      const wantedPaths = new Set(selectedItems.map((i) => i.path.toLowerCase()));
-      const planItems = (data.items || []).filter(
-        (it: any) => wantedPaths.has(String(it.target || '').toLowerCase())
-      );
-      if (planItems.length === 0) {
-        throw new Error('None of the selected items were eligible in the server-validated plan.');
-      }
-      const totalMb = planItems.reduce((s: number, it: any) => s + Number(it.size_mb || 0), 0);
-      setPlan({ plan_id: data.plan_id, items: planItems, total_mb: totalMb });
+      const totalMb = data.items.filter(isEligibleRecycleItem).reduce((sum, item) => sum + item.size_mb, 0);
+      setPlan({ ...data, total_mb: totalMb });
     } catch (e: any) {
       setError(e?.message || 'Could not generate dry-run plan');
     } finally {
@@ -156,7 +151,9 @@ export function CleanersPanel({
   };
 
   const executePlan = async () => {
-    if (!plan) return;
+    if (!plan || executing) return;
+    const approvedIds = plan.items.filter(isEligibleRecycleItem).map((item) => item.id);
+    if (!approvedIds.length) return;
     setExecuting(true);
     setError(null);
     try {
@@ -166,7 +163,7 @@ export function CleanersPanel({
         body: JSON.stringify({
           confirmed: true,
           plan_id: plan.plan_id,
-          item_ids: plan.items.map((it: any) => it.id),
+          item_ids: approvedIds,
         }),
       });
       const data = await res.json();
@@ -186,6 +183,7 @@ export function CleanersPanel({
   };
 
   const toggleItem = (id: string, checked: boolean) => {
+    setPlan(null);
     const next = new Set(selectedIds);
     if (checked) next.add(id);
     else next.delete(id);
@@ -310,7 +308,7 @@ export function CleanersPanel({
                       Server-Validated Dry-Run Plan Ready ({plan.plan_id})
                     </div>
                     <div className="text-[11px] text-blue-800">
-                      {plan.items.length} verified item(s) · Estimated reclaim:{' '}
+                      {plan.items.filter(isEligibleRecycleItem).length} eligible item(s) · Estimated reclaim:{' '}
                       <strong dir="ltr">{plan.total_mb >= 1024 ? fmtGB(plan.total_mb / 1024) : `${plan.total_mb.toFixed(1)} MB`}</strong> · Recycle Bin only (reversible)
                     </div>
                   </div>
@@ -324,7 +322,7 @@ export function CleanersPanel({
                     </button>
                     <button
                       type="button"
-                      disabled={executing}
+                      disabled={executing || !plan.items.some(isEligibleRecycleItem)}
                       onClick={executePlan}
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                     >
@@ -333,6 +331,14 @@ export function CleanersPanel({
                     </button>
                   </div>
                 </div>
+                <ul className="mt-3 max-h-48 overflow-y-auto space-y-1 text-xs">
+                  {plan.items.map((item) => (
+                    <li key={item.id} className="break-all">
+                      <span className="font-mono" dir="ltr">{item.target}</span>
+                      {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || 'Unavailable'}</span>}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 
@@ -355,7 +361,7 @@ export function CleanersPanel({
                       </span>
                     </div>
                     <div className="space-y-1.5">
-                      {visibleItems.slice(0, 50).map((it) => {
+                      {visibleItems.map((it) => {
                         const disabled = it.info_only || !!it.blocked_reason;
                         const checked = selectedIds.has(it.id);
                         return (

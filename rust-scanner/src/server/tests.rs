@@ -260,10 +260,8 @@ async fn execute_with_forged_item_id_is_rejected() {
     assert_eq!(exec_resp.status(), StatusCode::BAD_REQUEST);
     let err_bytes = exec_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
-    assert!(err_json["error"]
-        .as_str()
-        .unwrap_or("")
-        .contains("forged item_id"));
+    assert_eq!(err_json["code"], "FORGED_ITEM_ID", "{err_json}");
+    assert!(err_json["error"].as_str().unwrap().contains("FORGED-999"));
 }
 
 #[tokio::test]

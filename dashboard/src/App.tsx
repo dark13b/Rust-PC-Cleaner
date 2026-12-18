@@ -194,8 +194,8 @@ function AtlasShell() {
     const cachedAdv = readInitialAdvancedMode();
     try {
       const res = await apiFetch('/api/settings');
+      const data = await res.json();
       if (res.ok) {
-        const data = await res.json();
         const adv = typeof data.advanced_mode === 'boolean' ? data.advanced_mode : cachedAdv;
         try {
           localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(adv));
@@ -210,6 +210,7 @@ function AtlasShell() {
         });
         return;
       }
+      showToast(data.error || 'Safety settings could not be read.');
     } catch {
       // keep defaults + local prefs if unavailable
     }
@@ -219,41 +220,39 @@ function AtlasShell() {
   const saveSettings = async (next: AtlasSettings) => {
     const nextAdv = !!next.advanced_mode;
     const normalized: AtlasSettings = { ...next, advanced_mode: nextAdv };
-    setSettings(normalized);
-    if (!nextAdv && !SIMPLE_PAGES.has(page)) {
-      setPage('command');
-    }
-    try {
-      localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
-      localStorage.setItem(
-        'atlas_a11y_prefs',
-        JSON.stringify({
-          high_contrast: !!normalized.high_contrast,
-          chart_palette: normalized.chart_palette || 'default',
-        })
-      );
-    } catch {
-      // ignore storage errors
-    }
     try {
       const res = await apiFetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized),
       });
-      if (res.ok) {
-        const saved = await res.json();
-        setSettings({
-          ...DEFAULT_ATLAS_SETTINGS,
-          ...saved,
-          high_contrast: saved.high_contrast ?? normalized.high_contrast,
-          chart_palette: saved.chart_palette ?? normalized.chart_palette,
-          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
-        });
-        showToast(t('settings.savedToast'));
+      const saved = await res.json();
+      if (!res.ok) throw new Error(saved.error || 'Settings could not be saved.');
+      setSettings({
+        ...DEFAULT_ATLAS_SETTINGS,
+        ...saved,
+        high_contrast: saved.high_contrast ?? normalized.high_contrast,
+        chart_palette: saved.chart_palette ?? normalized.chart_palette,
+        advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
+      });
+      if (!nextAdv && !SIMPLE_PAGES.has(page)) {
+        setPage('command');
       }
-    } catch {
-      // ignore network error
+      try {
+        localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
+        localStorage.setItem(
+          'atlas_a11y_prefs',
+          JSON.stringify({
+            high_contrast: !!normalized.high_contrast,
+            chart_palette: normalized.chart_palette || 'default',
+          })
+        );
+      } catch {
+        // ignore storage errors
+      }
+      showToast(t('settings.savedToast'));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Settings could not be saved.');
     }
   };
 

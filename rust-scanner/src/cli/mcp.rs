@@ -384,6 +384,9 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                     }
                     let (stored, mut plan_json) =
                         build_section_plan_with_store(data_dir, section, filter);
+                    if let Some(message) = plan_json["error"].as_str() {
+                        return Some(jsonrpc_err(resp_id, -32602, message));
+                    }
                     if let Err(e) = save_persisted_plan(data_dir, &stored) {
                         return Some(jsonrpc_err(resp_id, -32603, e));
                     }
@@ -413,14 +416,16 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                     let category = arguments
                         .get("category")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .map(str::trim);
                     let min_age_days = arguments.get("min_age_days").and_then(|v| v.as_u64());
                     let opts = CleanerOptions {
                         min_age_days,
                         scan_roots: Vec::new(),
                     };
-                    let report = scan_cleaners(category, &opts);
+                    let report = match scan_cleaners(category, &opts) {
+                        Ok(report) => report,
+                        Err(message) => return Some(jsonrpc_err(resp_id, -32602, message)),
+                    };
                     let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
                     Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
                 }

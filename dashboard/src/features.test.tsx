@@ -6,6 +6,7 @@ import { I18nProvider } from './i18n';
 import App from './App';
 import { DiskMapPage } from './pages/DiskMapPage';
 import { QuickCleanPage } from './pages/QuickCleanPage';
+import { RecycleConfirmModal } from './components/InteractiveModals';
 import { invalidateDatasetCache, useDataset } from './api';
 import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
@@ -240,7 +241,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
         new Response(
           JSON.stringify({
             plan_id: 'PLAN-CLEAN-1',
-            items: [{ id: 'ITEM-1', target: 'C:\\Users\\Me\\AppData\\Local\\npm-cache', size_mb: 50 }],
+            items: [{ id: 'PKG-1', kind: 'recycle_dir', label: 'npm cache', exists_live: true, excluded_by_rule: false, target: 'C:\\Users\\Me\\AppData\\Local\\npm-cache', size_mb: 50 }],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
@@ -256,6 +257,34 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
 
     fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan/i }));
     await waitFor(() => expect(view.getByText(/PLAN-CLEAN-1/)).toBeTruthy());
+  });
+
+  it('reviews every recycle row and sends only the eligible reviewed IDs', async () => {
+    const rows = Array.from({ length: 101 }, (_, index) => ({
+      id: `REC-${index}`, kind: 'recycle_file', label: `fixture-${index}.tmp`,
+      target: `C:\\Temp\\fixture-${index}.tmp`, exists_live: true, excluded_by_rule: false,
+      size_mb: 1, blocked_reason: index === 50 ? 'Excluded by policy' : null,
+    }));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ plan_id: 'plan_test', items: rows })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ moved_count: 100 })));
+    vi.stubGlobal('fetch', fetchMock);
+    const view = render(
+      <I18nProvider>
+        <RecycleConfirmModal paths={rows.map((row) => row.target)} groupHash="group-test"
+          onCancel={vi.fn()} onDone={vi.fn()} />
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(view.getByText(rows[100].target)).toBeTruthy());
+    expect(view.getByText(/Excluded by policy/)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).group_hash).toBe('group-test');
+    fireEvent.click(view.getByRole('button', { name: /move 100 item/i }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      confirmed: true, plan_id: 'plan_test',
+      item_ids: rows.filter((row) => !row.blocked_reason).map((row) => row.id),
+    });
   });
 
   it('#24 FolderCompressionPanel wires preview, execute, and undo endpoints', async () => {

@@ -1,9 +1,9 @@
 use super::{round_dp, AppState};
 use crate::action::{
     build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
-    build_section_plan_with_store, execute_plan_items_with_journal,
-    expected_danger_confirmation_phrase, permanent_delete_paths_with_journal,
-    verify_danger_confirmation_phrase,
+    build_section_plan_with_store, execute_approved_selection, expected_danger_confirmation_phrase,
+    permanent_delete_paths_with_journal, verify_danger_confirmation_phrase, ApprovedSelection,
+    PlanRoute,
 };
 use crate::settings::{
     ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
@@ -201,62 +201,33 @@ pub(super) async fn api_recycle_plan(
     (StatusCode::OK, Json(body))
 }
 
-pub(super) fn resolve_plan_items_from_store(
+pub(super) fn resolve_approval_from_store(
     state: &Arc<AppState>,
     plan_id: &str,
     item_ids: &[String],
-) -> Result<Vec<crate::action::PlannedItem>, (StatusCode, Json<Value>)> {
-    if plan_id.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Missing plan_id"})),
-        ));
-    }
-    if item_ids.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "No item_ids selected"})),
-        ));
-    }
-
-    let stored = {
-        let mut store = state.plans.lock().unwrap_or_else(|e| e.into_inner());
-        store.get_valid(plan_id.trim())
-    };
+    route: PlanRoute,
+) -> Result<ApprovedSelection, (StatusCode, Json<Value>)> {
+    let stored = state
+        .plans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_valid(plan_id);
     let Some(plan) = stored else {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(
-                json!({"error": "Plan not found or expired (plans expire after 15 minutes); please re-plan"}),
-            ),
+            Json(json!({
+                "error": "Plan not found or expired; build a new preview",
+                "code": "PLAN_NOT_FOUND"
+            })),
         ));
     };
-
-    let mut selected = Vec::with_capacity(item_ids.len());
-    let mut seen = std::collections::HashSet::new();
-    for raw_id in item_ids {
-        let id = raw_id.trim();
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        let Some(found) = plan.items.iter().find(|it| it.id == id) else {
-            return Err((
+    plan.approve(plan_id, item_ids, route, &state.data_dir)
+        .map_err(|err| {
+            (
                 StatusCode::BAD_REQUEST,
-                Json(
-                    json!({"error": format!("Unknown or forged item_id '{}' for plan '{}'", id, plan.plan_id)}),
-                ),
-            ));
-        };
-        selected.push(found.clone());
-    }
-
-    if selected.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "No valid items selected"})),
-        ));
-    }
-    Ok(selected)
+                Json(json!({"error": err.message, "code": err.code})),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -381,27 +352,15 @@ pub(super) async fn api_recycle(
     // Server-side plan execution `{confirmed: true, plan_id, item_ids}`
     if let Some(plan_id) = req.plan_id {
         let item_ids = req.item_ids.unwrap_or_default();
-        let items = match resolve_plan_items_from_store(&state, &plan_id, &item_ids) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-
-        if items.iter().any(|item| {
-            !matches!(
-                item.kind.as_str(),
-                "recycle_file" | "recycle_dir" | "recycle_duplicate"
-            )
-        }) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "The recycle endpoint only accepts recycle actions."})),
-            );
-        }
+        let approval =
+            match resolve_approval_from_store(&state, &plan_id, &item_ids, PlanRoute::Recycle) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
 
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut exec_res =
-                execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id));
+            let mut exec_res = execute_approved_selection(approval);
             let recycled_ok: Vec<String> = exec_res["logs"]
                 .as_array()
                 .map(|arr| {
@@ -440,12 +399,19 @@ pub(super) struct DuplicateIgnoreRequest {
     hash_sha256: String,
 }
 
-pub(super) async fn api_get_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(super) async fn api_get_settings(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<Value>) {
     let data_dir = state.data_dir.clone();
-    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir))
-        .await
-        .unwrap_or_default();
-    Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({})))
+    match tokio::task::spawn_blocking(move || crate::settings::SafetyPolicy::load(&data_dir)).await
+    {
+        Ok(Ok(policy)) => (StatusCode::OK, Json(json!(policy.settings))),
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to read safety settings"})),
+        ),
+    }
 }
 
 pub(super) async fn api_put_settings(
@@ -527,6 +493,7 @@ pub(super) async fn api_section_prompt_plan(
     .await;
 
     match res {
+        Ok((_, body)) if body.get("error").is_some() => Json(body),
         Ok((stored, body)) => {
             state
                 .plans
@@ -550,15 +517,19 @@ pub(super) async fn api_section_prompt_execute(
         );
     }
 
-    let items = match resolve_plan_items_from_store(&state, &req.plan_id, &req.item_ids) {
+    let approval = match resolve_approval_from_store(
+        &state,
+        &req.plan_id,
+        &req.item_ids,
+        PlanRoute::Section,
+    ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
     let data_dir = state.data_dir.clone();
-    let plan_id = req.plan_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut exec_res = execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id));
+        let mut exec_res = execute_approved_selection(approval);
         let recycled_ok: Vec<String> = exec_res["logs"]
             .as_array()
             .map(|arr| {

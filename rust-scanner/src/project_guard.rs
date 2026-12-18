@@ -34,7 +34,7 @@
 //!      for `repo`.
 //!    - Executes `git worktree remove` strictly WITHOUT `--force`.
 
-use crate::paths::{resolve_data_dir_path, safe_read_json};
+use crate::paths::resolve_data_dir_path;
 use crate::safety::{
     canonicalize_with_winapi, check_path_syntactic, normalize_path_lower, BlockReason,
 };
@@ -107,19 +107,7 @@ impl ProjectGuardConfig {
         let dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| resolve_data_dir_path(false));
-        let settings_path = dir.join("settings.json");
-        let days = safe_read_json(&settings_path)
-            .and_then(|doc| {
-                doc.get("build_artifact_min_age_days")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| doc.get("min_project_age_days").and_then(|v| v.as_u64()))
-                    .or_else(|| {
-                        doc.get("project_guard")
-                            .and_then(|pg| pg.get("min_project_age_days"))
-                            .and_then(|v| v.as_u64())
-                    })
-            })
-            .unwrap_or(DEFAULT_MIN_PROJECT_AGE_DAYS);
+        let days = crate::settings::load_settings(&dir).min_project_age_days;
         Self {
             min_project_age_days: days,
         }

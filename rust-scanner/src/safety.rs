@@ -120,6 +120,7 @@ pub struct SafetyContext {
     /// Optional override directory for loading `settings.json` user exclusions without
     /// altering the protected ATLAS `data_dir` root.
     pub settings_dir: Option<PathBuf>,
+    pub policy: Option<Result<crate::settings::SafetyPolicy, String>>,
     pub user_home_override: Option<PathBuf>,
     pub extra_exact_protected: Vec<PathBuf>,
     pub extra_recursive_protected: Vec<PathBuf>,
@@ -131,11 +132,25 @@ pub struct SafetyContext {
     pub custom_check: Option<CustomSafetyCheck>,
 }
 
+impl SafetyContext {
+    pub fn for_data_dir(data_dir: Option<&Path>) -> Self {
+        let root = data_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_data_dir_path(false));
+        Self {
+            data_dir: Some(root.clone()),
+            policy: Some(crate::settings::SafetyPolicy::load(&root)),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for SafetyContext {
     fn default() -> Self {
         Self {
             data_dir: None,
             settings_dir: None,
+            policy: None,
             user_home_override: None,
             extra_exact_protected: Vec::new(),
             extra_recursive_protected: Vec::new(),
@@ -908,7 +923,17 @@ pub fn check_deletable_with_context(
         .clone()
         .or_else(|| ctx.data_dir.clone())
         .unwrap_or_else(|| resolve_data_dir_path(false));
-    let user_exclusions = crate::settings::load_settings(&settings_dir).exclusions;
+    let loaded;
+    let policy = match &ctx.policy {
+        Some(policy) => policy,
+        None => {
+            loaded = crate::settings::SafetyPolicy::load(&settings_dir);
+            &loaded
+        }
+    }
+    .as_ref()
+    .map_err(|err| BlockReason::new("invalid_safety_policy", err.clone()))?;
+    let user_exclusions = &policy.settings.exclusions;
 
     // 1. Pre-check syntactic path rules before touching the filesystem
     //    (blocks drive roots like D:\ even if unmounted, and protected system paths with ..)
@@ -919,7 +944,7 @@ pub fn check_deletable_with_context(
     if has_path_traversal(trimmed) {
         return Err(BlockReason::new("path_traversal", "Path Traversal Blocked"));
     }
-    crate::settings::check_exclusions_list(&pre_norm, &user_exclusions)?;
+    crate::settings::check_exclusions_list(&pre_norm, user_exclusions)?;
 
     // 2. Reject reparse points (junctions, symlinks, mount points) BEFORE following them
     let sym_meta = fs::symlink_metadata(path).map_err(|e| {
@@ -943,7 +968,7 @@ pub fn check_deletable_with_context(
     if let Some(reason) = check_static_rules(&canonical_norm, &roots) {
         return Err(reason);
     }
-    crate::settings::check_exclusions_list(&canonical_norm, &user_exclusions)?;
+    crate::settings::check_exclusions_list(&canonical_norm, user_exclusions)?;
 
     // 5. Drive type check: anything other than DRIVE_FIXED is blocked
     let volume_root = extract_volume_root(&canonical_norm).ok_or_else(|| {
@@ -960,7 +985,7 @@ pub fn check_deletable_with_context(
         verify_directory_tree_safe(
             &canonical_path,
             &roots,
-            &user_exclusions,
+            user_exclusions,
             ctx.max_walk_entries,
             ctx.max_walk_duration,
         )?
@@ -974,8 +999,11 @@ pub fn check_deletable_with_context(
     // 8. WS4 project- and git-aware guard (dirty/unpushed/untracked git trees & build-artifact age)
     crate::project_guard::check_path_for_safety(
         &canonical_path,
-        ctx.data_dir.as_deref(),
-        ctx.min_project_age_days_override,
+        Some(&settings_dir),
+        Some(
+            ctx.min_project_age_days_override
+                .unwrap_or(policy.settings.min_project_age_days),
+        ),
     )?;
 
     // 9. Optional Phase B extension hook (WS5 settings exclusions / custom tests)

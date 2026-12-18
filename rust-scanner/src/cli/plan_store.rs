@@ -1,10 +1,11 @@
 use super::{EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE};
-use crate::action::{PlannedItem, StoredPlan, PLAN_TTL};
+use crate::action::{PlanEvidence, PlannedItem, StoredPlan, PLAN_TTL};
 use crate::paths::{atomic_write_json, safe_read_json};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ============================================================================
 // Persistent Plan Store (for cross-process CLI + MCP -> CLI confirmation)
@@ -79,11 +80,28 @@ pub struct PersistedPlan {
     pub created_at_unix_secs: u64,
     pub expires_at_unix_secs: u64,
     items: Vec<PersistedPlanItem>,
+    #[serde(default)]
+    policy_revision: Option<String>,
+    #[serde(default)]
+    evidence: HashMap<String, PlanEvidence>,
 }
 
 impl PersistedPlan {
     pub fn into_planned_items(self) -> Vec<PlannedItem> {
         self.items.into_iter().map(PlannedItem::from).collect()
+    }
+
+    pub(super) fn into_stored_plan(self) -> StoredPlan {
+        let age = Duration::from_secs(unix_now_secs().saturating_sub(self.created_at_unix_secs));
+        StoredPlan {
+            plan_id: self.plan_id,
+            section: self.section,
+            prompt: self.prompt,
+            created_at: Instant::now() - age,
+            items: self.items.into_iter().map(PlannedItem::from).collect(),
+            policy_revision: self.policy_revision,
+            evidence: self.evidence,
+        }
     }
 }
 
@@ -122,7 +140,7 @@ pub fn prune_expired_persisted_plans(data_dir: &Path) -> usize {
         }
         let expired = safe_read_json(&path)
             .and_then(|v| serde_json::from_value::<PersistedPlan>(v).ok())
-            .map(|p| now > p.expires_at_unix_secs)
+            .map(|p| now >= p.expires_at_unix_secs)
             .unwrap_or(true);
         if expired && fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -151,7 +169,7 @@ pub fn save_persisted_plan(data_dir: &Path, stored: &StoredPlan) -> Result<PathB
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create plans directory: {}", e))?;
     let _ = prune_expired_persisted_plans(data_dir);
 
-    let now = unix_now_secs();
+    let now = unix_now_secs().saturating_sub(stored.created_at.elapsed().as_secs());
     let persisted = PersistedPlan {
         plan_id: stored.plan_id.clone(),
         section: stored.section.clone(),
@@ -159,6 +177,8 @@ pub fn save_persisted_plan(data_dir: &Path, stored: &StoredPlan) -> Result<PathB
         created_at_unix_secs: now,
         expires_at_unix_secs: now.saturating_add(PLAN_TTL.as_secs()),
         items: stored.items.iter().map(PersistedPlanItem::from).collect(),
+        policy_revision: stored.policy_revision.clone(),
+        evidence: stored.evidence.clone(),
     };
     let path = dir.join(format!("{}.json", stored.plan_id));
     let val = serde_json::to_value(&persisted)
@@ -205,8 +225,18 @@ pub fn load_persisted_plan(
             format!("Plan '{}' failed to parse: {}", trimmed, e),
         )
     })?;
+    if plan.plan_id != trimmed
+        || plan.created_at_unix_secs > unix_now_secs()
+        || plan.expires_at_unix_secs != plan.created_at_unix_secs.saturating_add(PLAN_TTL.as_secs())
+    {
+        return Err((
+            EXIT_ERROR,
+            "PLAN_CORRUPT",
+            "Stored plan ID or deadline is invalid".to_string(),
+        ));
+    }
     let now = unix_now_secs();
-    if now > plan.expires_at_unix_secs {
+    if now >= plan.expires_at_unix_secs {
         let _ = fs::remove_file(&path);
         return Err((
             EXIT_NOT_FOUND,
