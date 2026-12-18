@@ -523,7 +523,9 @@ export function DuplicatesPage({
                         return (
                           <div
                             key={f.path}
-                            className={`flex items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs ${gone ? 'opacity-45 line-through' : ''}`}
+                            data-atlas-row=""
+                            tabIndex={0}
+                            className={`flex items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${gone ? 'opacity-45 line-through' : ''}`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
                               {selectable.has(f.path) && (
