@@ -278,6 +278,8 @@ fn benchmark_drive_runs_on_temp_dir_without_requiring_elevation() {
     let report = benchmark_drive(&root.to_string_lossy());
     assert_eq!(report.rayon.status, "ok");
     assert_eq!(report.rayon.files, 5);
+    assert_eq!(report.mft.status, "skipped (MFT requires a drive root)");
+    assert_eq!(report.mft.files, 0);
     assert!(report.rayon.files_per_sec > 0.0);
     let formatted = report.format_report();
     assert!(formatted.contains("ATLAS Scanner Benchmark"));
