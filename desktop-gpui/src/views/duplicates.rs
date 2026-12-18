@@ -1,133 +1,748 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, pill_badge, primary_button, secondary_button, BadgeTone,
+    bento_card, card_header, danger_button, kpi_tile, mono_text, pill_badge, primary_button,
+    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button, subtle_button,
+    switch_toggle, tab_bar_container, tab_pill, text_input, truncate_str, BadgeTone, ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
+use crate::backend::{can_select_duplicate_copy, DuplicateFileEntry, DuplicateGroupItem};
+use crate::i18n::{t, t_fmt};
+use crate::nav::NavTab;
 use crate::theme::{format_bytes, ThemePalette};
+use atlas_scanner::cleaners::perceptual::PerceptualAlgo;
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
-pub(super) fn render_duplicates(
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmartDupPreset {
+    KeepNewest,
+    KeepOldest,
+    ShortestPath,
+    HighestRes,
+    PreferFolder,
+}
+
+fn parent_folder_of(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    if let Some(idx) = normalized.rfind('\\') {
+        if idx > 0 {
+            return normalized[..idx].to_string();
+        }
+    }
+    normalized
+}
+
+fn normalize_path_lower(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn resolution_score(file: &DuplicateFileEntry) -> u64 {
+    if let (Some(w), Some(h)) = (file.width, file.height) {
+        return (w as u64).saturating_mul(h as u64);
+    }
+    // Fallback: parse WxH pattern in filename (e.g. photo_3840x2160.jpg)
+    let name = file.name.as_str();
+    let bytes = name.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'x' || bytes[i] == b'X' {
+            let mut l = i;
+            while l > 0 && bytes[l - 1].is_ascii_digit() {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < bytes.len() && bytes[r].is_ascii_digit() {
+                r += 1;
+            }
+            let left_len = i - l;
+            let right_len = r - (i + 1);
+            if (3..=5).contains(&left_len) && (3..=5).contains(&right_len) {
+                if let (Ok(w), Ok(h)) = (name[l..i].parse::<u64>(), name[i + 1..r].parse::<u64>()) {
+                    return w.saturating_mul(h);
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Deterministically chooses the single file to KEEP in `files` under `preset`,
+/// strictly upholding the keep-at-least-one safety invariant.
+fn choose_keeper_index(
+    files: &[&DuplicateFileEntry],
+    preset: SmartDupPreset,
+    preferred_folder: &str,
+) -> Option<usize> {
+    if files.is_empty() {
+        return None;
+    }
+    let pref_norm = normalize_path_lower(preferred_folder);
+    let mut best_idx = 0usize;
+    for idx in 1..files.len() {
+        let a = files[idx];
+        let b = files[best_idx];
+        let better = compare_keeper_preference(a, b, preset, &pref_norm).is_lt();
+        if better {
+            best_idx = idx;
+        }
+    }
+    Some(best_idx)
+}
+
+fn compare_keeper_preference(
+    a: &DuplicateFileEntry,
+    b: &DuplicateFileEntry,
+    preset: SmartDupPreset,
+    pref_norm: &str,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let primary = match preset {
+        SmartDupPreset::KeepNewest => {
+            // Smaller age_days = newer; fallback to descending mtime string (ISO-8601)
+            match (a.age_days, b.age_days) {
+                (Some(da), Some(db)) => da.cmp(&db),
+                _ => b.mtime.cmp(&a.mtime),
+            }
+        }
+        SmartDupPreset::KeepOldest => match (a.age_days, b.age_days) {
+            (Some(da), Some(db)) => db.cmp(&da),
+            _ => a.mtime.cmp(&b.mtime),
+        },
+        SmartDupPreset::ShortestPath => a.path.len().cmp(&b.path.len()),
+        SmartDupPreset::HighestRes => resolution_score(b).cmp(&resolution_score(a)),
+        SmartDupPreset::PreferFolder => {
+            if pref_norm.is_empty() {
+                Ordering::Equal
+            } else {
+                let a_norm = normalize_path_lower(&a.path);
+                let b_norm = normalize_path_lower(&b.path);
+                let a_in = a_norm == pref_norm || a_norm.starts_with(&format!("{pref_norm}\\"));
+                let b_in = b_norm == pref_norm || b_norm.starts_with(&format!("{pref_norm}\\"));
+                b_in.cmp(&a_in)
+            }
+        }
+    };
+    if primary != Ordering::Equal {
+        return primary;
+    }
+    // Deterministic tie-breakers: recommended keep, shorter path, lexicographical path
+    let rec = b.is_recommended_keep.cmp(&a.is_recommended_keep);
+    if rec != Ordering::Equal {
+        return rec;
+    }
+    let len_cmp = a.path.len().cmp(&b.path.len());
+    if len_cmp != Ordering::Equal {
+        return len_cmp;
+    }
+    normalize_path_lower(&a.path).cmp(&normalize_path_lower(&b.path))
+}
+
+fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
+    let ignored: HashSet<String> = app
+        .snapshot
+        .settings
+        .ignored_duplicate_groups
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    let mut groups: Vec<&DuplicateGroupItem> = app
+        .snapshot
+        .duplicate_groups
+        .iter()
+        .filter(|g| !ignored.contains(&g.hash.to_ascii_lowercase()))
+        .collect();
+
+    groups.sort_by(|a, b| {
+        let ord = match app.dup_sort_by.as_str() {
+            "count" => a.copies.cmp(&b.copies),
+            "path" => {
+                let pa = a
+                    .files
+                    .first()
+                    .map(|f| f.path.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let pb = b
+                    .files
+                    .first()
+                    .map(|f| f.path.to_ascii_lowercase())
+                    .unwrap_or_default();
+                pa.cmp(&pb)
+            }
+            _ => a.recoverable_bytes.cmp(&b.recoverable_bytes),
+        };
+        if app.dup_sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+    groups
+}
+
+fn apply_smart_preset(
+    app: &mut AtlasDesktopApp,
+    preset: SmartDupPreset,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let pref_folder = app.input_value("dup.prefer_folder").trim().to_string();
+    if preset == SmartDupPreset::PreferFolder && pref_folder.is_empty() {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Enter or pick a preferred folder first before applying Prefer Folder.",
+            cx,
+        );
+        cx.notify();
+        return;
+    }
+    let visible = sorted_visible_groups(app);
+    let displayed_hashes: Vec<String> = visible
+        .into_iter()
+        .take(app.dup_visible_limit)
+        .map(|g| g.hash.clone())
+        .collect();
+
+    let mut next_map: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut total_selected = 0usize;
+    let mut total_bytes = 0u64;
+
+    for hash in displayed_hashes {
+        if let Some(group) = app
+            .snapshot
+            .duplicate_groups
+            .iter()
+            .find(|g| g.hash == hash)
+        {
+            let live_files: Vec<&DuplicateFileEntry> = group
+                .files
+                .iter()
+                .filter(|f| app.files_live_status.get(&f.path) != Some(&false))
+                .collect();
+            if live_files.len() < 2 {
+                continue;
+            }
+            if let Some(keeper_idx) = choose_keeper_index(&live_files, preset, &pref_folder) {
+                let keeper_path = &live_files[keeper_idx].path;
+                let mut set = HashSet::new();
+                for f in &live_files {
+                    if &f.path != keeper_path {
+                        set.insert(f.path.clone());
+                        total_selected += 1;
+                        total_bytes = total_bytes.saturating_add(group.file_size_bytes);
+                    }
+                }
+                if !set.is_empty() {
+                    next_map.insert(group.hash.clone(), set);
+                }
+            }
+        }
+    }
+
+    app.selected_dup_paths = next_map;
+    let preset_name = match preset {
+        SmartDupPreset::KeepNewest => t(app.lang, "duplicates.keepNewest"),
+        SmartDupPreset::KeepOldest => t(app.lang, "duplicates.keepOldest"),
+        SmartDupPreset::ShortestPath => t(app.lang, "duplicates.shortestPath"),
+        SmartDupPreset::HighestRes => t(app.lang, "duplicates.highestRes"),
+        SmartDupPreset::PreferFolder => t(app.lang, "duplicates.preferFolder"),
+    };
+    app.push_toast(
+        ToastVariant::Success,
+        format!(
+            "Smart preset '{preset_name}': selected {total_selected} redundant copy/copies ({}) with keep-at-least-1 enforced.",
+            format_bytes(total_bytes)
+        ),
+        cx,
+    );
+    cx.notify();
+}
+
+fn select_all_in_folder(
+    app: &mut AtlasDesktopApp,
+    folder: &str,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let prefix = normalize_path_lower(folder);
+    if prefix.is_empty() {
+        return;
+    }
+    let visible = sorted_visible_groups(app);
+    let displayed_hashes: Vec<String> = visible
+        .into_iter()
+        .take(app.dup_visible_limit)
+        .map(|g| g.hash.clone())
+        .collect();
+
+    let mut added = 0usize;
+    for hash in displayed_hashes {
+        if let Some(group) = app
+            .snapshot
+            .duplicate_groups
+            .iter()
+            .find(|g| g.hash == hash)
+        {
+            let total_copies = group.files.len();
+            if total_copies < 2 {
+                continue;
+            }
+            let entry = app.selected_dup_paths.entry(hash.clone()).or_default();
+            for f in &group.files {
+                if app.files_live_status.get(&f.path) == Some(&false) {
+                    continue;
+                }
+                let dir_norm = normalize_path_lower(&parent_folder_of(&f.path));
+                let matches_dir =
+                    dir_norm == prefix || dir_norm.starts_with(&format!("{prefix}\\"));
+                if matches_dir
+                    && !entry.contains(&f.path)
+                    && can_select_duplicate_copy(total_copies, entry.len(), false)
+                {
+                    entry.insert(f.path.clone());
+                    added += 1;
+                }
+            }
+        }
+    }
+    app.push_toast(
+        ToastVariant::Success,
+        format!("Selected {added} duplicate copy/copies in '{folder}' (keep-at-least-1 enforced)."),
+        cx,
+    );
+    cx.notify();
+}
+
+fn select_precision_matching_duplicates(
+    app: &mut AtlasDesktopApp,
+    select: bool,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let filter = app.read_precision_filter("dup");
+    let visible = sorted_visible_groups(app);
+    let displayed_hashes: Vec<String> = visible
+        .into_iter()
+        .take(app.dup_visible_limit)
+        .map(|g| g.hash.clone())
+        .collect();
+    let mut changed = 0usize;
+    for hash in displayed_hashes {
+        if let Some(group) = app
+            .snapshot
+            .duplicate_groups
+            .iter()
+            .find(|g| g.hash == hash)
+        {
+            let total_copies = group.files.len();
+            let entry = app.selected_dup_paths.entry(hash.clone()).or_default();
+            for f in &group.files {
+                if app.files_live_status.get(&f.path) == Some(&false) {
+                    continue;
+                }
+                if !filter.matches(&f.name, &f.path, group.file_size_bytes, f.age_days) {
+                    continue;
+                }
+                if select {
+                    if !f.is_recommended_keep
+                        && !entry.contains(&f.path)
+                        && can_select_duplicate_copy(total_copies, entry.len(), false)
+                    {
+                        entry.insert(f.path.clone());
+                        changed += 1;
+                    }
+                } else if entry.remove(&f.path) {
+                    changed += 1;
+                }
+            }
+        }
+    }
+    app.selected_dup_paths.retain(|_, s| !s.is_empty());
+    let verb = if select { "Selected" } else { "Deselected" };
+    app.push_toast(
+        ToastVariant::Success,
+        format!("{verb} {changed} duplicate copy/copies matching precision filters."),
+        cx,
+    );
+    cx.notify();
+}
+
+fn toggle_perceptual_path(
+    app: &mut AtlasDesktopApp,
+    group_id: &str,
+    total_items: usize,
+    path: &str,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let entry = app
+        .selected_perceptual_paths
+        .entry(group_id.to_string())
+        .or_default();
+    let is_selected = entry.contains(path);
+    if !can_select_duplicate_copy(total_items, entry.len(), is_selected) {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Keep-at-least-one guard: at least one media copy in each perceptual group must remain untouched.",
+            cx,
+        );
+        cx.notify();
+        return;
+    }
+    if is_selected {
+        entry.remove(path);
+    } else {
+        entry.insert(path.to_string());
+    }
+    app.selected_perceptual_paths.retain(|_, s| !s.is_empty());
+    cx.notify();
+}
+
+fn render_exact_duplicates_tab(
     app: &AtlasDesktopApp,
+    visible_groups: &[&DuplicateGroupItem],
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
-    let mut list = div().flex().flex_col().gap(px(14.0));
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let filter = app.read_precision_filter("dup");
+    let displayed_count = visible_groups.len().min(app.dup_visible_limit);
+    let displayed = &visible_groups[..displayed_count];
+    let (total_dup_selected, total_dup_groups) = app.total_selected_duplicates();
 
-    if app.snapshot.duplicate_groups.is_empty() {
-        list = list.child(
+    // Compute top parent folders containing duplicate copies inside displayed groups
+    let mut folder_counts: HashMap<String, usize> = HashMap::new();
+    for g in displayed {
+        for f in &g.files {
+            if !f.is_recommended_keep {
+                let dir = parent_folder_of(&f.path);
+                *folder_counts.entry(dir).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut top_folders: Vec<(String, usize)> = folder_counts.into_iter().collect();
+    top_folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_folders.truncate(8);
+
+    // 1. Smart Auto-Select Presets Card
+    let presets = [
+        (
+            "preset-newest",
+            SmartDupPreset::KeepNewest,
+            t(lang, "duplicates.keepNewest"),
+        ),
+        (
+            "preset-oldest",
+            SmartDupPreset::KeepOldest,
+            t(lang, "duplicates.keepOldest"),
+        ),
+        (
+            "preset-shortest",
+            SmartDupPreset::ShortestPath,
+            t(lang, "duplicates.shortestPath"),
+        ),
+        (
+            "preset-res",
+            SmartDupPreset::HighestRes,
+            t(lang, "duplicates.highestRes"),
+        ),
+        (
+            "preset-folder",
+            SmartDupPreset::PreferFolder,
+            t(lang, "duplicates.preferFolder"),
+        ),
+    ];
+
+    let mut preset_row = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Smart Auto-Select:"),
+        );
+    for (id, preset, label) in presets {
+        preset_row = preset_row.child(subtle_button(id, label, BadgeTone::Violet, p).on_click(
+            cx.listener(move |this, _, _, cx| {
+                apply_smart_preset(this, preset, cx);
+            }),
+        ));
+    }
+    if total_dup_selected > 0 {
+        preset_row = preset_row.child(
+            secondary_button("dup-clear-sel", t(lang, "common.clear"), p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.clear_duplicate_selections(cx);
+                },
+            )),
+        );
+    }
+
+    // 2. Sort + Verify Live Disk + Folder Picker Card
+    let sort_opts = [
+        ("size", t(lang, "duplicates.sortSize")),
+        ("count", t(lang, "duplicates.sortCount")),
+        ("path", t(lang, "duplicates.sortPath")),
+    ];
+    let mut sort_row = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Sort:"),
+        );
+    for (key, label) in sort_opts {
+        let active = app.dup_sort_by == key;
+        let key_str = key.to_string();
+        sort_row = sort_row.child(
+            tab_pill(format!("dup-sort-{key}"), label, active, p).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.dup_sort_by = key_str.clone();
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    sort_row = sort_row
+        .child(
+            secondary_button(
+                "dup-sort-dir",
+                if app.dup_sort_asc {
+                    "Asc ↑"
+                } else {
+                    "Desc ↓"
+                },
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dup_sort_asc = !this.dup_sort_asc;
+                cx.notify();
+            })),
+        )
+        .child({
+            let verify_paths: Vec<String> = displayed
+                .iter()
+                .take(40)
+                .flat_map(|g| g.files.iter().map(|f| f.path.clone()))
+                .take(200)
+                .collect();
+            subtle_button(
+                "dup-verify-live",
+                t(lang, "common.verifyLive"),
+                BadgeTone::Blue,
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.verify_paths_live(verify_paths.clone(), cx);
+            }))
+        })
+        .child(
+            secondary_button(
+                "dup-select-all-red",
+                t(lang, "duplicates.selectRedundant"),
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_all_redundant_duplicates(cx);
+            })),
+        );
+
+    let mut toolbar_right = rtl_row(is_rtl).items_center().gap(px(8.0));
+    if total_dup_selected > 0 {
+        toolbar_right = toolbar_right.child(
+            danger_button(
+                "dup-preview-all-top",
+                format!(
+                    "{} ({}g)",
+                    t_fmt(
+                        lang,
+                        "common.previewRecycle",
+                        &[("count", total_dup_selected.to_string())]
+                    ),
+                    total_dup_groups
+                ),
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_all_duplicates_dry_run(cx);
+            })),
+        );
+    }
+
+    let picked_folder = app.input_value("dup.prefer_folder").to_string();
+    let folder_picker_bar = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(p.border_subtle)
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("Folder Scope / Prefer Folder:"),
+                )
+                .child(div().flex_1().min_w(px(220.0)).child(text_input(
+                    app,
+                    "dup.prefer_folder",
+                    "Folder path (e.g. C:\\Users\\Downloads)",
+                    p,
+                    cx,
+                )))
+                .child({
+                    let target = picked_folder.clone();
+                    subtle_button(
+                        "dup-select-folder-copies",
+                        "Select Copies in Folder",
+                        BadgeTone::Blue,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        select_all_in_folder(this, &target, cx);
+                    }))
+                }),
+        )
+        .when(!top_folders.is_empty(), |el| {
+            let mut chips = rtl_row(is_rtl).flex_wrap().items_center().gap(px(6.0));
+            for (idx, (dir, cnt)) in top_folders.iter().enumerate() {
+                let dir_val = dir.clone();
+                let active = picked_folder.eq_ignore_ascii_case(dir);
+                chips = chips.child(
+                    tab_pill(
+                        format!("dup-fchip-{idx}"),
+                        format!("{} ({cnt})", truncate_str(dir, 36)),
+                        active,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_input_value("dup.prefer_folder", dir_val.clone(), cx);
+                    })),
+                );
+            }
+            el.child(chips)
+        });
+
+    // Precision Filter Bar + Select/Deselect matching actions
+    let filter_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(render_precision_filter_bar(app, "dup", p, cx))
+        .when(!filter.is_empty(), |el| {
+            el.child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        subtle_button("dup-flt-sel", "Select Matching Copies", BadgeTone::Blue, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                select_precision_matching_duplicates(this, true, cx);
+                            })),
+                    )
+                    .child(
+                        secondary_button("dup-flt-desel", "Deselect Matching", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                select_precision_matching_duplicates(this, false, cx);
+                            }),
+                        ),
+                    ),
+            )
+        });
+
+    // 3. Group Cards List
+    let mut groups_col = div().flex().flex_col().gap(px(12.0));
+    if displayed.is_empty() {
+        groups_col = groups_col.child(
             bento_card(p).child(
                 div()
-                    .text_xs()
+                    .text_size(p.text_xs_px())
                     .text_color(p.text_muted)
                     .child("No verified BLAKE3 duplicate groups found (or all groups ignored)."),
             ),
         );
     } else {
-        for (g_idx, group) in app.snapshot.duplicate_groups.iter().enumerate() {
+        for (g_idx, group) in displayed.iter().enumerate() {
+            // Apply precision filter: show group if filter is empty or at least one file matches
+            if !filter.is_empty()
+                && !group
+                    .files
+                    .iter()
+                    .any(|f| filter.matches(&f.name, &f.path, group.file_size_bytes, f.age_days))
+            {
+                continue;
+            }
+
             let selected_set = app.selected_dup_paths.get(&group.hash);
             let selected_count = selected_set.map(|s| s.len()).unwrap_or(0);
+            let is_open = app.dup_expanded_groups.contains(&group.hash);
+            let hash_toggle_open = group.hash.clone();
             let hash_select_red = group.hash.clone();
             let hash_preview = group.hash.clone();
             let hash_ignore = group.hash.clone();
+            let short_hash: String = group.hash.chars().take(16).collect();
 
-            let mut file_rows = div().flex().flex_col().gap(px(6.0));
-            for (f_idx, f) in group.files.iter().enumerate() {
-                let is_selected = selected_set.map(|s| s.contains(&f.path)).unwrap_or(false);
-                let hash_toggle = group.hash.clone();
-                let path_toggle = f.path.clone();
-                let total_copies = group.copies;
-
-                let checkbox_label = if is_selected {
-                    "[x] Recycle"
-                } else {
-                    "[ ] Keep"
-                };
-
-                file_rows = file_rows.child(
-                    div()
-                        .id(SharedString::from(format!("dup-{}-{}", g_idx, f_idx)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .p(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(if is_selected {
-                            p.accent_soft
-                        } else {
-                            p.bg_surface_alt
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            p.border_strong
-                        } else {
-                            p.border
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_duplicate_path(
-                                &hash_toggle,
-                                total_copies,
-                                &path_toggle,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .gap(px(10.0))
-                                .child(pill_badge(
-                                    checkbox_label,
-                                    if is_selected {
-                                        BadgeTone::Amber
-                                    } else {
-                                        BadgeTone::Neutral
-                                    },
-                                    p,
-                                ))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_xs()
-                                        .text_color(p.text_primary)
-                                        .child(f.path.clone()),
-                                ),
-                        )
-                        .when(f.is_recommended_keep, |el| {
-                            el.child(pill_badge("Recommended Keep", BadgeTone::Blue, p))
-                        }),
-                );
-            }
-
-            list = list.child(
-                bento_card(p)
+            let mut card = bento_card(p).child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
+                            .id(SharedString::from(format!("dup-grp-hdr-{g_idx}")))
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
+                            .when(is_rtl, |d| d.flex_row_reverse())
+                            .when(!is_rtl, |d| d.flex_row())
                             .items_center()
-                            .justify_between()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(10.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.dup_expanded_groups.remove(&hash_toggle_open) {
+                                    this.dup_expanded_groups.insert(hash_toggle_open.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.bg_surface_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(p.text_xs_px())
+                                    .text_color(p.text_secondary)
+                                    .child(if is_open { "▾" } else { "▸" }),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .min_w_0()
                                     .gap(px(3.0))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
+                                        rtl_row(is_rtl)
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(p.text_body_px())
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(p.text_primary)
                                                     .child(
@@ -135,120 +750,1091 @@ pub(super) fn render_duplicates(
                                                             .files
                                                             .first()
                                                             .map(|f| f.name.as_str())
-                                                            .unwrap_or("Duplicate")
+                                                            .unwrap_or("Duplicate Group")
                                                             .to_string(),
                                                     ),
                                             )
                                             .child(pill_badge(
+                                                group.category.clone(),
+                                                BadgeTone::Violet,
+                                                p,
+                                            ))
+                                            .child(pill_badge(
                                                 format!(
-                                                    "{} copies · {} reclaimable",
+                                                    "{} copies · Save {}",
                                                     group.copies,
                                                     format_bytes(group.recoverable_bytes)
                                                 ),
-                                                BadgeTone::Violet,
+                                                BadgeTone::Coral,
                                                 p,
                                             )),
                                     )
-                                    .child(div().text_xs().text_color(p.text_muted).child(
-                                        format!(
-                                            "BLAKE3 {} · {} each · {} · Selected: {}/{} (keep-at-least-1 enforced)",
-                                            group.hash,
-                                            format_bytes(group.file_size_bytes),
-                                            group.category,
-                                            selected_count,
-                                            group.copies.saturating_sub(1)
-                                        ),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(
-                                        secondary_button(
-                                            format!("dup-auto-{}", g_idx),
-                                            "Select Redundant",
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_redundant_duplicates(&hash_select_red, cx);
-                                        })),
-                                    )
-                                    .child(if selected_count > 0 {
-                                        danger_button(
-                                            format!("dup-prev-{}", g_idx),
-                                            format!("Preview Recycle ({})", selected_count),
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_duplicate_dry_run(&hash_preview, cx);
-                                        }))
-                                    } else {
-                                        primary_button(
-                                            format!("dup-prev-{}", g_idx),
-                                            "Preview Recycle",
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_duplicate_dry_run(&hash_preview, cx);
-                                        }))
-                                    })
-                                    .child(
-                                        secondary_button(
-                                            format!("dup-ign-{}", g_idx),
-                                            "Ignore",
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.ignore_duplicate_group(&hash_ignore, cx);
-                                        })),
-                                    ),
+                                    .child(mono_text(p).text_color(p.text_muted).child(format!(
+                                        "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
+                                        format_bytes(group.file_size_bytes),
+                                        selected_count,
+                                        group.copies.saturating_sub(1)
+                                    ))),
                             ),
                     )
-                    .child(file_rows),
+                    .child(
+                        rtl_row(is_rtl)
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                secondary_button(
+                                    format!("dup-auto-{g_idx}"),
+                                    t(lang, "duplicates.selectRedundant"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.dup_expanded_groups.insert(hash_select_red.clone());
+                                        this.select_redundant_duplicates(&hash_select_red, cx);
+                                    },
+                                )),
+                            )
+                            .when(selected_count > 0, |el| {
+                                el.child(
+                                    danger_button(
+                                        format!("dup-prev-{g_idx}"),
+                                        t_fmt(
+                                            lang,
+                                            "common.previewRecycle",
+                                            &[("count", selected_count.to_string())],
+                                        ),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.open_duplicate_dry_run(&hash_preview, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                secondary_button(
+                                    format!("dup-ign-{g_idx}"),
+                                    t(lang, "duplicates.ignoreGroup"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.ignore_duplicate_group(&hash_ignore, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+
+            if is_open {
+                let mut file_rows = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(p.border_subtle);
+
+                for (f_idx, f) in group.files.iter().enumerate() {
+                    let is_selected = selected_set.map(|s| s.contains(&f.path)).unwrap_or(false);
+                    let live_missing = app.files_live_status.get(&f.path) == Some(&false);
+                    let live_ok = app.files_live_status.get(&f.path) == Some(&true);
+                    let hash_toggle = group.hash.clone();
+                    let path_toggle = f.path.clone();
+                    let path_open = f.path.clone();
+                    let path_inspect = f.path.clone();
+                    let path_inspect_text = f.path.clone();
+                    let path_copy = f.path.clone();
+                    let path_fav = f.path.clone();
+                    let is_fav = app.is_favorite(&f.path);
+                    let total_copies = group.copies;
+
+                    let (role_label, role_tone) = if live_missing {
+                        (t(lang, "modal.notFound"), BadgeTone::Neutral)
+                    } else if f.is_recommended_keep && !is_selected {
+                        (t(lang, "duplicates.recommendedKeep"), BadgeTone::Blue)
+                    } else {
+                        (t(lang, "duplicates.redundantCopy"), BadgeTone::Amber)
+                    };
+
+                    let mut meta_parts = Vec::new();
+                    if !f.mtime.is_empty() {
+                        meta_parts.push(format!("{}: {}", t(lang, "common.modified"), f.mtime));
+                    }
+                    if let Some(age) = f.age_days {
+                        meta_parts.push(t_fmt(
+                            lang,
+                            "common.ageDays",
+                            &[("days", age.to_string())],
+                        ));
+                    }
+                    if let (Some(w), Some(h)) = (f.width, f.height) {
+                        meta_parts.push(format!("{w}×{h}"));
+                    }
+                    if live_ok {
+                        meta_parts.push("Live ✓".to_string());
+                    }
+
+                    file_rows = file_rows.child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .p(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(if is_selected {
+                                p.accent_soft
+                            } else {
+                                p.bg_surface_alt
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                p.border_strong
+                            } else {
+                                p.border
+                            })
+                            .child(
+                                rtl_row(is_rtl)
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(10.0))
+                                    .child(
+                                        subtle_button(
+                                            format!("dup-chk-{g_idx}-{f_idx}"),
+                                            if is_selected {
+                                                "[x] Recycle"
+                                            } else {
+                                                "[ ] Keep"
+                                            },
+                                            if is_selected {
+                                                BadgeTone::Coral
+                                            } else {
+                                                BadgeTone::Neutral
+                                            },
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !live_missing {
+                                                    this.toggle_duplicate_path(
+                                                        &hash_toggle,
+                                                        total_copies,
+                                                        &path_toggle,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(3.0))
+                                            .child(
+                                                rtl_row(is_rtl)
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(pill_badge(role_label, role_tone, p))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "dup-path-{g_idx}-{f_idx}"
+                                                            )))
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.open_inspector(
+                                                                        path_inspect_text.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                mono_text(p)
+                                                                    .text_color(if live_missing {
+                                                                        p.text_muted
+                                                                    } else {
+                                                                        p.text_primary
+                                                                    })
+                                                                    .child(f.path.clone()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(!meta_parts.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(p.text_xs_px())
+                                                        .text_color(p.text_muted)
+                                                        .child(meta_parts.join(" · ")),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                rtl_row(is_rtl)
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(5.0))
+                                    .child(
+                                        secondary_button(
+                                            format!("dup-open-{g_idx}-{f_idx}"),
+                                            t(lang, "common.openExplorer"),
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_path_in_explorer(&path_open, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        subtle_button(
+                                            format!("dup-insp-{g_idx}-{f_idx}"),
+                                            t(lang, "common.inspectLive"),
+                                            BadgeTone::Violet,
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_inspector(path_inspect.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            format!("dup-copy-{g_idx}-{f_idx}"),
+                                            t(lang, "common.copyPath"),
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.copy_text(path_copy.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            format!("dup-fav-{g_idx}-{f_idx}"),
+                                            if is_fav { "★" } else { "☆" },
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_favorite(path_fav.clone(), cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+                }
+                card = card.child(file_rows);
+            }
+
+            groups_col = groups_col.child(card);
+        }
+
+        // Pagination controls (Show more / Show all)
+        if visible_groups.len() > displayed_count {
+            let total_vis = visible_groups.len();
+            groups_col = groups_col.child(
+                bento_card(p).child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_secondary)
+                                .child(format!("Showing {displayed_count} of {total_vis} verified duplicate groups")),
+                        )
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    subtle_button("dup-show-more", t(lang, "common.showMore"), BadgeTone::Blue, p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dup_visible_limit = this.dup_visible_limit.saturating_add(25);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    secondary_button(
+                                        "dup-show-all",
+                                        format!("{} ({total_vis})", t(lang, "common.showAll")),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dup_visible_limit = total_vis;
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                ),
             );
         }
     }
 
-    let (total_dup_selected, total_dup_groups) = app.total_selected_duplicates();
-    let dup_header_actions = if app.snapshot.duplicate_groups.is_empty() {
-        Some(pill_badge("Safety Guard Active", BadgeTone::Blue, p))
-    } else {
-        let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).child(
-            secondary_button("dup-select-all-red", "Select All Redundant", p).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.select_all_redundant_duplicates(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(bento_card(p).child(preset_row))
+        .child(filter_section)
+        .child(
+            bento_card(p)
+                .child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(sort_row)
+                        .child(toolbar_right),
+                )
+                .child(folder_picker_bar),
+        )
+        .child(groups_col)
+}
+
+fn render_perceptual_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let sel_paths: Vec<String> = app
+        .selected_perceptual_paths
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    let sel_count = sel_paths.len();
+
+    let mut threshold_row = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Max Hamming Distance:"),
+        );
+    for dist in [4u32, 8, 10, 12, 16] {
+        let active = app.perceptual_max_distance == dist;
+        threshold_row = threshold_row.child(
+            tab_pill(format!("perc-dist-{dist}"), format!("≤ {dist}"), active, p).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.perceptual_max_distance = dist;
+                    cx.notify();
                 }),
             ),
         );
-        if total_dup_selected > 0 {
-            actions = actions.child(
-                danger_button(
-                    "dup-preview-all-top",
-                    format!(
-                        "Preview Recycle ({} in {}g)",
-                        total_dup_selected, total_dup_groups
+    }
+
+    let controls = bento_card(p)
+        .child(card_header(
+            t(lang, "duplicates.tabPerceptual"),
+            Some("Pure-Rust dHash & pHash visual similarity scan across Pictures, Downloads, Desktop & Videos. Keep-at-least-1 strictly enforced."),
+            Some(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(sel_count > 0, |el| {
+                        let paths_clone = sel_paths.clone();
+                        el.child(
+                            secondary_button("perc-clear", t(lang, "common.clear"), p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.selected_perceptual_paths.clear();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            danger_button(
+                                "perc-preview-recycle",
+                                t_fmt(
+                                    lang,
+                                    "common.previewRecycle",
+                                    &[("count", sel_count.to_string())],
+                                ),
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_dry_run_preview(
+                                    paths_clone.clone(),
+                                    "Perceptual Media Duplicates",
+                                    cx,
+                                );
+                            })),
+                        )
+                    })
+                    .child(
+                        primary_button("perc-scan-btn", t(lang, "duplicates.perceptualScan"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_perceptual_scan(cx);
+                            })),
                     ),
-                    p,
+            ),
+            p,
+        ))
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("Algorithm:"),
+                        )
+                        .child(
+                            tab_pill(
+                                "perc-algo-dhash",
+                                "dHash (Fast Gradient)",
+                                app.perceptual_algo == PerceptualAlgo::DHash,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.perceptual_algo = PerceptualAlgo::DHash;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_pill(
+                                "perc-algo-phash",
+                                "pHash (DCT Structural)",
+                                app.perceptual_algo == PerceptualAlgo::PHash,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.perceptual_algo = PerceptualAlgo::PHash;
+                                cx.notify();
+                            })),
+                        ),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_all_duplicates_dry_run(cx);
-                })),
+                .child(threshold_row)
+                .child(
+                    rtl_row(is_rtl)
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(t(lang, "duplicates.perceptualVideos")),
+                        )
+                        .child(
+                            switch_toggle("perc-videos-toggle", app.perceptual_include_videos, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.perceptual_include_videos =
+                                        !this.perceptual_include_videos;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+    let mut groups_col = div().flex().flex_col().gap(px(12.0));
+    if app.perceptual_groups.is_empty() {
+        groups_col = groups_col.child(
+            bento_card(p).child(
+                div()
+                    .py(px(12.0))
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child("No perceptual media groups loaded yet. Click 'Scan Perceptual Media' above to detect visually similar photos and videos."),
+            ),
+        );
+    } else {
+        for (g_idx, grp) in app.perceptual_groups.iter().enumerate() {
+            let sel_set = app.selected_perceptual_paths.get(&grp.group_id);
+            let total_items = grp.items.len();
+            let algo_label = match grp.algorithm {
+                PerceptualAlgo::DHash => "dHash",
+                PerceptualAlgo::PHash => "pHash",
+            };
+            let mut rows = div().flex().flex_col().gap(px(8.0));
+            for (i_idx, item) in grp.items.iter().enumerate() {
+                let is_sel = sel_set.map(|s| s.contains(&item.path)).unwrap_or(false);
+                let gid = grp.group_id.clone();
+                let p_toggle = item.path.clone();
+                let p_open = item.path.clone();
+                let p_insp = item.path.clone();
+                let p_copy = item.path.clone();
+
+                rows = rows.child(
+                    rtl_row(is_rtl)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(if is_sel {
+                            p.accent_soft
+                        } else {
+                            p.bg_surface_alt
+                        })
+                        .border_1()
+                        .border_color(if is_sel { p.border_strong } else { p.border })
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(8.0))
+                                .child(
+                                    subtle_button(
+                                        format!("perc-chk-{g_idx}-{i_idx}"),
+                                        if is_sel { "[x] Recycle" } else { "[ ] Keep" },
+                                        if is_sel {
+                                            BadgeTone::Coral
+                                        } else {
+                                            BadgeTone::Neutral
+                                        },
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            toggle_perceptual_path(
+                                                this,
+                                                &gid,
+                                                total_items,
+                                                &p_toggle,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(3.0))
+                                        .child(
+                                            rtl_row(is_rtl)
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(pill_badge(
+                                                    if item.is_primary {
+                                                        t(lang, "duplicates.primaryCopy")
+                                                            .to_string()
+                                                    } else {
+                                                        format!(
+                                                            "Distance: {}",
+                                                            item.distance_to_primary
+                                                        )
+                                                    },
+                                                    if item.is_primary {
+                                                        BadgeTone::Blue
+                                                    } else {
+                                                        BadgeTone::Amber
+                                                    },
+                                                    p,
+                                                ))
+                                                .child(pill_badge(
+                                                    format!(
+                                                        "{} {}×{}",
+                                                        item.format.to_uppercase(),
+                                                        item.width,
+                                                        item.height
+                                                    ),
+                                                    BadgeTone::Violet,
+                                                    p,
+                                                ))
+                                                .child(pill_badge(
+                                                    format_bytes(item.size_bytes),
+                                                    BadgeTone::Neutral,
+                                                    p,
+                                                )),
+                                        )
+                                        .child(
+                                            mono_text(p)
+                                                .text_color(p.text_primary)
+                                                .child(item.path.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    secondary_button(
+                                        format!("perc-open-{g_idx}-{i_idx}"),
+                                        t(lang, "common.openExplorer"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.open_path_in_explorer(&p_open, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    subtle_button(
+                                        format!("perc-insp-{g_idx}-{i_idx}"),
+                                        t(lang, "common.inspectLive"),
+                                        BadgeTone::Violet,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.open_inspector(p_insp.clone(), cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    secondary_button(
+                                        format!("perc-copy-{g_idx}-{i_idx}"),
+                                        t(lang, "common.copyPath"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.copy_text(p_copy.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+
+            groups_col = groups_col.child(
+                bento_card(p)
+                    .child(card_header(
+                        &format!("Similar Media Group {} ({total_items} items)", grp.group_id),
+                        Some(&format!(
+                            "Algorithm: {algo_label} · Max Hamming distance ≤ {} · Keep-at-least-1 enforced",
+                            grp.max_distance
+                        )),
+                        Some(pill_badge(algo_label, BadgeTone::Violet, p)),
+                        p,
+                    ))
+                    .child(rows),
             );
         }
-        Some(actions)
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(controls)
+        .child(groups_col)
+}
+
+fn render_duplicate_folders_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let groups = &app.snapshot.duplicate_folders;
+
+    let mut col = div().flex().flex_col().gap(px(12.0)).child(
+        div()
+            .text_size(p.text_xs_px())
+            .text_color(p.text_muted)
+            .child("Folders with identical Merkle BLAKE3 trees contain the exact same relative file paths and verified content hashes."),
+    );
+
+    if groups.is_empty() {
+        col = col.child(
+            bento_card(p).child(
+                div()
+                    .py(px(12.0))
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(
+                        "No identical duplicate folder trees detected in the latest storage audit.",
+                    ),
+            ),
+        );
+        return col;
+    }
+
+    for (g_idx, fg) in groups.iter().enumerate() {
+        let short_merkle: String = fg.merkle_hash.chars().take(16).collect();
+        let mut rows = div().flex().flex_col().gap(px(6.0));
+        for (f_idx, dir_path) in fg.folders.iter().enumerate() {
+            let p_insp = dir_path.clone();
+            let p_open = dir_path.clone();
+            let p_copy = dir_path.clone();
+            rows = rows.child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .child(pill_badge(
+                                if f_idx == 0 {
+                                    t(lang, "duplicates.primaryCopy")
+                                } else {
+                                    t(lang, "duplicates.matchingTree")
+                                },
+                                if f_idx == 0 {
+                                    BadgeTone::Blue
+                                } else {
+                                    BadgeTone::Amber
+                                },
+                                p,
+                            ))
+                            .child(
+                                mono_text(p)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_color(p.text_primary)
+                                    .child(dir_path.clone()),
+                            ),
+                    )
+                    .child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                secondary_button(
+                                    format!("dfold-open-{g_idx}-{f_idx}"),
+                                    t(lang, "common.openExplorer"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_path_in_explorer(&p_open, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                subtle_button(
+                                    format!("dfold-insp-{g_idx}-{f_idx}"),
+                                    t(lang, "common.inspectLive"),
+                                    BadgeTone::Violet,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_inspector(p_insp.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                secondary_button(
+                                    format!("dfold-copy-{g_idx}-{f_idx}"),
+                                    t(lang, "common.copyPath"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.copy_text(p_copy.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        col = col.child(
+            bento_card(p)
+                .child(card_header(
+                    &format!(
+                        "{} identical folders · {} files",
+                        fg.folders.len(),
+                        fg.file_count
+                    ),
+                    Some(&format!("Merkle BLAKE3: {short_merkle}…")),
+                    Some(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(pill_badge(
+                                format!("Each: {}", format_bytes(fg.total_bytes)),
+                                BadgeTone::Blue,
+                                p,
+                            ))
+                            .child(pill_badge(
+                                format!("Save {}", format_bytes(fg.recoverable_bytes)),
+                                BadgeTone::Coral,
+                                p,
+                            )),
+                    ),
+                    p,
+                ))
+                .child(rows),
+        );
+    }
+
+    col
+}
+
+pub(super) fn render_duplicates(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let visible_groups = sorted_visible_groups(app);
+    let redundant_copies: usize = visible_groups
+        .iter()
+        .map(|g| g.copies.saturating_sub(1))
+        .sum();
+    let recoverable_bytes: u64 = visible_groups.iter().map(|g| g.recoverable_bytes).sum();
+    let (exact_sel, _) = app.total_selected_duplicates();
+    let perc_sel: usize = app
+        .selected_perceptual_paths
+        .values()
+        .map(HashSet::len)
+        .sum();
+    let total_selected = exact_sel + perc_sel;
+    let ignored_count = app.snapshot.settings.ignored_duplicate_groups.len();
+
+    let kpi_row = rtl_row(is_rtl)
+        .flex_wrap()
+        .gap(px(14.0))
+        .child(kpi_tile(
+            "dup-kpi-groups",
+            t(lang, "duplicates.kpiGroups"),
+            visible_groups.len().to_string(),
+            "Verified BLAKE3".to_string(),
+            p.accent_text,
+            p,
+        ))
+        .child(kpi_tile(
+            "dup-kpi-copies",
+            t(lang, "duplicates.kpiCopies"),
+            redundant_copies.to_string(),
+            "Safe to prune".to_string(),
+            p.violet,
+            p,
+        ))
+        .child(kpi_tile(
+            "dup-kpi-rec",
+            t(lang, "duplicates.kpiRecoverable"),
+            format_bytes(recoverable_bytes),
+            "Keep-at-least-1 active".to_string(),
+            p.danger_text,
+            p,
+        ))
+        .child(kpi_tile(
+            "dup-kpi-sel",
+            t(lang, "duplicates.kpiSelected"),
+            total_selected.to_string(),
+            format!("{exact_sel} exact · {perc_sel} perceptual"),
+            p.warning_text,
+            p,
+        ));
+
+    let reassurance_banner = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(p.accent_soft)
+        .border_1()
+        .border_color(p.border_strong)
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.accent_text)
+                .child(t(lang, "duplicates.recycleOnlyNotice")),
+        )
+        .when(ignored_count > 0, |el| {
+            el.child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pill_badge(
+                        t_fmt(
+                            lang,
+                            "duplicates.ignoredCount",
+                            &[("count", ignored_count.to_string())],
+                        ),
+                        BadgeTone::Neutral,
+                        p,
+                    ))
+                    .child(
+                        subtle_button(
+                            "dup-manage-ignored",
+                            t(lang, "duplicates.manageIgnored"),
+                            BadgeTone::Blue,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_tab(NavTab::Settings, cx);
+                        })),
+                    ),
+            )
+        });
+
+    let sub_tabs = tab_bar_container(is_rtl, p)
+        .child(
+            tab_pill(
+                "dup-tab-exact",
+                format!(
+                    "{} ({})",
+                    t(lang, "duplicates.tabExact"),
+                    visible_groups.len()
+                ),
+                app.dup_sub_tab == 0,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dup_sub_tab = 0;
+                cx.notify();
+            })),
+        )
+        .child(
+            tab_pill(
+                "dup-tab-perc",
+                format!(
+                    "{} ({})",
+                    t(lang, "duplicates.tabPerceptual"),
+                    app.perceptual_groups.len()
+                ),
+                app.dup_sub_tab == 1,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dup_sub_tab = 1;
+                cx.notify();
+            })),
+        )
+        .child(
+            tab_pill(
+                "dup-tab-folders",
+                format!(
+                    "{} ({})",
+                    t(lang, "duplicates.tabFolders"),
+                    app.snapshot.duplicate_folders.len()
+                ),
+                app.dup_sub_tab == 2,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dup_sub_tab = 2;
+                cx.notify();
+            })),
+        );
+
+    let tab_body = match app.dup_sub_tab {
+        1 => render_perceptual_tab(app, p, cx),
+        2 => render_duplicate_folders_tab(app, p, cx),
+        _ => render_exact_duplicates_tab(app, &visible_groups, p, cx),
     };
 
     div()
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .child(bento_card(p).child(card_header(
-            "Verified Exact Duplicates (BLAKE3)",
-            Some("ATLAS checks for an independent copy before recycling duplicate files."),
-            dup_header_actions,
-            p,
-        )))
-        .child(list)
+        .child(render_freshness_bar(app, p))
+        .child(kpi_row)
+        .child(reassurance_banner)
+        .child(sub_tabs)
+        .child(tab_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(
+        path: &str,
+        age_days: u64,
+        keep: bool,
+        w: Option<usize>,
+        h: Option<usize>,
+    ) -> DuplicateFileEntry {
+        DuplicateFileEntry {
+            name: path.rsplit('\\').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
+            is_recommended_keep: keep,
+            mtime: String::new(),
+            age_days: Some(age_days),
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn smart_presets_pick_deterministic_keeper_with_keep_one_invariant() {
+        let f1 = sample_entry(
+            r"C:\Photos\holiday_1920x1080.jpg",
+            10,
+            false,
+            Some(1920),
+            Some(1080),
+        );
+        let f2 = sample_entry(
+            r"D:\Archive\Very\Long\Path\holiday.jpg",
+            90,
+            true,
+            Some(3840),
+            Some(2160),
+        );
+        let f3 = sample_entry(r"C:\Keep\h.jpg", 30, false, None, None);
+        let refs = [&f1, &f2, &f3];
+
+        assert_eq!(
+            choose_keeper_index(&refs, SmartDupPreset::KeepNewest, ""),
+            Some(0)
+        );
+        assert_eq!(
+            choose_keeper_index(&refs, SmartDupPreset::KeepOldest, ""),
+            Some(1)
+        );
+        assert_eq!(
+            choose_keeper_index(&refs, SmartDupPreset::ShortestPath, ""),
+            Some(2)
+        );
+        assert_eq!(
+            choose_keeper_index(&refs, SmartDupPreset::HighestRes, ""),
+            Some(1)
+        );
+        assert_eq!(
+            choose_keeper_index(&refs, SmartDupPreset::PreferFolder, r"C:\Keep"),
+            Some(2)
+        );
+    }
 }
