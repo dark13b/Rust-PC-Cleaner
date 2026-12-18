@@ -6,6 +6,7 @@ mod git_safety;
 mod plan_types;
 mod planner;
 mod prompt_parser;
+pub(crate) mod receipts;
 mod recycle;
 #[cfg(test)]
 mod tests;

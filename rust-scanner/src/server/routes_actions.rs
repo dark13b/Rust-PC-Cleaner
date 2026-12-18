@@ -361,12 +361,11 @@ pub(super) async fn api_recycle(
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
             let mut exec_res = execute_approved_selection(approval);
-            let recycled_ok: Vec<String> = exec_res["logs"]
+            let recycled_ok: Vec<String> = exec_res["recycled_paths"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
-                        .filter(|e| e["ok"].as_bool() == Some(true))
-                        .filter_map(|e| e["target"].as_str().map(|s| s.to_string()))
+                        .filter_map(|v| v.as_str().map(str::to_string))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -530,12 +529,11 @@ pub(super) async fn api_section_prompt_execute(
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut exec_res = execute_approved_selection(approval);
-        let recycled_ok: Vec<String> = exec_res["logs"]
+        let recycled_ok: Vec<String> = exec_res["recycled_paths"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter(|e| e["ok"].as_bool() == Some(true))
-                    .filter_map(|e| e["target"].as_str().map(|s| s.to_string()))
+                    .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
             .unwrap_or_default();

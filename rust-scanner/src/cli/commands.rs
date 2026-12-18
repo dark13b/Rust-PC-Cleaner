@@ -681,12 +681,11 @@ pub(super) fn cmd_clean(
         let code = exec_res["code"].as_str().unwrap_or("APPROVAL_FAILED");
         return CliOutcome::err(EXIT_BLOCKED, code, message, json_mode);
     }
-    let recycled_ok: Vec<String> = exec_res["logs"]
+    let recycled_ok: Vec<String> = exec_res["recycled_paths"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter(|e| e["ok"].as_bool() == Some(true))
-                .filter_map(|e| e["target"].as_str().map(str::to_string))
+                .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
