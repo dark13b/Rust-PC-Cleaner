@@ -146,6 +146,7 @@ async fn oversized_body_exceeding_1mb_is_rejected() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_injects_session_token_meta_tag() {
     let (app, state) = test_app();
     let req = HttpRequest::builder()
@@ -170,6 +171,7 @@ async fn index_html_injects_session_token_meta_tag() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_sets_offline_csp_and_security_headers() {
     let (app, _state) = test_app();
     let req = HttpRequest::builder()

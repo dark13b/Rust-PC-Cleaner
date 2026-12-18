@@ -697,12 +697,58 @@ fn get_volume_guid_name(volume_root: &str) -> Option<String> {
     }
 }
 
+// Policy-only tests can supply capacity without a shell or a real Recycle Bin.
+// Never enable this fixture in a test that performs a filesystem operation via the executor.
+#[cfg(test)]
+pub(crate) mod bin_fixture {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    thread_local! {
+        pub(super) static CAPACITY: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+    #[must_use]
+    pub(crate) struct Scope(Option<u64>, PhantomData<Rc<()>>);
+    pub(crate) fn capacity(bytes: u64) -> Scope {
+        Scope(CAPACITY.replace(Some(bytes)), PhantomData)
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CAPACITY.set(self.0);
+        }
+    }
+
+    #[test]
+    fn capacity_is_scoped_and_rejects_oversize_items() {
+        assert_eq!(CAPACITY.get(), None);
+        {
+            let _scope = capacity(128);
+            assert!(super::check_recycle_bin_capacity("fixture", 128).is_ok());
+            assert!(super::check_recycle_bin_capacity("fixture", 129).is_err());
+            assert_eq!(std::thread::spawn(|| CAPACITY.get()).join().unwrap(), None);
+        }
+        assert_eq!(CAPACITY.get(), None);
+    }
+}
+
 /// Checks Windows Recycle Bin availability and capacity for `volume_root`.
 /// Fails closed if the Recycle Bin is disabled or `item_size_bytes` exceeds the bin's max capacity.
 pub fn check_recycle_bin_capacity(
     volume_root: &str,
     item_size_bytes: u64,
 ) -> Result<(), BlockReason> {
+    #[cfg(test)]
+    if let Some(bytes) = bin_fixture::CAPACITY.get() {
+        return if bytes > 0 && item_size_bytes <= bytes {
+            Ok(())
+        } else {
+            Err(BlockReason::new(
+                "recycle_bin_capacity",
+                "Synthetic bin is full",
+            ))
+        };
+    }
     // 1. Check Group Policy NoRecycleFiles (HKCU / HKLM)
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let root = RegKey::predef(hive);
@@ -1092,6 +1138,7 @@ mod tests {
 
     #[test]
     fn allows_file_inside_simulated_known_folder_while_blocking_folder_itself() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let fake_home = make_temp_dir("known_folder");
         let fake_docs = fake_home.join("Documents");
         fs::create_dir_all(&fake_docs).unwrap();
@@ -1167,6 +1214,7 @@ mod tests {
 
     #[test]
     fn protects_ai_agent_data_and_allows_explicit_cache_logs_temp() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let fake_home = make_temp_dir("ai_agent");
 
         // Create protected AI-agent paths
@@ -1286,6 +1334,7 @@ mod tests {
 
     #[test]
     fn user_exclusions_from_settings_are_enforced() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let data_dir = make_temp_dir("exclusions_data");
         let work_dir = make_temp_dir("exclusions_work");
         let kept_file = work_dir.join("keep_me.bak");

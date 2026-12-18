@@ -2,14 +2,10 @@ use super::AppState;
 use axum::extract::State;
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use rust_embed::RustEmbed;
-use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-#[derive(RustEmbed)]
-#[folder = "../dashboard/dist"]
-struct DashboardAssets;
+
+include!(concat!(env!("OUT_DIR"), "/dashboard_assets.rs"));
 
 const OFFLINE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
@@ -57,7 +53,7 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
     };
 
     if candidate != "index.html" {
-        if let Some(asset) = DashboardAssets::get(candidate) {
+        if let Some(asset) = dashboard_asset(candidate) {
             let mime = content_type_for_path(candidate);
             return (
                 StatusCode::OK,
@@ -66,15 +62,15 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     (header::REFERRER_POLICY, "no-referrer"),
                 ],
-                asset.data.into_owned(),
+                asset,
             )
                 .into_response();
         }
     }
 
     // Serve index.html (both for root and SPA fallback) with per-launch session token injected
-    if let Some(index) = DashboardAssets::get("index.html") {
-        let body = inject_atlas_token(&index.data, &state.session_token);
+    if let Some(index) = dashboard_asset("index.html") {
+        let body = inject_atlas_token(index, &state.session_token);
         return (
             StatusCode::OK,
             [
@@ -90,9 +86,17 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
             .into_response();
     }
 
-    (
-        StatusCode::OK,
-        Json(json!({"message": "ATLAS API running (dashboard assets not embedded)."})),
-    )
-        .into_response()
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+#[test]
+fn index_html_references_real_bundled_assets() {
+    let index = std::str::from_utf8(dashboard_asset("index.html").unwrap()).unwrap();
+    let mut scripts = 0;
+    for url in index.split('"').filter(|url| url.starts_with("/assets/")) {
+        assert!(!dashboard_asset(&url[1..]).unwrap().is_empty(), "{url}");
+        scripts += usize::from(url.ends_with(".js"));
+    }
+    assert!(scripts > 0);
+    assert!(dashboard_asset("../index.html").is_none());
 }

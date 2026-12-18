@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-scanner
+      - run: python verification/agent_evals.py --selftest
+      - run: python verification/check_recovery.py
+      - name: Focused tests without a dashboard build
+        working-directory: rust-scanner
+        run: cargo test --locked --lib --no-default-features -- mcp_guides_match_discovery mcp_compact_duplicates approval_tests
+
   dashboard:
     name: Dashboard Build
     runs-on: windows-latest

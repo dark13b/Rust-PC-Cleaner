@@ -640,3 +640,40 @@ fn mcp_guides_match_discovery() {
         );
     }
 }
+
+#[test]
+fn mcp_compact_duplicates_keep_totals_and_reduce_bytes() {
+    let dir = make_temp_dir("atlas-compact");
+    let groups: Vec<_> = (0..25)
+        .map(|i| {
+            let files: Vec<_> = (0..5)
+                .map(|j| json!({"path":format!("fixture/{i}/folder-{j}/project-artifact.ext")}))
+                .collect();
+            json!({"copies":5,"recoverable_bytes":100+i,"files":files})
+        })
+        .collect();
+    atomic_write_json(
+        &dir.join("duplicates.json"),
+        &json!({"verified_groups":groups}),
+    )
+    .unwrap();
+    let call = |args| {
+        handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"duplicates","arguments":args}}),
+            &dir,
+        )
+        .unwrap()
+    };
+    let full = call(json!({}));
+    let small = call(json!({"compact":true}));
+    assert!(small.to_string().len() * 2 < full.to_string().len());
+    let result = &small["result"]["structuredContent"];
+    assert_eq!(result["returned_count"], 25);
+    assert_eq!(result["verified_groups"][24]["recoverable_bytes"], 124);
+    assert_eq!(
+        full["result"]["structuredContent"]["verified_groups"],
+        json!(groups)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

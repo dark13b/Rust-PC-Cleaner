@@ -350,6 +350,7 @@ fn recognizes_multilingual_action_and_target_synonyms() {
 
 #[test]
 fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
     assert_eq!(extract_age_days_threshold("delete logs > 90d"), Some(90));
     assert_eq!(extract_age_days_threshold("clean archives > 1y"), Some(365));
     assert_eq!(
@@ -435,7 +436,7 @@ fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets()
         "forgotten",
         "delete *.log *.dwg *.psd *.blend older than 90 days > 100 MB",
     );
-    assert_eq!(plan["executable_count"].as_u64(), Some(1));
+    assert_eq!(plan["executable_count"].as_u64(), Some(1), "{plan}");
     assert_eq!(plan["blocked_protected_count"].as_u64(), Some(3));
     let items = plan["items"].as_array().expect("items array");
     assert_eq!(items.len(), 4);
@@ -705,6 +706,7 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
 
 #[test]
 fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
     assert_eq!(
         classify_path_risk(r"C:\Users\Dev\AppData\Local\Temp\a.tmp"),
         "safe"

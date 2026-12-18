@@ -144,7 +144,7 @@ npm ci
 npm run build
 cd ..
 
-# 2. Build standalone Rust binary (embeds dashboard/dist via rust-embed)
+# 2. Build standalone Rust binary (embeds dashboard/dist via build.rs)
 cd rust-scanner
 cargo build --release --bin atlas
 .\target\release\atlas.exe
@@ -154,7 +154,7 @@ cargo build --release --bin atlas
 
 ## Architecture & Security Model
 
-ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via `rust-embed`. There is no Python backend, no cloud service, and no outbound telemetry.
+ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via a checked `include_bytes!` table. There is no Python backend, no cloud service, and no outbound telemetry.
 
 ```text
 +-------------------------------------------------------------------+
