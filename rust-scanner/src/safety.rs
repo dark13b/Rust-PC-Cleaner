@@ -697,12 +697,91 @@ fn get_volume_guid_name(volume_root: &str) -> Option<String> {
     }
 }
 
+// Policy-only tests can supply capacity without a shell or a real Recycle Bin.
+// Never enable this fixture in a test that performs a filesystem operation via the executor.
+#[cfg(test)]
+pub(crate) mod bin_fixture {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    thread_local! {
+        pub(super) static CAPACITY: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+    #[must_use]
+    pub(crate) struct Scope(Option<u64>, PhantomData<Rc<()>>);
+    pub(crate) fn capacity(bytes: u64) -> Scope {
+        Scope(CAPACITY.replace(Some(bytes)), PhantomData)
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CAPACITY.set(self.0);
+        }
+    }
+
+    #[test]
+    fn unavailable_bin_blocks_the_candidate_before_any_effect() {
+        let root = std::env::temp_dir().join(crate::journal::new_item_id());
+        std::fs::create_dir(&root).expect("fresh temporary directory");
+        let file = root.join("sample.tmp");
+        std::fs::write(&file, b"unchanged").unwrap();
+        let ctx = super::SafetyContext::for_data_dir(Some(&root.join("settings")));
+        {
+            let _scope = capacity(0);
+            let reason = super::check_deletable_with_context(&file, &ctx)
+                .expect_err("unavailable bin must reject the file");
+            assert_eq!(reason.code, "recycle_bin_unavailable");
+            assert_eq!(std::fs::read(&file).unwrap(), b"unchanged");
+        }
+        assert_eq!(CAPACITY.get(), None);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capacity_is_scoped_and_rejects_oversize_items() {
+        assert_eq!(CAPACITY.get(), None);
+        {
+            let _scope = capacity(128);
+            assert!(super::check_recycle_bin_capacity("fixture", 128).is_ok());
+            assert!(super::check_recycle_bin_capacity("fixture", 129).is_err());
+            assert_eq!(std::thread::spawn(|| CAPACITY.get()).join().unwrap(), None);
+        }
+        assert_eq!(CAPACITY.get(), None);
+    }
+}
+
+fn require_bin_available(volume_root: &str, available: bool) -> Result<(), BlockReason> {
+    if !available {
+        return Err(BlockReason::new(
+            "recycle_bin_unavailable",
+            format!(
+                "Recycle Bin unavailable on volume '{}' (SHQueryRecycleBinW failed) — item would be permanently deleted",
+                volume_root
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks Windows Recycle Bin availability and capacity for `volume_root`.
 /// Fails closed if the Recycle Bin is disabled or `item_size_bytes` exceeds the bin's max capacity.
 pub fn check_recycle_bin_capacity(
     volume_root: &str,
     item_size_bytes: u64,
 ) -> Result<(), BlockReason> {
+    #[cfg(test)]
+    if let Some(bytes) = bin_fixture::CAPACITY.get() {
+        require_bin_available(volume_root, bytes > 0)?;
+        return if item_size_bytes <= bytes {
+            Ok(())
+        } else {
+            Err(BlockReason::new(
+                "recycle_bin_capacity",
+                "Synthetic bin is full",
+            ))
+        };
+    }
     // 1. Check Group Policy NoRecycleFiles (HKCU / HKLM)
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let root = RegKey::predef(hive);
@@ -728,15 +807,7 @@ pub fn check_recycle_bin_capacity(
         i64NumItems: 0,
     };
     let hr = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut rb_info) };
-    if hr.is_err() {
-        return Err(BlockReason::new(
-            "recycle_bin_unavailable",
-            format!(
-                "Recycle Bin unavailable on volume '{}' (SHQueryRecycleBinW failed) — item would be permanently deleted",
-                volume_root
-            ),
-        ));
-    }
+    require_bin_available(volume_root, hr.is_ok())?;
 
     // 3. Check per-volume BitBucket registry settings (NukeOnDelete & MaxCapacity)
     if let Some(vol_guid) = get_volume_guid_name(volume_root) {
@@ -1092,6 +1163,7 @@ mod tests {
 
     #[test]
     fn allows_file_inside_simulated_known_folder_while_blocking_folder_itself() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let fake_home = make_temp_dir("known_folder");
         let fake_docs = fake_home.join("Documents");
         fs::create_dir_all(&fake_docs).unwrap();
@@ -1167,6 +1239,7 @@ mod tests {
 
     #[test]
     fn protects_ai_agent_data_and_allows_explicit_cache_logs_temp() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let fake_home = make_temp_dir("ai_agent");
 
         // Create protected AI-agent paths
@@ -1286,6 +1359,7 @@ mod tests {
 
     #[test]
     fn user_exclusions_from_settings_are_enforced() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let data_dir = make_temp_dir("exclusions_data");
         let work_dir = make_temp_dir("exclusions_work");
         let kept_file = work_dir.join("keep_me.bak");
