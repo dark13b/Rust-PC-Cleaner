@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](#prerequisites)
 [![Languages](https://img.shields.io/badge/Languages-8_%28Full_Arabic_RTL%29-6366F1.svg)](#languages--full-rtl-support)
 
-**ATLAS** is a 100% local, privacy-first **Windows PC cleaner**, **Rust disk space analyzer**, and **storage intelligence center** with fail-closed Recycle Bin safety. It ships as a **single portable Rust executable (`atlas-windows-x64.exe`)** with an embedded 19-view React + TypeScript dashboard, **8 languages including full Arabic RTL**, NTFS MFT/USN scanning, BLAKE3 duplicate file & Merkle-tree duplicate folder detection, reversible NTFS LZX compression, a scriptable JSON CLI, and a **read-only stdio MCP server** for AI coding assistants.
+**ATLAS** is a 100% local, privacy-first **Windows PC cleaner**, **Rust disk space analyzer**, and **storage intelligence center** with fail-closed Recycle Bin safety. It ships as a **single portable Rust executable (`atlas-windows-x64.exe`)** with an embedded 19-view React + TypeScript dashboard, **8 languages including full Arabic RTL**, NTFS MFT/USN scanning, BLAKE3 duplicate file & Merkle-tree duplicate folder detection, reversible NTFS LZX compression, a scriptable JSON CLI, and a **inspection and planning MCP server** for AI coding assistants.
 
 **Free, Apache-2.0 licensed, zero upsells, zero dark patterns, zero telemetry, single portable `.exe`.**
 
@@ -54,10 +54,10 @@ All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-mo
 - **Pro-App Junk vs. Master Protection**: Cleans Revit numbered backups (`*.NNNN.rvt` / `*.NNNN.rfa`, keeping the newest 3 per model), Revit journals (>30 days), AutoCAD `.bak` / `.sv$` / `.dwl` / `.dwl2` (only when a newer sibling `.dwg` exists), Blender `.blend1`–`.blend32`, and Adobe Photoshop/Premiere/After Effects media caches — while strictly refusing to delete master `.rvt`, `.dwg`, `.ifc`, `.blend`, `.psd`, `.uproject`, and related engineering/creative files (even when buried inside a selected parent folder).
 - **Free Space with Zero Data Loss (NTFS LZX Compression)**: Reversibly compresses cold folders (`node_modules`, old project trees, archives untouched for 90+ days) via `compact.exe /C /S /EXE:LZX` with estimated vs. measured space savings and one-click `compact /U` undo — no competitor offers this.
 - **Git Worktree & AI-Agent Data Protection**: Refuses to recycle paths inside dirty or unpushed Git worktrees or untracked non-ignored files, guards active project build caches (default 14 days inactive), and blocks cleanup of AI-agent user data (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`, `.aider*`, `~/.ollama/` config, and `memory` directories).
-- **Fail-Closed Recycle Bin + Append-Only Undo**: Uses COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are refused instead of silently nuked. Every action is logged to `<data_dir>/journal.jsonl` and can be reversed non-destructively (Recycle Bin restore renames to `name (restored).ext` on conflict; `compact /U` reverses compression; `StartupApproved\Run` reverses startup toggles).
+- **Fail-Closed Recycle Bin + Append-Only Undo**: Uses COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are refused instead of silently nuked. Check the operation receipt in `<data_dir>/journal.jsonl` for recovery options. Exceptional permanent operations cannot be undone.
 - **Fast MFT + USN Incremental Scanning & Live Treemap**: Uses Windows NTFS MFT + USN journal deltas when elevated (second scan in seconds on NVMe) with a zero-admin `rayon` parallel fallback, hardlink-aware deduplicated totals (WinSxS, pnpm-store), Merkle-tree duplicate folder detection, cloud placeholder protection, and live SSE treemap updates.
 - **Arabic RTL & Accessible UI**: Full English + Arabic (RTL) interface (plus DE, ES, ZH, TR, JA, KO), HiDPI font scaling (`90%–150%`), `prefers-reduced-motion` support, keyboard navigation, table fallbacks for charts, and CI-verified `axe-core` accessibility.
-- **Agent-Ready Read-Only MCP + Dry-Run CLI**: `atlas mcp` exposes 5 read-only tools (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`) with no execute/delete tool; `atlas clean` defaults to dry-run and requires `--apply`.
+- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 
 ---
 
@@ -122,7 +122,7 @@ atlas history --json                                   # List operations journal
 atlas restore --last                                   # Undo last cleanup session
 atlas selftest                                         # Verify safety invariants on temp dirs
 atlas --bench C:\                                      # Benchmark MFT+USN vs rayon walker
-atlas mcp                                              # Start read-only stdio MCP server
+atlas mcp                                              # Start inspection and planning MCP server
 ```
 
 See [`docs/AGENTS.md`](docs/AGENTS.md), [`docs/skills/atlas/SKILL.md`](docs/skills/atlas/SKILL.md), and [`llms.txt`](llms.txt) for Claude Code and Gemini CLI integration.
@@ -144,7 +144,7 @@ npm ci
 npm run build
 cd ..
 
-# 2. Build standalone Rust binary (embeds dashboard/dist via rust-embed)
+# 2. Build standalone Rust binary (embeds dashboard/dist via build.rs)
 cd rust-scanner
 cargo build --release --bin atlas
 .\target\release\atlas.exe
@@ -154,7 +154,7 @@ cargo build --release --bin atlas
 
 ## Architecture & Security Model
 
-ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via `rust-embed`. There is no Python backend, no cloud service, and no outbound telemetry.
+ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via a checked `include_bytes!` table. There is no Python backend, no cloud service, and no outbound telemetry.
 
 ```text
 +-------------------------------------------------------------------+
@@ -184,7 +184,7 @@ ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compil
 | **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, injects it into served `index.html` as `<meta name="atlas-token">`, and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
 | **Fail-Closed Deletion Refusals** | Every destructive path calls `safety::check_deletable`: canonicalizes with `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives (`GetDriveTypeW != DRIVE_FIXED`), checks `SHQueryRecycleBinW` (blocks if Recycle Bin is disabled or item exceeds bin quota), dynamically blocks OS/drive/profile/known-folder/ATLAS roots, recursively scans directories (capped at 200k entries / 10s, fail-closed) to protect CAD/BIM/creative masters, protects AI-agent data (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.continue`, `.aider*`, `~/.ollama` config), blocks dirty/unpushed git trees and active projects, and enforces user exclusions from `settings.json`. |
 | **Two-Step Server-Side Plans** | Cleanup builds a server-side `Plan` (`plan_id`, 15-minute TTL). Execution accepts only `{plan_id, item_ids}` (no client-supplied paths/sizes), re-verifies existence, size, mtime, and `check_deletable` before acting, enforces keep-one-copy on duplicates server-side, and isolates per-item failures so one error never aborts a batch. |
-| **COM Recycle Bin + Undo** | Uses `IFileOperation` with `FOFX_RECYCLEONDELETE` and `IFileOperationProgressSink` (aborts if Windows would permanently delete). Records every action to append-only `<data_dir>/journal.jsonl`. Restore enumerates `FOLDERID_RecycleBinFolder` and never overwrites existing files (`name (restored).ext`). |
+| **COM Recycle Bin + Undo** | Uses `IFileOperation` with `FOFX_RECYCLEONDELETE` and `IFileOperationProgressSink` (aborts if Windows would permanently delete). Records recycling results in `<data_dir>/journal.jsonl`. Restore enumerates `FOLDERID_RecycleBinFolder` and never overwrites existing files. |
 | **Honest Metrics & Risk Tiers** | Every cleanable item carries a `safe`, `moderate`, or `advanced` risk tier (only `safe` is preselected). Results report both **estimated** and **measured** free-space deltas (`GetDiskFreeSpaceExW`). |
 
 See [SECURITY.md](SECURITY.md) for the full localhost threat model and vulnerability disclosure process.
@@ -203,7 +203,7 @@ We believe PC utilities should be transparent about what they do **not** do and 
    - When run elevated on local NTFS volumes, ATLAS reads the MFT and USN journal (`FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL`) for much faster rescans and live treemap deltas.
    - `DISM /Online /Cleanup-Image /StartComponentCleanup` and machine-wide (`HKLM`) startup toggles require elevation and are always explicit opt-in with command previews.
 3. **Recycle Bin Quota & Non-Fixed Volumes**:
-   - Because ATLAS refuses to permanently delete user files, any item that exceeds your volume's configured Recycle Bin max size, resides on a volume with the Recycle Bin disabled, or resides on a removable/network drive will be **blocked and reported** rather than permanently deleted.
+   - For ordinary recycling, any item that exceeds your volume's configured Recycle Bin max size, resides on a volume with the Recycle Bin disabled, or resides on a removable/network drive will be **blocked and reported** rather than permanently deleted.
 4. **Cloud Placeholders**:
    - OneDrive, Dropbox, and iCloud online-only placeholders (`FILE_ATTRIBUTE_RECALL_ON_*`) are skipped and never opened or hydrated during scans.
 5. **Smart Filter Is Deterministic, Not an LLM**:

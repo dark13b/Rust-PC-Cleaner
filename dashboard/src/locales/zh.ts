@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const zh: Partial<TranslationDict> = {
+  "globalFiles.status.building": "构建中",
+  "globalFiles.status.ready": "就绪",
+  "globalFiles.status.partial": "部分",
+  "globalFiles.status.stale": "已过期",
+  "globalFiles.status.repairing": "修复中",
+  "globalFiles.status.failed": "失败",
+
+  "globalFiles.title": "已索引文件",
+  "globalFiles.loading": "正在搜索…",
+  "globalFiles.invalid": "搜索筛选条件无效",
+  "globalFiles.unavailable": "搜索不可用；显示已保存的大文件",
+  "globalFiles.status": "索引状态：",
+  "globalFiles.indexed": "个已索引项目",
+  "globalFiles.fallback": "个备用根目录",
+  "globalFiles.empty": "没有匹配的文件",
+  "globalFiles.more": "显示更多",
+
   // Navigation labels (18 views)
   'nav.command': '指挥中心',
   'nav.storage': '存储浏览器',

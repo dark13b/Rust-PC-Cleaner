@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const ko: Partial<TranslationDict> = {
+  "globalFiles.status.building": "구축 중",
+  "globalFiles.status.ready": "준비됨",
+  "globalFiles.status.partial": "일부",
+  "globalFiles.status.stale": "오래됨",
+  "globalFiles.status.repairing": "복구 중",
+  "globalFiles.status.failed": "실패",
+
+  "globalFiles.title": "인덱싱된 파일",
+  "globalFiles.loading": "검색 중…",
+  "globalFiles.invalid": "검색 필터가 올바르지 않습니다",
+  "globalFiles.unavailable": "검색을 사용할 수 없어 저장된 대용량 파일을 표시합니다",
+  "globalFiles.status": "인덱스 상태:",
+  "globalFiles.indexed": "인덱싱된 항목",
+  "globalFiles.fallback": "대체 루트",
+  "globalFiles.empty": "일치하는 파일이 없습니다",
+  "globalFiles.more": "더 보기",
+
   // Navigation labels (18 views)
   'nav.command': '커맨드 센터',
   'nav.storage': '스토리지 탐색기',

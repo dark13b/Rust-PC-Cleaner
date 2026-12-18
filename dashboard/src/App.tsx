@@ -6,6 +6,7 @@ import {
   Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
   Command, Archive,
 } from 'lucide-react';
+import { GlobalFileSearch } from './components/GlobalFileSearch';
 import { CommandPalette } from './components/CommandPalette';
 import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
@@ -171,7 +172,8 @@ function AtlasShell() {
   const [mobileNav, setMobileNav] = useState(false);
   const [scanStatus, setScanStatus] = useState<any>({ running: false });
   const [inspectPath, setInspectPath] = useState<string | null>(null);
-  const [recyclePaths, setRecyclePaths] = useState<string[] | null>(null);
+  const [recycleRequest, setRecycleRequest] = useState<{ paths: string[]; duplicateOnly: boolean } | null>(null);
+  const requestRecycle = (paths: string[], duplicateOnly = false) => setRecycleRequest({ paths, duplicateOnly });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [settings, setSettings] = useState<AtlasSettings>(() => ({
@@ -192,8 +194,8 @@ function AtlasShell() {
     const cachedAdv = readInitialAdvancedMode();
     try {
       const res = await apiFetch('/api/settings');
+      const data = await res.json();
       if (res.ok) {
-        const data = await res.json();
         const adv = typeof data.advanced_mode === 'boolean' ? data.advanced_mode : cachedAdv;
         try {
           localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(adv));
@@ -208,6 +210,7 @@ function AtlasShell() {
         });
         return;
       }
+      showToast(data.error || 'Safety settings could not be read.');
     } catch {
       // keep defaults + local prefs if unavailable
     }
@@ -217,41 +220,39 @@ function AtlasShell() {
   const saveSettings = async (next: AtlasSettings) => {
     const nextAdv = !!next.advanced_mode;
     const normalized: AtlasSettings = { ...next, advanced_mode: nextAdv };
-    setSettings(normalized);
-    if (!nextAdv && !SIMPLE_PAGES.has(page)) {
-      setPage('command');
-    }
-    try {
-      localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
-      localStorage.setItem(
-        'atlas_a11y_prefs',
-        JSON.stringify({
-          high_contrast: !!normalized.high_contrast,
-          chart_palette: normalized.chart_palette || 'default',
-        })
-      );
-    } catch {
-      // ignore storage errors
-    }
     try {
       const res = await apiFetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized),
       });
-      if (res.ok) {
-        const saved = await res.json();
-        setSettings({
-          ...DEFAULT_ATLAS_SETTINGS,
-          ...saved,
-          high_contrast: saved.high_contrast ?? normalized.high_contrast,
-          chart_palette: saved.chart_palette ?? normalized.chart_palette,
-          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
-        });
-        showToast(t('settings.savedToast'));
+      const saved = await res.json();
+      if (!res.ok) throw new Error(saved.error || 'Settings could not be saved.');
+      setSettings({
+        ...DEFAULT_ATLAS_SETTINGS,
+        ...saved,
+        high_contrast: saved.high_contrast ?? normalized.high_contrast,
+        chart_palette: saved.chart_palette ?? normalized.chart_palette,
+        advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : nextAdv,
+      });
+      if (!nextAdv && !SIMPLE_PAGES.has(page)) {
+        setPage('command');
       }
-    } catch {
-      // ignore network error
+      try {
+        localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
+        localStorage.setItem(
+          'atlas_a11y_prefs',
+          JSON.stringify({
+            high_contrast: !!normalized.high_contrast,
+            chart_palette: normalized.chart_palette || 'default',
+          })
+        );
+      } catch {
+        // ignore storage errors
+      }
+      showToast(t('settings.savedToast'));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Settings could not be saved.');
     }
   };
 
@@ -459,11 +460,6 @@ function AtlasShell() {
     const q = search.trim().toLowerCase();
     if (!q || !bundle) return [];
     const hits: { type: string; title: string; sub: string; target: PageId }[] = [];
-    (bundle.storage?.largest_files || []).forEach((f: any) => {
-      if (f.name?.toLowerCase().includes(q) || f.path?.toLowerCase().includes(q)) {
-        hits.push({ type: t('app.searchTypeFile'), title: f.name, sub: f.path, target: 'files' });
-      }
-    });
     (bundle.git_repos?.repositories || []).forEach((r: any) => {
       if (r.name?.toLowerCase().includes(q) || r.path?.toLowerCase().includes(q)) {
         hits.push({ type: t('app.searchTypeGitRepo'), title: r.name, sub: r.path, target: 'git' });
@@ -515,7 +511,7 @@ function AtlasShell() {
       onToggleFavorite: toggleFavorite,
       onNavigate: setPage,
       onInspectPath: setInspectPath,
-      onRequestRecycle: setRecyclePaths,
+      onRequestRecycle: requestRecycle,
       lang,
       onSetLang: setLang,
       onTriggerRescan: triggerRescan,
@@ -763,8 +759,9 @@ function AtlasShell() {
                   placeholder={t('app.searchPlaceholder')}
                   className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
                 />
-                {searchResults.length > 0 && (
+                {search.trim() && (
                   <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                    <GlobalFileSearch query={search} fallbackFiles={bundle?.storage?.largest_files || []} />
                     {searchResults.map((h, i) => (
                       <button
                         type="button"
@@ -883,13 +880,14 @@ function AtlasShell() {
         path={inspectPath}
         onClose={() => setInspectPath(null)}
         onInspectPath={setInspectPath}
-        onRequestRecycle={(paths) => setRecyclePaths(paths)}
+        onRequestRecycle={requestRecycle}
       />
 
       {/* Safe Confirmation Modal for Moving to Windows Recycle Bin */}
       <RecycleConfirmModal
-        paths={recyclePaths}
-        onCancel={() => setRecyclePaths(null)}
+        paths={recycleRequest?.paths ?? null}
+        duplicateOnly={recycleRequest?.duplicateOnly}
+        onCancel={() => setRecycleRequest(null)}
         onDone={() => {
           if (inspectPath) setInspectPath(null);
           refreshAllData();

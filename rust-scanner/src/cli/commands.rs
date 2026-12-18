@@ -1,15 +1,13 @@
 use super::mcp::run_mcp_stdio;
 use super::parser::{parse_cli_args, usage_text, CliCommand};
-use super::plan_store::{
-    count_active_persisted_plans, load_persisted_plan, save_persisted_plan, unix_now_secs,
-};
+use super::plan_store::{count_active_persisted_plans, load_persisted_plan, save_persisted_plan};
 use super::selftest::cmd_selftest;
 use super::{
     CliEnvelope, CliError, CliOutcome, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_PARTIAL,
     EXIT_USAGE,
 };
 use crate::action::{
-    build_section_plan_with_store, execute_plan_items_with_journal, PlannedItem, PLAN_TTL,
+    build_section_plan_with_minimum_age, execute_approved_selection, PlanRoute, PLAN_TTL,
 };
 use crate::cleaners::{build_cleaner_plan, scan_cleaners, CleanerOptions};
 use crate::collectors::{
@@ -22,14 +20,11 @@ use crate::paths::{
     ensure_data_dirs, ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path,
     safe_read_json, set_portable_mode,
 };
-use crate::safety::{check_deletable_with_context, SafetyContext};
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 // ============================================================================
 // Subcommand Implementations
@@ -219,7 +214,13 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
     CliOutcome::ok(data, human, json_mode)
 }
 
-pub(super) fn filter_plan_items_by_min_age(items: &mut Vec<PlannedItem>, min_age_days: u64) {
+#[cfg(test)]
+pub(super) fn filter_plan_items_by_min_age(
+    items: &mut Vec<crate::action::PlannedItem>,
+    min_age_days: u64,
+) {
+    use super::plan_store::unix_now_secs;
+    use std::{fs, time::UNIX_EPOCH};
     if min_age_days == 0 {
         return;
     }
@@ -246,25 +247,11 @@ fn cmd_plan(
     min_age_days: Option<u64>,
     json_mode: bool,
 ) -> CliOutcome {
-    let effective_filter = match min_age_days {
-        Some(days) if !filter.to_lowercase().contains("day") => {
-            format!("{} older than {} days", filter, days)
-        }
-        _ => filter.to_string(),
-    };
-    let (mut stored, mut response) =
-        build_section_plan_with_store(data_dir, section, &effective_filter);
-    if let Some(days) = min_age_days {
-        filter_plan_items_by_min_age(&mut stored.items, days);
-        let kept_ids: HashSet<String> = stored.items.iter().map(|i| i.id.clone()).collect();
-        if let Some(arr) = response.get_mut("items").and_then(|v| v.as_array_mut()) {
-            arr.retain(|item| {
-                item.get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|id| kept_ids.contains(id))
-                    .unwrap_or(false)
-            });
-        }
+    let effective_filter = filter;
+    let (stored, mut response) =
+        build_section_plan_with_minimum_age(data_dir, section, effective_filter, min_age_days);
+    if let Some(message) = response["error"].as_str() {
+        return CliOutcome::err(EXIT_USAGE, "INVALID_FILTER", message, json_mode);
     }
     if let Err(e) = save_persisted_plan(data_dir, &stored) {
         return CliOutcome::err(EXIT_ERROR, "PLAN_PERSIST_FAILED", e, json_mode);
@@ -343,7 +330,10 @@ fn cmd_cleaners_scan(
         min_age_days,
         scan_roots: Vec::new(),
     };
-    let report = scan_cleaners(category, &opts);
+    let report = match scan_cleaners(category, &opts) {
+        Ok(report) => report,
+        Err(message) => return CliOutcome::err(EXIT_USAGE, "INVALID_CATEGORY", message, json_mode),
+    };
     let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
 
     let mut lines = vec![format!(
@@ -373,7 +363,10 @@ fn cmd_cleaners_plan(
         min_age_days,
         scan_roots: Vec::new(),
     };
-    let (stored, mut response) = build_cleaner_plan(category, &opts, Some(data_dir));
+    let (stored, mut response) = match build_cleaner_plan(category, &opts, Some(data_dir)) {
+        Ok(result) => result,
+        Err(message) => return CliOutcome::err(EXIT_USAGE, "INVALID_CATEGORY", message, json_mode),
+    };
     if let Err(e) = save_persisted_plan(data_dir, &stored) {
         return CliOutcome::err(EXIT_ERROR, "PLAN_PERSIST_FAILED", e, json_mode);
     }
@@ -623,40 +616,16 @@ pub(super) fn cmd_clean(
         Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
     };
 
-    let all_items = persisted.into_planned_items();
-    let mut selected: Vec<PlannedItem> = Vec::with_capacity(item_ids.len());
-    let mut seen: HashSet<String> = HashSet::new();
+    let stored = persisted.into_stored_plan();
+    let approval = match stored.approve(plan_id, item_ids, PlanRoute::Cli, data_dir) {
+        Ok(approval) => approval,
+        Err(err) => return CliOutcome::err(EXIT_BLOCKED, err.code, err.message, json_mode),
+    };
 
-    for raw_id in item_ids {
-        let id = raw_id.trim();
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        let Some(found) = all_items.iter().find(|it| it.id == id) else {
-            return CliOutcome::err(
-                EXIT_BLOCKED,
-                "FORGED_ITEM_ID",
-                format!("Unknown or forged item_id '{}' for plan '{}'", id, plan_id),
-                json_mode,
-            );
-        };
-        selected.push(found.clone());
-    }
-
-    if selected.is_empty() {
-        return CliOutcome::err(
-            EXIT_USAGE,
-            "NO_ITEMS_SELECTED",
-            "No valid item IDs were selected",
-            json_mode,
-        );
-    }
-
-    // Dry-run is the default; --apply is strictly required to execute any mutation.
     if !apply {
-        let safety_ctx = SafetyContext {
-            settings_dir: Some(data_dir.to_path_buf()),
-            ..Default::default()
+        let selected = match approval.preview() {
+            Ok(items) => items,
+            Err(err) => return CliOutcome::err(EXIT_BLOCKED, err.code, err.message, json_mode),
         };
         let mut preview_items = Vec::with_capacity(selected.len());
         let mut would_execute = 0usize;
@@ -664,16 +633,7 @@ pub(super) fn cmd_clean(
         let mut estimated_mb = 0.0f64;
 
         for it in &selected {
-            let live_block = if let Some(ref b) = it.blocked_reason {
-                Some(b.clone())
-            } else if matches!(it.kind.as_str(), "recycle_file" | "recycle_dir") {
-                match check_deletable_with_context(Path::new(&it.target), &safety_ctx) {
-                    Ok(_) => None,
-                    Err(reason) => Some(format!("{}: {}", reason.code, reason.message)),
-                }
-            } else {
-                None
-            };
+            let live_block = it.blocked_reason.clone();
 
             if live_block.is_some() {
                 blocked += 1;
@@ -716,13 +676,16 @@ pub(super) fn cmd_clean(
     }
 
     // Apply mode: execute through the exact same journaled/TOCTOU-verified path as the HTTP server.
-    let mut exec_res = execute_plan_items_with_journal(selected, Some(data_dir), Some(plan_id));
-    let recycled_ok: Vec<String> = exec_res["logs"]
+    let mut exec_res = execute_approved_selection(approval);
+    if let Some(message) = exec_res["error"].as_str() {
+        let code = exec_res["code"].as_str().unwrap_or("APPROVAL_FAILED");
+        return CliOutcome::err(EXIT_BLOCKED, code, message, json_mode);
+    }
+    let recycled_ok: Vec<String> = exec_res["recycled_paths"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter(|e| e["ok"].as_bool() == Some(true))
-                .filter_map(|e| e["target"].as_str().map(str::to_string))
+                .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
@@ -946,4 +909,3 @@ fn cmd_status(data_dir: &Path, json_mode: bool) -> CliOutcome {
 
     CliOutcome::ok(data, human, json_mode)
 }
-

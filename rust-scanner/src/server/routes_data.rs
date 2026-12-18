@@ -4,7 +4,6 @@ use crate::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_full, collect_tools_registry,
 };
-use crate::index::VolumeIndex;
 use crate::paths::safe_read_json;
 use crate::scanner::run_storage_scan;
 use crate::settings::load_settings;
@@ -48,48 +47,6 @@ pub(crate) fn load_dataset_cached(state: &AppState, name: &str) -> Option<Arc<Va
             None
         }
     }
-}
-
-fn load_volume_index_for_path_cached(state: &AppState, target_path: &str) -> Option<Arc<VolumeIndex>> {
-    let files = VolumeIndex::list_index_files(&state.data_dir);
-    for fp in files {
-        let Ok(meta) = fs::metadata(&fp) else {
-            state.index_cache.remove(&fp);
-            continue;
-        };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let size = meta.len();
-
-        let cached = state.index_cache.get(&fp).and_then(|e| {
-            if e.0 == mtime && e.1 == size {
-                Some(Arc::clone(&e.2))
-            } else {
-                None
-            }
-        });
-
-        let idx = match cached {
-            Some(arc) => arc,
-            None => match VolumeIndex::load_from_file(&fp) {
-                Ok(loaded) => {
-                    let arc = Arc::new(loaded);
-                    state
-                        .index_cache
-                        .insert(fp.clone(), (mtime, size, Arc::clone(&arc)));
-                    arc
-                }
-                Err(_) => {
-                    state.index_cache.remove(&fp);
-                    continue;
-                }
-            },
-        };
-
-        if idx.covers_path(target_path) {
-            return Some(idx);
-        }
-    }
-    None
 }
 
 pub(super) async fn api_overview(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -369,7 +326,10 @@ fn resolve_dataset_array_field<'a>(
 ) -> (&'a str, Vec<Value>) {
     if let Some(sec) = requested_section.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(obj) = data.as_object() {
-            if let Some((k, arr)) = obj.get_key_value(sec).and_then(|(k, v)| Some((k, v.as_array()?))) {
+            if let Some((k, arr)) = obj
+                .get_key_value(sec)
+                .and_then(|(k, v)| Some((k, v.as_array()?)))
+            {
                 return (k.as_str(), arr.clone());
             }
         }
@@ -506,7 +466,10 @@ fn item_matches_query(item: &Value, q_lower: &str) -> bool {
 
 fn item_matches_ext(item: &Value, ext_norm: &str) -> bool {
     if let Some(e) = item.get("ext").and_then(|x| x.as_str()) {
-        if e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext_norm) {
+        if e.trim()
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(ext_norm)
+        {
             return true;
         }
     }
@@ -591,8 +554,8 @@ pub(super) async fn api_data(
                     .partial_cmp(&extract_item_size_mb(b))
                     .unwrap_or(std::cmp::Ordering::Equal)
             }),
-            "name" | "name_asc" => items.sort_by(|a, b| extract_item_name(a).cmp(&extract_item_name(b))),
-            "name_desc" => items.sort_by(|a, b| extract_item_name(b).cmp(&extract_item_name(a))),
+            "name" | "name_asc" => items.sort_by_key(extract_item_name),
+            "name_desc" => items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry))),
             "age" | "age_desc" => items.sort_by(|a, b| {
                 b.get("age_days")
                     .and_then(|x| x.as_u64())
@@ -664,10 +627,11 @@ pub(super) async fn api_index_children(
     let st = Arc::clone(&state);
 
     let result = tokio::task::spawn_blocking(move || {
-        // 1. Try cached VolumeIndex LZ4 index first
-        if let Some(idx) = load_volume_index_for_path_cached(&st, &target) {
-            let (total, entries) = idx.list_direct_children(&target, limit);
-            if total > 0 {
+        let snapshot = super::volume_cache::read_volumes(&st);
+        let volume = crate::search::drive_key(&target)
+            .and_then(|root| snapshot.volumes.get(&root.to_ascii_uppercase()));
+        if let Some(volume) = volume {
+            if let Some((total, entries)) = volume.listing().list_direct_children(&target, limit) {
                 let children: Vec<Value> = entries
                     .into_iter()
                     .map(|e| {
@@ -692,6 +656,8 @@ pub(super) async fn api_index_children(
                 return Ok(json!({
                     "path": target,
                     "source": "volume_index",
+                    "generation": snapshot.live.generation,
+                    "revision": snapshot.live.revision,
                     "total": total,
                     "limit": limit,
                     "children": children,

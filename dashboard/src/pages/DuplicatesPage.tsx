@@ -10,7 +10,7 @@ import { Badge, BentoCard, FreshnessBar, PathActions } from '../components/UiPri
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
-import { SmartDuplicateRule, applySmartDuplicateRule } from '../utils/duplicateRules';
+import { DuplicateFileEntry, SmartDuplicateRule, applySmartDuplicateRule } from '../utils/duplicateRules';
 import { DuplicateFoldersTab } from '../components/DuplicateFoldersTab';
 
 function parentFolderOf(p: string): string {
@@ -35,14 +35,14 @@ export function DuplicatesPage({
   const dups = bundle.duplicates || {};
   const sum = dups.summary || {};
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [selectedCopies, setSelectedCopies] = useState<Record<string, boolean>>({});
+  const [requestedCopies, setSelectedCopies] = useState<Record<string, boolean>>({});
+  const [preferredKeepers, setPreferredKeepers] = useState<Record<string, string>>({});
   const [liveExists, setLiveExists] = useState<Record<string, boolean>>({});
   const [verifying, setVerifying] = useState(false);
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
   const [activeTab, setActiveTab] = useState<'files' | 'folders'>('files');
-  const [selectedDupFolders, setSelectedDupFolders] = useState<Record<string, boolean>>({});
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
@@ -74,12 +74,35 @@ export function DuplicatesPage({
     return sorted;
   }, [dups.verified_groups, ignoredSet, sortBy, sortDir]);
 
-  // Unique folders containing at least one redundant (non-recommended-keep) copy
+  // A preset can retain a different copy than the scanner recommended. Every
+  // selection path and the final submitted list must use the same live keeper.
+  const selectable = useMemo(() => {
+    const candidates = new Set<string>();
+    const protectedPaths = new Set<string>();
+    for (const group of visibleGroups) {
+      const live = (group.files || []).filter((file: DuplicateFileEntry) => file.path && liveExists[file.path] !== false);
+      const preferred = preferredKeepers[group.hash_sha256];
+      const keeper = live.find((file: DuplicateFileEntry) => file.path === preferred)
+        ?? live.find((file: DuplicateFileEntry) => file.is_recommended_keep)
+        ?? live[0];
+      if (!keeper) continue;
+      protectedPaths.add(keeper.path);
+      for (const file of live) candidates.add(file.path);
+    }
+    for (const path of protectedPaths) candidates.delete(path);
+    return candidates;
+  }, [visibleGroups, liveExists, preferredKeepers]);
+
+  const selectedCopies = useMemo(() => Object.fromEntries(
+    Object.entries(requestedCopies).filter(([path, selected]) => selected && selectable.has(path))
+  ), [requestedCopies, selectable]);
+
+  // Unique folders containing at least one selectable copy
   const duplicateFolders = useMemo(() => {
     const counts = new Map<string, number>();
     visibleGroups.forEach((g: any) => {
       (g.files || []).forEach((f: any) => {
-        if (!f.is_recommended_keep && f.path) {
+        if (selectable.has(f.path)) {
           const dir = parentFolderOf(f.path);
           counts.set(dir, (counts.get(dir) || 0) + 1);
         }
@@ -88,7 +111,7 @@ export function DuplicatesPage({
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 60);
-  }, [visibleGroups]);
+  }, [visibleGroups, selectable]);
 
   const selectAllInFolder = () => {
     if (!folderPick) return;
@@ -101,8 +124,7 @@ export function DuplicatesPage({
       const candidates = files.filter((f: any) => {
         const fDir = parentFolderOf(f.path || '').toLowerCase();
         return (
-          !f.is_recommended_keep &&
-          liveExists[f.path] !== false &&
+          selectable.has(f.path) &&
           (fDir === prefix || fDir.startsWith(`${prefix}\\`))
         );
       });
@@ -124,6 +146,7 @@ export function DuplicatesPage({
       preferredFolder: folderPick || undefined,
       liveExists,
     });
+    setPreferredKeepers(res.keptByGroup);
     setActiveSmartRule(rule);
     setSelectedCopies(res.selectedPaths);
     onToast?.(
@@ -136,7 +159,7 @@ export function DuplicatesPage({
     const list: PrecisionFilterItem[] = [];
     visibleGroups.forEach((g: any) => {
       (g.files || []).forEach((f: any) => {
-        if (!f.is_recommended_keep && f.path && liveExists[f.path] !== false) {
+        if (selectable.has(f.path)) {
           const mtimeMs = f.mtime ? Date.parse(f.mtime) : NaN;
           const ageDays = Number.isFinite(mtimeMs) ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : null;
           list.push({
@@ -150,7 +173,7 @@ export function DuplicatesPage({
       });
     });
     return list;
-  }, [visibleGroups, liveExists]);
+  }, [visibleGroups, selectable]);
 
   const selectedCopiesSet = useMemo(() => new Set(selectedList), [selectedList]);
 
@@ -248,10 +271,7 @@ export function DuplicatesPage({
       {activeTab === 'folders' ? (
         <DuplicateFoldersTab
           dupFolderGroups={dupFolderGroups}
-          selectedDupFolders={selectedDupFolders}
-          onChangeSelectedDupFolders={setSelectedDupFolders}
           onInspectPath={onInspectPath}
-          onRequestRecycle={onRequestRecycle}
         />
       ) : (
         <>
@@ -290,6 +310,7 @@ export function DuplicatesPage({
                   type="button"
                   onClick={() => {
                     setSelectedCopies({});
+                    setPreferredKeepers({});
                     setActiveSmartRule(null);
                   }}
                   className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
@@ -390,7 +411,7 @@ export function DuplicatesPage({
               {selectedList.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => onRequestRecycle(selectedList)}
+                  onClick={() => onRequestRecycle(selectedList, true)}
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
@@ -485,7 +506,7 @@ export function DuplicatesPage({
                             className={`flex items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs ${gone ? 'opacity-45 line-through' : ''}`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
-                              {!f.is_recommended_keep && !gone && (
+                              {selectable.has(f.path) && (
                                 <input
                                   type="checkbox"
                                   checked={!!selectedCopies[f.path]}
@@ -496,8 +517,8 @@ export function DuplicatesPage({
                               )}
                               <div className="min-w-0">
                                 <div className="flex items-center gap-2">
-                                  <Badge tone={gone ? 'neutral' : f.is_recommended_keep ? 'blue' : 'amber'}>
-                                    {gone ? t('duplicates.alreadyDeleted') : f.is_recommended_keep ? t('duplicates.recommendedKeep') : t('duplicates.redundantCopy')}
+                                  <Badge tone={gone ? 'neutral' : !selectable.has(f.path) ? 'blue' : 'amber'}>
+                                    {gone ? t('duplicates.alreadyDeleted') : !selectable.has(f.path) ? t('duplicates.recommendedKeep') : t('duplicates.redundantCopy')}
                                   </Badge>
                                   <button
                                     type="button"

@@ -146,6 +146,7 @@ async fn oversized_body_exceeding_1mb_is_rejected() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_injects_session_token_meta_tag() {
     let (app, state) = test_app();
     let req = HttpRequest::builder()
@@ -170,6 +171,7 @@ async fn index_html_injects_session_token_meta_tag() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_sets_offline_csp_and_security_headers() {
     let (app, _state) = test_app();
     let req = HttpRequest::builder()
@@ -260,10 +262,8 @@ async fn execute_with_forged_item_id_is_rejected() {
     assert_eq!(exec_resp.status(), StatusCode::BAD_REQUEST);
     let err_bytes = exec_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
-    assert!(err_json["error"]
-        .as_str()
-        .unwrap_or("")
-        .contains("forged item_id"));
+    assert_eq!(err_json["code"], "FORGED_ITEM_ID", "{err_json}");
+    assert!(err_json["error"].as_str().unwrap().contains("FORGED-999"));
 }
 
 #[tokio::test]
@@ -377,8 +377,7 @@ async fn storage_stream_emits_sse_status_and_delta_events() {
 #[tokio::test]
 async fn history_and_restore_end_to_end_via_http() {
     let (app, state) = test_app();
-    let work_dir =
-        std::env::temp_dir().join(format!("atlas_http_undo_e2e_{}", std::process::id()));
+    let work_dir = std::env::temp_dir().join(format!("atlas_http_undo_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
     fs::create_dir_all(&work_dir).unwrap();
 
@@ -401,8 +400,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
     assert_eq!(plan_resp.status(), StatusCode::OK);
     let plan_json: Value =
-        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let plan_id = plan_json["plan_id"].as_str().unwrap().to_string();
     let item_ids: Vec<String> = plan_json["items"]
         .as_array()
@@ -429,8 +427,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let exec_resp = app.clone().oneshot(exec_req).await.unwrap();
     assert_eq!(exec_resp.status(), StatusCode::OK);
     let exec_json: Value =
-        serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(exec_json["moved_count"].as_u64(), Some(1));
     assert!(!f1.exists());
 
@@ -445,8 +442,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
     assert_eq!(hist_resp.status(), StatusCode::OK);
     let hist_json: Value =
-        serde_json::from_slice(&hist_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&hist_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let session_id = hist_json["last_restorable_session_id"]
         .as_str()
         .expect("last_restorable_session_id present")
@@ -746,12 +742,12 @@ fn explorer_path_normalization_handles_spaces_slashes_and_verbatim_prefixes() {
     use super::routes_system::{build_explorer_select_raw_arg, normalize_explorer_path};
 
     assert_eq!(
-        normalize_explorer_path(r"\\?\C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"),
-        r"C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"
+        normalize_explorer_path(r"\\?\C:\Users\Sample User\Desktop\test.txt"),
+        r"C:\Users\Sample User\Desktop\test.txt"
     );
     assert_eq!(
-        normalize_explorer_path("E:/Random IDEA/Rust-PC-Cleaner/dist/"),
-        r"E:\Random IDEA\Rust-PC-Cleaner\dist"
+        normalize_explorer_path("D:/Example Projects/Demo App/dist/"),
+        r"D:\Example Projects\Demo App\dist"
     );
     assert_eq!(normalize_explorer_path(r"C:\"), r"C:\");
     assert_eq!(

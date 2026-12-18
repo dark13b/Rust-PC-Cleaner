@@ -62,6 +62,11 @@ pub fn mcp_tools_schema() -> Value {
                         "maximum": 250,
                         "default": 25,
                         "description": "Maximum number of duplicate groups to return"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Return counts and recoverable bytes only. Omit or set false for full details."
                     }
                 },
                 "additionalProperties": false
@@ -70,7 +75,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "plan_cleanup",
-            "description": "Build a read-only dry-run cleanup plan (persisted for 15 minutes). Never deletes files; returns a plan_id that the human must confirm via the ATLAS dashboard or `atlas clean --plan <id> --items <ids> --apply`.",
+            "description": "Write a dry-run plan to local ATLAS state for 15 minutes. Never deletes files; returns a plan_id that the human must confirm via the ATLAS dashboard or `atlas clean --plan <id> --items <ids> --apply`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,7 +91,12 @@ pub fn mcp_tools_schema() -> Value {
                 "required": ["section", "filter"],
                 "additionalProperties": false
             },
-            "annotations": ro_annotations
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
         },
         {
             "name": "history",
@@ -351,6 +361,12 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                         .and_then(|v| v.as_array())
                         .map(|arr| arr.iter().take(limit).cloned().collect())
                         .unwrap_or_default();
+                    let groups = if arguments.get("compact").and_then(Value::as_bool) == Some(true) {
+                        groups.iter().enumerate().map(|(i, group)| json!({
+                            "position":i+1, "copies":group["copies"],
+                            "recoverable_bytes":group["recoverable_bytes"]
+                        })).collect()
+                    } else { groups };
                     let payload = json!({
                         "generated_at": dups.as_ref().and_then(|v| v.get("generated_at")).cloned().unwrap_or(Value::Null),
                         "summary": dups.as_ref().and_then(|v| v.get("summary")).cloned().unwrap_or(Value::Null),
@@ -379,6 +395,9 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                     }
                     let (stored, mut plan_json) =
                         build_section_plan_with_store(data_dir, section, filter);
+                    if let Some(message) = plan_json["error"].as_str() {
+                        return Some(jsonrpc_err(resp_id, -32602, message));
+                    }
                     if let Err(e) = save_persisted_plan(data_dir, &stored) {
                         return Some(jsonrpc_err(resp_id, -32603, e));
                     }
@@ -408,14 +427,16 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                     let category = arguments
                         .get("category")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .map(str::trim);
                     let min_age_days = arguments.get("min_age_days").and_then(|v| v.as_u64());
                     let opts = CleanerOptions {
                         min_age_days,
                         scan_roots: Vec::new(),
                     };
-                    let report = scan_cleaners(category, &opts);
+                    let report = match scan_cleaners(category, &opts) {
+                        Ok(report) => report,
+                        Err(message) => return Some(jsonrpc_err(resp_id, -32602, message)),
+                    };
                     let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
                     Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
                 }

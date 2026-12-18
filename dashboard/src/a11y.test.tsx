@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { useState } from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, cleanup, fireEvent } from '@testing-library/react';
+import { waitFor, render, cleanup, fireEvent } from '@testing-library/react';
 import axe from 'axe-core';
 
 import { I18nProvider } from './i18n';
@@ -303,7 +303,11 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
     await assertNoSeriousOrCriticalViolations(container);
   });
 
-  it('RecycleConfirmModal traps Tab focus, closes on Escape, and restores focus to trigger (#37)', () => {
+  it('RecycleConfirmModal traps Tab focus, closes on Escape, and restores focus to trigger (#37)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      plan_id: 'plan_demo', items: [{ id: 'REC-1', kind: 'recycle_file', label: 'sample.tmp',
+        target: 'C:\\Temp\\sample.tmp', size_mb: 1, exists_live: true, excluded_by_rule: false }],
+    }))));
     function Harness() {
       const [open, setOpen] = useState(false);
       return (
@@ -330,7 +334,11 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
     expect(dialog.contains(document.activeElement)).toBe(true);
 
     // Tab wraps within modal buttons
-    const buttons = Array.from(dialog.querySelectorAll('button'));
+    const buttons = await waitFor(() => {
+      const enabled = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+      expect(enabled.length).toBe(2);
+      return enabled;
+    });
     expect(buttons.length).toBeGreaterThanOrEqual(2);
     buttons[buttons.length - 1].focus();
     fireEvent.keyDown(window, { key: 'Tab' });

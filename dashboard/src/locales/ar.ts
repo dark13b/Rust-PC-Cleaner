@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const ar: TranslationDict = {
+  "globalFiles.status.building": "قيد الإنشاء",
+  "globalFiles.status.ready": "جاهز",
+  "globalFiles.status.partial": "جزئي",
+  "globalFiles.status.stale": "قديم",
+  "globalFiles.status.repairing": "قيد الإصلاح",
+  "globalFiles.status.failed": "فشل",
+
+  "globalFiles.title": "الملفات المفهرسة",
+  "globalFiles.loading": "جارٍ البحث…",
+  "globalFiles.invalid": "صيغة البحث غير صالحة",
+  "globalFiles.unavailable": "البحث غير متاح؛ تظهر أكبر الملفات المحفوظة",
+  "globalFiles.status": "حالة الفهرس:",
+  "globalFiles.indexed": "عنصر مفهرس",
+  "globalFiles.fallback": "جذور بديلة",
+  "globalFiles.empty": "لا توجد ملفات مطابقة",
+  "globalFiles.more": "عرض المزيد",
+
   // Navigation labels (18 views)
   'nav.command': 'مركز القيادة',
   'nav.storage': 'مستكشف التخزين',

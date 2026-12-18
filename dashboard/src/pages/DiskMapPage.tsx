@@ -44,7 +44,7 @@ export function DiskMapPage({
   const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
-  const [liveDeltas, setLiveDeltas] = useState<Record<string, number>>({});
+  const [refreshRevision, setRefreshRevision] = useState(0);
   const [deltaCount, setDeltaCount] = useState(0);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [selectedStorageFiles, setSelectedStorageFiles] = useState<Set<string>>(new Set());
@@ -70,20 +70,32 @@ export function DiskMapPage({
     }
   }, [defaultDriveNode, trail.length, userNavigatedRoot]);
 
-  // #26: Token-safe SSE live storage delta stream via fetch() + ReadableStream
   useEffect(() => {
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      deepChildrenCacheRef.current.clear();
+      if (pending === undefined) {
+        pending = setTimeout(() => {
+          pending = undefined;
+          setRefreshRevision((revision) => revision + 1);
+        }, 300);
+      }
+    };
     const unsubscribe = subscribeStorageStream({
       onStateChange: setStreamState,
-      onDelta: (ev: StorageDeltaEvent) => {
-        const target = (ev.folder_path || ev.path || '').toLowerCase();
-        const deltaBytes = Number(ev.delta_bytes || 0);
-        if (target && deltaBytes !== 0) {
-          setLiveDeltas((prev) => ({ ...prev, [target]: (prev[target] || 0) + deltaBytes }));
-          setDeltaCount((c) => c + 1);
+      onStatus: ({ reset }) => {
+        if (reset) {
+          setDeltaCount(0);
+          refresh();
         }
       },
+      onRevision: refresh,
+      onDelta: (_event: StorageDeltaEvent) => setDeltaCount((count) => count + 1),
     });
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      if (pending !== undefined) clearTimeout(pending);
+    };
   }, []);
 
   /**
@@ -145,17 +157,32 @@ export function DiskMapPage({
   );
 
   const activeRoot = trail.length > 0 ? trail[trail.length - 1] : null;
-  const currentNodes = activeRoot ? (activeRoot.children || []) : hierarchy;
+  const activePath = String(activeRoot?.path || '');
+  const [liveChildren, setLiveChildren] = useState<{ path: string; children: IndexChildEntry[] } | null>(null);
+  useEffect(() => {
+    if (!activePath || streamState !== 'live') {
+      setLiveChildren(null);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchIndexChildren(activePath, 100, controller.signal).then((result) => {
+      if (!controller.signal.aborted) {
+        setLiveChildren(result ? { path: activePath, children: result.children } : null);
+      }
+    });
+    return () => controller.abort();
+  }, [activePath, refreshRevision, streamState]);
+  const currentNodes = liveChildren?.path === activePath
+    ? liveChildren.children
+    : activeRoot ? (activeRoot.children || []) : hierarchy;
 
   const treemapData = useMemo(() => {
     return currentNodes
       .filter((n: any) => Number(n.bytes || 0) > 0 || Number(n.gb || 0) > 0)
       .slice(0, 20)
       .map((n: any, idx: number) => {
-        const key = String(n.path || '').toLowerCase();
         const baseGb = Number(n.gb || 0) > 0 ? Number(n.gb) : Number(n.bytes || 0) / 1_073_741_824;
-        const extraGb = (liveDeltas[key] || 0) / 1_073_741_824;
-        const effectiveGb = Math.max(0.0001, baseGb + extraGb);
+        const effectiveGb = Math.max(0.0001, baseGb);
         return {
           name: n.name,
           size: Number(effectiveGb.toFixed(4)),
@@ -164,7 +191,7 @@ export function DiskMapPage({
           node: n,
         };
       });
-  }, [currentNodes, liveDeltas, palette]);
+  }, [currentNodes, palette]);
 
   const byCat = (st.by_category || []).slice(0, 10);
 

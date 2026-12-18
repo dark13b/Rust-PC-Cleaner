@@ -20,8 +20,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
-    IShellItem, SHCreateItemFromParsingName, SHQueryRecycleBinW, FOFX_RECYCLEONDELETE,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHQUERYRBINFO,
+    IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT,
 };
 
 const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
@@ -46,17 +46,6 @@ pub fn query_volume_free_bytes(volume_root: &str) -> Option<u64> {
         .ok()?;
     }
     Some(total_free)
-}
-
-fn query_recycle_bin_count(volume_root: &str) -> Option<i64> {
-    let wide = to_wide_null(OsStr::new(volume_root));
-    let mut info = SHQUERYRBINFO {
-        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
-        i64Size: 0,
-        i64NumItems: 0,
-    };
-    unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info).ok()? };
-    Some(info.i64NumItems)
 }
 
 struct ComGuard {
@@ -244,7 +233,6 @@ pub fn recycle_path_native(path: &str) -> Result<(), String> {
 }
 
 pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Result<(), String> {
-    let before_rb_count = query_recycle_bin_count(&target.volume_root);
     let _com = ComGuard::init()?;
 
     let aborted_permanent = Arc::new(AtomicBool::new(false));
@@ -313,15 +301,7 @@ pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Resu
     }
 
     let in_bin_via_sink = recycled_verified.load(Ordering::SeqCst);
-    let in_bin_via_count = match (
-        before_rb_count,
-        query_recycle_bin_count(&target.volume_root),
-    ) {
-        (Some(before), Some(after)) => after > before,
-        _ => false,
-    };
-
-    if !in_bin_via_sink && !in_bin_via_count {
+    if !in_bin_via_sink {
         return Err(
             "Recycle Bin verification failed: item removed but could not confirm presence in Recycle Bin"
                 .to_string(),
@@ -472,30 +452,32 @@ pub fn recycle_paths_with_journal(
             "recycle_file"
         };
         let canon_str = target.canonical_path.to_string_lossy().to_string();
-        match recycle_canonical_target(&target) {
+        match super::receipts::with_receipt(data_dir, "recycle", &canon_str, || {
+            recycle_canonical_target(&target)?;
+            let dir = data_dir.ok_or("A data directory is required for the journal")?;
+            journal::append_record(
+                dir,
+                &JournalRecord {
+                    item_id: journal::new_item_id(),
+                    session_id: session_id.clone(),
+                    timestamp: journal::now_rfc3339(),
+                    action_kind: kind.to_string(),
+                    original_path: canon_str.clone(),
+                    size: sz,
+                    mtime: target.mtime_secs,
+                    plan_id: plan_id.map(str::to_string),
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            )
+            .map_err(|e| format!("Recycle completed but journal could not be persisted: {e}"))
+        }) {
             Ok(()) => {
                 moved_count += 1;
                 estimated_freed_bytes = estimated_freed_bytes.saturating_add(sz);
                 let mb = ((sz as f64) / 1_048_576.0 * 100.0).round() / 100.0;
-                if let Some(dir) = data_dir {
-                    let _ = journal::append_record(
-                        dir,
-                        &JournalRecord {
-                            item_id: journal::new_item_id(),
-                            session_id: session_id.clone(),
-                            timestamp: journal::now_rfc3339(),
-                            action_kind: kind.to_string(),
-                            original_path: canon_str,
-                            size: sz,
-                            mtime: target.mtime_secs,
-                            plan_id: plan_id.map(str::to_string),
-                            result: "ok".to_string(),
-                            error: None,
-                            restored_path: None,
-                            restored_item_id: None,
-                        },
-                    );
-                }
                 results.push(json!({
                     "path": p,
                     "ok": true,

@@ -53,7 +53,12 @@ pub(super) fn bento_card(p: ThemePalette) -> Div {
     }
 }
 
-pub(super) fn card_header(title: &str, subtitle: Option<&str>, right: Option<Div>, p: ThemePalette) -> Div {
+pub(super) fn card_header(
+    title: &str,
+    subtitle: Option<&str>,
+    right: Option<Div>,
+    p: ThemePalette,
+) -> Div {
     let mut left = div().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_sm()

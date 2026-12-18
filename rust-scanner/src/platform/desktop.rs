@@ -361,11 +361,8 @@ mod tests {
 
     #[test]
     fn gpui_desktop_args_pass_loopback_url_and_data_dir() {
-        let args = build_gpui_desktop_args(
-            "http://127.0.0.1:8742",
-            Path::new(r"C:\ATLAS\data"),
-            None,
-        );
+        let args =
+            build_gpui_desktop_args("http://127.0.0.1:8742", Path::new(r"C:\ATLAS\data"), None);
         assert_eq!(
             args,
             vec![

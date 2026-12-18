@@ -1,15 +1,15 @@
 # ATLAS Agent Integration Guide
 
-ATLAS (`atlas.exe`) provides a machine-readable CLI and a **strictly read-only** stdio MCP server (`atlas mcp`) so coding agents (Claude Code, Gemini CLI, Codex, etc.) can audit disk usage, locate duplicates, and draft cleanup plans **without ever being able to delete or mutate user files autonomously**.
+ATLAS (`atlas.exe`) provides a machine-readable CLI and a local inspection and planning stdio MCP server (`atlas mcp`) so coding agents (Claude Code, Gemini CLI, Codex, etc.) can audit disk usage, locate duplicates, and draft cleanup plans **without ever being able to delete or mutate user files autonomously**.
 
 ## Non-Negotiable Safety Model
 
-1. **Zero permanent deletion**: ATLAS only moves confirmed items to the Windows Recycle Bin using `IFileOperation` with `FOFX_RECYCLEONDELETE` and a progress sink that aborts if Windows would fall back to permanent delete.
+1. **Ordinary cleanup** moves confirmed items to the Windows Recycle Bin using `IFileOperation` with `FOFX_RECYCLEONDELETE` and a progress sink that aborts if Windows would fall back to permanent delete.
 2. **Two-step human-confirmed flow**:
    - Step 1 (Agent or Human): Generate a persisted 15-minute plan via `atlas plan <section> "<filter>" --json` or MCP `plan_cleanup`.
    - Step 2 (Human only): Review the exact `item_id`s and confirm in the ATLAS dashboard or run `atlas clean --plan <plan_id> --items <id1,id2> --apply`.
 3. **Dry-run is the default**: `atlas clean --plan <id> --items <ids>` performs a read-only live safety re-check and never deletes files unless `--apply` is explicitly passed.
-4. **Read-only MCP surface**: `atlas mcp` exposes **only** 5 read-only tools and rejects any execute/delete/restore tool call.
+4. ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 5. **Protected roots & AI-agent data**: Drive roots, Windows/Program Files, profile roots, known folder roots, CAD/BIM/creative masters (`.rvt`, `.dwg`, `.ifc`, `.blend`, `.psd`, etc.), dirty git worktrees, and AI-agent memory/config folders (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`) are blocked server-side.
 
 ## CLI Subcommands
@@ -26,7 +26,7 @@ All subcommands support `--json`, `--portable`, and `--data-dir <PATH>`.
 | `atlas restore (--last \| --session <id>) [--json]` | Restore recycled items from Recycle Bin without overwriting | **Yes (restores files)** |
 | `atlas status [--json]` | Show ATLAS version, latest scan summary, active plans, journal stats | **No** |
 | `atlas selftest [--json]` | Run isolated temp-dir safety, plan, envelope, and MCP self-checks | Temp dir only |
-| `atlas mcp` | Start read-only JSON-RPC 2.0 MCP server over stdio | **No** |
+| `atlas mcp` | Start JSON-RPC 2.0 MCP server over stdio | Plan state only |
 
 ## JSON Envelope Contract
 
@@ -79,12 +79,22 @@ Add ATLAS to Claude Code, Gemini CLI, or any MCP-compatible client:
 }
 ```
 
-### Exposed Tools (Strictly Read-Only)
+### Inspection and planning tools
 
 1. `scan_summary` — Latest scan summary from `summary.json` and `storage.json`.
 2. `top_folders` — Largest folders from `storage.json` (`limit`: 1–100, default 20).
 3. `duplicates` — BLAKE3-verified duplicate file groups from `duplicates.json` (`limit`: 1–250, default 25).
 4. `plan_cleanup` — Builds a 15-minute dry-run plan for `(section, filter)` and returns `plan_id`, `items`, and the exact CLI confirmation command for the human.
 5. `history` — Past cleanup and restore sessions from `journal.jsonl` (`limit`: 1–100, default 20).
+6. `cleaners_scan` — Inspect specialized cleaner candidates.
+7. `what_grew` — Compare snapshot sizes.
 
 No execute, delete, recycle, or restore tool is exposed over MCP. Any attempt to call an unknown or mutating tool returns JSON-RPC error `-32601`.
+
+### Efficient inspection
+
+Start with `duplicates` and `{"compact":true}` for counts and potential bytes. Repeat without compact mode for complete groups before reviewing any files. Positions can change on rescans and cannot approve an operation.
+
+### Advisor previews
+
+The optional external advisor requires the current `preview_id` from `POST /api/ai/preview`, identical paths and question, and explicit confirmation of the displayed destination and outbound body. A preview expires after 15 minutes and is consumed on submission. Rebuild it after any change. Keep outbound analysis outside autonomous agent sessions.

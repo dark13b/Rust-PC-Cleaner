@@ -8,7 +8,7 @@ Contributions from humans and AI coding agents are welcome under the same qualit
 - **Rust:** Stable toolchain (`rustup` / `cargo`)
 - **Node.js:** Node.js 20 LTS (`npm`)
 
-ATLAS is a single pure-Rust binary (`atlas.exe`) that embeds `dashboard/dist` via `rust-embed`.
+ATLAS is a single pure-Rust binary (`atlas.exe`) that embeds `dashboard/dist` via a checked `include_bytes!` table.
 
 ```powershell
 # 1. Build the embedded dashboard first

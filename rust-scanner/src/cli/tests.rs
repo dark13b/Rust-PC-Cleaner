@@ -6,7 +6,7 @@ use serde_json::json;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -211,12 +211,11 @@ fn dry_run_default_never_deletes_without_apply() {
     let victim = base.join("temp_artifact.tmp");
     fs::write(&victim, b"do not delete during dry run").expect("write victim");
 
-    let stored = StoredPlan {
-        plan_id: "plan_11223344aabb".to_string(),
-        section: "storage".to_string(),
-        prompt: "test".to_string(),
-        created_at: Instant::now(),
-        items: vec![PlannedItem {
+    let stored = StoredPlan::new(
+        "plan_11223344aabb".to_string(),
+        "storage".to_string(),
+        "test".to_string(),
+        vec![PlannedItem {
             id: "item_dry_1".to_string(),
             kind: "recycle_file".to_string(),
             label: "temp_artifact.tmp".to_string(),
@@ -230,8 +229,10 @@ fn dry_run_default_never_deletes_without_apply() {
             blocked_reason: None,
             snapshot_size_bytes: Some(26),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         }],
-    };
+        &crate::safety::SafetyContext::for_data_dir(Some(&data_dir)),
+    );
     save_persisted_plan(&data_dir, &stored).expect("save plan");
 
     // Run without --apply (default dry-run)
@@ -274,7 +275,7 @@ fn dry_run_default_never_deletes_without_apply() {
 }
 
 #[test]
-fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
+fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
     let base = make_temp_dir("atlas_cli_mcp");
     let data_dir = base.join("data");
     ensure_data_dirs(&data_dir).expect("dirs");
@@ -290,7 +291,7 @@ fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
         json!(MCP_PROTOCOL_VERSION)
     );
 
-    // tools/list must return EXACTLY the 7 read-only tools
+    // tools/list must return the inspection and planning tools
     let list = handle_mcp_request(
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         &data_dir,
@@ -315,7 +316,9 @@ fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
         ]
     );
     for t in tools {
-        assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
+        let inspection = t["name"] != "plan_cleanup";
+        assert_eq!(t["annotations"]["readOnlyHint"], json!(inspection));
+        assert_eq!(t["annotations"]["idempotentHint"], json!(inspection));
         assert_eq!(t["annotations"]["destructiveHint"], json!(false));
     }
 
@@ -444,6 +447,7 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             blocked_reason: None,
             snapshot_size_bytes: Some(5),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "O1".to_string(),
@@ -459,6 +463,7 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             blocked_reason: None,
             snapshot_size_bytes: Some(3),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ];
 
@@ -604,4 +609,71 @@ fn cli_scan_simple_flag_and_status_advanced_mode() {
     assert_eq!(out_adv.envelope.data["advanced_mode"], json!(true));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_guides_match_discovery() {
+    let tools = mcp_tools_schema();
+    let resources = mcp_resources_schema();
+    let names = |rows: &serde_json::Value, field: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("`{}`", t[field].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let expected = format!(
+        "ATLAS exposes {}. Resources include {}.",
+        names(&tools, "name"),
+        names(&resources, "uri")
+    );
+    for guide in [
+        include_str!("../../../README.md"),
+        include_str!("../../../llms.txt"),
+        include_str!("../../../docs/AGENTS.md"),
+        include_str!("../../../docs/skills/atlas/SKILL.md"),
+    ] {
+        assert!(
+            guide.contains(&expected),
+            "Update the MCP contract to {expected}"
+        );
+    }
+}
+
+#[test]
+fn mcp_compact_duplicates_keep_totals_and_reduce_bytes() {
+    let dir = make_temp_dir("atlas-compact");
+    let groups: Vec<_> = (0..25)
+        .map(|i| {
+            let files: Vec<_> = (0..5)
+                .map(|j| json!({"path":format!("fixture/{i}/folder-{j}/project-artifact.ext")}))
+                .collect();
+            json!({"copies":5,"recoverable_bytes":100+i,"files":files})
+        })
+        .collect();
+    atomic_write_json(
+        &dir.join("duplicates.json"),
+        &json!({"verified_groups":groups}),
+    )
+    .unwrap();
+    let call = |args| {
+        handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"duplicates","arguments":args}}),
+            &dir,
+        )
+        .unwrap()
+    };
+    let full = call(json!({}));
+    let small = call(json!({"compact":true}));
+    assert!(small.to_string().len() * 2 < full.to_string().len());
+    let result = &small["result"]["structuredContent"];
+    assert_eq!(result["returned_count"], 25);
+    assert_eq!(result["verified_groups"][24]["recoverable_bytes"], 124);
+    assert_eq!(
+        full["result"]["structuredContent"]["verified_groups"],
+        json!(groups)
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
