@@ -235,7 +235,8 @@ pub fn recycle_path_native(path: &str) -> Result<(), String> {
 }
 
 pub(super) fn target_still_intact(target: &safety::CanonicalTarget) -> bool {
-    let Some((vol, idx, _)) = crate::scanner::query_hardlink_identity(&target.canonical_path) else {
+    let win_path = safety::to_win32_path(&target.canonical_path);
+    let Some((vol, idx, _)) = crate::scanner::query_hardlink_identity(&win_path) else {
         return false;
     };
     vol == target.volume_serial && idx == target.file_index
@@ -258,7 +259,7 @@ pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Resu
     }
     .into();
 
-    let wide = to_wide_null(target.canonical_path.as_os_str());
+    let wide = safety::to_win32_wide_null(&target.canonical_path);
     let result: Result<(), String> = unsafe {
         let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
             .map_err(|e| format!("Failed to create IFileOperation: {}", e))?;
@@ -310,7 +311,7 @@ pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Resu
     result?;
 
     // Post-operation verification: item must be gone AND confirmed in the Recycle Bin.
-    if target.canonical_path.exists() {
+    if fs::symlink_metadata(safety::to_win32_path(&target.canonical_path)).is_ok() {
         return Err("Item still exists on disk after IFileOperation".to_string());
     }
 
@@ -403,6 +404,32 @@ pub fn recycle_paths_with_journal(
     plan_id: Option<&str>,
 ) -> Value {
     let session_id = journal::new_session_id();
+    // Validate `data_dir` upfront BEFORE acquiring locks or calling `recycle_canonical_target`,
+    // so a missing `data_dir` never recycles a file before failing with an error.
+    let Some(dir) = data_dir else {
+        let err_msg = "A data directory is required for durable operation receipts and journaling";
+        let results: Vec<Value> = paths
+            .iter()
+            .map(|raw_p| {
+                json!({
+                    "path": raw_p.trim(),
+                    "ok": false,
+                    "error": err_msg,
+                })
+            })
+            .collect();
+        return json!({
+            "session_id": session_id,
+            "moved_count": 0,
+            "failed_count": paths.len(),
+            "freed_mb": 0.0,
+            "estimated_freed_bytes": 0,
+            "measured_freed_bytes": 0,
+            "measured_freed_mb": 0.0,
+            "results": results,
+            "error": err_msg,
+        });
+    };
     let _lock = match RecycleLock::acquire() {
         Ok(l) => l,
         Err(msg) => {
@@ -423,7 +450,7 @@ pub fn recycle_paths_with_journal(
     let mut estimated_freed_bytes: u64 = 0;
     let mut moved_count: usize = 0;
     let mut failed_count: usize = 0;
-    let safety_ctx = SafetyContext::for_data_dir(data_dir);
+    let safety_ctx = SafetyContext::for_data_dir(Some(dir));
 
     // Snapshot free disk space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
@@ -443,25 +470,23 @@ pub fn recycle_paths_with_journal(
             Err(reason) => {
                 failed_count += 1;
                 let err_msg = format!("Blocked: {}", reason.message);
-                if let Some(dir) = data_dir {
-                    let _ = journal::append_record(
-                        dir,
-                        &JournalRecord {
-                            item_id: journal::new_item_id(),
-                            session_id: session_id.clone(),
-                            timestamp: journal::now_rfc3339(),
-                            action_kind: "recycle_file".to_string(),
-                            original_path: p.to_string(),
-                            size: 0,
-                            mtime: None,
-                            plan_id: plan_id.map(str::to_string),
-                            result: "blocked".to_string(),
-                            error: Some(err_msg.clone()),
-                            restored_path: None,
-                            restored_item_id: None,
-                        },
-                    );
-                }
+                let _ = journal::append_record(
+                    dir,
+                    &JournalRecord {
+                        item_id: journal::new_item_id(),
+                        session_id: session_id.clone(),
+                        timestamp: journal::now_rfc3339(),
+                        action_kind: "recycle_file".to_string(),
+                        original_path: p.to_string(),
+                        size: 0,
+                        mtime: None,
+                        plan_id: plan_id.map(str::to_string),
+                        result: "blocked".to_string(),
+                        error: Some(err_msg.clone()),
+                        restored_path: None,
+                        restored_item_id: None,
+                    },
+                );
                 results.push(json!({
                     "path": p,
                     "ok": false,
@@ -480,7 +505,7 @@ pub fn recycle_paths_with_journal(
         };
         let canon_str = target.canonical_path.to_string_lossy().to_string();
         let before_ts = journal::now_rfc3339();
-        match with_receipt_classified(data_dir, "recycle", &canon_str, || {
+        match with_receipt_classified(Some(dir), "recycle", &canon_str, || {
             if let Err(err) = recycle_canonical_target(&target) {
                 return Err(if target_still_intact(&target) {
                     EffectError::CleanAbort(err)
@@ -488,9 +513,6 @@ pub fn recycle_paths_with_journal(
                     EffectError::Uncertain(err)
                 });
             }
-            let dir = data_dir.ok_or_else(|| {
-                EffectError::Uncertain("A data directory is required for the journal".to_string())
-            })?;
             journal::append_record(
                 dir,
                 &JournalRecord {
@@ -526,25 +548,23 @@ pub fn recycle_paths_with_journal(
             }
             Err(e) => {
                 failed_count += 1;
-                if let Some(dir) = data_dir {
-                    let _ = journal::append_record(
-                        dir,
-                        &JournalRecord {
-                            item_id: journal::new_item_id(),
-                            session_id: session_id.clone(),
-                            timestamp: journal::now_rfc3339(),
-                            action_kind: kind.to_string(),
-                            original_path: canon_str,
-                            size: sz,
-                            mtime: target.mtime_secs,
-                            plan_id: plan_id.map(str::to_string),
-                            result: "error".to_string(),
-                            error: Some(e.clone()),
-                            restored_path: None,
-                            restored_item_id: None,
-                        },
-                    );
-                }
+                let _ = journal::append_record(
+                    dir,
+                    &JournalRecord {
+                        item_id: journal::new_item_id(),
+                        session_id: session_id.clone(),
+                        timestamp: journal::now_rfc3339(),
+                        action_kind: kind.to_string(),
+                        original_path: canon_str,
+                        size: sz,
+                        mtime: target.mtime_secs,
+                        plan_id: plan_id.map(str::to_string),
+                        result: "error".to_string(),
+                        error: Some(e.clone()),
+                        restored_path: None,
+                        restored_item_id: None,
+                    },
+                );
                 results.push(json!({
                     "path": p,
                     "ok": false,
@@ -574,4 +594,44 @@ pub fn recycle_paths_with_journal(
         "measured_freed_mb": measured_freed_mb,
         "results": results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_paths_without_data_dir_fails_before_mutating_target() {
+        let root = env::temp_dir().join(format!(
+            "atlas_recycle_nodir_{}_{}",
+            std::process::id(),
+            journal::new_item_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("keep_intact.tmp");
+        fs::write(&file, b"must not be recycled when data_dir is None").unwrap();
+        let path_str = file.to_string_lossy().to_string();
+
+        let res1 = recycle_paths(std::slice::from_ref(&path_str));
+        assert_eq!(res1["moved_count"], 0);
+        assert_eq!(res1["failed_count"], 1);
+        assert!(res1["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("data directory"));
+        assert!(
+            file.exists(),
+            "recycle_paths must never recycle when data_dir is None"
+        );
+
+        let res2 = recycle_paths_with_data_dir(std::slice::from_ref(&path_str), None);
+        assert_eq!(res2["moved_count"], 0);
+        assert_eq!(res2["failed_count"], 1);
+        assert!(
+            file.exists(),
+            "recycle_paths_with_data_dir(..., None) must leave file intact"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

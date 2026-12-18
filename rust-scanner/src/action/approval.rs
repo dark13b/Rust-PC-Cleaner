@@ -1,6 +1,8 @@
 use super::plan_types::{PlanEvidence, PlannedItem, StoredPlan};
 use super::PLAN_TTL;
-use crate::safety::{check_deletable_with_context, SafetyContext};
+use crate::safety::{
+    check_deletable_for_permanent_delete, check_deletable_with_context, SafetyContext,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -133,7 +135,12 @@ impl StoredPlan {
                 "Invalid confirmation challenge for this Danger Mode plan.",
             ));
         }
-        self.approve(requested_plan_id, item_ids, PlanRoute::DangerDelete, data_dir)
+        self.approve(
+            requested_plan_id,
+            item_ids,
+            PlanRoute::DangerDelete,
+            data_dir,
+        )
     }
 
     pub fn approve(
@@ -266,9 +273,7 @@ impl ApprovedSelection {
                     proof,
                     matches!(
                         action,
-                        Action::RecycleDirectory
-                            | Action::Compress
-                            | Action::DangerDeleteDirectory
+                        Action::RecycleDirectory | Action::Compress | Action::DangerDeleteDirectory
                     ),
                 )
             })
@@ -284,7 +289,12 @@ impl ApprovedSelection {
         let policy = ctx
             .policy
             .as_ref()
-            .expect("operation context loads policy")
+            .ok_or_else(|| {
+                error(
+                    "INVALID_SAFETY_POLICY",
+                    "Safety policy was not loaded in context",
+                )
+            })?
             .as_ref()
             .map_err(|msg| error("INVALID_SAFETY_POLICY", msg.clone()))?;
         if policy.revision != self.policy_revision {
@@ -335,6 +345,14 @@ fn live_block(
             if !proof.matches_live_path(item, expected_dir) {
                 return Some("Target identity, type, size, or modification time changed; build a new preview".to_string());
             }
+            if matches!(
+                action,
+                Action::DangerDeleteFile | Action::DangerDeleteDirectory
+            ) {
+                return check_deletable_for_permanent_delete(Path::new(&item.target), ctx)
+                    .err()
+                    .map(|reason| reason.message);
+            }
             if !matches!(action, Action::Compress) {
                 return check_deletable_with_context(Path::new(&item.target), ctx)
                     .err()
@@ -342,15 +360,14 @@ fn live_block(
             }
         }
         Action::RemoveWorktree | Action::DeleteBranch => {
-            let (repo, target) = item
-                .target
-                .split_once("||")
-                .expect("validated action target");
-            let policy = ctx
-                .policy
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .expect("loaded policy");
+            let Some((repo, target)) = item.target.split_once("||") else {
+                return Some(
+                    "Invalid git action target format (missing '||' separator)".to_string(),
+                );
+            };
+            let Some(policy) = ctx.policy.as_ref().and_then(|result| result.as_ref().ok()) else {
+                return Some("Safety policy could not be verified".to_string());
+            };
             for path in [repo, target]
                 .into_iter()
                 .take(if matches!(action, Action::DeleteBranch) {
@@ -402,7 +419,9 @@ pub fn execute_approved_selection(selection: ApprovedSelection) -> Value {
         .map(|(item, proof, action)| (item.id.as_str(), (proof, *action)))
         .collect();
     let check_immediate = |item: &PlannedItem| {
-        let (proof, action) = evidence[item.id.as_str()];
+        let Some(&(proof, action)) = evidence.get(item.id.as_str()) else {
+            return Some("Missing approval evidence for plan item".to_string());
+        };
         let directory = match action {
             Action::RecycleFile | Action::RecycleDuplicate | Action::DangerDeleteFile => {
                 Some(false)

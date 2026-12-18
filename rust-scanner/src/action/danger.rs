@@ -1,27 +1,28 @@
 use super::approval::ApprovedSelection;
 use super::duplicate_proof::{attach_proofs, RecycleLock, RecycleScope};
 use super::plan_types::{load_json, PlannedItem};
-use super::receipts::{with_receipt_classified, EffectError};
+use super::receipts::{self, with_receipt_classified_outcome, EffectError, OperationState};
 use crate::journal::{self, JournalRecord};
 use crate::safety::{
-    check_deletable_with_context, normalize_path_lower, CanonicalTarget, SafetyContext,
-    MAX_DIR_WALK_ENTRIES,
+    check_deletable_for_permanent_delete, normalize_path_lower, to_win32_path, to_win32_wide_null,
+    CanonicalTarget, SafetyContext, MAX_DIR_WALK_ENTRIES,
 };
 use serde_json::{json, Value};
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 
 /// Returns the required typed confirmation phrase for a Danger Mode batch of `count` items.
@@ -51,10 +52,6 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
 fn final_path_from_handle(handle: HANDLE) -> Result<String, EffectError> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
     let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
@@ -65,9 +62,8 @@ fn final_path_from_handle(handle: HANDLE) -> Result<String, EffectError> {
         )));
     }
     let mut buf = vec![0u16; (needed as usize) + 1];
-    let written = unsafe {
-        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags)
-    };
+    let written =
+        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
     if written == 0 || (written as usize) >= buf.len() {
         return Err(EffectError::CleanAbort(format!(
             "GetFinalPathNameByHandleW failed to resolve canonical path: {}",
@@ -89,23 +85,27 @@ fn final_path_from_handle(handle: HANDLE) -> Result<String, EffectError> {
 /// non-reparse, exact `expect_dir`, optional `(volume_serial, file_index)` identity, AND that
 /// the opened handle's canonical path stays within `allowed_root` (defeating intermediate
 /// directory junction TOCTOU swaps), then marks it for deletion via
-/// `SetFileInformationByHandle(FileDispositionInfo)`.
+/// `SetFileInformationByHandle(FileDispositionInfoEx / FileDispositionInfo)`, cleanly handling
+/// `FILE_ATTRIBUTE_READONLY` on the verified handle.
 fn delete_handle_verified(
     path: &Path,
     expect_dir: bool,
     expected_identity: Option<(u32, u64)>,
     allowed_root: &Path,
 ) -> Result<(), EffectError> {
-    let wide = to_wide_null(path.as_os_str());
+    let wide = to_win32_wide_null(path);
     let flags = if expect_dir {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
     } else {
         FILE_FLAG_OPEN_REPARSE_POINT
     };
-    let handle = unsafe {
+    // Request FILE_WRITE_ATTRIBUTES as well so we can clear FILE_ATTRIBUTE_READONLY on the same
+    // verified handle if FileDispositionInfoEx is unavailable; fall back to DELETE | FILE_READ_ATTRIBUTES
+    // if an ACL denies FILE_WRITE_ATTRIBUTES.
+    let mut handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            DELETE | FILE_READ_ATTRIBUTES,
+            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -113,6 +113,21 @@ fn delete_handle_verified(
             std::ptr::null_mut(),
         )
     };
+    let mut has_write_attrs = true;
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        has_write_attrs = false;
+        handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+    }
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(EffectError::CleanAbort(format!(
             "Target vanished or inaccessible before deletion: {}",
@@ -163,6 +178,56 @@ fn delete_handle_verified(
         )));
     }
 
+    let is_readonly = (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if is_readonly {
+        // First try FileDispositionInfoEx with FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        // (Windows 10 1809+ NTFS), which deletes read-only items directly on the verified handle.
+        let disp_ex = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        let ok_ex = unsafe {
+            SetFileInformationByHandle(
+                handle.0,
+                FileDispositionInfoEx,
+                (&disp_ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if ok_ex != 0 {
+            return Ok(());
+        }
+
+        // Fallback: clear FILE_ATTRIBUTE_READONLY on the same verified handle via FileBasicInfo
+        // (zero timestamps tell NTFS to leave existing timestamps unchanged), then delete.
+        if has_write_attrs {
+            let mut new_attrs = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY;
+            if new_attrs == 0 {
+                new_attrs = FILE_ATTRIBUTE_NORMAL;
+            }
+            let basic = FILE_BASIC_INFO {
+                CreationTime: 0,
+                LastAccessTime: 0,
+                LastWriteTime: 0,
+                ChangeTime: 0,
+                FileAttributes: new_attrs,
+            };
+            let cleared = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileBasicInfo,
+                    (&basic as *const FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            if cleared == 0 {
+                return Err(EffectError::CleanAbort(format!(
+                    "Cannot clear FILE_ATTRIBUTE_READONLY before deletion: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        }
+    }
+
     let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -186,7 +251,7 @@ fn delete_handle_verified(
 /// rejecting reparse points, VCS metadata, and identity/type swaps.
 fn remove_dir_tree_handle_verified(target: &CanonicalTarget) -> Result<(), EffectError> {
     // 1. Verify root handle identity and non-reparse before traversing.
-    let wide = to_wide_null(target.canonical_path.as_os_str());
+    let wide = to_win32_wide_null(&target.canonical_path);
     let root_handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -245,10 +310,9 @@ fn remove_dir_tree_handle_verified(target: &CanonicalTarget) -> Result<(), Effec
                 MAX_DIR_WALK_ENTRIES
             )));
         }
-        let rd = fs::read_dir(&dir).map_err(|e| {
+        let rd = fs::read_dir(to_win32_path(&dir)).map_err(|e| {
             EffectError::CleanAbort(format!("Cannot read directory '{}': {}", dir.display(), e))
         })?;
-        dirs_post_order.push(dir);
         for entry_res in rd {
             walked_entries = walked_entries.saturating_add(1);
             if walked_entries > MAX_DIR_WALK_ENTRIES {
@@ -259,7 +323,7 @@ fn remove_dir_tree_handle_verified(target: &CanonicalTarget) -> Result<(), Effec
             }
             let entry = entry_res
                 .map_err(|e| EffectError::CleanAbort(format!("Cannot read entry: {}", e)))?;
-            let child = entry.path();
+            let child = dir.join(entry.file_name());
             let fname_l = entry.file_name().to_string_lossy().to_lowercase();
             if matches!(fname_l.as_str(), ".git" | ".hg" | ".svn") {
                 return Err(EffectError::CleanAbort(format!(
@@ -267,7 +331,7 @@ fn remove_dir_tree_handle_verified(target: &CanonicalTarget) -> Result<(), Effec
                     child.display()
                 )));
             }
-            let meta = fs::symlink_metadata(&child).map_err(|e| {
+            let meta = fs::symlink_metadata(to_win32_path(&child)).map_err(|e| {
                 EffectError::CleanAbort(format!("Cannot stat '{}': {}", child.display(), e))
             })?;
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -282,14 +346,13 @@ fn remove_dir_tree_handle_verified(target: &CanonicalTarget) -> Result<(), Effec
                 files_to_delete.push(child);
             }
         }
+        dirs_post_order.push(dir);
     }
 
     // 3. Unlink files via handle (first mutation starts here -> subsequent errors are Uncertain).
     let mut any_mutated = false;
     for file_path in files_to_delete {
-        if let Err(err) =
-            delete_handle_verified(&file_path, false, None, &target.canonical_path)
-        {
+        if let Err(err) = delete_handle_verified(&file_path, false, None, &target.canonical_path) {
             let msg = match err {
                 EffectError::CleanAbort(m) | EffectError::Uncertain(m) => m,
             };
@@ -402,10 +465,12 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
         });
     }
 
-    if let Err(err) = journal::reserve_plan_execution(&data_dir, &plan_id) {
+    // Fail closed BEFORE mutating any target if the audit journal cannot be written.
+    if let Err(err) = journal::verify_audit_writable(&data_dir) {
         return json!({
             "ok": false,
             "session_id": session_id,
+            "plan_id": plan_id,
             "permanent": true,
             "irreversible": true,
             "deleted_count": 0,
@@ -413,18 +478,82 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
             "freed_bytes": 0,
             "total_freed_mb": 0.0,
             "results": [],
-            "error": format!("Plan execution reservation failed: {}", err),
-            "code": "PLAN_ALREADY_EXECUTED",
+            "error": format!("Audit storage unavailable (fail-closed, zero files deleted): {}", err),
+            "code": "AUDIT_STORAGE_UNAVAILABLE",
         });
     }
+
+    let operation_record = match journal::reserve_plan_execution(&data_dir, &plan_id) {
+        Ok(()) => {
+            match receipts::record_operation_in_flight(&data_dir, &plan_id, "danger_delete") {
+                Ok(rec) => rec,
+                Err(err) => {
+                    return json!({
+                        "ok": false,
+                        "session_id": session_id,
+                        "plan_id": plan_id,
+                        "permanent": true,
+                        "irreversible": true,
+                        "deleted_count": 0,
+                        "failed_count": 1,
+                        "freed_bytes": 0,
+                        "total_freed_mb": 0.0,
+                        "results": [],
+                        "error": format!("Operation state storage unavailable (fail-closed, zero files deleted): {}", err),
+                        "code": "AUDIT_STORAGE_UNAVAILABLE",
+                    });
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if let Some(recorded) = receipts::lookup_recorded_operation_result(&data_dir, &plan_id)
+            {
+                return recorded;
+            }
+            return json!({
+                "ok": false,
+                "session_id": session_id,
+                "plan_id": plan_id,
+                "permanent": true,
+                "irreversible": true,
+                "deleted_count": 0,
+                "failed_count": 1,
+                "freed_bytes": 0,
+                "total_freed_mb": 0.0,
+                "results": [],
+                "error": format!("Plan execution reservation failed: {}", err),
+                "code": "PLAN_ALREADY_EXECUTED",
+            });
+        }
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "session_id": session_id,
+                "plan_id": plan_id,
+                "permanent": true,
+                "irreversible": true,
+                "deleted_count": 0,
+                "failed_count": 1,
+                "freed_bytes": 0,
+                "total_freed_mb": 0.0,
+                "results": [],
+                "error": format!("Audit reservation storage unavailable (fail-closed, zero files deleted): {}", err),
+                "code": "AUDIT_STORAGE_UNAVAILABLE",
+            });
+        }
+    };
 
     let safety_ctx = SafetyContext::for_data_dir(Some(&data_dir));
     let items = match selection.revalidate(&safety_ctx) {
         Ok(items) => items,
         Err(err) => {
-            return json!({
+            let resp = json!({
                 "ok": false,
                 "session_id": session_id,
+                "plan_id": plan_id,
+                "operation_id": operation_record.operation_id,
+                "operation_state": "aborted_clean",
+                "replayed": false,
                 "permanent": true,
                 "irreversible": true,
                 "deleted_count": 0,
@@ -435,15 +564,27 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
                 "error": err.message,
                 "code": err.code,
             });
+            let _ = receipts::record_operation_outcome(
+                &data_dir,
+                &operation_record,
+                OperationState::AbortedClean,
+                Some(resp.clone()),
+                Some(err.message),
+            );
+            return resp;
         }
     };
 
     let _lock = match RecycleLock::acquire() {
         Ok(l) => l,
         Err(msg) => {
-            return json!({
+            let resp = json!({
                 "ok": false,
                 "session_id": session_id,
+                "plan_id": plan_id,
+                "operation_id": operation_record.operation_id,
+                "operation_state": "aborted_clean",
+                "replayed": false,
                 "permanent": true,
                 "irreversible": true,
                 "deleted_count": 0,
@@ -453,6 +594,14 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
                 "results": [],
                 "error": msg,
             });
+            let _ = receipts::record_operation_outcome(
+                &data_dir,
+                &operation_record,
+                OperationState::AbortedClean,
+                Some(resp.clone()),
+                Some(msg),
+            );
+            return resp;
         }
     };
 
@@ -462,6 +611,7 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
     let mut deleted_count = 0usize;
     let mut failed_count = 0usize;
     let mut freed_bytes: u64 = 0;
+    let mut has_uncertain = false;
     let mut results = Vec::with_capacity(items.len());
 
     for item in items {
@@ -507,7 +657,7 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
             continue;
         }
 
-        let target = match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+        let target = match check_deletable_for_permanent_delete(Path::new(&p), &safety_ctx) {
             Ok(t) => t,
             Err(block_reason) => {
                 failed_count += 1;
@@ -543,8 +693,12 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
         };
 
         let duplicate_guard = if let Some(ref proof) = item.duplicate_proof {
-            match proof.verify_live(&p, &target.canonical_path, &duplicate_report, &duplicate_scope)
-            {
+            match proof.verify_live(
+                &p,
+                &target.canonical_path,
+                &duplicate_report,
+                &duplicate_scope,
+            ) {
                 Ok(handles) => Some(handles),
                 Err(msg) => {
                     failed_count += 1;
@@ -582,11 +736,16 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
 
         let sz = target.size_bytes;
         let canon_str = target.canonical_path.to_string_lossy().to_string();
-        let del_res = with_receipt_classified(
+        let del_res = with_receipt_classified_outcome(
             Some(&data_dir),
             "permanent_delete",
             &canon_str,
             || {
+                journal::verify_audit_writable(&data_dir).map_err(|e| {
+                    EffectError::CleanAbort(format!(
+                        "Audit journal unavailable before permanent deletion (fail-closed): {e}"
+                    ))
+                })?;
                 delete_canonical_target_permanently(&target)?;
                 journal::append_permanent_delete_audit(
                     &data_dir,
@@ -628,7 +787,11 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
                     "freed_mb": mb,
                 }));
             }
-            Err(e) => {
+            Err(err) => {
+                if matches!(err, EffectError::Uncertain(_)) {
+                    has_uncertain = true;
+                }
+                let e = err.into_message();
                 failed_count += 1;
                 let _ = journal::append_permanent_delete_audit(
                     &data_dir,
@@ -660,10 +823,23 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
     }
 
     let freed_mb = ((freed_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0;
-    json!({
-        "ok": failed_count == 0,
+    let final_state = if has_uncertain {
+        OperationState::Uncertain
+    } else {
+        OperationState::Completed
+    };
+    let state_str = if has_uncertain {
+        "uncertain"
+    } else {
+        "completed"
+    };
+    let mut response = json!({
+        "ok": failed_count == 0 && !has_uncertain,
         "session_id": session_id,
         "plan_id": plan_id,
+        "operation_id": operation_record.operation_id,
+        "operation_state": state_str,
+        "replayed": false,
         "permanent": true,
         "irreversible": true,
         "deleted_count": deleted_count,
@@ -671,7 +847,29 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
         "freed_bytes": freed_bytes,
         "total_freed_mb": freed_mb,
         "results": results,
-    })
+    });
+    let err_note = has_uncertain.then(|| {
+        "One or more permanent deletions ended in an uncertain state; inspect active receipts"
+            .to_string()
+    });
+    if let Err(persist_err) = receipts::record_operation_outcome(
+        &data_dir,
+        &operation_record,
+        final_state,
+        Some(response.clone()),
+        err_note,
+    ) {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("operation_state".to_string(), json!("uncertain"));
+            obj.insert(
+                "error".to_string(),
+                json!(format!(
+                    "Permanent delete completed but durable operation result could not be saved: {persist_err}"
+                )),
+            );
+        }
+    }
+    response
 }
 
 /// Executes Danger Mode permanent deletion (bypassing Recycle Bin) AFTER enforcing:
@@ -723,6 +921,23 @@ pub fn permanent_delete_paths_with_journal(
         });
     }
 
+    // Fail closed BEFORE mutating any target if audit storage cannot be written.
+    if let Err(err) = journal::verify_audit_writable(data_dir) {
+        return json!({
+            "ok": false,
+            "session_id": session_id,
+            "permanent": true,
+            "irreversible": true,
+            "deleted_count": 0,
+            "failed_count": paths.len(),
+            "freed_bytes": 0,
+            "total_freed_mb": 0.0,
+            "results": [],
+            "error": format!("Audit storage unavailable (fail-closed, zero files deleted): {}", err),
+            "code": "AUDIT_STORAGE_UNAVAILABLE",
+        });
+    }
+
     let _lock = match RecycleLock::acquire() {
         Ok(l) => l,
         Err(msg) => {
@@ -750,8 +965,9 @@ pub fn permanent_delete_paths_with_journal(
         .enumerate()
         .map(|(i, raw)| {
             let p = raw.trim().to_string();
-            let exists = Path::new(&p).exists();
-            let is_dir = Path::new(&p).is_dir();
+            let meta_opt = fs::symlink_metadata(to_win32_path(Path::new(&p))).ok();
+            let exists = meta_opt.is_some();
+            let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
             PlannedItem {
                 id: format!("DNG-{}", i + 1),
                 kind: if is_dir {
@@ -813,7 +1029,7 @@ pub fn permanent_delete_paths_with_journal(
             continue;
         }
 
-        let target = match check_deletable_with_context(Path::new(&p), &safety_ctx) {
+        let target = match check_deletable_for_permanent_delete(Path::new(&p), &safety_ctx) {
             Ok(t) => t,
             Err(block_reason) => {
                 failed_count += 1;
@@ -848,8 +1064,12 @@ pub fn permanent_delete_paths_with_journal(
         };
 
         let duplicate_guard = if let Some(ref proof) = item.duplicate_proof {
-            match proof.verify_live(&p, &target.canonical_path, &duplicate_report, &duplicate_scope)
-            {
+            match proof.verify_live(
+                &p,
+                &target.canonical_path,
+                &duplicate_report,
+                &duplicate_scope,
+            ) {
                 Ok(handles) => Some(handles),
                 Err(msg) => {
                     failed_count += 1;
@@ -886,11 +1106,13 @@ pub fn permanent_delete_paths_with_journal(
 
         let sz = target.size_bytes;
         let canon_str = target.canonical_path.to_string_lossy().to_string();
-        let del_res = with_receipt_classified(
-            Some(data_dir),
-            "permanent_delete",
-            &canon_str,
-            || {
+        let del_res =
+            with_receipt_classified_outcome(Some(data_dir), "permanent_delete", &canon_str, || {
+                journal::verify_audit_writable(data_dir).map_err(|e| {
+                    EffectError::CleanAbort(format!(
+                        "Audit journal unavailable before permanent deletion (fail-closed): {e}"
+                    ))
+                })?;
                 delete_canonical_target_permanently(&target)?;
                 journal::append_permanent_delete_audit(
                     data_dir,
@@ -915,8 +1137,8 @@ pub fn permanent_delete_paths_with_journal(
                         "Permanent delete completed but audit journal could not be persisted: {e}"
                     ))
                 })
-            },
-        );
+            })
+            .map_err(EffectError::into_message);
         drop(duplicate_guard);
 
         match del_res {
@@ -1039,6 +1261,197 @@ mod tests {
 
         // Remove junction itself before removing temp tree.
         let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn danger_mode_deletes_readonly_file_and_readonly_dir_tree_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_danger_ro_{}_{}",
+            std::process::id(),
+            journal::new_item_id()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let settings = crate::settings::AtlasSettings {
+            danger_mode_enabled: true,
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        // 1. Standalone read-only temp file
+        let ro_file = root.join("readonly_cache.tmp");
+        fs::write(&ro_file, b"read-only cache payload").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+        assert!(fs::metadata(&ro_file).unwrap().permissions().readonly());
+
+        // 2. Directory tree containing a read-only file
+        let ro_dir = root.join("readonly_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let nested_ro = ro_dir.join("locked_attr.obj");
+        fs::write(&nested_ro, b"nested read-only object").unwrap();
+        let mut perms2 = fs::metadata(&nested_ro).unwrap().permissions();
+        perms2.set_readonly(true);
+        fs::set_permissions(&nested_ro, perms2).unwrap();
+
+        // Even with Recycle Bin unavailable (capacity 0), Danger Mode must succeed!
+        let _zero_bin = crate::safety::bin_fixture::capacity(0);
+        let paths = vec![
+            ro_file.to_string_lossy().to_string(),
+            ro_dir.to_string_lossy().to_string(),
+        ];
+        let (stored, body) =
+            crate::action::build_danger_delete_plan(&paths, &data_dir).expect("danger plan");
+        assert_eq!(body["executable_count"], 2, "plan body: {body}");
+        let challenge = body["challenge_code"].as_str().unwrap().to_string();
+        let item_ids: Vec<String> = stored.items.iter().map(|i| i.id.clone()).collect();
+        let approval = stored
+            .approve_danger(stored.plan_id(), &item_ids, &challenge, &data_dir)
+            .expect("approve danger");
+        let exec = execute_approved_danger_delete(approval, Some("readonly test"));
+        assert_eq!(exec["ok"], true, "exec: {exec}");
+        assert_eq!(exec["deleted_count"], 2);
+        assert!(!ro_file.exists(), "read-only file must be deleted");
+        assert!(!ro_dir.exists(), "dir with read-only file must be deleted");
+
+        // Idempotent replay of the exact same approved plan returns the recorded outcome without re-executing
+        let replay_approval = stored
+            .approve_danger(stored.plan_id(), &item_ids, &challenge, &data_dir)
+            .expect("re-approve for replay test");
+        let replayed = execute_approved_danger_delete(replay_approval, Some("replay test"));
+        assert_eq!(replayed["replayed"], true, "replayed: {replayed}");
+        assert_eq!(replayed["operation_state"], "completed");
+        assert_eq!(replayed["deleted_count"], 2);
+        assert_eq!(replayed["operation_id"], stored.plan_id());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn danger_mode_fails_closed_with_zero_deletions_when_audit_storage_is_unwritable() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_danger_audit_fail_{}_{}",
+            std::process::id(),
+            journal::new_item_id()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let settings = crate::settings::AtlasSettings {
+            danger_mode_enabled: true,
+            ..Default::default()
+        };
+        crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+        let target_a = root.join("must_survive_a.tmp");
+        let target_b = root.join("must_survive_b.tmp");
+        let target_c = root.join("must_survive_c.tmp");
+        fs::write(&target_a, b"precious-a").unwrap();
+        fs::write(&target_b, b"precious-b").unwrap();
+        fs::write(&target_c, b"precious-c").unwrap();
+
+        // Case 1: journal.jsonl is blocked by a directory -> verify_audit_writable fails BEFORE any deletion
+        let journal_blocker = data_dir.join(journal::JOURNAL_FILENAME);
+        fs::create_dir_all(&journal_blocker).unwrap();
+        let p_a = target_a.to_string_lossy().to_string();
+        let (stored_a, body_a) =
+            crate::action::build_danger_delete_plan(std::slice::from_ref(&p_a), &data_dir)
+                .expect("plan a");
+        let chal_a = body_a["challenge_code"].as_str().unwrap().to_string();
+        let ids_a = vec![stored_a.items[0].id.clone()];
+        let sel_a = stored_a
+            .approve_danger(stored_a.plan_id(), &ids_a, &chal_a, &data_dir)
+            .expect("approve a");
+        let res_a = execute_approved_danger_delete(sel_a, Some("audit fail test"));
+        assert_eq!(res_a["ok"], false, "{res_a}");
+        assert_eq!(res_a["deleted_count"], 0);
+        assert_eq!(res_a["code"], "AUDIT_STORAGE_UNAVAILABLE");
+        assert!(
+            target_a.exists(),
+            "target_a MUST survive when journal.jsonl is unwritable"
+        );
+
+        let direct_a = permanent_delete_paths_with_journal(
+            std::slice::from_ref(&p_a),
+            &data_dir,
+            Some("direct audit fail"),
+            None,
+        );
+        assert_eq!(direct_a["ok"], false, "{direct_a}");
+        assert_eq!(direct_a["deleted_count"], 0);
+        assert_eq!(direct_a["code"], "AUDIT_STORAGE_UNAVAILABLE");
+        assert!(
+            target_a.exists(),
+            "target_a MUST survive direct call when journal.jsonl is unwritable"
+        );
+        fs::remove_dir_all(&journal_blocker).unwrap();
+
+        // Case 2: operation-receipts directory is blocked by a regular file -> receipt creation fails BEFORE deletion
+        let receipt_blocker = data_dir.join("operation-receipts");
+        fs::write(&receipt_blocker, b"not a directory").unwrap();
+        let p_b = target_b.to_string_lossy().to_string();
+        let (stored_b, body_b) =
+            crate::action::build_danger_delete_plan(std::slice::from_ref(&p_b), &data_dir)
+                .expect("plan b");
+        let chal_b = body_b["challenge_code"].as_str().unwrap().to_string();
+        let ids_b = vec![stored_b.items[0].id.clone()];
+        let sel_b = stored_b
+            .approve_danger(stored_b.plan_id(), &ids_b, &chal_b, &data_dir)
+            .expect("approve b");
+        let res_b = execute_approved_danger_delete(sel_b, Some("receipt fail test"));
+        assert_eq!(res_b["ok"], false, "{res_b}");
+        assert_eq!(res_b["deleted_count"], 0);
+        assert!(
+            target_b.exists(),
+            "target_b MUST survive when operation-receipts cannot be created"
+        );
+        fs::remove_file(&receipt_blocker).unwrap();
+
+        // Case 3: operation-results directory is blocked by a regular file -> fails BEFORE any deletion
+        let results_blocker = data_dir.join("operation-results");
+        let _ = fs::remove_dir_all(&results_blocker);
+        fs::write(&results_blocker, b"not a directory").unwrap();
+        let p_c = target_c.to_string_lossy().to_string();
+        let (stored_c, body_c) =
+            crate::action::build_danger_delete_plan(std::slice::from_ref(&p_c), &data_dir)
+                .expect("plan c");
+        let chal_c = body_c["challenge_code"].as_str().unwrap().to_string();
+        let ids_c = vec![stored_c.items[0].id.clone()];
+        let sel_c = stored_c
+            .approve_danger(stored_c.plan_id(), &ids_c, &chal_c, &data_dir)
+            .expect("approve c");
+        let res_c = execute_approved_danger_delete(sel_c, Some("results fail test"));
+        assert_eq!(res_c["ok"], false, "{res_c}");
+        assert_eq!(res_c["deleted_count"], 0);
+        assert_eq!(res_c["code"], "AUDIT_STORAGE_UNAVAILABLE");
+        assert!(
+            target_c.exists(),
+            "target_c MUST survive when operation-results cannot be created"
+        );
+        fs::remove_file(&results_blocker).unwrap();
+
+        // Case 4: execution-reservations directory is blocked by a regular file -> fails BEFORE deletion
+        let resv_blocker = data_dir.join("execution-reservations");
+        let _ = fs::remove_dir_all(&resv_blocker);
+        fs::write(&resv_blocker, b"not a directory").unwrap();
+        let (stored_d, body_d) =
+            crate::action::build_danger_delete_plan(std::slice::from_ref(&p_c), &data_dir)
+                .expect("plan d");
+        let chal_d = body_d["challenge_code"].as_str().unwrap().to_string();
+        let ids_d = vec![stored_d.items[0].id.clone()];
+        let sel_d = stored_d
+            .approve_danger(stored_d.plan_id(), &ids_d, &chal_d, &data_dir)
+            .expect("approve d");
+        let res_d = execute_approved_danger_delete(sel_d, Some("reservation fail test"));
+        assert_eq!(res_d["ok"], false, "{res_d}");
+        assert_eq!(res_d["deleted_count"], 0);
+        assert_eq!(res_d["code"], "AUDIT_STORAGE_UNAVAILABLE");
+        assert!(
+            target_c.exists(),
+            "target_c MUST survive when execution-reservations cannot be created"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

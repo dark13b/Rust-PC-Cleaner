@@ -11,7 +11,10 @@ use super::prompt_parser::{
 };
 use super::recycle::is_allowlisted_cache_dir;
 use super::PLAN_TTL;
-use crate::safety::{check_deletable_with_context, SafetyContext};
+use crate::safety::{
+    check_deletable_for_permanent_delete, check_deletable_with_context, to_win32_path,
+    SafetyContext,
+};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -46,7 +49,10 @@ pub fn build_duplicate_recycle_plan(
 
 /// Builds a two-step server-side Danger Mode permanent-deletion plan with `PathEvidence`,
 /// `DuplicateProof`, `check_deletable_with_context`, and a random CSPRNG per-plan challenge token.
-pub fn build_danger_delete_plan(paths: &[String], data_dir: &Path) -> Result<(StoredPlan, Value), String> {
+pub fn build_danger_delete_plan(
+    paths: &[String],
+    data_dir: &Path,
+) -> Result<(StoredPlan, Value), String> {
     let policy = crate::settings::SafetyPolicy::load(data_dir)?;
     if !policy.settings.danger_mode_enabled {
         return Err(
@@ -73,12 +79,12 @@ pub fn build_danger_delete_plan(paths: &[String], data_dir: &Path) -> Result<(St
     for (idx, raw) in paths.iter().enumerate() {
         let p = raw.trim().to_string();
         let path_obj = Path::new(&p);
-        let meta_opt = fs::symlink_metadata(path_obj).ok();
+        let meta_opt = fs::symlink_metadata(to_win32_path(path_obj)).ok();
         let exists = meta_opt.is_some();
         let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
         let (size_mb, blocked, excluded_by_rule) =
-            match check_deletable_with_context(path_obj, &safety_ctx) {
+            match check_deletable_for_permanent_delete(path_obj, &safety_ctx) {
                 Ok(target) => (
                     ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
                     None,
@@ -112,7 +118,8 @@ pub fn build_danger_delete_plan(paths: &[String], data_dir: &Path) -> Result<(St
             label,
             target: p,
             size_mb,
-            reason: "Danger Mode permanent deletion (irreversible, bypasses Recycle Bin)".to_string(),
+            reason: "Danger Mode permanent deletion (irreversible, bypasses Recycle Bin)"
+                .to_string(),
             risk: "advanced".to_string(),
             category: "Danger Mode".to_string(),
             excluded_by_rule,
@@ -171,8 +178,9 @@ fn build_recycle_plan(
     for (idx, raw) in paths.iter().enumerate() {
         let p = raw.trim().to_string();
         let path_obj = Path::new(&p);
-        let exists = path_obj.exists();
-        let is_dir = path_obj.is_dir();
+        let meta_opt = fs::symlink_metadata(to_win32_path(path_obj)).ok();
+        let exists = meta_opt.is_some();
+        let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
         let (size_mb, blocked, excluded_by_rule) =
             match check_deletable_with_context(path_obj, &safety_ctx) {
@@ -943,11 +951,9 @@ pub(crate) fn build_section_plan_with_minimum_age(
         matches_size(item.size_mb)
             && (section_uses_scanned_age
                 || age_filter.is_none_or(|(comparison, days)| {
-                    age_target_for(item)
-                        .is_none_or(|p| {
-                            file_age_days(None, p)
-                                .is_some_and(|age| comparison.matches(age, days))
-                        })
+                    age_target_for(item).is_none_or(|p| {
+                        file_age_days(None, p).is_some_and(|age| comparison.matches(age, days))
+                    })
                 }))
     });
     let stored = StoredPlan::new(

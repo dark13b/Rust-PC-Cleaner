@@ -170,6 +170,113 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Converts a Windows path to an extended-length (`\\?\` or `\\?\UNC\`) `PathBuf` when its
+/// UTF-16 length reaches or exceeds 248 code units (below the legacy `MAX_PATH` 260 limit,
+/// matching Win32's 248-character directory path ceiling).
+///
+/// Paths already prefixed with `\\?\` or `\\.\`, relative paths, or paths containing `..`
+/// traversal segments are returned unmodified so callers' policy/traversal checks remain intact.
+pub fn to_win32_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.len() < 248 {
+        return path.to_path_buf();
+    }
+
+    // Already prefixed with \\?\ or \\.\
+    if raw.len() >= 4
+        && raw[0] == BACKSLASH
+        && raw[1] == BACKSLASH
+        && (raw[2] == QUESTION || raw[2] == DOT)
+        && raw[3] == BACKSLASH
+    {
+        return path.to_path_buf();
+    }
+
+    let unified: Vec<u16> = raw
+        .into_iter()
+        .map(|u| if u == SLASH { BACKSLASH } else { u })
+        .collect();
+
+    // Never prepend \\?\ when traversal segments exist; let safety traversal checks reject them.
+    if unified
+        .split(|&u| u == BACKSLASH)
+        .any(|seg| seg == [DOT, DOT])
+    {
+        return path.to_path_buf();
+    }
+
+    // UNC path: \\server\share\... -> \\?\UNC\server\share\...
+    if unified.len() >= 3 && unified[0] == BACKSLASH && unified[1] == BACKSLASH {
+        let rest_start = unified
+            .iter()
+            .position(|&u| u != BACKSLASH)
+            .unwrap_or(unified.len());
+        if rest_start >= unified.len() {
+            return path.to_path_buf();
+        }
+        let mut out: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let mut first = true;
+        for seg in unified[rest_start..].split(|&u| u == BACKSLASH) {
+            if seg.is_empty() || seg == [DOT] {
+                continue;
+            }
+            if !first {
+                out.push(BACKSLASH);
+            }
+            first = false;
+            out.extend_from_slice(seg);
+        }
+        return if first {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(OsString::from_wide(&out))
+        };
+    }
+
+    // Drive-letter absolute path: C:\... -> \\?\C:\...
+    if unified.len() >= 3
+        && unified[0] < 128
+        && (unified[0] as u8).is_ascii_alphabetic()
+        && unified[1] == COLON
+        && unified[2] == BACKSLASH
+    {
+        let mut out: Vec<u16> = r"\\?\".encode_utf16().collect();
+        out.push(unified[0]);
+        out.push(COLON);
+        out.push(BACKSLASH);
+        let mut first = true;
+        for seg in unified[3..].split(|&u| u == BACKSLASH) {
+            if seg.is_empty() || seg == [DOT] {
+                continue;
+            }
+            if !first {
+                out.push(BACKSLASH);
+            }
+            first = false;
+            out.extend_from_slice(seg);
+        }
+        return PathBuf::from(OsString::from_wide(&out));
+    }
+
+    path.to_path_buf()
+}
+
+/// Encodes `path` as a null-terminated UTF-16 buffer for Win32 wide APIs, automatically applying
+/// `to_win32_path` (`\\?\` / `\\?\UNC\`) when length `>= 248`.
+pub fn to_win32_wide_null(path: &Path) -> Vec<u16> {
+    let win_path = to_win32_path(path);
+    to_wide_null(win_path.as_os_str())
+}
+
 /// Normalizes a Windows path string for case-insensitive comparison:
 /// - converts `/` to `\`
 /// - strips `\\?\` or `\\.\` prefix
@@ -533,7 +640,9 @@ fn check_ai_agent_rel_parts(rel_parts: &[&str]) -> Option<BlockReason> {
 ///
 /// Only explicit `cache`, `logs`, `temp` subfolders under those roots may be cleanable (`moderate`).
 pub fn check_ai_agent_protection(norm: &str, user_home_norm: Option<&str>) -> Option<BlockReason> {
-    let homes: Vec<String> = user_home_norm.map(|h| vec![h.to_string()]).unwrap_or_default();
+    let homes: Vec<String> = user_home_norm
+        .map(|h| vec![h.to_string()])
+        .unwrap_or_default();
     check_ai_agent_protection_roots(norm, &homes, false)
 }
 
@@ -640,7 +749,7 @@ fn has_sibling_revit_master(backup_path: &Path, model_stem: &str, ext: &str) -> 
         return false;
     };
     let master = parent.join(format!("{}.{}", model_stem, ext));
-    let Ok(meta) = fs::symlink_metadata(&master) else {
+    let Ok(meta) = fs::symlink_metadata(to_win32_path(&master)) else {
         return false;
     };
     !meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
@@ -764,7 +873,7 @@ struct OpenedTargetInfo {
 /// consistent `is_dir`/`size`/`mtime`/`(volume_serial, file_index)` from that handle, and
 /// resolves its canonical DOS path via `GetFinalPathNameByHandleW`.
 fn open_and_canonicalize_non_reparse(path: &Path) -> Result<OpenedTargetInfo, BlockReason> {
-    let wide = to_wide_null(path.as_os_str());
+    let wide = to_win32_wide_null(path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -858,7 +967,7 @@ fn open_and_canonicalize_non_reparse(path: &Path) -> Result<OpenedTargetInfo, Bl
 /// Resolves the true volume mount point (e.g. `C:\` or `C:\Mounts\USB\`) via `GetVolumePathNameW`
 /// so NTFS volume mount points are checked against the mounted volume, not the host drive letter.
 pub fn resolve_volume_mount_point(path: &Path) -> Result<String, BlockReason> {
-    let wide = to_wide_null(path.as_os_str());
+    let wide = to_win32_wide_null(path);
     let mut buf = vec![0u16; wide.len().max(512)];
     let ok = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut buf) };
     if ok.is_err() {
@@ -868,8 +977,18 @@ pub fn resolve_volume_mount_point(path: &Path) -> Result<String, BlockReason> {
         ));
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let mut root = String::from_utf16_lossy(&buf[..len]);
-    if root.is_empty() || root.starts_with("\\\\") {
+    let raw_root = String::from_utf16_lossy(&buf[..len]);
+    if raw_root.is_empty() || raw_root.starts_with(r"\\?\UNC\") {
+        return Err(BlockReason::new(
+            "non_fixed_drive",
+            "UNC or non-local path is blocked — item would be permanently deleted",
+        ));
+    }
+    let mut root = raw_root
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw_root)
+        .to_string();
+    if root.is_empty() || root.starts_with("\\\\") || root.starts_with("Volume{") {
         return Err(BlockReason::new(
             "non_fixed_drive",
             "UNC or non-local path is blocked — item would be permanently deleted",
@@ -884,7 +1003,7 @@ pub fn resolve_volume_mount_point(path: &Path) -> Result<String, BlockReason> {
 /// Resolves a path to its canonical DOS path using `GetFinalPathNameByHandleW`.
 /// Resolves `..`, 8.3 short names, and ancestor junctions.
 pub fn canonicalize_with_winapi(path: &Path) -> Result<PathBuf, BlockReason> {
-    let wide = to_wide_null(path.as_os_str());
+    let wide = to_win32_wide_null(path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -1209,7 +1328,7 @@ fn verify_directory_tree_safe(
             ));
         }
 
-        let rd = fs::read_dir(&cur).map_err(|e| {
+        let rd = fs::read_dir(to_win32_path(&cur)).map_err(|e| {
             BlockReason::new(
                 "dir_unreadable",
                 format!(
@@ -1247,11 +1366,11 @@ fn verify_directory_tree_safe(
                     format!("Cannot read directory entry (fail-closed): {}", e),
                 )
             })?;
-            let child_path = entry.path();
+            let child_path = cur.join(entry.file_name());
             let child_norm = normalize_path_lower(&child_path.to_string_lossy());
             let fname_lower = entry.file_name().to_string_lossy().to_lowercase();
 
-            let meta = fs::symlink_metadata(&child_path).map_err(|e| {
+            let meta = fs::symlink_metadata(to_win32_path(&child_path)).map_err(|e| {
                 BlockReason::new(
                     "dir_entry_metadata_failed",
                     format!(
@@ -1382,6 +1501,27 @@ pub fn check_deletable_with_context(
     path: &Path,
     ctx: &SafetyContext,
 ) -> Result<CanonicalTarget, BlockReason> {
+    check_deletable_inner(path, ctx, true)
+}
+
+/// Runs ALL safety checks (protected roots, Known Folders, junctions/reparse points, VCS/Git/CAD/AI
+/// guards, project age, user exclusions, and fixed-volume checks) EXCEPT `check_recycle_bin_capacity`.
+///
+/// Reserved exclusively for Danger Mode permanent deletion so a full or disabled Recycle Bin does
+/// not block an explicitly authorized permanent deletion. Ordinary cleanup MUST always use
+/// `check_deletable_with_context`.
+pub fn check_deletable_for_permanent_delete(
+    path: &Path,
+    ctx: &SafetyContext,
+) -> Result<CanonicalTarget, BlockReason> {
+    check_deletable_inner(path, ctx, false)
+}
+
+fn check_deletable_inner(
+    path: &Path,
+    ctx: &SafetyContext,
+    require_recycle_bin: bool,
+) -> Result<CanonicalTarget, BlockReason> {
     let raw_str = path.to_string_lossy();
     let trimmed = raw_str.trim();
     if trimmed.is_empty() {
@@ -1454,7 +1594,9 @@ pub fn check_deletable_with_context(
     };
 
     // 7. Recycle Bin check (policy, SHQueryRecycleBinW, and volume max capacity)
-    check_recycle_bin_capacity(&volume_root, size_bytes)?;
+    if require_recycle_bin {
+        check_recycle_bin_capacity(&volume_root, size_bytes)?;
+    }
 
     // 8. WS4 project- and git-aware guard (dirty/unpushed/untracked git trees & build-artifact age)
     crate::project_guard::check_path_for_safety(
@@ -1809,8 +1951,9 @@ mod tests {
             r"C:\Users\OtherUser\AppData",
             r"C:\Users\OtherUser\AppData\Local",
         ] {
-            let err = check_path_syntactic(raw)
-                .unwrap_or_else(|| panic!("Expected other-user known folder '{}' to be blocked", raw));
+            let err = check_path_syntactic(raw).unwrap_or_else(|| {
+                panic!("Expected other-user known folder '{}' to be blocked", raw)
+            });
             assert_eq!(err.code, "protected_known_folder", "path={raw}");
         }
 
@@ -1854,7 +1997,11 @@ mod tests {
         let root = make_temp_dir("descendant_git");
         let nested_repo = root.join("client_a").join("my_app");
         fs::create_dir_all(nested_repo.join(".git")).unwrap();
-        fs::write(nested_repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            nested_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
         fs::write(nested_repo.join("main.rs"), "fn main() {}\n").unwrap();
 
         let err = check_deletable(&root)
@@ -1901,6 +2048,115 @@ mod tests {
         assert_eq!(err.code, "protected_known_folder");
 
         let _ = fs::remove_dir(&link_docs);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn to_win32_path_applies_extended_prefix_above_248_without_breaking_short_or_traversal() {
+        let short = PathBuf::from(r"C:\Temp\short.txt");
+        assert_eq!(to_win32_path(&short), short);
+
+        let long_seg = "a".repeat(60);
+        let long_drive = PathBuf::from(format!(r"C:\Temp\{s}\{s}\{s}\{s}\leaf.tmp", s = long_seg));
+        assert!(long_drive.to_string_lossy().len() >= 248);
+        let prefixed = to_win32_path(&long_drive);
+        assert!(
+            prefixed.to_string_lossy().starts_with(r"\\?\C:\Temp\"),
+            "got: {}",
+            prefixed.display()
+        );
+        // Idempotent when already prefixed
+        assert_eq!(to_win32_path(&prefixed), prefixed);
+
+        // Forward slashes normalized to backslashes under \\?\
+        let long_fwd = PathBuf::from(format!("C:/Temp/{s}/{s}/{s}/{s}/leaf.tmp", s = long_seg));
+        let prefixed_fwd = to_win32_path(&long_fwd);
+        assert_eq!(prefixed_fwd, prefixed);
+
+        // UNC path -> \\?\UNC\
+        let long_unc = PathBuf::from(format!(
+            r"\\fileserver\share\{s}\{s}\{s}\{s}\leaf.tmp",
+            s = long_seg
+        ));
+        let prefixed_unc = to_win32_path(&long_unc);
+        assert!(
+            prefixed_unc
+                .to_string_lossy()
+                .starts_with(r"\\?\UNC\fileserver\share\"),
+            "got: {}",
+            prefixed_unc.display()
+        );
+
+        // Traversal segments are NOT wrapped in \\?\ so traversal guards catch them
+        let long_trav = PathBuf::from(format!(
+            r"C:\Temp\{s}\{s}\{s}\{s}\..\secret.tmp",
+            s = long_seg
+        ));
+        assert_eq!(to_win32_path(&long_trav), long_trav);
+    }
+
+    #[test]
+    fn long_path_over_260_chars_passes_safety_and_blocks_protected_descendants() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let root = make_temp_dir("long_path_safety");
+        let seg = "nested_segment_0123456789_abcdefghij_0123456789";
+        let deep_dir = root.join(seg).join(seg).join(seg).join(seg).join(seg);
+        assert!(
+            deep_dir.to_string_lossy().len() > 260,
+            "expected >260 chars, got {}",
+            deep_dir.to_string_lossy().len()
+        );
+        fs::create_dir_all(to_win32_path(&deep_dir)).expect("create deep dir");
+
+        let safe_file = deep_dir.join("ephemeral_cache.tmp");
+        fs::write(to_win32_path(&safe_file), b"long path payload").expect("write deep file");
+
+        let ctx = SafetyContext::for_data_dir(Some(&root.join("data")));
+        let target = check_deletable_with_context(&safe_file, &ctx)
+            .expect("safe >260-char file must pass safety checks");
+        assert!(!target.canonical_path.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(target.size_bytes, 17);
+
+        // Adding a protected .rvt inside the >260-char dir must block the parent dir
+        let protected_file = deep_dir.join("master_model.rvt");
+        fs::write(to_win32_path(&protected_file), b"revit").expect("write deep rvt");
+        let err = check_deletable_with_context(&root, &ctx)
+            .expect_err("deep >260-char .rvt must block ancestor directory");
+        assert_eq!(err.code, "protected_descendant");
+
+        let _ = fs::remove_file(to_win32_path(&safe_file));
+        let _ = fs::remove_file(to_win32_path(&protected_file));
+        let _ = fs::remove_dir_all(to_win32_path(&root));
+    }
+
+    #[test]
+    fn permanent_delete_check_bypasses_recycle_bin_quota_but_enforces_all_other_guards() {
+        let root = make_temp_dir("perm_quota_bypass");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let file = root.join("large_cache.tmp");
+        let protected = root.join("source.rvt");
+        fs::write(&file, b"payload").unwrap();
+        fs::write(&protected, b"revit").unwrap();
+
+        let ctx = SafetyContext::for_data_dir(Some(&data_dir));
+        let _zero_bin = crate::safety::bin_fixture::capacity(0);
+
+        // Ordinary recycle check MUST fail when Recycle Bin is unavailable
+        let err = check_deletable_with_context(&file, &ctx)
+            .expect_err("ordinary delete must fail when bin is unavailable");
+        assert_eq!(err.code, "recycle_bin_unavailable");
+
+        // Permanent delete check MUST succeed despite unavailable Recycle Bin
+        let ok = check_deletable_for_permanent_delete(&file, &ctx)
+            .expect("permanent delete should bypass Recycle Bin quota");
+        assert_eq!(ok.size_bytes, 7);
+
+        // Protected assets MUST still be blocked under permanent delete
+        let prot_err = check_deletable_for_permanent_delete(&protected, &ctx)
+            .expect_err("protected .rvt must still be blocked in permanent delete");
+        assert_eq!(prot_err.code, "protected_pro_asset");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
