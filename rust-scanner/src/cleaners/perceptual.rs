@@ -6,6 +6,7 @@
 //! - Optional `ffmpeg` keyframe sampling for videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`)
 //! - Strict server-side keep-at-least-one invariant (`validate_perceptual_delete_selection`)
 
+use crate::cleaners::compress::is_cloud_placeholder_attr;
 use crate::cleaners::{
     bytes_to_mb, metadata_age_and_last_used, now_unix_secs, CleanerItem, CleanerOptions,
     CleanerScanReport,
@@ -468,10 +469,40 @@ mod gdiplus_decode {
     }
 }
 
+/// Returns `true` when file attributes indicate a reparse point or cloud-only placeholder
+/// (`FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`)
+/// that must never be opened (prevents triggering OneDrive/cloud downloads via GDI+ or `ffmpeg`).
+#[inline]
+pub fn should_skip_media_attrs(attrs: u32) -> bool {
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || is_cloud_placeholder_attr(attrs)
+}
+
+/// Builds the `ffmpeg` keyframe-extraction command using lossless `OsStr` path passing.
+fn build_ffmpeg_command(path: &Path) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-v")
+        .arg("error")
+        .arg("-i")
+        .arg(path.as_os_str())
+        .args([
+            "-vf",
+            "scale=32:32",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "ppm",
+            "-",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 /// Decodes an image file into `(width, height, grayscale_luma)`.
 pub fn decode_image_luma(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.len() > MAX_DECODE_FILE_BYTES {
+    if should_skip_media_attrs(meta.file_attributes()) || meta.len() > MAX_DECODE_FILE_BYTES {
         return None;
     }
     let ext = path
@@ -494,23 +525,11 @@ pub fn decode_image_luma(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 
 /// Computes a perceptual hash for a video by sampling a representative keyframe via `ffmpeg` (if installed).
 fn hash_video_keyframe(path: &Path, algo: PerceptualAlgo) -> Option<(usize, usize, u64)> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-v",
-        "error",
-        "-i",
-        &path.to_string_lossy(),
-        "-vf",
-        "scale=32:32",
-        "-frames:v",
-        "1",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "ppm",
-        "-",
-    ])
-    .creation_flags(CREATE_NO_WINDOW);
+    let meta = fs::symlink_metadata(path).ok()?;
+    if should_skip_media_attrs(meta.file_attributes()) {
+        return None;
+    }
+    let mut cmd = build_ffmpeg_command(path);
     let output = crate::project_guard::run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT)?;
     if !output.status.success() || output.stdout.is_empty() {
         return None;
@@ -580,7 +599,7 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                if should_skip_media_attrs(meta.file_attributes()) {
                     continue;
                 }
                 if meta.is_dir() {
@@ -792,4 +811,102 @@ pub fn scan_perceptual_similar_with_config(
 
 pub fn scan_perceptual_similar(opts: &CleanerOptions) -> CleanerScanReport {
     scan_perceptual_similar_with_config(&opts.scan_roots, &PerceptualConfig::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_OFFLINE};
+
+    #[test]
+    fn perceptual_skips_cloud_placeholder_attributes_and_preserves_osstr_for_ffmpeg() {
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+
+        assert!(!should_skip_media_attrs(FILE_ATTRIBUTE_ARCHIVE.0));
+        assert!(should_skip_media_attrs(FILE_ATTRIBUTE_REPARSE_POINT.0));
+        assert!(should_skip_media_attrs(FILE_ATTRIBUTE_OFFLINE.0));
+        assert!(should_skip_media_attrs(FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG));
+        assert!(should_skip_media_attrs(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
+        assert!(should_skip_media_attrs(
+            FILE_ATTRIBUTE_ARCHIVE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
+
+        // Real temp `.pgm` marked FILE_ATTRIBUTE_OFFLINE must be skipped by both
+        // `decode_image_luma` and `find_perceptual_groups`.
+        let root = std::env::temp_dir().join(format!(
+            "atlas_perceptual_cloud_{}",
+            crate::journal::new_item_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let pgm = b"P5\n8 8\n255\n"
+            .iter()
+            .copied()
+            .chain(0u8..64)
+            .collect::<Vec<_>>();
+        let local_a = root.join("local_a.pgm");
+        let local_b = root.join("local_b.pgm");
+        let offline_c = root.join("offline_c.pgm");
+        fs::write(&local_a, &pgm).unwrap();
+        fs::write(&local_b, &pgm).unwrap();
+        fs::write(&offline_c, &pgm).unwrap();
+
+        let wide: Vec<u16> = offline_c
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let set_ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                wide.as_ptr(),
+                FILE_ATTRIBUTE_OFFLINE.0,
+            )
+        };
+        assert_ne!(set_ok, 0, "SetFileAttributesW(OFFLINE) should succeed");
+
+        assert!(
+            decode_image_luma(&offline_c).is_none(),
+            "OFFLINE placeholder must never be opened/decoded"
+        );
+        let groups =
+            find_perceptual_groups(std::slice::from_ref(&root), &PerceptualConfig::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 2);
+        assert!(
+            !groups[0]
+                .items
+                .iter()
+                .any(|i| i.path.ends_with("offline_c.pgm")),
+            "OFFLINE placeholder must be excluded from perceptual groups"
+        );
+
+        // Verify `build_ffmpeg_command` passes exact OsStr (even with unpaired UTF-16 surrogate).
+        let mut units: Vec<u16> = r"C:\Media\clip_".encode_utf16().collect();
+        units.push(0xD800); // Unpaired surrogate that `to_string_lossy` would corrupt to U+FFFD
+        units.extend(".mp4".encode_utf16());
+        let non_utf8_path = PathBuf::from(OsString::from_wide(&units));
+        let cmd = build_ffmpeg_command(&non_utf8_path);
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        let i_pos = args
+            .iter()
+            .position(|a| *a == OsStr::new("-i"))
+            .expect("-i flag present");
+        assert_eq!(
+            args[i_pos + 1],
+            non_utf8_path.as_os_str(),
+            "ffmpeg -i argument must preserve exact OsStr without lossy UTF-8 conversion"
+        );
+
+        let _ = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                wide.as_ptr(),
+                FILE_ATTRIBUTE_ARCHIVE.0,
+            )
+        };
+        let _ = fs::remove_dir_all(&root);
+    }
 }

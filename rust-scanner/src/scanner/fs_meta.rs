@@ -1,9 +1,11 @@
 use chrono::{DateTime, Utc};
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
     GetFileInformationByHandle, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION,
@@ -56,13 +58,54 @@ pub(super) fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Converts an absolute Windows path with `>= 248` UTF-16 code units into an extended-length
+/// Win32 path (`\\?\...` or `\\?\UNC\...`) so `fs::read_dir` and Win32 APIs (`CreateFileW`,
+/// `GetCompressedFileSizeW`, etc.) succeed beyond `MAX_PATH` (260 chars).
+/// Leaves shorter paths, relative paths, and already-prefixed `\\?\` / `\\.\` paths unchanged.
+pub(crate) fn win32_long_path(path: &Path) -> PathBuf {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() < 248 {
+        return path.to_path_buf();
+    }
+    if wide.len() >= 4
+        && wide[0] == b'\\' as u16
+        && wide[1] == b'\\' as u16
+        && (wide[2] == b'?' as u16 || wide[2] == b'.' as u16)
+        && wide[3] == b'\\' as u16
+    {
+        return path.to_path_buf();
+    }
+    let norm: Vec<u16> = wide
+        .into_iter()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let is_unc = norm.len() >= 2 && norm[0] == b'\\' as u16 && norm[1] == b'\\' as u16;
+    let is_drive_abs = norm.len() >= 3
+        && norm[0] < 128
+        && (norm[0] as u8).is_ascii_alphabetic()
+        && norm[1] == b':' as u16
+        && norm[2] == b'\\' as u16;
+    if is_unc {
+        let mut out: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        out.extend_from_slice(&norm[2..]);
+        PathBuf::from(OsString::from_wide(&out))
+    } else if is_drive_abs {
+        let mut out: Vec<u16> = r"\\?\".encode_utf16().collect();
+        out.extend_from_slice(&norm);
+        PathBuf::from(OsString::from_wide(&out))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Queries `(volume_serial, file_index, n_number_of_links)` via `GetFileInformationByHandle`.
 /// Uses a metadata-only handle (`dwDesiredAccess = 0`) with `FILE_FLAG_OPEN_REPARSE_POINT`
 /// so it never triggers data reads and never follows symlinks/junctions (returns `None` on reparse points).
 pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let wide = to_wide(path.as_os_str());
+    let long_p = win32_long_path(path);
+    let wide = to_wide(long_p.as_os_str());
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -94,19 +137,20 @@ pub(super) fn allocated_file_size(path: &Path, logical_size: u64) -> u64 {
     if logical_size < 65536 {
         return logical_size;
     }
-    let wide = to_wide(path.as_os_str());
+    let long_p = win32_long_path(path);
+    let wide = to_wide(long_p.as_os_str());
     let mut high: u32 = 0;
-    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-    if low == INVALID_FILE_SIZE {
-        return logical_size;
-    }
-    let comp = ((high as u64) << 32) | (low as u64);
-    if comp == 0 && logical_size > 0 {
-        // Sparse file with 0 allocated clusters
-        0
-    } else {
-        comp.min(logical_size)
-    }
+    let (low, last_err) = unsafe {
+        SetLastError(0);
+        let lo = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+        let err = if lo == INVALID_FILE_SIZE {
+            GetLastError()
+        } else {
+            0
+        };
+        (lo, err)
+    };
+    crate::mft::combine_allocated_size(low, high, last_err, logical_size)
 }
 
 pub fn get_fixed_drives() -> Vec<(String, u64, u64, u64)> {

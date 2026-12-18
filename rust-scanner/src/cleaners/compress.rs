@@ -1,7 +1,7 @@
 use crate::action::query_volume_free_bytes;
 use crate::cleaners::{
-    age_days_from_unix_secs, bytes_to_mb, now_unix_secs, system_time_to_unix_secs,
-    unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+    age_days_from_unix_secs, bytes_to_mb, decode_child_output, now_unix_secs,
+    system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
 };
 use crate::journal::{self, JournalRecord};
 use crate::paths::resolve_data_dir_path;
@@ -577,12 +577,12 @@ pub fn execute_compress(
         }
         Ok(CompactRunOutcome::Output(o)) => {
             let code = o.status.code().unwrap_or(-1);
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stderr = decode_child_output(&o.stderr).trim().to_string();
             let err_msg = format!(
                 "compact.exe exited with code {}: {}",
                 code,
                 if stderr.is_empty() {
-                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                    decode_child_output(&o.stdout).trim().to_string()
                 } else {
                     stderr
                 }
@@ -702,8 +702,13 @@ pub fn undo_compress(
         }
         Ok(CompactRunOutcome::Output(o)) => {
             let code = o.status.code().unwrap_or(-1);
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let err_msg = format!("compact.exe /U exited with code {}: {}", code, stderr);
+            let stderr = decode_child_output(&o.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                decode_child_output(&o.stdout).trim().to_string()
+            } else {
+                stderr
+            };
+            let err_msg = format!("compact.exe /U exited with code {}: {}", code, detail);
             if let Some(dir) = data_dir {
                 let _ = journal::append_record(
                     dir,

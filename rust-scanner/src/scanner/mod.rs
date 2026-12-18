@@ -24,7 +24,7 @@ pub use walk::try_scan_drive_mft_or_usn;
 
 use classify::pro_tool_name;
 use duplicates::{verify_exact_duplicates, DupCandidatesMap};
-use fs_meta::iso_from_unix;
+use fs_meta::{iso_from_unix, win32_long_path};
 use walk::{
     ingest_volume_index, walk_dir, FileEntryRec, ForgottenFileEntry, ProAssetsMap, WalkCtx,
 };
@@ -348,7 +348,7 @@ pub fn run_storage_scan_with_summary(
                 });
                 for k in kids.into_iter().take(25) {
                     let kb = fb.get(&k).map(|v| *v).unwrap_or(0);
-                    if kb >= 25 * 1024 * 1024 && Path::new(&k).exists() {
+                    if kb >= 25 * 1024 * 1024 && win32_long_path(Path::new(&k)).exists() {
                         children.push(build_tree(&k, depth + 1, fb, ff, fc));
                     }
                 }
@@ -371,7 +371,7 @@ pub fn run_storage_scan_with_summary(
 
     // Top 200 largest ACTIVE files (verified to exist on disk!)
     let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
-    lf_vec.retain(|f| Path::new(&f.path).exists());
+    lf_vec.retain(|f| win32_long_path(Path::new(&f.path)).exists());
     lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
     lf_vec.truncate(200);
     let largest_files_json: Vec<serde_json::Value> = lf_vec
@@ -395,7 +395,9 @@ pub fn run_storage_scan_with_summary(
     let mut top_dirs: Vec<serde_json::Value> = folder_bytes
         .iter()
         .filter(|e| {
-            *e.value() >= 200 * 1024 * 1024 && e.key().len() > 3 && Path::new(e.key()).exists()
+            *e.value() >= 200 * 1024 * 1024
+                && e.key().len() > 3
+                && win32_long_path(Path::new(e.key())).exists()
         })
         .map(|e| {
             let p = e.key().clone();
@@ -524,8 +526,10 @@ pub fn run_storage_scan_with_summary(
         .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
 
     // Forgotten files (verified existing)
-    let mut fg_vec = forgotten_files.into_inner().unwrap_or_else(|e| e.into_inner());
-    fg_vec.retain(|f| Path::new(&f.2).exists());
+    let mut fg_vec = forgotten_files
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    fg_vec.retain(|f| win32_long_path(Path::new(&f.2)).exists());
     fg_vec.sort_by_key(|a| std::cmp::Reverse(a.0));
     fg_vec.truncate(150);
     let mut ab_map = serde_json::Map::new();
@@ -570,7 +574,8 @@ pub fn run_storage_scan_with_summary(
     let mut total_pro_bytes = 0u64;
     for item in pro_assets.into_iter() {
         let (ext, m) = item;
-        let (cnt, bytes, latest, folders, samples) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (cnt, bytes, latest, folders, samples) =
+            m.into_inner().unwrap_or_else(|e| e.into_inner());
         total_pro_files += cnt;
         total_pro_bytes += bytes;
         assets_list.push(serde_json::json!({
@@ -589,7 +594,7 @@ pub fn run_storage_scan_with_summary(
 
     let mut pc_list: Vec<serde_json::Value> = pro_caches
         .into_iter()
-        .filter(|(p, (_, b))| *b >= 5 * 1024 * 1024 && Path::new(p).exists())
+        .filter(|(p, (_, b))| *b >= 5 * 1024 * 1024 && win32_long_path(Path::new(p)).exists())
         .map(|(p, (k, b))| serde_json::json!({"path": p, "kind": k, "bytes": b, "size_mb": fmt_mb(b)}))
         .collect();
     pc_list.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));

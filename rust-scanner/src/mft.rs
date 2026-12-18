@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
+    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
     ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
     GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -464,6 +464,22 @@ fn long_path_for_win32(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Combines `GetCompressedFileSizeW` `(low, high)` with `GetLastError()` disambiguation
+/// so a valid file whose low 32-bit size is `u32::MAX` (e.g. `0xFFFF_FFFF` or `0x1_FFFF_FFFF`)
+/// is not misclassified as an error.
+pub(crate) fn combine_allocated_size(low: u32, high: u32, last_err: u32, logical_sz: u64) -> u64 {
+    if low == INVALID_FILE_SIZE && last_err != 0 {
+        return logical_sz;
+    }
+    let comp = ((high as u64) << 32) | (low as u64);
+    if comp == 0 && logical_sz > 0 {
+        // Sparse file with 0 allocated clusters
+        0
+    } else {
+        comp.min(logical_sz)
+    }
+}
+
 /// Resolves allocated size (via `GetCompressedFileSizeW`), mtime, and ctime for a file path.
 /// NEVER opens cloud placeholders or reparse points. Handles >260-char paths via `\\?\`.
 pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
@@ -476,17 +492,17 @@ pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)>
     let alloc_sz = if logical_sz >= 65536 || (attrs & 0x800) != 0 || (attrs & 0x200) != 0 {
         let wide = to_wide(long_p.as_os_str());
         let mut high: u32 = 0;
-        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-        if low == INVALID_FILE_SIZE {
-            logical_sz
-        } else {
-            let comp = ((high as u64) << 32) | (low as u64);
-            if comp == 0 && logical_sz > 0 {
-                0
+        let (low, last_err) = unsafe {
+            SetLastError(0);
+            let lo = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+            let err = if lo == INVALID_FILE_SIZE {
+                GetLastError()
             } else {
-                comp.min(logical_sz)
-            }
-        }
+                0
+            };
+            (lo, err)
+        };
+        combine_allocated_size(low, high, last_err, logical_sz)
     } else {
         logical_sz
     };
@@ -989,5 +1005,28 @@ mod tests {
         assert_eq!(normalize_drive_letter("D:\\").unwrap(), 'D');
         assert_eq!(normalize_drive_letter(r"\\?\e:\").unwrap(), 'E');
         assert!(normalize_drive_letter("123").is_err());
+    }
+
+    #[test]
+    fn combine_allocated_size_disambiguates_u32_max_from_win32_errors() {
+        // Valid 8 GiB - 1 file: low == u32::MAX, high == 1, GetLastError() == 0
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 1, 0, 10_000_000_000),
+            0x0000_0001_FFFF_FFFFu64
+        );
+        // Valid 4 GiB - 1 file: low == u32::MAX, high == 0, GetLastError() == 0
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 0, 0, 5_000_000_000),
+            u32::MAX as u64
+        );
+        // Real Win32 error (e.g. ERROR_ACCESS_DENIED = 5) -> fallback to logical size
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 0, 5, 5_000_000_000),
+            5_000_000_000
+        );
+        // Sparse file with 0 allocated clusters
+        assert_eq!(combine_allocated_size(0, 0, 0, 100_000), 0);
+        // Compressed file smaller than logical size
+        assert_eq!(combine_allocated_size(4096, 0, 0, 65_536), 4096);
     }
 }
