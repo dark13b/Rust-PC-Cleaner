@@ -1,7 +1,5 @@
-use super::{is_protected_path, CREATE_NO_WINDOW};
-use std::os::windows::process::CommandExt;
+use super::is_protected_path;
 use std::path::Path;
-use std::process::Command;
 
 /// Validates that a local Git branch deletion is strictly safe:
 /// - Never allows `main`, `master`, or `HEAD`
@@ -39,13 +37,7 @@ pub fn validate_safe_branch_delete(repo: &str, branch: &str) -> Result<(), &'sta
 }
 
 fn run_git_quiet(repo: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = crate::project_guard::run_git_output(repo, args)?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

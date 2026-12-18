@@ -315,7 +315,7 @@ export function SectionPromptBar({
 
               {(plan.items || []).length > 0 && (
                 <div className="max-h-64 overflow-y-auto space-y-1.5 pe-1">
-                  {plan.items.slice(0, 50).map((it: any) => {
+                  {plan.items.map((it: any) => {
                     const isInfo = it.kind === 'info';
                     const blocked = !!it.blocked_reason;
                     const checked = !!selectedIds[it.id];

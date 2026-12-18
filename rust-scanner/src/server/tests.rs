@@ -146,6 +146,7 @@ async fn oversized_body_exceeding_1mb_is_rejected() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_injects_session_token_meta_tag() {
     let (app, state) = test_app();
     let req = HttpRequest::builder()
@@ -170,6 +171,7 @@ async fn index_html_injects_session_token_meta_tag() {
 }
 
 #[tokio::test]
+#[cfg(feature = "dashboard-tests")]
 async fn index_html_sets_offline_csp_and_security_headers() {
     let (app, _state) = test_app();
     let req = HttpRequest::builder()
@@ -260,10 +262,8 @@ async fn execute_with_forged_item_id_is_rejected() {
     assert_eq!(exec_resp.status(), StatusCode::BAD_REQUEST);
     let err_bytes = exec_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
-    assert!(err_json["error"]
-        .as_str()
-        .unwrap_or("")
-        .contains("forged item_id"));
+    assert_eq!(err_json["code"], "FORGED_ITEM_ID", "{err_json}");
+    assert!(err_json["error"].as_str().unwrap().contains("FORGED-999"));
 }
 
 #[tokio::test]

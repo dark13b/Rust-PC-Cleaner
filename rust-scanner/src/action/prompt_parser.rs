@@ -1,6 +1,7 @@
-const MAX_SAFE_THRESHOLD_BYTES: f64 = 1_125_899_906_842_624.0; // 1 PB upper bound to prevent overflow
+const MAX_THRESHOLD_BYTES: u64 = 1 << 50;
+const MAX_AGE_DAYS: u64 = 36_500;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SizeUnit {
     Kb,
     Mb,
@@ -9,21 +10,12 @@ enum SizeUnit {
 }
 
 impl SizeUnit {
-    fn to_bytes_multiplier(self) -> f64 {
+    fn multiplier(self) -> u64 {
         match self {
-            SizeUnit::Kb => 1024.0,
-            SizeUnit::Mb => 1_048_576.0,
-            SizeUnit::Gb => 1_073_741_824.0,
-            SizeUnit::Tb => 1_099_511_627_776.0,
-        }
-    }
-
-    fn to_mb_multiplier(self) -> f64 {
-        match self {
-            SizeUnit::Kb => 1.0 / 1024.0,
-            SizeUnit::Mb => 1.0,
-            SizeUnit::Gb => 1024.0,
-            SizeUnit::Tb => 1_048_576.0,
+            Self::Kb => 1 << 10,
+            Self::Mb => 1 << 20,
+            Self::Gb => 1 << 30,
+            Self::Tb => 1 << 40,
         }
     }
 }
@@ -77,152 +69,278 @@ fn match_standalone_unit(token: &str) -> Option<SizeUnit> {
     }
 }
 
-fn safe_size_to_mb(value: f64, unit: SizeUnit) -> Option<f64> {
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    let bytes = value * unit.to_bytes_multiplier();
-    if !bytes.is_finite() || bytes > MAX_SAFE_THRESHOLD_BYTES {
-        return None;
-    }
-    let mb = value * unit.to_mb_multiplier();
-    if mb.is_finite() {
-        Some(mb)
-    } else {
-        None
+fn parse_age_multiplier(unit: &str) -> Option<u64> {
+    let u = unit.trim_matches(|c: char| !c.is_alphanumeric());
+    match u {
+        "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage" | "tagen"
+        | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日" | "일" => Some(1),
+        "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع" | "اسابيع"
+        | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta" | "週間" | "주" => Some(7),
+        "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور" | "monat"
+        | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月" | "개월" => {
+            Some(30)
+        }
+        "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام" | "أعوام"
+        | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano" | "anos" | "年"
+        | "yıl" | "yil" | "년" => Some(365),
+        _ => None,
     }
 }
 
-/// Extracts a size threshold in bytes from English or Arabic prompts (KB, MB, GB, TB).
-/// Returns `None` on overflow, negative values, or when no size threshold is present.
-pub fn extract_size_threshold_bytes(prompt: &str) -> Option<u64> {
-    let mb = extract_mb_threshold(prompt)?;
-    let bytes = mb * 1_048_576.0;
-    if !bytes.is_finite() || bytes < 0.0 || bytes > (u64::MAX as f64) {
+const ATTACHED_SUFFIXES: &[(&str, u64)] = &[
+    ("months", 30),
+    ("month", 30),
+    ("weeks", 7),
+    ("week", 7),
+    ("years", 365),
+    ("year", 365),
+    ("days", 1),
+    ("day", 1),
+    ("mos", 30),
+    ("mo", 30),
+    ("yrs", 365),
+    ("yr", 365),
+    ("wks", 7),
+    ("wk", 7),
+    ("يوم", 1),
+    ("أيام", 1),
+    ("ايام", 1),
+    ("شهر", 30),
+    ("أشهر", 30),
+    ("سنة", 365),
+    ("سنوات", 365),
+    ("个月", 30),
+    ("天", 1),
+    ("年", 365),
+    ("日", 1),
+    ("일", 1),
+    ("년", 365),
+    ("d", 1),
+    ("w", 7),
+    ("y", 365),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Comparison {
+    Greater,
+    AtLeast,
+    Less,
+    AtMost,
+}
+
+impl Comparison {
+    pub(super) fn matches(self, actual: u64, threshold: u64) -> bool {
+        match self {
+            Self::Greater => actual > threshold,
+            Self::AtLeast => actual >= threshold,
+            Self::Less => actual < threshold,
+            Self::AtMost => actual <= threshold,
+        }
+    }
+
+    pub(super) fn operator(self) -> &'static str {
+        match self {
+            Self::Greater => ">",
+            Self::AtLeast => ">=",
+            Self::Less => "<",
+            Self::AtMost => "<=",
+        }
+    }
+}
+
+pub(super) type Threshold = Option<(Comparison, u64)>;
+
+fn clean_token(token: &str) -> &str {
+    token
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                ',' | '،' | ';' | ':' | '(' | ')' | '[' | ']' | '!' | '?'
+            )
+        })
+        .trim_end_matches('.')
+}
+
+fn comparison(before: &str) -> Comparison {
+    use Comparison::*;
+    let ends = |suffixes: &[&str]| {
+        suffixes.iter().any(|suffix| {
+            before == *suffix
+                || before
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with(' '))
+        })
+    };
+    if ends(&["<=", "at most", "no more than", "no older than"]) {
+        AtMost
+    } else if ends(&[">=", "at least", "no less than"]) {
+        AtLeast
+    } else if ends(&[
+        "<",
+        "under",
+        "below",
+        "smaller than",
+        "less than",
+        "younger than",
+        "newer than",
+        "أصغر من",
+        "اقل من",
+        "أقل من",
+        "أحدث من",
+    ]) {
+        Less
+    } else if ends(&[
+        ">",
+        "over",
+        "above",
+        "larger than",
+        "greater than",
+        "more than",
+        "older than",
+        "أكبر من",
+        "اكثر من",
+        "أكثر من",
+        "أقدم من",
+        "فوق",
+    ]) {
+        Greater
+    } else {
+        AtLeast
+    }
+}
+
+fn normalized_tokens(prompt: &str) -> String {
+    let mut text = String::new();
+    let mut chars = prompt.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '>' | '<' => {
+                text.push(' ');
+                text.push(ch);
+                if chars.peek() == Some(&'=') {
+                    text.push(chars.next().unwrap());
+                }
+                text.push(' ');
+            }
+            '٠'..='٩' => text.push(char::from(b'0' + (ch as u32 - '٠' as u32) as u8)),
+            '۰'..='۹' => text.push(char::from(b'0' + (ch as u32 - '۰' as u32) as u8)),
+            '٫' => text.push('.'),
+            _ => text.extend(ch.to_lowercase()),
+        }
+    }
+    text
+}
+
+fn magnitude(text: &str, unit: u64, allow_decimal: bool) -> Option<u64> {
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|ch| ch.is_ascii_digit())
+        || !frac.bytes().all(|ch| ch.is_ascii_digit())
+        || (!allow_decimal && text.contains('.'))
+        || frac.len() > 12
+    {
         return None;
     }
-    Some(bytes.round() as u64)
+    let whole = whole.parse::<u64>().ok()?.checked_mul(unit)?;
+    if frac.is_empty() {
+        return Some(whole);
+    }
+    let numerator = frac.parse::<u128>().ok()?.checked_mul(u128::from(unit))?;
+    whole.checked_add(u64::try_from(numerator / 10_u128.pow(frac.len() as u32)).ok()?)
+}
+
+pub(super) fn parse_thresholds(prompt: &str) -> Result<(Threshold, Threshold), String> {
+    let text = normalized_tokens(prompt);
+    let tokens: Vec<_> = text.split_whitespace().map(clean_token).collect();
+    let mut size = None;
+    let mut age = None;
+    let mut found_numeric_filter = false;
+    for (index, token) in tokens.iter().enumerate() {
+        if !token.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | '−'))
+            || !token.contains(|ch: char| ch.is_ascii_digit())
+        {
+            continue;
+        }
+        let before = tokens[..index].join(" ");
+        let operator = comparison(&before);
+        let next = tokens.get(index + 1).copied().unwrap_or("");
+        let attached_size = match_unit_suffix(token);
+        let attached_age = ATTACHED_SUFFIXES.iter().find_map(|(suffix, days)| {
+            let number = token.strip_suffix(suffix)?;
+            number
+                .ends_with(|ch: char| ch.is_ascii_digit())
+                .then_some((number, *days))
+        });
+        let separated = token.ends_with(|ch: char| ch.is_ascii_digit());
+        let matched_size = attached_size.or_else(|| {
+            separated
+                .then(|| match_standalone_unit(next).map(|unit| (*token, unit)))
+                .flatten()
+        });
+        let matched_age = attached_age.or_else(|| {
+            separated
+                .then(|| parse_age_multiplier(next).map(|days| (*token, days)))
+                .flatten()
+        });
+        if let Some((number, unit)) = matched_size {
+            if size.is_some() {
+                return Err("Use a single size threshold".to_string());
+            }
+            let bytes = magnitude(number, unit.multiplier(), true)
+                .filter(|bytes| *bytes <= MAX_THRESHOLD_BYTES)
+                .ok_or("Invalid or out-of-range size threshold")?;
+            size = Some((operator, bytes));
+            found_numeric_filter = true;
+        } else if let Some((number, days)) = matched_age {
+            if age.is_some() {
+                return Err("Use a single age threshold".to_string());
+            }
+            let days = magnitude(number, days, false)
+                .filter(|days| *days <= MAX_AGE_DAYS)
+                .ok_or("Invalid or out-of-range age threshold")?;
+            age = Some((operator, days));
+            found_numeric_filter = true;
+        } else if operator != Comparison::AtLeast
+            || before.ends_with("at least")
+            || before.ends_with(">=")
+        {
+            return Err("A size or age comparison needs a supported unit".to_string());
+        }
+    }
+    if found_numeric_filter
+        && tokens.iter().any(|token| {
+            matches!(
+                *token,
+                "not" | "except" | "or" | "between" | "إلا" | "ليس" | "أو" | "بين"
+            )
+        })
+    {
+        return Err(
+            "Use explicit size and age comparisons without negation, alternatives, or ranges"
+                .to_string(),
+        );
+    }
+    if !found_numeric_filter
+        && (comparison(&tokens.join(" ")) != Comparison::AtLeast
+            || tokens
+                .iter()
+                .any(|token| matches!(*token, ">" | "<" | ">=" | "<=")))
+    {
+        return Err("A size or age comparison needs a number and supported unit".to_string());
+    }
+    Ok((size, age))
+}
+
+pub fn extract_size_threshold_bytes(prompt: &str) -> Option<u64> {
+    parse_thresholds(prompt).ok()?.0.map(|(_, bytes)| bytes)
 }
 
 pub fn extract_mb_threshold(prompt: &str) -> Option<f64> {
-    // Matches numbers like "512kb", "512 KB", "100mb", "0.5 GB", "1.5 TB",
-    // "500 كيلوبايت", "50 ميجا", "2 جيجابايت", "1.5 تيرابايت"
-    let prompt_lower = prompt.to_lowercase();
-    let tokens: Vec<&str> = prompt_lower.split_whitespace().collect();
-    for (i, tok) in tokens.iter().enumerate() {
-        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
-        if clean.is_empty() {
-            continue;
-        }
-        if let Some((num_part, unit)) = match_unit_suffix(clean) {
-            if let Ok(v) = num_part.parse::<f64>() {
-                if let Some(mb) = safe_size_to_mb(v, unit) {
-                    return Some(mb);
-                }
-            }
-        } else if let Ok(v) = clean.parse::<f64>() {
-            if let Some(next) = tokens.get(i + 1) {
-                if let Some(unit) = match_standalone_unit(next) {
-                    if let Some(mb) = safe_size_to_mb(v, unit) {
-                        return Some(mb);
-                    }
-                }
-            }
-        }
-    }
-    None
+    extract_size_threshold_bytes(prompt).map(|bytes| bytes as f64 / 1_048_576.0)
 }
 
-/// Extracts an age threshold in days from prompts such as `> 90d`, `> 1y`,
-/// `older than 30 days`, `أقدم من 90 يوم`, `6 months`, etc.
 pub fn extract_age_days_threshold(prompt: &str) -> Option<u64> {
-    let pl = prompt.to_lowercase();
-    let tokens: Vec<&str> = pl.split_whitespace().collect();
-
-    fn parse_age_multiplier(unit: &str) -> Option<u64> {
-        let u = unit.trim_matches(|c: char| !c.is_alphanumeric());
-        match u {
-            "d" | "day" | "days" | "يوم" | "أيام" | "ايام" | "يوما" | "tag" | "tage" | "tagen"
-            | "día" | "días" | "dia" | "dias" | "天" | "gün" | "gun" | "日" | "일" => Some(1),
-            "w" | "wk" | "wks" | "week" | "weeks" | "أسبوع" | "اسبوع" | "أسابيع" | "اسابيع"
-            | "woche" | "wochen" | "semana" | "semanas" | "周" | "hafta" | "週間" | "주" => {
-                Some(7)
-            }
-            "mo" | "mos" | "month" | "months" | "شهر" | "أشهر" | "اشهر" | "شهور" | "monat"
-            | "monate" | "monaten" | "mes" | "meses" | "个月" | "ay" | "ヶ月" | "개월" => {
-                Some(30)
-            }
-            "y" | "yr" | "yrs" | "year" | "years" | "سنة" | "سنه" | "سنوات" | "عام" | "أعوام"
-            | "اعوام" | "jahr" | "jahre" | "jahren" | "año" | "años" | "ano" | "anos" | "年"
-            | "yıl" | "yil" | "년" => Some(365),
-            _ => None,
-        }
-    }
-
-    const ATTACHED_SUFFIXES: &[(&str, u64)] = &[
-        ("months", 30),
-        ("month", 30),
-        ("weeks", 7),
-        ("week", 7),
-        ("years", 365),
-        ("year", 365),
-        ("days", 1),
-        ("day", 1),
-        ("mos", 30),
-        ("mo", 30),
-        ("yrs", 365),
-        ("yr", 365),
-        ("wks", 7),
-        ("wk", 7),
-        ("يوم", 1),
-        ("أيام", 1),
-        ("ايام", 1),
-        ("شهر", 30),
-        ("أشهر", 30),
-        ("سنة", 365),
-        ("سنوات", 365),
-        ("个月", 30),
-        ("天", 1),
-        ("年", 365),
-        ("日", 1),
-        ("일", 1),
-        ("년", 365),
-        ("d", 1),
-        ("w", 7),
-        ("y", 365),
-    ];
-
-    for (i, tok) in tokens.iter().enumerate() {
-        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
-        if clean.is_empty() {
-            continue;
-        }
-        // Check attached form like "90d", "1y", "30days", "90يوم"
-        for (suf, mult) in ATTACHED_SUFFIXES {
-            if let Some(num_part) = clean.strip_suffix(suf) {
-                if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(v) = num_part.parse::<u64>() {
-                        if v > 0 {
-                            return v.checked_mul(*mult);
-                        }
-                    }
-                }
-            }
-        }
-        // Check separated form like "30 days", "90 يوم", "1 year"
-        if clean.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(v) = clean.parse::<u64>() {
-                if v > 0 {
-                    if let Some(next) = tokens.get(i + 1) {
-                        if let Some(mult) = parse_age_multiplier(next) {
-                            return v.checked_mul(mult);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    parse_thresholds(prompt).ok()?.1.map(|(_, days)| days)
 }
 
 /// Extracts extension filters from prompts like `*.log`, `*.zip`, `*.tmp`, `.log`, `.mp4`.
@@ -507,4 +625,36 @@ pub(super) fn prompt_mentions_ai_models(pl: &str) -> bool {
             "모델",
         ],
     )
+}
+
+#[cfg(test)]
+mod strict_filter_tests {
+    use super::*;
+
+    #[test]
+    fn strict_size_and_age_boundaries() {
+        for prompt in ["smaller than 130 MB", "أصغر من ١٣٠ ميجا"] {
+            let (Some((op, limit)), None) = parse_thresholds(prompt).unwrap() else {
+                panic!("{prompt}")
+            };
+            assert_eq!(op, Comparison::Less);
+            for mb in [120, 130, 150, 180, 200] {
+                assert_eq!(op.matches(mb * 1_048_576, limit), mb == 120);
+            }
+        }
+        let (size, age) = parse_thresholds("at least 2 MB and older than 30 days").unwrap();
+        assert_eq!(size, Some((Comparison::AtLeast, 2_097_152)));
+        assert_eq!(age, Some((Comparison::Greater, 30)));
+        for bad in [
+            "larger than -5 MB",
+            "> 999999999999999 TB",
+            "older than −5 days",
+            "larger than 10 XB",
+            "larger than",
+            "not larger than 1 MB",
+            "over 1 MB or under 2 MB",
+        ] {
+            assert!(parse_thresholds(bad).is_err(), "{bad}");
+        }
+    }
 }

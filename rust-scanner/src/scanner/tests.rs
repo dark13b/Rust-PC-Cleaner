@@ -56,6 +56,31 @@ fn scan_summary_formats_human_readable_table() {
 }
 
 #[test]
+fn simulated_link_identity_counts_volumes_and_independent_copies() {
+    let root = std::env::temp_dir().join(crate::journal::new_item_id());
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("package")).unwrap();
+    for name in ["store", "package/link", "copy", "other_volume"] {
+        fs::write(root.join(name), b"data").unwrap();
+    }
+    let (groups, skipped, total) =
+        super::duplicates::scan_with_identity(&root, 1, |path| {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "store" | "link" => Some((1, 7, 2)),
+                "other_volume" => Some((2, 7, 2)),
+                "copy" => Some((1, 9, 1)),
+                _ => unreachable!(),
+            }
+        });
+    assert_eq!((skipped, total), (1, 12));
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].len(), 3);
+    assert!(groups[0].contains(&root.join("copy")));
+    assert!(groups[0].contains(&root.join("other_volume")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn hardlinked_files_are_deduplicated_and_not_reported_as_duplicates() {
     let root = std::env::temp_dir().join(format!("atlas_hardlink_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

@@ -84,6 +84,48 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   advanced_mode: false,
 };
 
+export interface CleanupPlanItem {
+  id: string;
+  kind: string;
+  label: string;
+  target: string;
+  size_mb: number;
+  exists_live: boolean;
+  excluded_by_rule: boolean;
+  blocked_reason?: string | null;
+}
+
+export interface CleanupPlan {
+  plan_id: string;
+  items: CleanupPlanItem[];
+}
+
+export function parseCleanupPlan(value: unknown): CleanupPlan {
+  if (typeof value !== 'object' || value === null) throw new Error('Invalid cleanup preview.');
+  const plan = value as Record<string, unknown>;
+  if (typeof plan.error === 'string') throw new Error(plan.error);
+  if (typeof plan.plan_id !== 'string' || !plan.plan_id || !Array.isArray(plan.items)) {
+    throw new Error('Invalid cleanup preview.');
+  }
+  const seen = new Set<string>();
+  for (const item of plan.items) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)
+      || typeof item.kind !== 'string' || typeof item.label !== 'string'
+      || typeof item.target !== 'string' || !Number.isFinite(item.size_mb)
+      || typeof item.exists_live !== 'boolean' || typeof item.excluded_by_rule !== 'boolean'
+      || (item.blocked_reason != null && typeof item.blocked_reason !== 'string')) {
+      throw new Error('Invalid cleanup preview item.');
+    }
+    seen.add(item.id);
+  }
+  return { plan_id: plan.plan_id, items: plan.items as CleanupPlanItem[] };
+}
+
+export function isEligibleRecycleItem(item: CleanupPlanItem): boolean {
+  return ['recycle_file', 'recycle_dir', 'recycle_duplicate'].includes(item.kind)
+    && item.exists_live && !item.excluded_by_rule && !item.blocked_reason;
+}
+
 export interface CleanerItem {
   id: string;
   cleaner: string;
@@ -266,7 +308,7 @@ export interface CommonProps {
   onToggleFavorite: (p: string) => void;
   onNavigate: (p: PageId) => void;
   onInspectPath: (p: string) => void;
-  onRequestRecycle: (paths: string[]) => void;
+  onRequestRecycle: (paths: string[], duplicateOnly?: boolean) => void;
   lang?: Lang;
   onSetLang?: (l: Lang) => void;
   onTriggerRescan?: (cat: string) => void;

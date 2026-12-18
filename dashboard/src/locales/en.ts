@@ -1,4 +1,22 @@
 export const en = {
+  "globalFiles.status.building": "Building",
+  "globalFiles.status.ready": "Ready",
+  "globalFiles.status.partial": "Partial",
+  "globalFiles.status.stale": "Stale",
+  "globalFiles.status.repairing": "Repairing",
+  "globalFiles.status.failed": "Failed",
+
+  "globalFiles.title": "Indexed files",
+  "globalFiles.loading": "Searching…",
+  "globalFiles.invalid": "Invalid search filter",
+  "globalFiles.unavailable": "Search unavailable; showing saved largest files",
+  "globalFiles.status": "Index status:",
+  "globalFiles.indexed": "indexed entries",
+  "globalFiles.fallback": "fallback roots",
+  "globalFiles.empty": "No matching files",
+  "globalFiles.more": "Show more",
+
+
   // Navigation labels (18 views)
   'nav.command': 'Command Center',
   'nav.storage': 'Storage Explorer',

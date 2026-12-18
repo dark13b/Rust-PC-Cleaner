@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -115,15 +116,139 @@ pub struct PlannedItem {
     pub snapshot_size_bytes: Option<u64>,
     #[serde(default, skip_serializing)]
     pub snapshot_mtime_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) duplicate_proof: Option<super::DuplicateProof>,
 }
 
 #[derive(Clone, Debug)]
 pub struct StoredPlan {
-    pub plan_id: String,
-    pub section: String,
-    pub prompt: String,
-    pub created_at: Instant,
+    pub(crate) plan_id: String,
+    pub(crate) section: String,
+    pub(crate) prompt: String,
+    pub(crate) created_at: Instant,
     pub items: Vec<PlannedItem>,
+    pub(crate) policy_revision: Option<String>,
+    pub(crate) evidence: HashMap<String, PlanEvidence>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PlanEvidence {
+    item_digest: String,
+    live: Option<PathEvidence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PathEvidence {
+    volume: u32,
+    file_id: u64,
+    modified: u64,
+    created: u64,
+    size: u64,
+    is_dir: bool,
+}
+
+impl PathEvidence {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        let (volume, file_id, _) = crate::scanner::query_hardlink_identity(path)?;
+        Some(Self {
+            volume,
+            file_id,
+            modified: meta.last_write_time(),
+            created: meta.creation_time(),
+            size: meta.len(),
+            is_dir: meta.is_dir(),
+        })
+    }
+}
+
+impl PlanEvidence {
+    fn digest(item: &PlannedItem) -> String {
+        let bytes = serde_json::to_vec(&(
+            item,
+            item.snapshot_size_bytes,
+            item.snapshot_mtime_secs,
+            &item.duplicate_proof,
+        ))
+        .expect("plan item is serializable");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    pub(crate) fn matches_item(&self, item: &PlannedItem) -> bool {
+        self.item_digest == Self::digest(item)
+    }
+
+    pub(crate) fn matches_live_path(&self, item: &PlannedItem, expected_dir: bool) -> bool {
+        self.live.as_ref().is_some_and(|expected| {
+            expected.is_dir == expected_dir
+                && PathEvidence::read(Path::new(&item.target)).as_ref() == Some(expected)
+        })
+    }
+}
+
+impl StoredPlan {
+    pub(crate) fn new(
+        plan_id: String,
+        section: String,
+        prompt: String,
+        mut items: Vec<PlannedItem>,
+        context: &crate::safety::SafetyContext,
+    ) -> Self {
+        let policy = context
+            .policy
+            .as_ref()
+            .and_then(|value| value.as_ref().ok());
+        let mut evidence = HashMap::with_capacity(items.len());
+        for item in &mut items {
+            let needs_path = matches!(
+                item.kind.as_str(),
+                "recycle_file" | "recycle_dir" | "recycle_duplicate" | "compress_folder"
+            );
+            let live = if needs_path && item.blocked_reason.is_none() {
+                PathEvidence::read(Path::new(&item.target))
+            } else {
+                None
+            };
+            if item.kind != "info" && item.blocked_reason.is_none() {
+                if policy.is_none() {
+                    item.blocked_reason = context
+                        .policy
+                        .as_ref()
+                        .and_then(|value| value.as_ref().err())
+                        .cloned()
+                        .or_else(|| Some("Safety policy could not be verified".to_string()));
+                } else if needs_path && live.is_none() {
+                    item.blocked_reason = Some("Target identity could not be captured".to_string());
+                } else if matches!(
+                    item.kind.as_str(),
+                    "run_cache_clean"
+                        | "package_cache_cmd"
+                        | "dism_cleanup"
+                        | "pnputil_delete_driver"
+                ) {
+                    item.blocked_reason = Some(
+                        "This operation cannot identify an exact reversible selection".to_string(),
+                    );
+                }
+            }
+            evidence.insert(
+                item.id.clone(),
+                PlanEvidence {
+                    item_digest: PlanEvidence::digest(item),
+                    live,
+                },
+            );
+        }
+        Self {
+            plan_id,
+            section,
+            prompt,
+            items,
+            created_at: Instant::now(),
+            policy_revision: policy.map(|policy| policy.revision.clone()),
+            evidence,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -133,7 +258,7 @@ pub struct PlanStore {
 
 impl PlanStore {
     pub fn prune_expired(&mut self) {
-        self.plans.retain(|_, p| p.created_at.elapsed() <= PLAN_TTL);
+        self.plans.retain(|_, p| p.created_at.elapsed() < PLAN_TTL);
     }
 
     pub fn insert(&mut self, plan: StoredPlan) {

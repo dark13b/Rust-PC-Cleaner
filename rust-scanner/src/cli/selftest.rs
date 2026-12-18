@@ -10,7 +10,7 @@ use crate::safety::{check_ai_agent_protection, check_deletable, check_path_synta
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Runs isolated temp-dir self-checks covering safety rules, protection checks, plan persistence,
 /// dry-run default enforcement, JSON envelope contract, and MCP read-only tool surface.
@@ -87,12 +87,11 @@ pub fn run_selftest() -> (bool, Value) {
     let test_data_dir = temp_root.join("data");
     let _ = ensure_data_dirs(&test_data_dir);
     let plan_id = "plan_5e1f7e570001".to_string();
-    let stored = StoredPlan {
-        plan_id: plan_id.clone(),
-        section: "storage".to_string(),
-        prompt: "selftest".to_string(),
-        created_at: Instant::now(),
-        items: vec![PlannedItem {
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        "storage".to_string(),
+        "selftest".to_string(),
+        vec![PlannedItem {
             id: "item_1".to_string(),
             kind: "recycle_file".to_string(),
             label: "scratch_cache.tmp".to_string(),
@@ -106,8 +105,10 @@ pub fn run_selftest() -> (bool, Value) {
             blocked_reason: None,
             snapshot_size_bytes: Some(22),
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         }],
-    };
+        &crate::safety::SafetyContext::for_data_dir(Some(&test_data_dir)),
+    );
     let save_ok = save_persisted_plan(&test_data_dir, &stored).is_ok();
     let dry_outcome = cmd_clean(
         &test_data_dir,

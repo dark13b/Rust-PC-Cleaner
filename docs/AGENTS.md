@@ -90,3 +90,11 @@ Add ATLAS to Claude Code, Gemini CLI, or any MCP-compatible client:
 7. `what_grew` — Compare snapshot sizes.
 
 No execute, delete, recycle, or restore tool is exposed over MCP. Any attempt to call an unknown or mutating tool returns JSON-RPC error `-32601`.
+
+### Efficient inspection
+
+Start with `duplicates` and `{"compact":true}` for counts and potential bytes. Repeat without compact mode for complete groups before reviewing any files. Positions can change on rescans and cannot approve an operation.
+
+### Advisor previews
+
+The optional external advisor requires the current `preview_id` from `POST /api/ai/preview`, identical paths and question, and explicit confirmation of the displayed destination and outbound body. A preview expires after 15 minutes and is consumed on submission. Rebuild it after any change. Keep outbound analysis outside autonomous agent sessions.

@@ -2,12 +2,14 @@ use super::uninstaller::validate_uninstall_subkey;
 use super::{RegBackupResult, RegBackupValue, RegRemoveResult, UninstallHive};
 use crate::journal::{append_record, new_item_id, new_session_id, now_rfc3339, JournalRecord};
 use crate::platform::registry::{
-    RegKey, RegValue, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD,
-    REG_SZ,
+    RegKey, RegValue, KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ,
+    REG_QWORD, REG_SZ,
 };
-use chrono::Utc;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 // ============================================================================
 // .reg backup formatting, export, and opt-in per-key removal
 // ============================================================================
@@ -89,56 +91,105 @@ pub fn format_reg_backup(full_key_path: &str, values: &[(String, RegBackupValue)
     out
 }
 
-fn reg_value_to_backup(val: &RegValue) -> RegBackupValue {
-    match val.vtype {
-        REG_SZ => {
-            let s = decode_utf16le_lossy(&val.bytes);
-            RegBackupValue::Sz(s)
-        }
-        REG_EXPAND_SZ => {
-            let s = decode_utf16le_lossy(&val.bytes);
-            RegBackupValue::ExpandSz(s)
-        }
-        REG_DWORD if val.bytes.len() >= 4 => {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&val.bytes[..4]);
-            RegBackupValue::Dword(u32::from_le_bytes(b))
-        }
-        REG_QWORD if val.bytes.len() >= 8 => {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&val.bytes[..8]);
-            RegBackupValue::Qword(u64::from_le_bytes(b))
-        }
-        REG_MULTI_SZ => {
-            let u16s: Vec<u16> = val
-                .bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let parts: Vec<String> = u16s
-                .split(|&u| u == 0)
-                .filter(|slice| !slice.is_empty())
-                .map(String::from_utf16_lossy)
-                .collect();
-            RegBackupValue::MultiSz(parts)
-        }
-        _ => RegBackupValue::Binary(val.bytes.clone()),
-    }
+#[derive(Debug, PartialEq, Eq)]
+struct LeafInventory {
+    stamp: (u32, u32, u64),
+    values: Vec<(String, RegValue)>,
 }
 
-fn decode_utf16le_lossy(bytes: &[u8]) -> String {
-    let mut u16s: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    while u16s.last() == Some(&0) {
-        u16s.pop();
+fn collect_leaf_inventory(
+    stamp: (u32, u32, u64),
+    entries: impl IntoIterator<Item = io::Result<(String, RegValue)>>,
+) -> Result<LeafInventory, String> {
+    if stamp.0 != 0 {
+        return Err(
+            "Registry key contains child keys. A single-key backup is incomplete.".to_string(),
+        );
     }
-    String::from_utf16_lossy(&u16s)
+    let mut values: Vec<_> = entries
+        .into_iter()
+        .collect::<io::Result<_>>()
+        .map_err(|e| format!("Registry value enumeration failed: {e}"))?;
+    values.sort_by(|a, b| a.0.cmp(&b.0));
+    if values.len() != stamp.1 as usize || values.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err("Registry values changed during inventory.".to_string());
+    }
+    for (name, raw) in &values {
+        if name.contains(['\r', '\n', '\0']) {
+            return Err(
+                "Registry value name cannot be represented safely in a .reg file.".to_string(),
+            );
+        }
+        if !matches!(
+            raw.vtype,
+            REG_SZ | REG_EXPAND_SZ | REG_BINARY | REG_DWORD | REG_MULTI_SZ | REG_QWORD
+        ) {
+            return Err(format!(
+                "Registry value '{name}' has an unsupported type {}.",
+                raw.vtype
+            ));
+        }
+        // Refuse malformed integer widths. String values are written with their original
+        // UTF-16 bytes and terminators rather than decoded with replacement.
+        if (raw.vtype == REG_DWORD && raw.bytes.len() != 4)
+            || (raw.vtype == REG_QWORD && raw.bytes.len() != 8)
+            || (matches!(raw.vtype, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ)
+                && raw.bytes.len() % 2 != 0)
+        {
+            return Err(format!(
+                "Registry value '{name}' has an invalid byte count."
+            ));
+        }
+    }
+    Ok(LeafInventory { stamp, values })
+}
+
+fn read_leaf_inventory(app_key: &RegKey) -> Result<LeafInventory, String> {
+    let stamp = || {
+        app_key
+            .inventory_stamp()
+            .map_err(|e| format!("Registry inventory could not be verified: {e}"))
+    };
+    let before = stamp()?;
+    if before.0 != 0 {
+        return Err(
+            "Registry key contains child keys. A single-key backup is incomplete.".to_string(),
+        );
+    }
+    let inventory = collect_leaf_inventory(before, app_key.enum_values())?;
+    if stamp()? != before {
+        return Err("Registry key changed during inventory.".to_string());
+    }
+    Ok(inventory)
+}
+
+fn format_inventory(full_key: &str, inventory: &LeafInventory) -> Result<String, String> {
+    use std::fmt::Write as _;
+    if full_key.contains(['[', ']', '\r', '\n', '\0']) {
+        return Err("Registry key name cannot be represented safely in a .reg file.".to_string());
+    }
+    let mut output = format!("Windows Registry Editor Version 5.00\r\n\r\n[{full_key}]\r\n");
+    for (name, value) in &inventory.values {
+        if name.is_empty() {
+            output.push('@');
+        } else {
+            let _ = write!(output, "\"{}\"", escape_reg_string(name));
+        }
+        // A typed hex record retains the exact registry type and value bytes.
+        let _ = write!(output, "=hex({:x}):", value.vtype);
+        for (i, byte) in value.bytes.iter().enumerate() {
+            if i != 0 {
+                output.push(',');
+                if i % 20 == 0 {
+                    output.push_str("\\\r\n  ");
+                }
+            }
+            let _ = write!(output, "{byte:02x}");
+        }
+        output.push_str("\r\n");
+    }
+    output.push_str("\r\n");
+    Ok(output)
 }
 
 fn sanitize_filename_part(raw: &str) -> String {
@@ -160,88 +211,98 @@ fn sanitize_filename_part(raw: &str) -> String {
     }
 }
 
-/// Exports a `.reg` backup for a validated Uninstall registry subkey into `<data_dir>/reg_backups/`.
+fn open_uninstall_root(hive: &UninstallHive, flags: u32) -> Result<RegKey, String> {
+    RegKey::predef(hive.hkey())
+        .open_subkey_with_flags(hive.uninstall_subkey(), flags)
+        .map_err(|e| format!("Could not open Uninstall root: {e}"))
+}
+
+fn read_uninstall_inventory(root: &RegKey, subkey: &str) -> Result<LeafInventory, String> {
+    let app = root
+        .open_subkey_with_flags(subkey, KEY_READ)
+        .map_err(|e| format!("Uninstall key '{subkey}' could not be read: {e}"))?;
+    read_leaf_inventory(&app)
+}
+
+fn write_verified_backup(
+    data_dir: &Path,
+    hive: &UninstallHive,
+    subkey: &str,
+    inventory: &LeafInventory,
+) -> Result<(RegBackupResult, File), String> {
+    let full_key_path = hive.full_key_path(subkey);
+    let content = format_inventory(&full_key_path, inventory)?;
+    let bytes: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(content.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let backup_dir = data_dir.join("reg_backups");
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed to create reg_backups directory: {e}"))?;
+    let filename = format!(
+        "{}_{}_{}.reg",
+        hive.as_str(),
+        sanitize_filename_part(subkey),
+        new_session_id()
+    );
+    let backup_path = backup_dir.join(filename);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&backup_path)
+        .map_err(|e| format!("Failed to create a unique .reg backup: {e}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("Failed to write and sync .reg backup: {e}"))?;
+    if fs::read(&backup_path).map_err(|e| format!("Cannot read back .reg backup: {e}"))? != bytes {
+        return Err("Read-back verification of .reg backup failed.".to_string());
+    }
+    let result = RegBackupResult {
+        backup_path: backup_path.to_string_lossy().to_string(),
+        full_key_path,
+        content,
+        value_count: inventory.values.len(),
+    };
+    Ok((result, file))
+}
+
+/// Exports a read-back-verified backup for one leaf Uninstall registry key.
 pub fn export_uninstall_key_reg_backup(
     data_dir: &Path,
     hive_str: &str,
     subkey: &str,
 ) -> Result<RegBackupResult, String> {
     let hive = UninstallHive::parse(hive_str)
-        .ok_or_else(|| format!("Invalid Uninstall hive '{}'", hive_str))?;
+        .ok_or_else(|| format!("Invalid Uninstall hive '{hive_str}'"))?;
     let subkey = validate_uninstall_subkey(subkey)?;
-
-    let root = RegKey::predef(hive.hkey());
-    let uninstall_root = root
-        .open_subkey_with_flags(hive.uninstall_subkey(), KEY_READ)
-        .map_err(|e| format!("Could not open Uninstall root: {}", e))?;
-    let app_key = uninstall_root
-        .open_subkey_with_flags(subkey, KEY_READ)
-        .map_err(|e| format!("Uninstall key '{}' not found: {}", subkey, e))?;
-
-    let mut values: Vec<(String, RegBackupValue)> = Vec::new();
-    for (vname, rval) in app_key.enum_values().flatten() {
-        values.push((vname, reg_value_to_backup(&rval)));
-    }
-    values.sort_by_key(|a| a.0.to_lowercase());
-
-    let full_key_path = hive.full_key_path(subkey);
-    let content = format_reg_backup(&full_key_path, &values);
-
-    let backup_dir = data_dir.join("reg_backups");
-    fs::create_dir_all(&backup_dir)
-        .map_err(|e| format!("Failed to create reg_backups directory: {}", e))?;
-    let ts = Utc::now().format("%Y%m%d_%H%M%S");
-    let filename = format!(
-        "{}_{}_{}.reg",
-        hive.as_str(),
-        sanitize_filename_part(subkey),
-        ts
-    );
-    let backup_path = backup_dir.join(filename);
-    fs::write(&backup_path, content.as_bytes())
-        .map_err(|e| format!("Failed to write .reg backup file: {}", e))?;
-
-    Ok(RegBackupResult {
-        backup_path: backup_path.to_string_lossy().to_string(),
-        full_key_path,
-        content,
-        value_count: values.len(),
-    })
+    let root = open_uninstall_root(&hive, KEY_READ)?;
+    let inventory = read_uninstall_inventory(&root, subkey)?;
+    write_verified_backup(data_dir, &hive, subkey, &inventory).map(|(backup, _file)| backup)
 }
 
-/// Opt-in per-key removal of a validated Uninstall registry key.
-/// ALWAYS exports a `.reg` backup to `<data_dir>/reg_backups/` FIRST and verifies it exists
-/// on disk before removing the key. Records the removal in `journal.jsonl`.
+/// Removes a leaf only after reading its entire inventory and verifying a durable backup.
 pub fn remove_uninstall_key_with_backup(
     data_dir: &Path,
     hive_str: &str,
     subkey: &str,
 ) -> Result<RegRemoveResult, String> {
     let hive = UninstallHive::parse(hive_str)
-        .ok_or_else(|| format!("Invalid Uninstall hive '{}'", hive_str))?;
+        .ok_or_else(|| format!("Invalid Uninstall hive '{hive_str}'"))?;
     let subkey = validate_uninstall_subkey(subkey)?;
-
-    // Mandatory .reg backup BEFORE any removal (fail closed).
-    let backup = export_uninstall_key_reg_backup(data_dir, hive.as_str(), subkey)?;
-    if !Path::new(&backup.backup_path).is_file() {
+    let root = open_uninstall_root(&hive, KEY_READ | KEY_WRITE)?;
+    let inventory = read_uninstall_inventory(&root, subkey)?;
+    let (backup, _backup_handle) = write_verified_backup(data_dir, &hive, subkey, &inventory)?;
+    if read_uninstall_inventory(&root, subkey)? != inventory {
         return Err(
-            "Refused to remove registry key: .reg backup file verification failed".to_string(),
+            "Registry key changed after backup. Review the current values before retrying."
+                .to_string(),
         );
     }
-
-    let root = RegKey::predef(hive.hkey());
-    let uninstall_root = root
-        .open_subkey_with_flags(hive.uninstall_subkey(), KEY_WRITE)
-        .map_err(|e| {
-            format!(
-                "Could not open Uninstall root for write (Administrator privileges may be required): {}",
-                e
-            )
-        })?;
-    uninstall_root.delete_subkey_all(subkey).map_err(|e| {
+    root.delete_leaf_subkey(subkey).map_err(|e| {
         format!(
-            "Failed to delete Uninstall key '{}' (backup preserved at '{}'): {}",
-            backup.full_key_path, backup.backup_path, e
+            "Failed to delete Uninstall key '{}' (backup preserved at '{}'): {e}",
+            backup.full_key_path, backup.backup_path
         )
     })?;
 
@@ -272,4 +333,64 @@ pub fn remove_uninstall_key_with_backup(
         session_id,
         item_id,
     })
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_backup_rejects_children_incomplete_inventory_and_unsupported_values() {
+        assert!(collect_leaf_inventory((1, 0, 0), []).is_err());
+        assert!(collect_leaf_inventory((0, 1, 0), []).is_err());
+        assert!(
+            collect_leaf_inventory((0, 1, 0), [Err(io::Error::other("enumeration failed"))])
+                .is_err()
+        );
+        let value = RegValue {
+            vtype: 6,
+            bytes: vec![0, 1],
+        };
+        assert!(collect_leaf_inventory((0, 1, 0), [Ok(("Unknown".to_string(), value))]).is_err());
+    }
+
+    #[test]
+    fn leaf_backup_keeps_default_unicode_and_binary_values_and_creates_unique_files() {
+        let default = RegValue {
+            vtype: REG_SZ,
+            bytes: vec![0xa9, 0x03, 0, 0],
+        };
+        let binary = RegValue {
+            vtype: REG_BINARY,
+            bytes: vec![0, 0xff, 0xaa],
+        };
+        let inventory = collect_leaf_inventory(
+            (0, 2, 0),
+            [
+                Ok((String::new(), default)),
+                Ok(("Binary Ω".to_string(), binary)),
+            ],
+        )
+        .unwrap();
+        let data = std::env::temp_dir().join(new_session_id());
+        let hive = UninstallHive::parse("HKCU").unwrap();
+        let (one, handle_1) =
+            write_verified_backup(&data, &hive, "Placeholder", &inventory).unwrap();
+        let (two, handle_2) =
+            write_verified_backup(&data, &hive, "Placeholder", &inventory).unwrap();
+        assert_ne!(one.backup_path, two.backup_path);
+        assert!(one.content.contains("@=hex(1):a9,03,00,00"));
+        assert!(one.content.contains("\"Binary Ω\"=hex(3):00,ff,aa"));
+        let bytes = fs::read(&one.backup_path).unwrap();
+        assert_eq!(&bytes[..2], &[0xff, 0xfe]);
+        let encoded: Vec<_> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&encoded).unwrap(), one.content);
+        drop((handle_1, handle_2));
+        fs::remove_dir_all(&data).unwrap();
+    }
 }

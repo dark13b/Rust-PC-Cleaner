@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const ja: Partial<TranslationDict> = {
+  "globalFiles.status.building": "構築中",
+  "globalFiles.status.ready": "準備完了",
+  "globalFiles.status.partial": "一部",
+  "globalFiles.status.stale": "更新待ち",
+  "globalFiles.status.repairing": "修復中",
+  "globalFiles.status.failed": "失敗",
+
+  "globalFiles.title": "インデックス済みファイル",
+  "globalFiles.loading": "検索中…",
+  "globalFiles.invalid": "検索フィルターが無効です",
+  "globalFiles.unavailable": "検索を利用できません。保存済みの大きいファイルを表示します",
+  "globalFiles.status": "インデックスの状態:",
+  "globalFiles.indexed": "件をインデックス済み",
+  "globalFiles.fallback": "代替ルート",
+  "globalFiles.empty": "一致するファイルはありません",
+  "globalFiles.more": "さらに表示",
+
   // Navigation labels (18 views)
   'nav.command': 'コマンドセンター',
   'nav.storage': 'ストレージエクスプローラー',

@@ -145,13 +145,16 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
         Some("Path Traversal Blocked")
     );
 
-    let nonexistent = r"Z:\__atlas_nonexistent_dir_9999__\missing_file.tmp";
-    let plan_items = vec![
+    let isolated = env::temp_dir().join(crate::journal::new_item_id());
+    let nonexistent = isolated.join("missing_file.tmp");
+    let protected = isolated.join("drawing.DWG");
+    assert!(!isolated.exists());
+    let mut plan_items = vec![
         PlannedItem {
             id: "TEST-NONEXIST".to_string(),
             kind: "recycle_file".to_string(),
             label: "missing_file.tmp".to_string(),
-            target: nonexistent.to_string(),
+            target: nonexistent.to_string_lossy().into_owned(),
             size_mb: 12.5,
             reason: "Test non-existent target".to_string(),
             risk: "safe".to_string(),
@@ -161,12 +164,13 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "TEST-PROTECTED".to_string(),
             kind: "recycle_file".to_string(),
             label: "drawing.dwg".to_string(),
-            target: r"D:\Projects\drawing.DWG".to_string(),
+            target: protected.to_string_lossy().into_owned(),
             size_mb: 5.0,
             reason: "Test protected extension".to_string(),
             risk: "advanced".to_string(),
@@ -176,6 +180,7 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "TEST-EMPTY".to_string(),
@@ -191,9 +196,27 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ];
 
+    // A missing preview entry is rejected before per-path validation.
+    let rejected = execute_plan_items(plan_items.clone());
+    let blocked = rejected["logs"].as_array().expect("preview rejection logs");
+    assert_eq!(blocked.len(), 3);
+    for row in blocked {
+        assert_eq!(row["ok"], false);
+        assert_eq!(
+            row["message"],
+            "Item was excluded or missing in the reviewed preview"
+        );
+    }
+
+    // Simulate targets that were present when reviewed, then disappeared.
+    // No fixture path exists on disk. Keep the original path-specific assertions.
+    for item in &mut plan_items {
+        item.exists_live = true;
+    }
     let res = execute_plan_items(plan_items);
     assert_eq!(res["succeeded"].as_u64(), Some(0));
     assert_eq!(res["failed"].as_u64(), Some(3));
@@ -347,6 +370,7 @@ fn recognizes_multilingual_action_and_target_synonyms() {
 
 #[test]
 fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
     assert_eq!(extract_age_days_threshold("delete logs > 90d"), Some(90));
     assert_eq!(extract_age_days_threshold("clean archives > 1y"), Some(365));
     assert_eq!(
@@ -432,7 +456,7 @@ fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets()
         "forgotten",
         "delete *.log *.dwg *.psd *.blend older than 90 days > 100 MB",
     );
-    assert_eq!(plan["executable_count"].as_u64(), Some(1));
+    assert_eq!(plan["executable_count"].as_u64(), Some(1), "{plan}");
     assert_eq!(plan["blocked_protected_count"].as_u64(), Some(3));
     let items = plan["items"].as_array().expect("items array");
     assert_eq!(items.len(), 4);
@@ -491,6 +515,7 @@ fn validates_safe_merged_branch_deletion_rules() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         PlannedItem {
             id: "BR-FORCE".to_string(),
@@ -506,6 +531,7 @@ fn validates_safe_merged_branch_deletion_rules() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
     ]);
     assert_eq!(res["succeeded"].as_u64(), Some(0));
@@ -537,6 +563,7 @@ fn run_cache_clean_on_non_allowlisted_dir_is_blocked() {
         blocked_reason: None,
         snapshot_size_bytes: None,
         snapshot_mtime_secs: None,
+        duplicate_proof: None,
     }]);
 
     assert_eq!(res["succeeded"].as_u64(), Some(0));
@@ -565,11 +592,13 @@ fn duplicate_group_validation_blocks_deleting_last_copy() {
     fs::write(&copy1, b"identical bytes").unwrap();
     fs::write(&copy2, b"identical bytes").unwrap();
 
+    let digest = blake3::hash(b"identical bytes").to_hex();
+    let group_id = &digest.as_str()[..16];
     atomic_write_json(
         &dir.join("duplicates.json"),
         &json!({
             "verified_groups": [{
-                "hash_sha256": "deadbeef12345678",
+                "hash_sha256": group_id,
                 "files": [
                     { "name": "copy1.tmp", "path": copy1.to_string_lossy() },
                     { "name": "copy2.tmp", "path": copy2.to_string_lossy() }
@@ -579,26 +608,30 @@ fn duplicate_group_validation_blocks_deleting_last_copy() {
     )
     .unwrap();
 
-    // Deleting both copies -> rejected!
-    let err = validate_duplicate_group_recycle(
-        &dir,
-        "deadbeef12345678",
-        &[
-            copy1.to_string_lossy().to_string(),
-            copy2.to_string_lossy().to_string(),
-        ],
-    )
-    .expect_err("Deleting all copies of a duplicate group must be rejected");
-    assert!(err.contains("last remaining copy"));
+    let report = super::plan_types::load_json(&dir, "duplicates.json");
+    let preview = |paths: &[String]| {
+        let (mut plan, _) = build_recycle_plan_for_paths(paths);
+        for item in &mut plan.items {
+            item.blocked_reason = None;
+        }
+        super::duplicate_proof::attach_proofs(&mut plan.items, &report, Some(group_id), true);
+        plan
+    };
+    let all = preview(&[
+        copy1.to_string_lossy().to_string(),
+        copy2.to_string_lossy().to_string(),
+    ]);
+    assert!(all.items.iter().all(|item| item
+        .blocked_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("last remaining copy"))));
 
-    // Deleting 1 of 2 copies -> allowed!
-    let ok = validate_duplicate_group_recycle(
-        &dir,
-        "deadbeef12345678",
-        &[copy2.to_string_lossy().to_string()],
-    )
-    .expect("Deleting one redundant copy while keeping one on disk should succeed");
-    assert_eq!(ok.len(), 1);
+    let one = preview(&[copy2.to_string_lossy().to_string()]);
+    assert!(
+        one.items[0].duplicate_proof.is_some(),
+        "{:?}",
+        one.items[0].blocked_reason
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -655,6 +688,7 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             blocked_reason: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
+            duplicate_proof: None,
         },
         // Second item is a valid temp file that should still be recycled via COM IFileOperation
         PlannedItem {
@@ -671,12 +705,17 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             blocked_reason: None,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
+            duplicate_proof: None,
         },
     ];
 
-    let res = execute_plan_items(items);
-    assert_eq!(res["failed"].as_u64(), Some(1));
-    assert_eq!(res["succeeded"].as_u64(), Some(1));
+    let data_dir = dir.join("data");
+    let res = super::executor::execute_plan_items_with_journal(items, Some(&data_dir), None, None);
+    assert_eq!(res["failed"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["succeeded"].as_u64(), Some(1), "{res}");
+    let receipts = data_dir.join("operation-receipts");
+    assert_eq!(fs::read_dir(receipts.join("archive")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(receipts.join("active")).unwrap().count(), 0);
     assert!(
         !good_file.exists(),
         "Second item must be recycled even though first item failed"
@@ -691,6 +730,7 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
 
 #[test]
 fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
     assert_eq!(
         classify_path_risk(r"C:\Users\Dev\AppData\Local\Temp\a.tmp"),
         "safe"
