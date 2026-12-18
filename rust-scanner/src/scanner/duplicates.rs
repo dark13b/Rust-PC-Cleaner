@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -59,10 +60,20 @@ pub(super) fn quick_blake3(path: &str, _hint_size: u64) -> Option<(String, u64)>
 }
 
 pub(super) fn full_blake3(path: &str) -> Option<String> {
+    full_blake3_cancelable(path, None)
+}
+
+pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) -> Option<String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
     let (mut f, _) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
             break;
@@ -71,10 +82,16 @@ pub(super) fn full_blake3(path: &str) -> Option<String> {
     }
     Some(hasher.finalize().to_hex().to_string())
 }
+
 pub(super) fn verify_exact_duplicates(
     dup_candidates: DupCandidatesMap,
+    cancel: Option<&AtomicBool>,
     on_log: &impl Fn(String),
 ) -> (Vec<serde_json::Value>, u64, u64) {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return (Vec::new(), 0, 0);
+    }
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
     let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
@@ -88,6 +105,9 @@ pub(super) fn verify_exact_duplicates(
             }
         })
         .collect();
+    if is_cancelled() {
+        return (Vec::new(), 0, 0);
+    }
     size_groups.sort_by_key(|a| {
         std::cmp::Reverse(a.0.saturating_mul((a.1.len() as u64).saturating_sub(1)))
     });
@@ -97,20 +117,32 @@ pub(super) fn verify_exact_duplicates(
         .into_par_iter()
         .take(3000)
         .flat_map(|(sz, files)| {
+            if is_cancelled() {
+                return Vec::new();
+            }
             let mut qmap: HashMap<(String, u64), Vec<DupCandidateEntry>> = HashMap::new();
             for item in files.into_iter().take(40) {
+                if is_cancelled() {
+                    return Vec::new();
+                }
                 if let Some((qh, logical_sz)) = quick_blake3(&item.0, sz) {
                     qmap.entry((qh, logical_sz)).or_default().push(item);
                 }
             }
             let mut groups = Vec::new();
             for ((_, logical_sz), qitems) in qmap {
+                if is_cancelled() {
+                    return Vec::new();
+                }
                 if qitems.len() < 2 {
                     continue;
                 }
                 let mut fmap: HashMap<String, Vec<DupCandidateEntry>> = HashMap::new();
                 for item in qitems {
-                    if let Some(fh) = full_blake3(&item.0) {
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    if let Some(fh) = full_blake3_cancelable(&item.0, cancel) {
                         fmap.entry(fh).or_default().push(item);
                     }
                 }

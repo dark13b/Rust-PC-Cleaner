@@ -9,7 +9,7 @@ use crate::settings::{
     ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
 };
 use crate::sync::sync_after_recycle;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -29,7 +29,8 @@ pub(super) fn system_time_to_iso(st: Result<SystemTime, std::io::Error>) -> Stri
 
 fn inspect_local_path(target: &str) -> Value {
     let p = Path::new(target);
-    let meta = match fs::symlink_metadata(p) {
+    let p_win = crate::safety::to_win32_path(p);
+    let meta = match fs::symlink_metadata(&p_win) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return json!({
@@ -70,10 +71,10 @@ fn inspect_local_path(target: &str) -> Value {
     let is_dir = meta.is_dir();
     let mut children: Vec<Value> = Vec::new();
     if is_dir {
-        if let Ok(rd) = fs::read_dir(p) {
+        if let Ok(rd) = fs::read_dir(&p_win) {
             for entry in rd.flatten().take(80) {
-                let child_path = entry.path();
-                let Ok(em) = fs::symlink_metadata(&child_path) else {
+                let child_path = p.join(entry.file_name());
+                let Ok(em) = fs::symlink_metadata(crate::safety::to_win32_path(&child_path)) else {
                     continue;
                 };
                 if crate::platform::is_reparse_or_symlink(&em) {
@@ -162,7 +163,7 @@ pub(super) async fn api_verify_paths(Json(payload): Json<Value>) -> Json<Value> 
         for p in paths {
             // Never probe UNC/network or Win32 device paths (prevents outbound SMB/NTLM leak & thread hangs).
             let ex = super::validate_local_fs_path(&p)
-                .map(|clean| Path::new(&clean).exists())
+                .map(|clean| crate::safety::to_win32_path(Path::new(&clean)).exists())
                 .unwrap_or(false);
             map.insert(p, Value::Bool(ex));
         }
@@ -494,6 +495,67 @@ pub(super) async fn api_danger_delete(
     }
 }
 
+/// Read-only operation status lookup (`GET /api/operations/{id}`) backed by durable
+/// `<data_dir>/operation-results/` and `<data_dir>/execution-reservations/` records (#70).
+pub(super) async fn api_operation_status(
+    State(state): State<Arc<AppState>>,
+    AxumPath(operation_id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    let trimmed = operation_id.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Invalid operation_id",
+                "code": "INVALID_OPERATION_ID"
+            })),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::action::receipts::query_operation_status(&data_dir, &trimmed)
+    })
+    .await;
+
+    match res {
+        Ok(Some(record)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(record).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "Operation not found",
+                "code": "OPERATION_NOT_FOUND",
+                "operation_id": operation_id.trim(),
+            })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to query operation status"})),
+        ),
+    }
+}
+
+async fn lookup_idempotent_non_danger_replay(
+    state: &Arc<AppState>,
+    plan_id: &str,
+) -> Option<Value> {
+    let data_dir = state.data_dir.clone();
+    let pid = plan_id.trim().to_string();
+    tokio::task::spawn_blocking(move || {
+        let status = crate::action::receipts::query_operation_status(&data_dir, &pid)?;
+        // Never replay Danger Mode operations over `/api/recycle` or `/api/section-prompt/execute`.
+        if status.operation_kind == "danger_delete" {
+            return None;
+        }
+        crate::action::receipts::lookup_recorded_operation_result(&data_dir, &pid)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(super) async fn api_recycle(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RecycleRequest>,
@@ -520,6 +582,25 @@ pub(super) async fn api_recycle(
         let approval =
             match resolve_approval_from_store(&state, &plan_id, &item_ids, PlanRoute::Recycle) {
                 Ok(v) => v,
+                Err((StatusCode::NOT_FOUND, err_resp)) => {
+                    if let Some(mut recorded) =
+                        lookup_idempotent_non_danger_replay(&state, &plan_id).await
+                    {
+                        if let Some(obj) = recorded.as_object_mut() {
+                            if !obj.contains_key("moved_count") {
+                                let moved =
+                                    obj.get("succeeded").and_then(Value::as_u64).unwrap_or(0);
+                                obj.insert("moved_count".to_string(), json!(moved));
+                            }
+                            if !obj.contains_key("failed_count") {
+                                let failed = obj.get("failed").and_then(Value::as_u64).unwrap_or(0);
+                                obj.insert("failed_count".to_string(), json!(failed));
+                            }
+                        }
+                        return (StatusCode::OK, Json(recorded));
+                    }
+                    return (StatusCode::NOT_FOUND, err_resp);
+                }
                 Err(resp) => return resp,
             };
 
@@ -735,6 +816,13 @@ pub(super) async fn api_section_prompt_execute(
         PlanRoute::Section,
     ) {
         Ok(v) => v,
+        Err((StatusCode::NOT_FOUND, err_resp)) => {
+            if let Some(recorded) = lookup_idempotent_non_danger_replay(&state, &req.plan_id).await
+            {
+                return (StatusCode::OK, Json(recorded));
+            }
+            return (StatusCode::NOT_FOUND, err_resp);
+        }
         Err(resp) => return resp,
     };
 

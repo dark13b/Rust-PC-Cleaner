@@ -34,9 +34,9 @@ use middleware::{
 };
 use routes_actions::{
     api_danger_delete, api_danger_plan, api_duplicates_ignore, api_duplicates_unignore,
-    api_get_settings, api_history, api_inspect_path, api_put_settings, api_recycle,
-    api_recycle_plan, api_restore, api_section_prompt_execute, api_section_prompt_plan,
-    api_snapshots_diff, api_verify_paths,
+    api_get_settings, api_history, api_inspect_path, api_operation_status, api_put_settings,
+    api_recycle, api_recycle_plan, api_restore, api_section_prompt_execute,
+    api_section_prompt_plan, api_snapshots_diff, api_verify_paths,
 };
 use routes_cleaners::{
     api_cleaners_compress_execute, api_cleaners_compress_preview, api_cleaners_compress_undo,
@@ -75,6 +75,7 @@ use telemetry::{
 use tokio::sync::{broadcast, Semaphore};
 
 const BOOTSTRAP_NONCE_TTL: Duration = Duration::from_secs(120);
+const NOTIFICATION_BOOTSTRAP_NONCE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_BOOTSTRAP_NONCES: usize = 32;
 pub(super) const MAX_SSE_CONNECTIONS: usize = 16;
 pub const DATASETS: &[&str] = &[
@@ -129,12 +130,11 @@ pub struct AppState {
     pub(crate) session_cookie: String,
     pub(crate) instance_secret: String,
     pub(crate) elevated_auth_lockdown: AtomicBool,
-    bootstrap_nonces: Mutex<HashMap<String, Instant>>,
+    bootstrap_nonces: Mutex<HashMap<String, (Instant, Instant)>>,
     pub(super) sse_permits: Arc<Semaphore>,
     pub(super) telemetry_cache: Mutex<Option<(Instant, Value)>>,
     pub scan_state: Mutex<ScanState>,
     pub scan_cancel: Arc<AtomicBool>,
-    pub(super) scan_child: Mutex<Option<std::process::Child>>,
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
@@ -165,7 +165,6 @@ impl AppState {
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             scan_cancel: Arc::new(AtomicBool::new(false)),
-            scan_child: Mutex::new(None),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
@@ -197,7 +196,6 @@ impl AppState {
             ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             scan_cancel: Arc::new(AtomicBool::new(false)),
-            scan_child: Mutex::new(None),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
@@ -221,17 +219,17 @@ impl AppState {
         self.elevated_auth_lockdown.load(Ordering::Acquire)
     }
 
-    pub fn issue_bootstrap_nonce(&self) -> String {
+    fn issue_bootstrap_nonce_with_ttl(&self, ttl: Duration) -> String {
         let mut nonces = self
             .bootstrap_nonces
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        nonces.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_NONCE_TTL);
+        nonces.retain(|_, (_, expires_at)| *expires_at > now);
         while nonces.len() >= MAX_BOOTSTRAP_NONCES {
             if let Some(oldest_key) = nonces
                 .iter()
-                .min_by_key(|(_, issued)| *issued)
+                .min_by_key(|(_, (issued, _))| *issued)
                 .map(|(k, _)| k.clone())
             {
                 nonces.remove(&oldest_key);
@@ -240,8 +238,31 @@ impl AppState {
             }
         }
         let nonce = generate_session_token();
-        nonces.insert(nonce.clone(), now);
+        nonces.insert(nonce.clone(), (now, now + ttl));
         nonce
+    }
+
+    pub fn issue_bootstrap_nonce(&self) -> String {
+        self.issue_bootstrap_nonce_with_ttl(BOOTSTRAP_NONCE_TTL)
+    }
+
+    /// Issues a single-use bootstrap nonce with an extended 15-minute TTL for asynchronous
+    /// Windows Action Center Toast notifications so users clicking a Toast >2 minutes after it
+    /// fired still authenticate cleanly instead of hitting HTTP 401.
+    pub fn issue_notification_bootstrap_nonce(&self) -> String {
+        self.issue_bootstrap_nonce_with_ttl(NOTIFICATION_BOOTSTRAP_NONCE_TTL)
+    }
+
+    /// Returns true if `nonce` is still pending (issued, not yet expired, and not yet consumed).
+    pub fn is_bootstrap_nonce_pending(&self, nonce: &str) -> bool {
+        let nonces = self
+            .bootstrap_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        nonces
+            .iter()
+            .any(|(k, (_, expires_at))| *expires_at > now && token_matches(nonce, k))
     }
 
     pub(crate) fn consume_bootstrap_nonce(&self, provided: &str) -> bool {
@@ -253,7 +274,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        nonces.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_NONCE_TTL);
+        nonces.retain(|_, (_, expires_at)| *expires_at > now);
         let matched = nonces.keys().find(|k| token_matches(provided, k)).cloned();
         if let Some(key) = matched {
             nonces.remove(&key);
@@ -294,6 +315,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
+        .route("/api/operations/{id}", get(api_operation_status))
         .route("/api/danger/plan", post(api_danger_plan))
         .route("/api/danger/delete", post(api_danger_delete))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))

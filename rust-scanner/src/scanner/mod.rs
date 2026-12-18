@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Serialize)]
 struct TreeNode {
@@ -148,13 +148,38 @@ impl ScanSummary {
 }
 
 pub fn run_storage_scan(data_dir: &Path, on_log: impl Fn(String)) -> Result<(), String> {
-    run_storage_scan_with_summary(data_dir, on_log).map(|_| ())
+    run_storage_scan_with_cancel(data_dir, None, on_log)
+}
+
+pub fn run_storage_scan_with_cancel(
+    data_dir: &Path,
+    cancel: Option<Arc<AtomicBool>>,
+    on_log: impl Fn(String),
+) -> Result<(), String> {
+    run_storage_scan_with_summary_and_cancel(data_dir, cancel, on_log).map(|_| ())
 }
 
 pub fn run_storage_scan_with_summary(
     data_dir: &Path,
     on_log: impl Fn(String),
 ) -> Result<ScanSummary, String> {
+    run_storage_scan_with_summary_and_cancel(data_dir, None, on_log)
+}
+
+pub fn run_storage_scan_with_summary_and_cancel(
+    data_dir: &Path,
+    cancel: Option<Arc<AtomicBool>>,
+    on_log: impl Fn(String),
+) -> Result<ScanSummary, String> {
+    let check_cancelled = || -> Result<(), String> {
+        if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            Err("Scan cancelled by user".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+
     let t0 = Instant::now();
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
 
@@ -208,6 +233,7 @@ pub fn run_storage_scan_with_summary(
     let mut drive_summaries = Vec::new();
 
     for (root, d_total, d_used, d_free) in &drives {
+        check_cancelled()?;
         let d_files = AtomicU64::new(0);
         let d_dirs = AtomicU64::new(0);
         let d_bytes = AtomicU64::new(0);
@@ -249,6 +275,7 @@ pub fn run_storage_scan_with_summary(
             large_log_stats: &large_log_stats,
             old_arch_stats: &old_arch_stats,
             empty_dirs_count: &empty_dirs_count,
+            cancel: cancel.as_deref(),
         };
 
         let used_backend: &'static str = match try_scan_drive_mft_or_usn(root, data_dir, &on_log) {
@@ -267,6 +294,7 @@ pub fn run_storage_scan_with_summary(
                 "rayon_walk"
             }
         };
+        check_cancelled()?;
 
         let df = d_files.load(Ordering::Relaxed);
         let db = d_bytes.load(Ordering::Relaxed);
@@ -314,8 +342,10 @@ pub fn run_storage_scan_with_summary(
         special_stats.insert("Recycle Bin", (rb_f, rb_b));
     }
 
+    check_cancelled()?;
     let (verified_dups, total_dup_rec, total_dup_files) =
-        verify_exact_duplicates(dup_candidates, &on_log);
+        verify_exact_duplicates(dup_candidates, cancel.as_deref(), &on_log);
+    check_cancelled()?;
 
     // Build deep interactive folder hierarchy (depth 4, top 25 children per node)
     fn build_tree(
@@ -470,6 +500,7 @@ pub fn run_storage_scan_with_summary(
         "hierarchy": hierarchy,
         "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
     });
+    check_cancelled()?;
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;
 
@@ -495,6 +526,7 @@ pub fn run_storage_scan_with_summary(
         }
     }
 
+    check_cancelled()?;
     // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count) buckets
     on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
     let dup_folder_groups =

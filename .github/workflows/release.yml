@@ -133,7 +133,7 @@ jobs:
             $sig = Get-AuthenticodeSignature $destPath
             $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
             if ($sig.Status -ne 'Valid') {
-              throw "SignPath Authenticode verification failed for $targetName: $($sig.Status) ($($sig.StatusMessage))"
+              throw "SignPath Authenticode verification failed for ${targetName}: $($sig.Status) ($($sig.StatusMessage))"
             }
           }
 
@@ -164,7 +164,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe with exit code $LASTEXITCODE" }
               $sig = Get-AuthenticodeSignature $exe
               if ($sig.Status -ne 'Valid') {
-                throw "Authenticode signature verification failed for $exe: $($sig.Status) ($($sig.StatusMessage))"
+                throw "Authenticode signature verification failed for ${exe}: $($sig.Status) ($($sig.StatusMessage))"
               }
             }
           } finally {

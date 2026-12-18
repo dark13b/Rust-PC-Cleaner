@@ -282,7 +282,8 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     let mut seen: usize = 0;
 
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
+        let cur_win = crate::safety::to_win32_path(&cur);
+        let Ok(rd) = fs::read_dir(&cur_win) else {
             continue;
         };
         for entry in rd.flatten() {
@@ -290,8 +291,8 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
             if seen > max_entries {
                 break;
             }
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
+            let p = cur.join(entry.file_name());
+            let Ok(meta) = fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
                 continue;
             };
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
@@ -313,7 +314,7 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     }
 
     let newest_mtime = newest_file_mtime.or_else(|| {
-        fs::symlink_metadata(dir)
+        fs::symlink_metadata(crate::safety::to_win32_path(dir))
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix_secs)

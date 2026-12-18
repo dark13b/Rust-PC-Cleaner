@@ -221,7 +221,7 @@ $notifier.Show($toast)
         )
         .map_err(|e| format!("Toast notification process failed: {}", e))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = crate::platform::decode_windows_cli_output(&output.stderr);
             return Err(format!(
                 "Windows Toast notification failed: {}",
                 stderr.trim()

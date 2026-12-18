@@ -288,16 +288,27 @@ fn read_http_response_json(mut stream: StdTcpStream) -> Option<(String, Value)> 
     Some((status_line, parsed))
 }
 
-/// Verifies an existing ATLAS instance on `port` using the DPAPI-protected `instance.lock`
-/// secret and a fresh CSPRNG HMAC challenge to `/api/health?challenge=...` (prevents port
-/// squatting / desktop window hijacking by unrelated or malicious local processes).
-async fn verify_existing_atlas_instance(data_dir: PathBuf, port: u16) -> Option<String> {
+/// Verifies an existing ATLAS instance using the DPAPI-protected `instance.lock` secret and
+/// a fresh CSPRNG HMAC challenge to `/api/health?challenge=...` (prevents port squatting /
+/// desktop window hijacking by unrelated or malicious local processes).
+/// When `expected_port` is `None` (no explicit `--port`), probes `lock.port` directly so
+/// single-instance focus works reliably even when the running instance auto-picked 8743+.
+async fn verify_existing_atlas_instance(
+    data_dir: PathBuf,
+    expected_port: Option<u16>,
+) -> Option<(u16, String)> {
     tokio::task::spawn_blocking(move || {
         let lock_val = safe_read_json(&data_dir.join(INSTANCE_LOCK_FILE))?;
         let lock: InstanceLock = serde_json::from_value(lock_val).ok()?;
-        if lock.port != port {
+        if lock.port == 0 {
             return None;
         }
+        if let Some(port) = expected_port {
+            if lock.port != port {
+                return None;
+            }
+        }
+        let target_port = lock.port;
         let protected = hex_to_bytes(&lock.secret_protected_hex)?;
         let secret_bytes = unprotect_lock_secret(&protected)?;
         let secret = String::from_utf8(secret_bytes).ok()?;
@@ -307,7 +318,7 @@ async fn verify_existing_atlas_instance(data_dir: PathBuf, port: u16) -> Option<
         let challenge = bytes_to_hex(&challenge_bytes);
         let expected_proof = compute_health_proof(&secret, &challenge);
 
-        let addr: SocketAddr = format!("{}:{}", DEFAULT_HOST, port).parse().ok()?;
+        let addr: SocketAddr = format!("{}:{}", DEFAULT_HOST, target_port).parse().ok()?;
         let timeout = Duration::from_millis(500);
         let mut stream = StdTcpStream::connect_timeout(&addr, timeout).ok()?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -328,7 +339,7 @@ async fn verify_existing_atlas_instance(data_dir: PathBuf, port: u16) -> Option<
         let matches = proof.len() == expected_proof.len()
             && bool::from(proof.as_bytes().ct_eq(expected_proof.as_bytes()));
         if matches {
-            Some(secret)
+            Some((target_port, secret))
         } else {
             None
         }
@@ -396,6 +407,76 @@ async fn request_existing_instance_nonce(port: u16, secret: String) -> NonceRequ
     })
     .await
     .unwrap_or(NonceRequestOutcome::Failed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowExitDecision {
+    Closed,
+    Delegated,
+    FallbackBrowser,
+}
+
+const EDGE_DELEGATION_GRACE: Duration = Duration::from_secs(3);
+const EDGE_SLOW_DELEGATION_MAX: Duration = Duration::from_secs(10);
+
+fn classify_window_exit(
+    elapsed: Duration,
+    exit_ok: bool,
+    nonce_still_pending: bool,
+    is_gpui: bool,
+) -> WindowExitDecision {
+    if elapsed < EDGE_DELEGATION_GRACE {
+        if !exit_ok && nonce_still_pending {
+            WindowExitDecision::FallbackBrowser
+        } else {
+            // Existing Edge/Chrome process adopted the window cleanly (or already consumed the nonce).
+            WindowExitDecision::Delegated
+        }
+    } else if exit_ok && !is_gpui && elapsed < EDGE_SLOW_DELEGATION_MAX && nonce_still_pending {
+        // Slow HDD/AV Edge Startup Boost delegation: launcher process exited before the delegated
+        // browser window even fetched/consumed the bootstrap nonce. Keep the server alive!
+        WindowExitDecision::Delegated
+    } else {
+        WindowExitDecision::Closed
+    }
+}
+
+fn parse_adb_scan_arg(args: &[String]) -> Option<Result<String, String>> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--adb-scan" {
+            let Some(val) = args.get(i + 1) else {
+                return Some(Err("Usage: atlas --adb-scan <device-serial>".to_string()));
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Some(Err("Usage: atlas --adb-scan <device-serial>".to_string()));
+            }
+            return Some(Ok(trimmed.to_string()));
+        } else if let Some(rest) = a.strip_prefix("--adb-scan=") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Some(Err("Usage: atlas --adb-scan=<device-serial>".to_string()));
+            }
+            return Some(Ok(trimmed.to_string()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_explicit_port(args: &[String], env_port: Option<&str>) -> Option<u16> {
+    args.windows(2)
+        .find(|w| w[0] == "--port")
+        .and_then(|w| w[1].parse::<u16>().ok())
+        .or_else(|| {
+            args.iter().find_map(|a| {
+                a.strip_prefix("--port=")
+                    .and_then(|v| v.parse::<u16>().ok())
+            })
+        })
+        .or_else(|| env_port.and_then(|v| v.trim().parse::<u16>().ok()))
 }
 
 fn parse_server_data_dir_arg(args: &[String]) -> Result<Option<PathBuf>, String> {
@@ -489,12 +570,15 @@ fn main() {
             }
         }
     }
-    if let Some(pos) = args.iter().position(|a| a == "--adb-scan") {
-        let Some(serial) = args.get(pos + 1) else {
-            eprintln!("Usage: atlas --adb-scan <device-serial>");
-            std::process::exit(2);
+    if let Some(serial_res) = parse_adb_scan_arg(&args) {
+        let serial = match serial_res {
+            Ok(s) => s,
+            Err(usage) => {
+                eprintln!("{usage}");
+                std::process::exit(2);
+            }
         };
-        match atlas_scanner::adb::scan_android_storage(serial) {
+        match atlas_scanner::adb::scan_android_storage(&serial) {
             Ok(report) => {
                 println!(
                     "{}",
@@ -522,6 +606,204 @@ fn main() {
         }
     };
     rt.block_on(run_server_main(args));
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_atlas_tray_with_actions(
+    tooltip: &str,
+    tray_url: String,
+    tray_data_dir: PathBuf,
+    tray_state: Arc<AppState>,
+    desktop_mode: bool,
+    prefer_gpui: bool,
+    quit_tx: tokio::sync::oneshot::Sender<()>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let quit_slot = std::sync::Mutex::new(Some(quit_tx));
+    atlas_scanner::platform::tray::spawn_windows_tray(tooltip, move |action| match action {
+        atlas_scanner::platform::tray::TrayAction::OpenDashboard => {
+            let nonce = tray_state.issue_bootstrap_nonce();
+            let authed_url = append_bootstrap_fragment(&tray_url, &nonce);
+            let dd = tray_data_dir.clone();
+            std::thread::spawn(move || {
+                if desktop_mode {
+                    if let Err(e) = atlas_scanner::platform::desktop::launch_desktop_window(
+                        &authed_url,
+                        &dd,
+                        prefer_gpui,
+                        None,
+                    ) {
+                        eprintln!(
+                            "Tray desktop launch failed ({}); falling back to browser...",
+                            e
+                        );
+                        if let Err(fb) = open_url_in_browser(&authed_url) {
+                            eprintln!("Tray browser fallback failed: {}", fb);
+                        }
+                    }
+                } else if let Err(e) = open_url_in_browser(&authed_url) {
+                    eprintln!("Tray browser launch failed: {}", e);
+                }
+            });
+        }
+        atlas_scanner::platform::tray::TrayAction::QuickScan => {
+            {
+                let mut st = tray_state
+                    .scan_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if st.running {
+                    return;
+                }
+                tray_state
+                    .scan_cancel
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                st.running = true;
+                st.category = Some("storage".to_string());
+                st.started_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs_f64());
+                st.finished_at = None;
+                st.last_exit_code = None;
+                st.last_error = None;
+                st.cancelled = false;
+                st.log_tail = vec!["Starting tray quick storage scan...".to_string()];
+            }
+            let dd = tray_data_dir.clone();
+            let scan_state_ref = Arc::clone(&tray_state);
+            std::thread::spawn(move || {
+                struct TrayScanGuard(Arc<AppState>, bool);
+                impl Drop for TrayScanGuard {
+                    fn drop(&mut self) {
+                        if !self.1 {
+                            let mut st =
+                                self.0.scan_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.running = false;
+                            st.finished_at = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs_f64());
+                            st.last_exit_code = Some(1);
+                            st.last_error =
+                                Some("Tray quick scan aborted unexpectedly".to_string());
+                        }
+                    }
+                }
+                let mut guard = TrayScanGuard(Arc::clone(&scan_state_ref), false);
+                let res = atlas_scanner::scanner::run_storage_scan_with_cancel(
+                    &dd,
+                    Some(Arc::clone(&scan_state_ref.scan_cancel)),
+                    |_| {},
+                );
+                let mut st = scan_state_ref
+                    .scan_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let was_cancelled = scan_state_ref
+                    .scan_cancel
+                    .load(std::sync::atomic::Ordering::Acquire);
+                st.running = false;
+                st.cancelled = was_cancelled;
+                st.finished_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs_f64());
+                if was_cancelled {
+                    st.last_exit_code = Some(130);
+                    st.last_error = Some("Scan cancelled by user".to_string());
+                } else {
+                    match res {
+                        Ok(()) => {
+                            st.last_exit_code = Some(0);
+                            st.last_error = None;
+                        }
+                        Err(err) => {
+                            st.last_exit_code = Some(1);
+                            st.last_error = Some(err);
+                        }
+                    }
+                }
+                guard.1 = true;
+            });
+        }
+        atlas_scanner::platform::tray::TrayAction::CheckGrowthNow => {
+            // Never block Win32 wnd_proc: run growth evaluation + Toast on a background thread.
+            let dd = tray_data_dir.clone();
+            let base_u = tray_url.clone();
+            let st_ref = Arc::clone(&tray_state);
+            std::thread::spawn(move || {
+                let settings = atlas_scanner::settings::load_settings(&dd);
+                let nonce = st_ref.issue_notification_bootstrap_nonce();
+                let report = atlas_scanner::platform::tray::evaluate_growth_alert_with_nonce(
+                    &dd,
+                    settings.tray_alert_threshold_gb as f64,
+                    &base_u,
+                    Some(&nonce),
+                );
+                if let Err(err) = atlas_scanner::platform::tray::send_growth_toast(&report) {
+                    eprintln!("Tray growth check toast failed: {}", err);
+                }
+            });
+        }
+        atlas_scanner::platform::tray::TrayAction::Quit => {
+            if let Ok(mut guard) = quit_slot.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    })
+}
+
+async fn focus_existing_atlas_instance(
+    port: u16,
+    instance_secret: String,
+    focus_path: Option<&str>,
+    no_browser: bool,
+    desktop_mode: bool,
+    prefer_gpui: bool,
+    data_dir: &Path,
+) {
+    let base_url = format!("http://{}:{}", DEFAULT_HOST, port);
+    let existing_url = match focus_path {
+        Some(fp) => atlas_scanner::platform::context_menu::build_focus_dashboard_url(&base_url, fp),
+        None => base_url.clone(),
+    };
+    println!(
+        "ATLAS is already running at {} — focusing window...",
+        existing_url
+    );
+    let launch_existing = match request_existing_instance_nonce(port, instance_secret).await {
+        NonceRequestOutcome::Issued(nonce) => append_bootstrap_fragment(&existing_url, &nonce),
+        NonceRequestOutcome::ElevatedForbidden => {
+            eprintln!(
+                "Note: The running ATLAS instance is elevated (Administrator); bootstrap nonce minting is locked down for security. Opening with ?auth_hint=elevated — switch to your existing elevated ATLAS window to continue."
+            );
+            append_query_param(&existing_url, "auth_hint", "elevated")
+        }
+        NonceRequestOutcome::Failed => existing_url,
+    };
+    if !no_browser {
+        if desktop_mode {
+            if let Err(err) = atlas_scanner::platform::desktop::launch_desktop_window(
+                &launch_existing,
+                data_dir,
+                prefer_gpui,
+                focus_path,
+            ) {
+                eprintln!(
+                    "Desktop window launch failed ({}); falling back to default browser...",
+                    err
+                );
+                if let Err(fb_err) = open_url_in_browser(&launch_existing) {
+                    eprintln!("Default browser fallback failed: {}", fb_err);
+                }
+            }
+        } else if let Err(err) = open_url_in_browser(&launch_existing) {
+            eprintln!("Browser launch failed: {}", err);
+        }
+    }
 }
 
 async fn run_server_main(args: Vec<String>) {
@@ -563,79 +845,49 @@ async fn run_server_main(args: Vec<String>) {
                 .find_map(|a| a.strip_prefix("--focus-path=").map(str::to_string))
         });
 
-    let requested_port: u16 = args
-        .windows(2)
-        .find(|w| w[0] == "--port")
-        .and_then(|w| w[1].parse::<u16>().ok())
-        .or_else(|| {
-            args.iter().find_map(|a| {
-                a.strip_prefix("--port=")
-                    .and_then(|v| v.parse::<u16>().ok())
-            })
-        })
-        .or_else(|| {
-            env::var("ATLAS_PORT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u16>().ok())
-        })
-        .unwrap_or(DEFAULT_PORT);
+    let env_port = env::var("ATLAS_PORT").ok();
+    let explicit_port = parse_explicit_port(&args, env_port.as_deref());
+    let requested_port: u16 = explicit_port.unwrap_or(DEFAULT_PORT);
+
+    // When `--port` / `ATLAS_PORT` was not explicitly passed, probe `lock.port` from
+    // `instance.lock` first so single-instance focus works even when the running instance
+    // auto-picked a fallback port (e.g. 8743 when 8742 was occupied by another app).
+    if explicit_port.is_none() {
+        if let Some((running_port, instance_secret)) =
+            verify_existing_atlas_instance(data_dir.clone(), None).await
+        {
+            focus_existing_atlas_instance(
+                running_port,
+                instance_secret,
+                focus_path.as_deref(),
+                no_browser,
+                desktop_mode,
+                prefer_gpui,
+                &data_dir,
+            )
+            .await;
+            return;
+        }
+    }
 
     // Bind localhost only: try requested port, verify existing ATLAS via HMAC handshake,
     // or auto-pick an unused localhost port (never trust an unauthenticated port squatter).
     let listener = match TcpListener::bind((DEFAULT_HOST, requested_port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
-            if let Some(instance_secret) =
-                verify_existing_atlas_instance(data_dir.clone(), requested_port).await
+            if let Some((running_port, instance_secret)) =
+                verify_existing_atlas_instance(data_dir.clone(), explicit_port).await
             {
-                let base_url = format!("http://{}:{}", DEFAULT_HOST, requested_port);
-                let existing_url = match focus_path.as_deref() {
-                    Some(fp) => atlas_scanner::platform::context_menu::build_focus_dashboard_url(
-                        &base_url, fp,
-                    ),
-                    None => base_url.clone(),
-                };
-                println!(
-                    "ATLAS is already running at {} — focusing window...",
-                    existing_url
-                );
-                let launch_existing = match request_existing_instance_nonce(
-                    requested_port,
+                focus_existing_atlas_instance(
+                    running_port,
                     instance_secret,
+                    focus_path.as_deref(),
+                    no_browser,
+                    desktop_mode,
+                    prefer_gpui,
+                    &data_dir,
                 )
-                .await
-                {
-                    NonceRequestOutcome::Issued(nonce) => {
-                        append_bootstrap_fragment(&existing_url, &nonce)
-                    }
-                    NonceRequestOutcome::ElevatedForbidden => {
-                        eprintln!(
-                            "Note: The running ATLAS instance is elevated (Administrator); bootstrap nonce minting is locked down for security. Opening with ?auth_hint=elevated — switch to your existing elevated ATLAS window to continue."
-                        );
-                        append_query_param(&existing_url, "auth_hint", "elevated")
-                    }
-                    NonceRequestOutcome::Failed => existing_url,
-                };
-                if !no_browser {
-                    if desktop_mode {
-                        if let Err(err) = atlas_scanner::platform::desktop::launch_desktop_window(
-                            &launch_existing,
-                            &data_dir,
-                            prefer_gpui,
-                            focus_path.as_deref(),
-                        ) {
-                            eprintln!(
-                                "Desktop window launch failed ({}); falling back to default browser...",
-                                err
-                            );
-                            if let Err(fb_err) = open_url_in_browser(&launch_existing) {
-                                eprintln!("Default browser fallback failed: {}", fb_err);
-                            }
-                        }
-                    } else if let Err(err) = open_url_in_browser(&launch_existing) {
-                        eprintln!("Browser launch failed: {}", err);
-                    }
-                }
+                .await;
                 return;
             }
             let mut bound: Option<TcpListener> = None;
@@ -743,7 +995,7 @@ async fn run_server_main(args: Vec<String>) {
                             &dd_eval, threshold, &base_u,
                         );
                         if report.triggered {
-                            let nonce = st_eval.issue_bootstrap_nonce();
+                            let nonce = st_eval.issue_notification_bootstrap_nonce();
                             report.dashboard_url =
                                 atlas_scanner::platform::tray::build_growth_dashboard_url(
                                     &base_u,
@@ -766,136 +1018,14 @@ async fn run_server_main(args: Vec<String>) {
 
         #[cfg(target_os = "windows")]
         {
-            let quit_tx = std::sync::Mutex::new(Some(tray_shutdown_tx));
-            if let Err(err) = atlas_scanner::platform::tray::spawn_windows_tray(
+            if let Err(err) = spawn_atlas_tray_with_actions(
                 "ATLAS — Storage Guardian",
-                move |action| match action {
-                    atlas_scanner::platform::tray::TrayAction::OpenDashboard => {
-                        let nonce = tray_state.issue_bootstrap_nonce();
-                        let authed_url = append_bootstrap_fragment(&tray_url, &nonce);
-                        let dd = tray_data_dir.clone();
-                        std::thread::spawn(move || {
-                            if desktop_mode {
-                                if let Err(e) =
-                                    atlas_scanner::platform::desktop::launch_desktop_window(
-                                        &authed_url,
-                                        &dd,
-                                        prefer_gpui,
-                                        None,
-                                    )
-                                {
-                                    eprintln!(
-                                        "Tray desktop launch failed ({}); falling back to browser...",
-                                        e
-                                    );
-                                    if let Err(fb) = open_url_in_browser(&authed_url) {
-                                        eprintln!("Tray browser fallback failed: {}", fb);
-                                    }
-                                }
-                            } else if let Err(e) = open_url_in_browser(&authed_url) {
-                                eprintln!("Tray browser launch failed: {}", e);
-                            }
-                        });
-                    }
-                    atlas_scanner::platform::tray::TrayAction::QuickScan => {
-                        {
-                            let mut st = tray_state
-                                .scan_state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if st.running {
-                                return;
-                            }
-                            st.running = true;
-                            st.category = Some("storage".to_string());
-                            st.started_at = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .ok()
-                                .map(|d| d.as_secs_f64());
-                            st.finished_at = None;
-                            st.last_exit_code = None;
-                            st.last_error = None;
-                            st.cancelled = false;
-                            st.log_tail = vec!["Starting tray quick storage scan...".to_string()];
-                        }
-                        let dd = tray_data_dir.clone();
-                        let scan_state_ref = Arc::clone(&tray_state);
-                        std::thread::spawn(move || {
-                            struct TrayScanGuard(Arc<AppState>, bool);
-                            impl Drop for TrayScanGuard {
-                                fn drop(&mut self) {
-                                    if !self.1 {
-                                        let mut st = self
-                                            .0
-                                            .scan_state
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        st.running = false;
-                                        st.finished_at = SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .ok()
-                                            .map(|d| d.as_secs_f64());
-                                        st.last_exit_code = Some(1);
-                                        st.last_error = Some(
-                                            "Tray quick scan aborted unexpectedly".to_string(),
-                                        );
-                                    }
-                                }
-                            }
-                            let mut guard = TrayScanGuard(Arc::clone(&scan_state_ref), false);
-                            let res = atlas_scanner::scanner::run_storage_scan(&dd, |_| {});
-                            let mut st = scan_state_ref
-                                .scan_state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            st.running = false;
-                            st.finished_at = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .ok()
-                                .map(|d| d.as_secs_f64());
-                            match res {
-                                Ok(()) => {
-                                    st.last_exit_code = Some(0);
-                                    st.last_error = None;
-                                }
-                                Err(err) => {
-                                    st.last_exit_code = Some(1);
-                                    st.last_error = Some(err);
-                                }
-                            }
-                            guard.1 = true;
-                        });
-                    }
-                    atlas_scanner::platform::tray::TrayAction::CheckGrowthNow => {
-                        // Never block Win32 wnd_proc: run growth evaluation + Toast on a background thread.
-                        let dd = tray_data_dir.clone();
-                        let base_u = tray_url.clone();
-                        let st_ref = Arc::clone(&tray_state);
-                        std::thread::spawn(move || {
-                            let settings = atlas_scanner::settings::load_settings(&dd);
-                            let nonce = st_ref.issue_bootstrap_nonce();
-                            let report =
-                                atlas_scanner::platform::tray::evaluate_growth_alert_with_nonce(
-                                    &dd,
-                                    settings.tray_alert_threshold_gb as f64,
-                                    &base_u,
-                                    Some(&nonce),
-                                );
-                            if let Err(err) =
-                                atlas_scanner::platform::tray::send_growth_toast(&report)
-                            {
-                                eprintln!("Tray growth check toast failed: {}", err);
-                            }
-                        });
-                    }
-                    atlas_scanner::platform::tray::TrayAction::Quit => {
-                        if let Ok(mut guard) = quit_tx.lock() {
-                            if let Some(tx) = guard.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                },
+                tray_url,
+                tray_data_dir,
+                tray_state,
+                desktop_mode,
+                prefer_gpui,
+                tray_shutdown_tx,
             ) {
                 eprintln!("Warning: failed to initialize Windows system tray: {}", err);
             }
@@ -917,6 +1047,8 @@ async fn run_server_main(args: Vec<String>) {
         let open_url = append_bootstrap_fragment(&base_launch_url, &nonce);
         let dd = data_dir.clone();
         let fp = focus_path.clone();
+        let state_for_window = Arc::clone(&state);
+        let launch_nonce = nonce.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if desktop_mode {
@@ -926,19 +1058,30 @@ async fn run_server_main(args: Vec<String>) {
                     prefer_gpui,
                     fp.as_deref(),
                 ) {
-                    Ok((_info, Some(mut child))) => {
+                    Ok((info, Some(mut child))) => {
                         let launched_at = std::time::Instant::now();
                         let fallback_url = open_url.clone();
+                        let is_gpui = info.runtime_name.to_ascii_lowercase().contains("gpui");
                         let _ = tokio::task::spawn_blocking(move || {
                             let wait_res = child.wait();
-                            if launched_at.elapsed() >= Duration::from_secs(1) {
-                                let _ = window_shutdown_tx.send(WindowLifecycleEvent::Closed);
-                            } else {
-                                let failed_fast = match wait_res {
-                                    Ok(status) => !status.success(),
-                                    Err(_) => true,
-                                };
-                                if failed_fast {
+                            let elapsed = launched_at.elapsed();
+                            let exit_ok = wait_res.map(|st| st.success()).unwrap_or(false);
+                            let nonce_still_pending =
+                                state_for_window.is_bootstrap_nonce_pending(&launch_nonce);
+                            match classify_window_exit(
+                                elapsed,
+                                exit_ok,
+                                nonce_still_pending,
+                                is_gpui,
+                            ) {
+                                WindowExitDecision::Closed => {
+                                    let _ = window_shutdown_tx.send(WindowLifecycleEvent::Closed);
+                                }
+                                WindowExitDecision::Delegated => {
+                                    let _ = window_shutdown_tx
+                                        .send(WindowLifecycleEvent::DelegatedOrFallback);
+                                }
+                                WindowExitDecision::FallbackBrowser => {
                                     eprintln!(
                                         "ATLAS desktop window exited prematurely; falling back to default browser..."
                                     );
@@ -952,10 +1095,6 @@ async fn run_server_main(args: Vec<String>) {
                                                 .send(WindowLifecycleEvent::LaunchFailed(fb_err));
                                         }
                                     }
-                                } else {
-                                    // Existing Edge/Chrome process adopted the window cleanly (<1s).
-                                    let _ = window_shutdown_tx
-                                        .send(WindowLifecycleEvent::DelegatedOrFallback);
                                 }
                             }
                         })
@@ -1030,32 +1169,17 @@ async fn run_server_main(args: Vec<String>) {
                             #[cfg(target_os = "windows")]
                             if !has_console_window() {
                                 let (fb_quit_tx, fb_quit_rx) = tokio::sync::oneshot::channel::<()>();
-                                let quit_slot = std::sync::Mutex::new(Some(fb_quit_tx));
-                                if atlas_scanner::platform::tray::spawn_windows_tray(
+                                if spawn_atlas_tray_with_actions(
                                     "ATLAS — Storage Guardian (Click to Open or Quit)",
-                                    move |action| match action {
-                                        atlas_scanner::platform::tray::TrayAction::OpenDashboard => {
-                                            let nonce = fallback_tray_state.issue_bootstrap_nonce();
-                                            let authed = append_bootstrap_fragment(&fallback_tray_url, &nonce);
-                                            let dd = fallback_tray_dir.clone();
-                                            std::thread::spawn(move || {
-                                                if atlas_scanner::platform::desktop::launch_desktop_window(
-                                                    &authed, &dd, prefer_gpui, None,
-                                                ).is_err() {
-                                                    let _ = open_url_in_browser(&authed);
-                                                }
-                                            });
-                                        }
-                                        atlas_scanner::platform::tray::TrayAction::Quit => {
-                                            if let Ok(mut g) = quit_slot.lock() {
-                                                if let Some(tx) = g.take() {
-                                                    let _ = tx.send(());
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    },
-                                ).is_ok() {
+                                    fallback_tray_url,
+                                    fallback_tray_dir,
+                                    fallback_tray_state,
+                                    desktop_mode,
+                                    prefer_gpui,
+                                    fb_quit_tx,
+                                )
+                                .is_ok()
+                                {
                                     tokio::select! {
                                         _ = tokio::signal::ctrl_c() => {}
                                         _ = fb_quit_rx => {}
@@ -1127,6 +1251,87 @@ mod tests {
                 "elevated"
             ),
             "http://127.0.0.1:8742/?focus=C%3A%5CWork&auth_hint=elevated#storage"
+        );
+    }
+
+    #[test]
+    fn parse_adb_scan_arg_supports_both_space_and_equals_forms() {
+        let space = vec![
+            "atlas".to_string(),
+            "--adb-scan".to_string(),
+            "R58M123456A".to_string(),
+        ];
+        assert_eq!(
+            parse_adb_scan_arg(&space),
+            Some(Ok("R58M123456A".to_string()))
+        );
+
+        let equals = vec!["atlas".to_string(), "--adb-scan=R58M123456A".to_string()];
+        assert_eq!(
+            parse_adb_scan_arg(&equals),
+            Some(Ok("R58M123456A".to_string()))
+        );
+
+        let missing = vec!["atlas".to_string(), "--adb-scan".to_string()];
+        assert!(matches!(parse_adb_scan_arg(&missing), Some(Err(_))));
+
+        let empty_eq = vec!["atlas".to_string(), "--adb-scan=".to_string()];
+        assert!(matches!(parse_adb_scan_arg(&empty_eq), Some(Err(_))));
+
+        let unrelated = vec!["atlas".to_string(), "--no-browser".to_string()];
+        assert_eq!(parse_adb_scan_arg(&unrelated), None);
+    }
+
+    #[test]
+    fn parse_explicit_port_distinguishes_default_vs_explicit() {
+        assert_eq!(parse_explicit_port(&["atlas".to_string()], None), None);
+        assert_eq!(
+            parse_explicit_port(
+                &[
+                    "atlas".to_string(),
+                    "--port".to_string(),
+                    "8799".to_string()
+                ],
+                None
+            ),
+            Some(8799)
+        );
+        assert_eq!(
+            parse_explicit_port(&["atlas".to_string(), "--port=8800".to_string()], None),
+            Some(8800)
+        );
+        assert_eq!(
+            parse_explicit_port(&["atlas".to_string()], Some("8801")),
+            Some(8801)
+        );
+    }
+
+    #[test]
+    fn classify_window_exit_handles_slow_edge_startup_boost_delegation() {
+        // 1.2s–2.5s Edge delegation exit 0 -> Delegated (NOT Closed!)
+        assert_eq!(
+            classify_window_exit(Duration::from_millis(1800), true, true, false),
+            WindowExitDecision::Delegated
+        );
+        // 2.2s failure before nonce consumed -> FallbackBrowser
+        assert_eq!(
+            classify_window_exit(Duration::from_millis(2200), false, true, false),
+            WindowExitDecision::FallbackBrowser
+        );
+        // 4.5s exit 0 while nonce still pending (slow HDD delegation) -> Delegated
+        assert_eq!(
+            classify_window_exit(Duration::from_millis(4500), true, true, false),
+            WindowExitDecision::Delegated
+        );
+        // 4.5s exit 0 AFTER nonce was consumed -> user closed the window -> Closed
+        assert_eq!(
+            classify_window_exit(Duration::from_millis(4500), true, false, false),
+            WindowExitDecision::Closed
+        );
+        // GPUI window closed after 4.5s -> Closed
+        assert_eq!(
+            classify_window_exit(Duration::from_millis(4500), true, true, true),
+            WindowExitDecision::Closed
         );
     }
 }

@@ -5,7 +5,7 @@ use crate::collectors::{
     collect_system_full, collect_tools_registry,
 };
 use crate::paths::safe_read_json;
-use crate::scanner::run_storage_scan;
+use crate::scanner::run_storage_scan_with_cancel;
 use crate::settings::load_settings;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -674,7 +674,8 @@ pub(super) async fn api_index_children(
 
         // 2. Fallback to live filesystem directory inspection (never follow reparse points/junctions)
         let p = Path::new(&target);
-        let target_meta = match fs::symlink_metadata(p) {
+        let p_win = crate::safety::to_win32_path(p);
+        let target_meta = match fs::symlink_metadata(&p_win) {
             Ok(m) => m,
             Err(_) => {
                 return Err((
@@ -697,7 +698,7 @@ pub(super) async fn api_index_children(
         }
 
         let mut raw_children: Vec<(u64, bool, String, Value)> = Vec::new();
-        let rd = match fs::read_dir(p) {
+        let rd = match fs::read_dir(&p_win) {
             Ok(r) => r,
             Err(e) => {
                 return Err((
@@ -708,8 +709,8 @@ pub(super) async fn api_index_children(
         };
 
         for entry in rd.flatten().take(2000) {
-            let child_buf = entry.path();
-            let Ok(em) = fs::symlink_metadata(&child_buf) else {
+            let child_buf = p.join(entry.file_name());
+            let Ok(em) = fs::symlink_metadata(crate::safety::to_win32_path(&child_buf)) else {
                 continue;
             };
             if crate::platform::is_reparse_or_symlink(&em) {
@@ -793,14 +794,6 @@ pub(super) async fn api_scan_cancel(
     state
         .scan_cancel
         .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    if let Ok(mut child_slot) = state.scan_child.lock() {
-        if let Some(ref mut child) = *child_slot {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        *child_slot = None;
-    }
 
     let (was_running, snapshot) = {
         let mut st = state.scan_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,7 +943,11 @@ pub(super) async fn api_rescan_trigger(
             "system" => collect_system_full(&data_dir, &push_log)
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "storage" => run_storage_scan(&data_dir, push_log)
+            "storage" => run_storage_scan_with_cancel(
+                &data_dir,
+                Some(Arc::clone(&bg_state.scan_cancel)),
+                push_log,
+            )
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "git" => collect_git_and_dev(&data_dir, &push_log)
@@ -966,7 +963,13 @@ pub(super) async fn api_rescan_trigger(
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_system_full(&data_dir, &push_log))
                         .and_then(|_| check_cancel())
-                        .and_then(|_| run_storage_scan(&data_dir, push_log))
+                        .and_then(|_| {
+                            run_storage_scan_with_cancel(
+                                &data_dir,
+                                Some(Arc::clone(&bg_state.scan_cancel)),
+                                push_log,
+                            )
+                        })
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
                         .and_then(|_| check_cancel())
@@ -978,7 +981,11 @@ pub(super) async fn api_rescan_trigger(
                         "[RUST] Simple Mode rescan: running storage + classification (pass ?full=true or enable Advanced Mode for full telemetry)"
                             .to_string(),
                     );
-                    run_storage_scan(&data_dir, push_log)
+                    run_storage_scan_with_cancel(
+                        &data_dir,
+                        Some(Arc::clone(&bg_state.scan_cancel)),
+                        push_log,
+                    )
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 }

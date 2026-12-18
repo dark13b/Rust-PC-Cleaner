@@ -1369,3 +1369,213 @@ fn cleaner_plan_eligibility_is_consistent_for_recycle_and_info_items() {
         Some("protected")
     )));
 }
+
+#[tokio::test]
+async fn http_idempotent_replay_and_operations_status_endpoint() {
+    let (app, state) = test_app();
+
+    // Create a real temp file outside `state.data_dir` (ATLAS protects its own data_dir)
+    let work_dir = std::env::temp_dir().join(format!(
+        "atlas_idempotent_http_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&work_dir).unwrap();
+    let sample = work_dir.join("ephemeral_retry.tmp");
+    fs::write(&sample, b"retry me cleanly").unwrap();
+
+    // 1. Build recycle plan
+    let plan_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "paths": [sample.to_string_lossy()] }).to_string(),
+        ))
+        .unwrap();
+    let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let plan_json: Value =
+        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let plan_id = plan_json["plan_id"].as_str().expect("plan_id").to_string();
+    let item_id = plan_json["items"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
+
+    // 2. First execution via POST /api/recycle succeeds and records durable operation outcome
+    let exec_payload = json!({
+        "confirmed": true,
+        "plan_id": plan_id,
+        "item_ids": [item_id],
+    });
+    let first_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(exec_payload.to_string()))
+        .unwrap();
+    let first_resp = app.clone().oneshot(first_req).await.unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first_json: Value =
+        serde_json::from_slice(&first_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(first_json["succeeded"], 1, "{first_json}");
+    assert_eq!(first_json["replayed"], false, "{first_json}");
+
+    // 3. Retry the exact same POST /api/recycle with the same plan_id:
+    //    MUST replay recorded outcome with 200 OK + replayed=true instead of 404 PLAN_NOT_FOUND!
+    let retry_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(exec_payload.to_string()))
+        .unwrap();
+    let retry_resp = app.clone().oneshot(retry_req).await.unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_json: Value =
+        serde_json::from_slice(&retry_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(retry_json["replayed"], true, "{retry_json}");
+    assert_eq!(retry_json["operation_state"], "completed", "{retry_json}");
+    assert_eq!(retry_json["succeeded"], 1, "{retry_json}");
+    assert_eq!(retry_json["moved_count"], 1, "{retry_json}");
+
+    // 4. GET /api/operations/{id} requires auth (401 without token)
+    let unauth_op_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/operations/{plan_id}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    let unauth_op_resp = app.clone().oneshot(unauth_op_req).await.unwrap();
+    assert_eq!(unauth_op_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Authenticated GET /api/operations/{id} returns completed status + recorded result
+    let op_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/operations/{plan_id}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let op_resp = app.clone().oneshot(op_req).await.unwrap();
+    assert_eq!(op_resp.status(), StatusCode::OK);
+    let op_json: Value =
+        serde_json::from_slice(&op_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(op_json["operation_id"], plan_id);
+    assert_eq!(op_json["state"], "completed");
+    assert_eq!(op_json["result"]["succeeded"], 1);
+
+    // 6. Unknown operation returns 404 OPERATION_NOT_FOUND
+    let missing_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/operations/does_not_exist_123")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let missing_resp = app.clone().oneshot(missing_req).await.unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 7. Section prompt execute replay also returns recorded outcome on retry
+    let recorded_sec_id = "plan_sec_replay_test";
+    let started = crate::action::receipts::record_operation_in_flight(
+        &state.data_dir,
+        recorded_sec_id,
+        "cleanup_plan",
+    )
+    .unwrap();
+    crate::action::receipts::record_operation_outcome(
+        &state.data_dir,
+        &started,
+        crate::action::receipts::OperationState::Completed,
+        Some(json!({"succeeded": 2, "failed": 0, "recycled_paths": []})),
+        None,
+    )
+    .unwrap();
+    let sec_retry_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/section-prompt/execute")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "plan_id": recorded_sec_id,
+                "item_ids": ["item-1"],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let sec_retry_resp = app.oneshot(sec_retry_req).await.unwrap();
+    assert_eq!(sec_retry_resp.status(), StatusCode::OK);
+    let sec_retry_json: Value = serde_json::from_slice(
+        &sec_retry_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(sec_retry_json["replayed"], true);
+    assert_eq!(sec_retry_json["succeeded"], 2);
+
+    // Clean up recycled file from Recycle Bin via journal restore so we leave no trash
+    if let Some(sid) = first_json["session_id"].as_str() {
+        let _ = crate::journal::restore_items(&state.data_dir, Some(sid), None);
+    }
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn notification_bootstrap_nonce_has_extended_ttl_and_is_single_use() {
+    let (app, state) = test_app();
+    let notif_nonce = state.issue_notification_bootstrap_nonce();
+    assert!(state.is_bootstrap_nonce_pending(&notif_nonce));
+
+    // Verify stored expiry exceeds the 120s interactive TTL (15 minutes = 900s)
+    {
+        let nonces = state.bootstrap_nonces.lock().unwrap();
+        let (issued, expires_at) = nonces.get(&notif_nonce).expect("nonce present");
+        assert!(
+            expires_at.saturating_duration_since(*issued) >= Duration::from_secs(15 * 60),
+            "Notification nonce TTL must be at least 15 minutes"
+        );
+    }
+
+    // Bootstrapping consumes the nonce once and rejects replay
+    let req1 = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": notif_nonce}).to_string()))
+        .unwrap();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(!state.is_bootstrap_nonce_pending(&notif_nonce));
+
+    let req2 = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": notif_nonce}).to_string()))
+        .unwrap();
+    let resp2 = app.oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}

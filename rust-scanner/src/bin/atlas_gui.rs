@@ -1,7 +1,7 @@
 //! Console-free GUI launcher shim for ATLAS (P1.3).
 //! Resolves the sibling `atlas.exe` or `atlas-windows-x64.exe` binary and spawns it with
 //! `CREATE_NO_WINDOW` while forwarding all CLI arguments, eliminating the black console flash on
-//! double-click/Start Menu/WinGet/Scoop launches without affecting `atlas.exe` stdio for CLI
+//! double-click/Start Menu/GitHub Release launches without affecting `atlas.exe` stdio for CLI
 //! and `atlas mcp`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]

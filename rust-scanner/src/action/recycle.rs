@@ -242,6 +242,68 @@ pub(super) fn target_still_intact(target: &safety::CanonicalTarget) -> bool {
     vol == target.volume_serial && idx == target.file_index
 }
 
+/// Attempts to resolve an 8.3 short path (without `\\?\`) for paths exceeding Windows Shell's
+/// 259-character `SHCreateItemFromParsingName` limit.
+fn try_short_path_for_shell(canonical_path: &Path) -> Option<Vec<u16>> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(
+            lpszLongPath: *const u16,
+            lpszShortPath: *mut u16,
+            cchBuffer: u32,
+        ) -> u32;
+    }
+
+    let extended = safety::to_win32_wide_null(canonical_path);
+    let needed = unsafe { GetShortPathNameW(extended.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(extended.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    let short_str = String::from_utf16_lossy(&buf[..written as usize]);
+    let stripped = short_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(short_str.as_str());
+    let plain_wide = to_wide_null(OsStr::new(stripped));
+    let plain_len = plain_wide.len().saturating_sub(1);
+    if plain_len == 0 || plain_len > 259 {
+        return None;
+    }
+    Some(plain_wide)
+}
+
+/// Creates a Windows Shell `IShellItem` for `IFileOperation::DeleteItem` WITHOUT passing a `\\?\`
+/// verbatim prefix (which `SHCreateItemFromParsingName` rejects with `E_INVALIDARG`).
+/// For paths exceeding 259 UTF-16 code units, attempts an 8.3 short-path fallback via
+/// `GetShortPathNameW` (stripping `\\?\`), or returns a clear actionable error explaining
+/// Windows Shell's 260-character Recycle Bin limit.
+unsafe fn create_shell_item_for_recycle(canonical_path: &Path) -> Result<IShellItem, String> {
+    let plain_wide = to_wide_null(canonical_path.as_os_str());
+    match SHCreateItemFromParsingName(PCWSTR(plain_wide.as_ptr()), None) {
+        Ok(item) => Ok(item),
+        Err(err) => {
+            let utf16_len = plain_wide.len().saturating_sub(1);
+            if utf16_len > 259 {
+                if let Some(short_wide) = try_short_path_for_shell(canonical_path) {
+                    if let Ok(item) = SHCreateItemFromParsingName(PCWSTR(short_wide.as_ptr()), None)
+                    {
+                        return Ok(item);
+                    }
+                }
+                return Err(format!(
+                    "Windows Shell Recycle Bin does not support paths longer than 259 characters (path is {} chars; 260-char MAX_PATH limit) and no 8.3 short path is available on this volume. Shorten parent folder names or use Danger Mode permanent delete. (SHCreateItemFromParsingName: {})",
+                    utf16_len, err
+                ));
+            }
+            Err(format!("SHCreateItemFromParsingName failed: {}", err))
+        }
+    }
+}
+
 pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Result<(), String> {
     if !target_still_intact(target) {
         return Err(
@@ -259,7 +321,6 @@ pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Resu
     }
     .into();
 
-    let wide = safety::to_win32_wide_null(&target.canonical_path);
     let result: Result<(), String> = unsafe {
         let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
             .map_err(|e| format!("Failed to create IFileOperation: {}", e))?;
@@ -275,11 +336,13 @@ pub(super) fn recycle_canonical_target(target: &safety::CanonicalTarget) -> Resu
             .Advise(&sink)
             .map_err(|e| format!("IFileOperation::Advise failed: {}", e))?;
 
-        let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
-            .map_err(|e| {
+        let shell_item: IShellItem = match create_shell_item_for_recycle(&target.canonical_path) {
+            Ok(item) => item,
+            Err(msg) => {
                 let _ = file_op.Unadvise(cookie);
-                format!("SHCreateItemFromParsingName failed: {}", e)
-            })?;
+                return Err(msg);
+            }
+        };
 
         if let Err(e) = file_op.DeleteItem(&shell_item, None) {
             let _ = file_op.Unadvise(cookie);

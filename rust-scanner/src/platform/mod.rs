@@ -195,23 +195,18 @@ pub struct ProcessHardeningStatus {
     pub default_dll_dirs_locked: bool,
     pub cwd_dll_dir_cleared: bool,
     pub image_load_policy_applied: bool,
-    pub strict_handle_check_applied: bool,
 }
 
-/// Locks down the Windows DLL search order (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`
-/// and `SetDllDirectoryW("")`) and applies compatible `SetProcessMitigationPolicy` flags
-/// (`ProcessImageLoadPolicy` disallowing remote and low-mandatory-label images, plus
-/// `ProcessStrictHandleCheckPolicy`) at process startup (#100).
+/// Locks down the Windows DLL search order (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`
+/// and `SetDllDirectoryW("")`) and applies COM/Shell-compatible `SetProcessMitigationPolicy` flags
+/// (`ProcessImageLoadPolicy` disallowing remote and low-mandatory-label images, preferring System32)
+/// at process startup (#100). Deliberately omits `ProcessStrictHandleCheckPolicy`, which causes
+/// uncatchable `STATUS_INVALID_HANDLE` crashes when third-party Shell extensions or AV hooks are
+/// loaded in-process by COM `IFileOperation` / `SHOpenFolderAndSelectItems`.
 #[cfg(target_os = "windows")]
 pub fn harden_windows_process() -> ProcessHardeningStatus {
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-    const PROCESS_STRICT_HANDLE_CHECK_POLICY: u32 = 3;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const PROCESS_IMAGE_LOAD_POLICY: u32 = 10;
-
-    #[repr(C)]
-    struct ProcessMitigationStrictHandleCheckPolicy {
-        flags: u32,
-    }
 
     #[repr(C)]
     struct ProcessMitigationImageLoadPolicy {
@@ -230,7 +225,8 @@ pub fn harden_windows_process() -> ProcessHardeningStatus {
     }
 
     unsafe {
-        let default_dll_dirs_locked = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0;
+        let default_dll_dirs_locked =
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) != 0;
         let empty_wide: [u16; 1] = [0];
         let cwd_dll_dir_cleared = SetDllDirectoryW(empty_wide.as_ptr()) != 0;
 
@@ -255,20 +251,10 @@ pub fn harden_windows_process() -> ProcessHardeningStatus {
             ) != 0;
         }
 
-        // Raise exception on invalid handle references (bit 0) + permanently enable (bit 1).
-        let handle_policy = ProcessMitigationStrictHandleCheckPolicy { flags: 0x01 | 0x02 };
-        let strict_handle_check_applied = SetProcessMitigationPolicy(
-            PROCESS_STRICT_HANDLE_CHECK_POLICY,
-            (&handle_policy as *const ProcessMitigationStrictHandleCheckPolicy)
-                .cast::<core::ffi::c_void>(),
-            std::mem::size_of::<ProcessMitigationStrictHandleCheckPolicy>(),
-        ) != 0;
-
         ProcessHardeningStatus {
             default_dll_dirs_locked,
             cwd_dll_dir_cleared,
             image_load_policy_applied,
-            strict_handle_check_applied,
         }
     }
 }
@@ -476,7 +462,8 @@ pub fn dir_size_no_follow_bounded(root: &Path, max_depth: usize, max_entries: us
             return;
         }
         *visited += 1;
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
+        let win_path = crate::safety::to_win32_path(path);
+        let Ok(meta) = std::fs::symlink_metadata(&win_path) else {
             return;
         };
         if is_reparse_or_symlink(&meta) {
@@ -488,7 +475,7 @@ pub fn dir_size_no_follow_bounded(root: &Path, max_depth: usize, max_entries: us
             return;
         }
         if meta.is_dir() {
-            let Ok(entries) = std::fs::read_dir(path) else {
+            let Ok(entries) = std::fs::read_dir(&win_path) else {
                 return;
             };
             for entry in entries.flatten() {
@@ -496,7 +483,7 @@ pub fn dir_size_no_follow_bounded(root: &Path, max_depth: usize, max_entries: us
                     break;
                 }
                 walk(
-                    &entry.path(),
+                    &path.join(entry.file_name()),
                     depth + 1,
                     max_depth,
                     max_entries,
@@ -684,7 +671,7 @@ mod tests {
         let status = harden_windows_process();
         assert!(
             status.default_dll_dirs_locked,
-            "SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) should succeed"
+            "SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) should succeed"
         );
         assert!(
             status.cwd_dll_dir_cleared,
@@ -728,6 +715,22 @@ mod tests {
                 0x03,
                 "NoRemoteImages and NoLowMandatoryLabelImages must be active"
             );
+
+            // ProcessStrictHandleCheckPolicy (3) must NOT be enabled to remain COM/Shell-safe.
+            let mut handle_flags: u32 = 0;
+            let ok_handle = GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                3,
+                (&mut handle_flags as *mut u32).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<u32>(),
+            );
+            if ok_handle != 0 {
+                assert_eq!(
+                    handle_flags & 0x01,
+                    0,
+                    "ProcessStrictHandleCheckPolicy must remain disabled for COM/Shell compatibility"
+                );
+            }
         }
     }
 }

@@ -381,7 +381,30 @@ where
                 "Operation already active or unresolved, or receipt unavailable: {e}"
             ))
         })?;
-    let intent = serde_json::json!({"operation": operation, "path": path, "state": "intent"});
+    let mut intent = serde_json::json!({"operation": operation, "path": path, "state": "intent"});
+    let win_target = crate::safety::to_win32_path(Path::new(path));
+    if let Ok(meta) = fs::symlink_metadata(&win_target) {
+        let is_dir = meta.is_dir();
+        if let Some(obj) = intent.as_object_mut() {
+            obj.insert("is_dir".to_string(), json!(is_dir));
+            obj.insert("size".to_string(), json!(meta.len()));
+            if let Ok(dur) = meta.modified().and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) {
+                obj.insert("mtime_secs".to_string(), json!(dur.as_secs()));
+                obj.insert("mtime_nanos".to_string(), json!(dur.subsec_nanos()));
+            }
+            if !is_dir {
+                if let Some((vol_serial, file_index, _)) =
+                    crate::scanner::query_hardlink_identity(&win_target)
+                {
+                    obj.insert("volume_serial".to_string(), json!(vol_serial));
+                    obj.insert("file_index".to_string(), json!(file_index));
+                }
+            }
+        }
+    }
     writeln!(receipt, "{intent}")
         .and_then(|_| receipt.sync_all())
         .map_err(|e| EffectError::CleanAbort(format!("Could not persist operation intent: {e}")))?;
@@ -443,9 +466,68 @@ where
     }
 }
 
+fn uncertain_file_still_matches_intent(intent: &serde_json::Value, target_path: &str) -> bool {
+    if target_path.is_empty() {
+        return false;
+    }
+    // Never auto-reconcile directory receipts or receipts without explicit non-directory snapshot proof.
+    if intent.get("is_dir").and_then(|v| v.as_bool()) != Some(false) {
+        return false;
+    }
+    let Some(expected_vol) = intent
+        .get("volume_serial")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(expected_index) = intent.get("file_index").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    let Some(expected_size) = intent.get("size").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    let Some(expected_mtime_secs) = intent.get("mtime_secs").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    let expected_mtime_nanos = intent
+        .get("mtime_nanos")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+
+    let win_path = crate::safety::to_win32_path(Path::new(target_path));
+    let Ok(meta) = fs::symlink_metadata(&win_path) else {
+        return false;
+    };
+    if meta.is_dir() || crate::platform::is_reparse_or_symlink(&meta) {
+        return false;
+    }
+    if meta.len() != expected_size {
+        return false;
+    }
+    let Ok(live_dur) = meta.modified().and_then(|t| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)
+    }) else {
+        return false;
+    };
+    if live_dur.as_secs() != expected_mtime_secs {
+        return false;
+    }
+    if let Some(nanos) = expected_mtime_nanos {
+        if live_dur.subsec_nanos() != nanos {
+            return false;
+        }
+    }
+    let Some((live_vol, live_index, _)) = crate::scanner::query_hardlink_identity(&win_path) else {
+        return false;
+    };
+    live_vol == expected_vol && live_index == expected_index
+}
+
 /// Reconciles active receipts that were recorded as `uncertain` or `aborted_clean` when the
-/// underlying target is demonstrably still intact on disk (for `recycle`/`permanent_delete`)
-/// or already recorded in the journal, archiving resolved receipts so paths are not wedged.
+/// underlying non-directory file is demonstrably still identical on disk (for `recycle`/`permanent_delete`)
+/// or already recorded as completed/aborted_clean, archiving resolved receipts so paths are not wedged.
 pub fn reconcile_stale_receipts(data_dir: &Path) -> usize {
     let root = data_dir.join("operation-receipts");
     let active = root.join("active");
@@ -482,14 +564,12 @@ pub fn reconcile_stale_receipts(data_dir: &Path) -> usize {
         let can_archive = match state {
             "aborted_clean" | "completed" => true,
             "uncertain" => match op {
-                // If a recycle/permanent_delete failed with uncertain state but the file still exists on disk,
-                // it was not removed.
+                // Only auto-reconcile `uncertain` receipts for non-directory files whose live
+                // identity + mtime + size still match the pre-effect intent snapshot identically.
+                // NEVER auto-reconcile `uncertain` directory receipts (a partial directory tree
+                // deletion leaves the root directory intact on disk even though children were lost).
                 "recycle" | "permanent_delete" => {
-                    !target_path.is_empty()
-                        && fs::symlink_metadata(crate::safety::to_win32_path(Path::new(
-                            target_path,
-                        )))
-                        .is_ok()
+                    uncertain_file_still_matches_intent(&intent, target_path)
                 }
                 _ => false,
             },
@@ -675,17 +755,77 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Uncertain receipt where target STILL EXISTS on disk -> SHOULD reconcile
+        // 2. Uncertain receipt for a non-directory file whose live identity+mtime+size match -> SHOULD reconcile
+        let existing_meta = fs::symlink_metadata(&existing_file).unwrap();
+        let existing_dur = existing_meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let (existing_vol, existing_idx, _) =
+            crate::scanner::query_hardlink_identity(&existing_file).unwrap();
         let uncertain_intact_path = active.join("uncertain_intact");
         fs::write(
             &uncertain_intact_path,
             format!(
                 "{}\n{}\n",
-                json!({"operation": "recycle", "path": existing_file.to_string_lossy(), "state": "intent"}),
+                json!({
+                    "operation": "recycle",
+                    "path": existing_file.to_string_lossy(),
+                    "state": "intent",
+                    "is_dir": false,
+                    "volume_serial": existing_vol,
+                    "file_index": existing_idx,
+                    "size": existing_meta.len(),
+                    "mtime_secs": existing_dur.as_secs(),
+                    "mtime_nanos": existing_dur.subsec_nanos(),
+                }),
                 json!({"state": "uncertain", "error": "transient error"})
             ),
         )
         .unwrap();
+
+        // 2b. Legacy uncertain receipt lacking identity/mtime/size snapshot -> MUST NOT reconcile (fail-closed)
+        let uncertain_legacy_path = active.join("uncertain_legacy");
+        fs::write(
+            &uncertain_legacy_path,
+            format!(
+                "{}\n{}\n",
+                json!({"operation": "recycle", "path": existing_file.to_string_lossy(), "state": "intent"}),
+                json!({"state": "uncertain", "error": "legacy uncertain without snapshot"})
+            ),
+        )
+        .unwrap();
+
+        // 2c. Partial directory deletion uncertain receipt (root dir still exists on disk!) -> MUST NOT reconcile
+        let partial_dir = dir.join("partial_dir");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("locked_child.tmp"), b"locked").unwrap();
+        let uncertain_dir_res = with_receipt_classified(
+            Some(&dir),
+            "permanent_delete",
+            &partial_dir.to_string_lossy(),
+            || {
+                Err(EffectError::Uncertain(
+                    "deleted 50 children then failed on locked file #51".to_string(),
+                ))
+            },
+        );
+        assert!(uncertain_dir_res.is_err());
+
+        // 2d. Non-directory file whose contents/size changed after intent -> MUST NOT reconcile
+        let mutated_file = dir.join("mutated_after_intent.tmp");
+        fs::write(&mutated_file, b"before").unwrap();
+        let mutated_res = with_receipt_classified(
+            Some(&dir),
+            "recycle",
+            &mutated_file.to_string_lossy(),
+            || {
+                fs::write(&mutated_file, b"after_longer_payload").unwrap();
+                Err(EffectError::Uncertain("modified mid-flight".to_string()))
+            },
+        );
+        assert!(mutated_res.is_err());
 
         // 3. Uncertain receipt where target is GONE from disk -> MUST NOT reconcile (preserve for audit)
         let uncertain_gone_path = active.join("uncertain_gone");
@@ -735,6 +875,21 @@ mod tests {
         assert!(
             uncertain_gone_path.exists(),
             "uncertain receipt for missing file must remain active"
+        );
+        assert!(
+            uncertain_legacy_path.exists(),
+            "legacy uncertain receipt without identity proof must remain active"
+        );
+        assert!(
+            partial_dir.exists(),
+            "partial_dir root still exists on disk"
+        );
+        // Active directory must still contain: intent_only, uncertain_gone, uncertain_legacy,
+        // partial_dir uncertain receipt, and mutated_file uncertain receipt (5 total).
+        assert_eq!(
+            fs::read_dir(&active).unwrap().count(),
+            5,
+            "uncertain directory receipt, mutated file receipt, legacy receipt, intent-only, and gone receipt must NOT be archived"
         );
         assert!(!uncertain_intact_path.exists());
         assert!(!post_crash_completed_path.exists());

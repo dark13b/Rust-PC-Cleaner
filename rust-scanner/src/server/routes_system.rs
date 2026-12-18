@@ -518,7 +518,7 @@ pub(super) async fn api_platform_growth_check(
             crate::platform::tray::evaluate_growth_alert(&data_dir, threshold, &base_url);
         let mut toast_error: Option<String> = None;
         if req.notify && report.triggered {
-            let nonce = state_for_nonce.issue_bootstrap_nonce();
+            let nonce = state_for_nonce.issue_notification_bootstrap_nonce();
             report.dashboard_url =
                 crate::platform::tray::build_growth_dashboard_url(&base_url, Some(&nonce));
             if let Err(e) = crate::platform::tray::send_growth_toast(&report) {

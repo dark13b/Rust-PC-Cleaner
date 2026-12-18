@@ -503,3 +503,112 @@ fn ntfs_unicode_smart_quotes_recycle_roundtrip_and_protected_block() {
         "restored Unicode file bytes must match byte-for-byte"
     );
 }
+
+#[test]
+fn ntfs_recycle_bin_supports_248_to_259_char_paths_without_extended_prefix_regression() {
+    let sb = TempSandbox::new("recycle_248");
+
+    // Build a path strictly in the 248..=259-char window where `to_win32_wide_null` prepends `\\?\`,
+    // which previously caused `SHCreateItemFromParsingName` to fail with `E_INVALIDARG`.
+    let mut dir = sb.root.clone();
+    while dir.to_string_lossy().len() < 215 {
+        dir = dir.join("seg_0123456789_abcdefgh");
+    }
+    fs::create_dir_all(to_win32_path(&dir)).expect("create 248..259 parent dir");
+    let current_dir_len = dir.to_string_lossy().len();
+    let target_total_len = 252usize;
+    let stem_len = target_total_len
+        .saturating_sub(current_dir_len + 1 + ".tmp".len())
+        .max(4);
+    let fname = format!("{}.tmp", "a".repeat(stem_len));
+    let near_max_file = dir.join(&fname);
+    let path_len = near_max_file.to_string_lossy().encode_utf16().count();
+    assert!(
+        (248..=259).contains(&path_len),
+        "expected path UTF-16 length in 248..=259, got {} ({})",
+        path_len,
+        near_max_file.display()
+    );
+    assert!(
+        to_win32_path(&near_max_file)
+            .to_string_lossy()
+            .starts_with(r"\\?\"),
+        "sanity check: to_win32_path adds \\\\?\\ at >=248 chars"
+    );
+
+    let payload = b"recycle bin 248-259 char regression payload";
+    fs::write(to_win32_path(&near_max_file), payload).expect("write 252-char file");
+
+    let p_str = near_max_file.to_string_lossy().to_string();
+    let (plan, _) = build_recycle_plan_for_paths_with_data_dir(
+        std::slice::from_ref(&p_str),
+        Some(&sb.data_dir),
+    );
+    assert_eq!(plan.items[0].blocked_reason, None);
+    let ids = vec![plan.items[0].id.clone()];
+    let approval = plan
+        .approve(plan.plan_id(), &ids, PlanRoute::Recycle, &sb.data_dir)
+        .expect("approve 252-char recycle");
+    let exec = execute_approved_selection(approval);
+    assert_eq!(
+        exec["succeeded"], 1,
+        "248..=259-char path must recycle via SHCreateItemFromParsingName without \\\\?\\: {exec}"
+    );
+    assert!(fs::symlink_metadata(to_win32_path(&near_max_file)).is_err());
+
+    let session_id = exec["session_id"].as_str().expect("session_id");
+    let restored = journal::restore_items(&sb.data_dir, Some(session_id), None)
+        .expect("restore 252-char file");
+    assert_eq!(
+        restored.restored_count, 1,
+        "restored: {:?}",
+        restored.results
+    );
+    assert_eq!(
+        fs::read(to_win32_path(&near_max_file)).unwrap(),
+        payload,
+        "252-char file must round-trip cleanly through Recycle Bin"
+    );
+
+    // Also verify >259-char Recycle Bin either succeeds cleanly (when 8.3 short names exist)
+    // OR returns an actionable error explaining Windows Shell's 260-char limit without deleting the file.
+    let seg = "very_long_recycle_segment_0123456789_abcdefgh";
+    let over_dir = sb.root.join(seg).join(seg).join(seg).join(seg).join(seg);
+    let over_file = over_dir.join("over_260_recycle_target.tmp");
+    assert!(over_file.to_string_lossy().encode_utf16().count() > 260);
+    fs::create_dir_all(to_win32_path(&over_dir)).expect("create >260 dir");
+    fs::write(to_win32_path(&over_file), b"over 260 payload").expect("write >260 file");
+
+    let over_str = over_file.to_string_lossy().to_string();
+    let (over_plan, _) = build_recycle_plan_for_paths_with_data_dir(
+        std::slice::from_ref(&over_str),
+        Some(&sb.data_dir),
+    );
+    let over_ids = vec![over_plan.items[0].id.clone()];
+    let over_approval = over_plan
+        .approve(
+            over_plan.plan_id(),
+            &over_ids,
+            PlanRoute::Recycle,
+            &sb.data_dir,
+        )
+        .expect("approve >260 recycle");
+    let over_exec = execute_approved_selection(over_approval);
+    if over_exec["succeeded"] == 1 {
+        // Short-path fallback succeeded; restore so Recycle Bin stays clean.
+        if let Some(sid) = over_exec["session_id"].as_str() {
+            let _ = journal::restore_items(&sb.data_dir, Some(sid), None);
+        }
+    } else {
+        // 8.3 short names unavailable: error must clearly explain Windows Shell's 260-char limit and keep file intact.
+        let logs = over_exec["logs"].to_string();
+        assert!(
+            logs.contains("259") || logs.contains("260"),
+            "Expected actionable 259/260-char Recycle Bin limit message, got: {over_exec}"
+        );
+        assert!(
+            fs::symlink_metadata(to_win32_path(&over_file)).is_ok(),
+            ">260-char file must remain intact on clean Recycle Bin failure"
+        );
+    }
+}

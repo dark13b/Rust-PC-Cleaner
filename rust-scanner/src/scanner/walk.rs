@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub(super) type ForgottenFileEntry = (u64, u64, String, String, u64, bool);
@@ -90,6 +90,14 @@ pub(super) struct WalkCtx<'a> {
     pub(super) large_log_stats: &'a (AtomicU64, AtomicU64),
     pub(super) old_arch_stats: &'a (AtomicU64, AtomicU64),
     pub(super) empty_dirs_count: &'a AtomicU64,
+    pub(super) cancel: Option<&'a AtomicBool>,
+}
+
+impl WalkCtx<'_> {
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    }
 }
 
 // Parallel recursive walker per drive using rayon::scope
@@ -99,7 +107,7 @@ pub(super) fn walk_dir(
     active_pro_cache: Option<String>,
     ctx: &WalkCtx,
 ) {
-    if depth >= MAX_WALK_DEPTH {
+    if depth >= MAX_WALK_DEPTH || ctx.is_cancelled() {
         return;
     }
     let read_dir_path = win32_long_path(&dir);
@@ -128,6 +136,9 @@ pub(super) fn walk_dir(
     let mut entry_count: usize = 0;
 
     for entry_res in entries {
+        if ctx.is_cancelled() {
+            return;
+        }
         let entry = match entry_res {
             Ok(e) => e,
             Err(_) => continue,
@@ -449,13 +460,22 @@ pub(super) fn walk_dir(
         }
     }
 
+    if ctx.is_cancelled() {
+        return;
+    }
+
     // Recurse in parallel at shallow depths for peak NVMe throughput
     if depth < 3 {
         subdirs.into_par_iter().for_each(|(sd, nc)| {
-            walk_dir(sd, depth + 1, nc, ctx);
+            if !ctx.is_cancelled() {
+                walk_dir(sd, depth + 1, nc, ctx);
+            }
         });
     } else {
         for (sd, nc) in subdirs {
+            if ctx.is_cancelled() {
+                return;
+            }
             walk_dir(sd, depth + 1, nc, ctx);
         }
     }
@@ -464,6 +484,9 @@ pub(super) fn walk_dir(
 pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
     let root_norm = vol_idx.drive_root.trim_end_matches('\\');
     vol_idx.entries.par_values().for_each(|entry| {
+        if ctx.is_cancelled() {
+            return;
+        }
         if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             ctx.reparse_skipped.fetch_add(1, Ordering::Relaxed);
             return;

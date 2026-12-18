@@ -317,15 +317,121 @@ pub fn parse_logon_scheduled_tasks_csv(
     entries
 }
 
-fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_xml_tag_span(xml: &str, tag: &str) -> Option<(usize, usize, bool, usize)> {
     let open = format!("<{}", tag);
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find(&open) {
+        let start = search_from + rel;
+        let after_name = &xml[start + open.len()..];
+        let next_ch = after_name.chars().next()?;
+        if !(next_ch == '>' || next_ch == '/' || next_ch.is_ascii_whitespace()) {
+            search_from = start + open.len();
+            continue;
+        }
+        let gt_rel = after_name.find('>')?;
+        let open_end = start + open.len() + gt_rel + 1;
+        let self_closing = after_name[..gt_rel].trim_end().ends_with('/');
+        return Some((start, open_end, self_closing, open_end));
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let (_, open_end, self_closing, _) = find_xml_tag_span(xml, tag)?;
+    if self_closing {
+        return Some(String::new());
+    }
     let close = format!("</{}>", tag);
-    let start = xml.find(&open)?;
-    let after_open = &xml[start + open.len()..];
-    let gt = after_open.find('>')?;
-    let content = &after_open[gt + 1..];
+    let content = &xml[open_end..];
     let end = content.find(&close)?;
-    Some(content[..end].trim().to_string())
+    Some(unescape_xml_entities(content[..end].trim()))
+}
+
+/// Extracts all `<Exec>` `<Command>`/`<Arguments>` entries from Task Scheduler XML,
+/// properly handling self-closing tags (e.g. `<Arguments/>`) and unescaping XML entities.
+fn extract_exec_commands(xml: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut cursor = xml;
+    while let Some((_, open_end, self_closing, _)) = find_xml_tag_span(cursor, "Exec") {
+        if self_closing {
+            cursor = &cursor[open_end..];
+            continue;
+        }
+        let body = &cursor[open_end..];
+        let Some(close_pos) = body.find("</Exec>") else {
+            break;
+        };
+        let exec_block = &body[..close_pos];
+        let cmd_part = extract_xml_tag_text(exec_block, "Command").unwrap_or_default();
+        let args_part = extract_xml_tag_text(exec_block, "Arguments").unwrap_or_default();
+        let full_cmd = if args_part.is_empty() {
+            cmd_part
+        } else if cmd_part.is_empty() {
+            args_part
+        } else {
+            format!("{} {}", cmd_part, args_part)
+        };
+        if !full_cmd.is_empty() {
+            commands.push(full_cmd);
+        }
+        cursor = &body[close_pos + "</Exec>".len()..];
+    }
+    // Defensive fallback for malformed XML containing `<Command>` outside `<Exec>`
+    if commands.is_empty() {
+        let cmd_part = extract_xml_tag_text(xml, "Command").unwrap_or_default();
+        let args_part = extract_xml_tag_text(xml, "Arguments").unwrap_or_default();
+        let full_cmd = if args_part.is_empty() {
+            cmd_part
+        } else if cmd_part.is_empty() {
+            args_part
+        } else {
+            format!("{} {}", cmd_part, args_part)
+        };
+        if !full_cmd.is_empty() {
+            commands.push(full_cmd);
+        }
+    }
+    commands
 }
 
 /// Locale-independent parser for `schtasks /Query /XML ONE` output (SYS-16).
@@ -360,17 +466,15 @@ pub fn parse_logon_scheduled_tasks_xml(
             .map(|v| !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
 
-        let cmd_part = extract_xml_tag_text(chunk, "Command").unwrap_or_default();
-        let args_part = extract_xml_tag_text(chunk, "Arguments").unwrap_or_default();
-        let command = if args_part.is_empty() {
-            cmd_part
-        } else {
-            format!("{} {}", cmd_part, args_part)
-        };
+        let exec_commands = extract_exec_commands(chunk);
+        let command = exec_commands.first().cloned().unwrap_or_default();
         let impact_ms =
             extract_exe_basename_lower(&command).and_then(|exe| impacts.get(&exe).copied());
         let impact = classify_impact(impact_ms).to_string();
-        let protected = is_protected_startup_item(task_name, &command);
+        let protected = is_protected_startup_item(task_name, "")
+            || exec_commands
+                .iter()
+                .any(|c| is_protected_startup_item(task_name, c));
 
         entries.push(StartupEntry {
             id: format!("{}:{}", StartupScope::ScheduledTask.as_str(), task_name),
@@ -455,18 +559,20 @@ pub(crate) fn validate_scheduled_task_toggle(
             norm_task_name
         ));
     };
-    let cmd_part = extract_xml_tag_text(xml, "Command").unwrap_or_default();
-    let args_part = extract_xml_tag_text(xml, "Arguments").unwrap_or_default();
-    let full_cmd = if args_part.is_empty() {
-        cmd_part
-    } else {
-        format!("{} {}", cmd_part, args_part)
-    };
-    if is_protected_startup_item(norm_task_name, &full_cmd) {
+    if is_protected_startup_item(norm_task_name, "") {
         return Err(format!(
-            "Blocked: '{}' executes a protected OS/security binary and cannot be disabled",
+            "Blocked: '{}' is a protected Windows/Microsoft OS startup item and cannot be disabled",
             norm_task_name
         ));
+    }
+    let exec_commands = extract_exec_commands(xml);
+    for full_cmd in &exec_commands {
+        if is_protected_startup_item(norm_task_name, full_cmd) {
+            return Err(format!(
+                "Blocked: '{}' executes a protected OS/security binary and cannot be disabled",
+                norm_task_name
+            ));
+        }
     }
     if !xml.contains("<LogonTrigger") {
         return Err(format!(
@@ -633,7 +739,9 @@ pub fn toggle_startup_entry(
                 })
             }
             Some(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stderr = crate::platform::decode_windows_cli_output(&out.stderr)
+                    .trim()
+                    .to_string();
                 let err_msg = format!(
                     "Failed to {} scheduled task '{}' (Administrator privileges may be required): {}",
                     if enable { "enable" } else { "disable" },

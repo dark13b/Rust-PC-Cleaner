@@ -408,6 +408,7 @@ fn non_unreal_saved_and_intermediate_folders_are_not_flagged_as_project_caches()
         large_log_stats: &large_log_stats,
         old_arch_stats: &old_arch_stats,
         empty_dirs_count: &empty_dirs_count,
+        cancel: None,
     };
 
     walk_dir(root.clone(), 0, None, &ctx);
@@ -563,6 +564,7 @@ fn long_path_over_260_chars_walk_and_metadata_succeed() {
         large_log_stats: &large_log_stats,
         old_arch_stats: &old_arch_stats,
         empty_dirs_count: &empty_dirs_count,
+        cancel: None,
     };
 
     walk_dir(root.clone(), 0, None, &ctx);
@@ -593,4 +595,132 @@ fn long_path_over_260_chars_walk_and_metadata_succeed() {
         }
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn storage_scan_cancellation_aborts_promptly_without_overwriting_storage_json() {
+    let base = std::env::temp_dir().join(format!(
+        "atlas_scan_cancel_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let data_dir = base.join("data");
+    let sample_dir = base.join("sample");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&sample_dir).unwrap();
+
+    // 1. Pre-existing storage.json sentinel must NOT be overwritten when cancelled
+    let sentinel = serde_json::json!({"sentinel": "keep_me_intact"});
+    let storage_json_path = data_dir.join("storage.json");
+    atomic_write_json(&storage_json_path, &sentinel).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(true));
+    let err = run_storage_scan_with_cancel(&data_dir, Some(Arc::clone(&cancel)), |_| {})
+        .expect_err("Cancelled storage scan must return Err");
+    assert!(
+        err.to_lowercase().contains("cancel"),
+        "expected cancellation error, got: {err}"
+    );
+    let after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&storage_json_path).unwrap()).unwrap();
+    assert_eq!(
+        after, sentinel,
+        "Cancelled scan must NOT overwrite existing storage.json"
+    );
+
+    // 2. walk_dir with cancel=true must exit immediately without counting files
+    fs::write(sample_dir.join("a.bin"), vec![1u8; 4096]).unwrap();
+    fs::write(sample_dir.join("b.bin"), vec![1u8; 4096]).unwrap();
+
+    let d_files = AtomicU64::new(0);
+    let d_dirs = AtomicU64::new(0);
+    let d_bytes = AtomicU64::new(0);
+    let d_inacc = AtomicUsize::new(0);
+    let total_files = AtomicU64::new(0);
+    let total_dirs = AtomicU64::new(0);
+    let total_alloc_bytes = AtomicU64::new(0);
+    let cloud_skipped = AtomicU64::new(0);
+    let reparse_skipped = AtomicU64::new(0);
+    let hardlinks_deduplicated = AtomicU64::new(0);
+    let seen_hardlinks: DashMap<(u32, u64), ()> = DashMap::new();
+    let recycle_bin_bytes = AtomicU64::new(0);
+    let recycle_bin_files = AtomicU64::new(0);
+    let inaccessible_count = AtomicUsize::new(0);
+    let inaccessible_sample: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let cat_stats: DashMap<&'static str, (u64, u64)> = DashMap::new();
+    let ext_stats: DashMap<String, (u64, u64)> = DashMap::new();
+    let special_stats: DashMap<&'static str, (u64, u64)> = DashMap::new();
+    let folder_bytes: DashMap<String, u64> = DashMap::new();
+    let folder_files: DashMap<String, u64> = DashMap::new();
+    let folder_children: DashMap<String, Mutex<HashSet<String>>> = DashMap::new();
+    let large_files: Mutex<Vec<FileEntryRec>> = Mutex::new(Vec::new());
+    let dup_candidates: DupCandidatesMap = DashMap::new();
+    let age_buckets: DashMap<&'static str, (u64, u64)> = DashMap::new();
+    let forgotten_files: Mutex<Vec<ForgottenFileEntry>> = Mutex::new(Vec::new());
+    let pro_assets: ProAssetsMap = DashMap::new();
+    let pro_caches: DashMap<String, (String, u64)> = DashMap::new();
+    let temp_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let dump_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let installer_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let incomplete_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let large_log_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let old_arch_stats = (AtomicU64::new(0), AtomicU64::new(0));
+    let empty_dirs_count = AtomicU64::new(0);
+
+    let ctx = WalkCtx {
+        now_unix: 1_750_000_000,
+        d_files: &d_files,
+        d_dirs: &d_dirs,
+        d_bytes: &d_bytes,
+        d_inacc: &d_inacc,
+        total_files: &total_files,
+        total_dirs: &total_dirs,
+        total_alloc_bytes: &total_alloc_bytes,
+        cloud_skipped: &cloud_skipped,
+        reparse_skipped: &reparse_skipped,
+        hardlinks_deduplicated: &hardlinks_deduplicated,
+        seen_hardlinks: &seen_hardlinks,
+        recycle_bin_bytes: &recycle_bin_bytes,
+        recycle_bin_files: &recycle_bin_files,
+        inaccessible_count: &inaccessible_count,
+        inaccessible_sample: &inaccessible_sample,
+        cat_stats: &cat_stats,
+        ext_stats: &ext_stats,
+        special_stats: &special_stats,
+        folder_bytes: &folder_bytes,
+        folder_files: &folder_files,
+        folder_children: &folder_children,
+        large_files: &large_files,
+        dup_candidates: &dup_candidates,
+        age_buckets: &age_buckets,
+        forgotten_files: &forgotten_files,
+        pro_assets: &pro_assets,
+        pro_caches: &pro_caches,
+        temp_stats: &temp_stats,
+        dump_stats: &dump_stats,
+        installer_stats: &installer_stats,
+        incomplete_stats: &incomplete_stats,
+        large_log_stats: &large_log_stats,
+        old_arch_stats: &old_arch_stats,
+        empty_dirs_count: &empty_dirs_count,
+        cancel: Some(&cancel),
+    };
+    walk_dir(sample_dir.clone(), 0, None, &ctx);
+    assert_eq!(total_files.load(Ordering::Relaxed), 0);
+
+    // 3. verify_exact_duplicates with cancel=true must return empty immediately
+    dup_candidates.insert(
+        4096,
+        Mutex::new(vec![
+            (sample_dir.join("a.bin").to_string_lossy().to_string(), 1, 1),
+            (sample_dir.join("b.bin").to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (dups, rec_bytes, dup_files) =
+        verify_exact_duplicates(dup_candidates, Some(&cancel), &|_| {});
+    assert!(dups.is_empty());
+    assert_eq!(rec_bytes, 0);
+    assert_eq!(dup_files, 0);
+
+    let _ = fs::remove_dir_all(&base);
 }
