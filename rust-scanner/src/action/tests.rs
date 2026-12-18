@@ -145,13 +145,16 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
         Some("Path Traversal Blocked")
     );
 
-    let nonexistent = r"Z:\__atlas_nonexistent_dir_9999__\missing_file.tmp";
-    let plan_items = vec![
+    let isolated = env::temp_dir().join(crate::journal::new_item_id());
+    let nonexistent = isolated.join("missing_file.tmp");
+    let protected = isolated.join("drawing.DWG");
+    assert!(!isolated.exists());
+    let mut plan_items = vec![
         PlannedItem {
             id: "TEST-NONEXIST".to_string(),
             kind: "recycle_file".to_string(),
             label: "missing_file.tmp".to_string(),
-            target: nonexistent.to_string(),
+            target: nonexistent.to_string_lossy().into_owned(),
             size_mb: 12.5,
             reason: "Test non-existent target".to_string(),
             risk: "safe".to_string(),
@@ -167,7 +170,7 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             id: "TEST-PROTECTED".to_string(),
             kind: "recycle_file".to_string(),
             label: "drawing.dwg".to_string(),
-            target: r"D:\Projects\drawing.DWG".to_string(),
+            target: protected.to_string_lossy().into_owned(),
             size_mb: 5.0,
             reason: "Test protected extension".to_string(),
             risk: "advanced".to_string(),
@@ -197,6 +200,23 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
         },
     ];
 
+    // A missing preview entry is rejected before per-path validation.
+    let rejected = execute_plan_items(plan_items.clone());
+    let blocked = rejected["logs"].as_array().expect("preview rejection logs");
+    assert_eq!(blocked.len(), 3);
+    for row in blocked {
+        assert_eq!(row["ok"], false);
+        assert_eq!(
+            row["message"],
+            "Item was excluded or missing in the reviewed preview"
+        );
+    }
+
+    // Simulate targets that were present when reviewed, then disappeared.
+    // No fixture path exists on disk. Keep the original path-specific assertions.
+    for item in &mut plan_items {
+        item.exists_live = true;
+    }
     let res = execute_plan_items(plan_items);
     assert_eq!(res["succeeded"].as_u64(), Some(0));
     assert_eq!(res["failed"].as_u64(), Some(3));
@@ -689,9 +709,13 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
         },
     ];
 
-    let res = execute_plan_items(items);
-    assert_eq!(res["failed"].as_u64(), Some(1));
-    assert_eq!(res["succeeded"].as_u64(), Some(1));
+    let data_dir = dir.join("data");
+    let res = super::executor::execute_plan_items_with_journal(items, Some(&data_dir), None, None);
+    assert_eq!(res["failed"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["succeeded"].as_u64(), Some(1), "{res}");
+    let receipts = data_dir.join("operation-receipts");
+    assert_eq!(fs::read_dir(receipts.join("archive")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(receipts.join("active")).unwrap().count(), 0);
     assert!(
         !good_file.exists(),
         "Second item must be recycled even though first item failed"
