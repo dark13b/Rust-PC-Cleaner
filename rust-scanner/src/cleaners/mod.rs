@@ -1680,7 +1680,7 @@ Treiberversion:             06/10/2024 31.0.15.5123
     #[test]
     fn sys03_rules_engine_rejects_dangerous_wildcards_known_folders_and_system_roots() {
         use crate::cleaners::rules_engine::{
-            builtin_rule_packs, validate_rule_pack, verify_rule_pack_str,
+            builtin_rule_packs, parse_rule_pack, validate_rule_pack, verify_rule_pack_str,
         };
 
         // All built-in rule packs must continue to pass strict validation.
@@ -1709,6 +1709,13 @@ Treiberversion:             06/10/2024 31.0.15.5123
             let toml = format!(
                 "[pack]\nname = \"BadPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"BAD-1\"\napp = \"Bad\"\nsubcategory = \"bad\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
                 bad_path.replace('\\', "\\\\")
+            );
+            let pack = parse_rule_pack(&toml).expect("valid TOML rule pack");
+            let errs = validate_rule_pack(&pack);
+            assert!(
+                !errs.is_empty(),
+                "Expected dangerous rule path '{}' to be rejected by validate_rule_pack",
+                bad_path
             );
             let rep = verify_rule_pack_str(&toml, None);
             assert!(
