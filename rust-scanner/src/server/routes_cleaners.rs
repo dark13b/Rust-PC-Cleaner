@@ -1,6 +1,6 @@
-use super::routes_actions::{resolve_plan_items_from_store, ExecutePlanRequest};
+use super::routes_actions::{resolve_approval_from_store, ExecutePlanRequest};
 use super::AppState;
-use crate::action::execute_plan_items_with_journal;
+use crate::action::{execute_approved_selection, PlanRoute};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 #[derive(Deserialize)]
 pub(super) struct CleanersScanQuery {
     category: Option<String>,
@@ -21,6 +20,7 @@ pub(super) struct CleanersPlanRequest {
     min_age_days: Option<u64>,
     #[serde(default)]
     scan_roots: Vec<String>,
+    selected_candidate_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -35,19 +35,25 @@ pub(super) struct CompressUndoRequest {
     path: String,
 }
 
-pub(super) async fn api_cleaners_scan(Query(query): Query<CleanersScanQuery>) -> Json<Value> {
+pub(super) async fn api_cleaners_scan(
+    Query(query): Query<CleanersScanQuery>,
+) -> (StatusCode, Json<Value>) {
     let opts = crate::cleaners::CleanerOptions {
         min_age_days: query.min_age_days,
         scan_roots: Vec::new(),
     };
     let cat = query.category;
-    let res = tokio::task::spawn_blocking(move || {
-        let report = crate::cleaners::scan_cleaners(cat.as_deref(), &opts);
-        serde_json::to_value(report).unwrap_or_else(|_| json!({"error": "Serialization failed"}))
-    })
-    .await
-    .unwrap_or_else(|_| json!({"error": "Cleaners scan failed"}));
-    Json(res)
+    let report =
+        tokio::task::spawn_blocking(move || crate::cleaners::scan_cleaners(cat.as_deref(), &opts))
+            .await;
+    match report {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Cleaners scan failed"})),
+        ),
+    }
 }
 
 pub(super) async fn api_cleaners_plan(
@@ -64,14 +70,49 @@ pub(super) async fn api_cleaners_plan(
             .collect(),
     };
     let cat = req.category;
+    let selected = req.selected_candidate_ids;
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        crate::cleaners::build_cleaner_plan(cat.as_deref(), &opts, Some(&data_dir))
+        let (mut stored, mut body) =
+            crate::cleaners::build_cleaner_plan(cat.as_deref(), &opts, Some(&data_dir))?;
+        if let Some(selected) = selected {
+            let ids: std::collections::HashSet<_> = selected.iter().collect();
+            if ids.is_empty() || ids.len() != selected.len() {
+                return Err("Send a nonempty selection of unique cleaner candidate IDs".to_string());
+            }
+            stored.items.retain(|item| ids.contains(&item.id));
+            let returned: std::collections::HashSet<_> =
+                stored.items.iter().map(|item| &item.id).collect();
+            if returned != ids || returned.len() != stored.items.len() {
+                return Err(
+                    "Cleaner selection changed since the scan; scan again before reviewing"
+                        .to_string(),
+                );
+            }
+            let actionable = stored
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind.as_str(), "recycle_file" | "recycle_dir")
+                        && item.exists_live
+                        && item.blocked_reason.is_none()
+                        && !item.excluded_by_rule
+                })
+                .count();
+            body = json!({
+                "plan_id": stored.plan_id,
+                "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
+                "executable_count": actionable,
+                "blocked_protected_count": stored.items.len() - actionable,
+                "items": stored.items,
+            });
+        }
+        Ok::<_, String>((stored, body))
     })
     .await;
 
     match res {
-        Ok((stored, body)) => {
+        Ok(Ok((stored, body))) => {
             state
                 .plans
                 .lock()
@@ -79,6 +120,7 @@ pub(super) async fn api_cleaners_plan(
                 .insert(stored);
             (StatusCode::OK, Json(body))
         }
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "Failed to build cleaner plan"})),
@@ -131,13 +173,13 @@ pub(super) async fn api_cleaners_compress_preview(
                 snapshot_mtime_secs: None,
                 duplicate_proof: None,
             };
-            let stored = crate::action::StoredPlan {
-                plan_id: plan_id.clone(),
-                section: "cleaners:compress".to_string(),
-                prompt: format!("compress {}", preview.canonical_path),
-                created_at: Instant::now(),
-                items: vec![item.clone()],
-            };
+            let stored = crate::action::StoredPlan::new(
+                plan_id.clone(),
+                "cleaners:compress".to_string(),
+                format!("compress {}", preview.canonical_path),
+                vec![item.clone()],
+                &crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir)),
+            );
             state
                 .plans
                 .lock()
@@ -178,23 +220,15 @@ pub(super) async fn api_cleaners_compress_execute(
             Json(json!({"error": "Explicit user confirmation required"})),
         );
     }
-    let items = match resolve_plan_items_from_store(&state, &req.plan_id, &req.item_ids) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    if items.iter().any(|it| it.kind != "compress_folder") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Plan contains non-compression items"})),
-        );
-    }
-    let data_dir = state.data_dir.clone();
-    let plan_id = req.plan_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        execute_plan_items_with_journal(items, Some(&data_dir), Some(&plan_id))
-    })
-    .await
-    .unwrap_or_else(|_| json!({"error": "Compression execution failed"}));
+    let approval =
+        match resolve_approval_from_store(&state, &req.plan_id, &req.item_ids, PlanRoute::Compress)
+        {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let res = tokio::task::spawn_blocking(move || execute_approved_selection(approval))
+        .await
+        .unwrap_or_else(|_| json!({"error": "Compression execution failed"}));
 
     (StatusCode::OK, Json(res))
 }

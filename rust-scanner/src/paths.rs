@@ -224,7 +224,7 @@ pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(&bytes)?;
         f.flush()?;
-        let _ = f.sync_all();
+        f.sync_all()?;
         Ok(())
     })();
 

@@ -258,7 +258,7 @@ pub fn prune_cleaners_report(report: &mut AllCleanersReport, recycled_paths: &[S
 }
 
 pub fn run_cleaners_scan() -> AllCleanersReport {
-    scan_cleaners(None, &CleanerOptions::default())
+    scan_cleaners(None, &CleanerOptions::default()).expect("default cleaner category is valid")
 }
 
 pub fn run_full_storage_scan(data_dir: &Path) -> Result<String, String> {

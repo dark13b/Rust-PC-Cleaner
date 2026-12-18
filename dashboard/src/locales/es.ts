@@ -1,6 +1,24 @@
-import type { TranslationDict } from './en';
+import type {
+ TranslationDict } from './en';
 
 export const es: Partial<TranslationDict> = {
+  "globalFiles.status.building": "Creando",
+  "globalFiles.status.ready": "Listo",
+  "globalFiles.status.partial": "Parcial",
+  "globalFiles.status.stale": "Desactualizado",
+  "globalFiles.status.repairing": "Reparando",
+  "globalFiles.status.failed": "Fallido",
+
+  "globalFiles.title": "Archivos indexados",
+  "globalFiles.loading": "Buscando…",
+  "globalFiles.invalid": "Filtro de búsqueda no válido",
+  "globalFiles.unavailable": "Búsqueda no disponible; se muestran los archivos grandes guardados",
+  "globalFiles.status": "Estado del índice:",
+  "globalFiles.indexed": "entradas indexadas",
+  "globalFiles.fallback": "raíces alternativas",
+  "globalFiles.empty": "No hay archivos coincidentes",
+  "globalFiles.more": "Mostrar más",
+
   // Navigation labels (18 views)
   'nav.command': 'Centro de Control',
   'nav.storage': 'Explorador de Almacenamiento',

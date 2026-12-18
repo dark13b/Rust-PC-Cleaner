@@ -1,23 +1,27 @@
+pub(crate) mod live_index;
 mod middleware;
 mod routes_actions;
 mod routes_cleaners;
 mod routes_data;
+mod routes_search;
 mod routes_system;
+#[cfg(any(not(test), feature = "dashboard-tests"))]
 mod spa;
 mod telemetry;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_data;
+mod volume_cache;
 
 #[allow(unused_imports)]
 pub(crate) use routes_data::load_dataset_cached;
-pub use telemetry::{
-    broadcast_folder_deltas, compute_disk_throughput_mb_s, spawn_usn_delta_producer,
-};
+pub use telemetry::{broadcast_folder_deltas, compute_disk_throughput_mb_s};
+
+pub use live_index::spawn_usn_delta_producer;
 
 use crate::action::PlanStore;
-use crate::index::{FolderSizeDelta, VolumeIndex};
+use crate::index::FolderSizeDelta;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::middleware as axum_middleware;
 use axum::routing::{get, post};
@@ -45,13 +49,20 @@ use routes_system::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+#[cfg(any(not(test), feature = "dashboard-tests"))]
 use spa::serve_embedded_spa;
+
+#[cfg(all(test, not(feature = "dashboard-tests")))]
+async fn serve_embedded_spa() -> axum::http::StatusCode {
+    axum::http::StatusCode::NOT_FOUND
+}
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Networks, System};
 use telemetry::{
-    api_live_telemetry, api_storage_stream, sample_windows_disk_io_bytes, LiveTelemetryState,
+    api_index_diagnostics, api_live_telemetry, api_storage_stream, sample_windows_disk_io_bytes,
+    LiveTelemetryState,
 };
 use tokio::sync::broadcast;
 pub const DATASETS: &[&str] = &[
@@ -96,6 +107,7 @@ pub struct ScanState {
 }
 
 pub struct AppState {
+    ai_reviews: Mutex<std::collections::HashMap<String, crate::ai_advisor::PreviewConsent>>,
     pub host: String,
     pub port: u16,
     pub data_dir: PathBuf,
@@ -104,7 +116,9 @@ pub struct AppState {
     pub plans: Mutex<PlanStore>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
-    index_cache: DashMap<PathBuf, (SystemTime, u64, Arc<VolumeIndex>)>,
+    index_cache: Mutex<volume_cache::PersistedIndexCache>,
+    search_state: Mutex<routes_search::SearchState>,
+    pub(crate) volume_snapshots: live_index::VolumeSnapshots,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -120,11 +134,14 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
-            index_cache: DashMap::new(),
+            index_cache: Mutex::default(),
+            search_state: Mutex::default(),
+            volume_snapshots: live_index::VolumeSnapshots::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -141,11 +158,14 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
-            index_cache: DashMap::new(),
+            index_cache: Mutex::default(),
+            search_state: Mutex::default(),
+            volume_snapshots: live_index::VolumeSnapshots::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys: System::new(),
                 networks: Networks::new(),
@@ -161,10 +181,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/live-telemetry", get(api_live_telemetry))
         .route("/api/storage/stream", get(api_storage_stream))
+        .route("/api/index/diagnostics", get(api_index_diagnostics))
         .route("/api/overview", get(api_overview))
         .route("/api/bundle", get(api_bundle))
         .route("/api/data/{name}", get(api_data))
         .route("/api/index/children", get(api_index_children))
+        .route("/api/search", get(routes_search::api_search))
         .route("/api/rescan/status", get(api_rescan_status))
         .route("/api/rescan/{category}", post(api_rescan_trigger))
         .route("/api/inspect-path", post(api_inspect_path))

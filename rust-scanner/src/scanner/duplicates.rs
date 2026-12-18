@@ -180,6 +180,14 @@ pub fn scan_dir_hardlinks_and_duplicates(
     root: &Path,
     min_size_bytes: u64,
 ) -> (Vec<Vec<PathBuf>>, u64, u64) {
+    scan_with_identity(root, min_size_bytes, query_hardlink_identity)
+}
+
+pub(super) fn scan_with_identity(
+    root: &Path,
+    min_size_bytes: u64,
+    identity: impl Fn(&Path) -> Option<(u32, u64, u32)>,
+) -> (Vec<Vec<PathBuf>>, u64, u64) {
     let mut seen_hardlinks: HashSet<(u32, u64)> = HashSet::new();
     let mut hardlinks_deduplicated: u64 = 0;
     let mut unique_total_bytes: u64 = 0;
@@ -205,7 +213,7 @@ pub fn scan_dir_hardlinks_and_duplicates(
                 if (attrs & CLOUD_FLAGS) != 0 {
                     continue;
                 }
-                if let Some((vol_serial, file_index, n_links)) = query_hardlink_identity(&path) {
+                if let Some((vol_serial, file_index, n_links)) = identity(&path) {
                     if n_links > 1 && !seen_hardlinks.insert((vol_serial, file_index)) {
                         hardlinks_deduplicated += 1;
                         continue;

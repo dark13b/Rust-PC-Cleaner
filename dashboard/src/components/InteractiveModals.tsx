@@ -4,7 +4,7 @@ import {
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
+import { CleanupPlan, copyToClipboard, fmtGB, fmtTime, isEligibleRecycleItem, openLocalFolder, parseCleanupPlan } from '../types';
 import { useI18n } from '../i18n';
 
 const FOCUSABLE_SELECTOR = [
@@ -311,7 +311,35 @@ export function RecycleConfirmModal({
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
+  const [preview, setPreview] = useState<{ request: string; plan?: CleanupPlan; error?: string } | null>(null);
+  const executing = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const request = paths?.length ? JSON.stringify({ paths, group_hash: groupHash, duplicate_only: duplicateOnly }) : '';
+  const currentPreview = preview?.request === request ? preview : null;
+  const eligibleItems = currentPreview?.plan?.items.filter(isEligibleRecycleItem) ?? [];
+
+  useEffect(() => {
+    setResult(null);
+    setPreview(null);
+    if (!request) return;
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch('/api/recycle/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: request,
+          signal: abort.signal,
+        });
+        const plan = parseCleanupPlan(await response.json());
+        if (!response.ok) throw new Error(t('prompt.execError'));
+        if (!abort.signal.aborted) setPreview({ request, plan });
+      } catch (error) {
+        if (!abort.signal.aborted) setPreview({ request, error: error instanceof Error ? error.message : String(error) });
+      }
+    })();
+    return () => abort.abort();
+  }, [request, t]);
 
   useModalFocusTrap(!!paths && paths.length > 0, dialogRef, () => {
     if (!busy) onCancel();
@@ -320,24 +348,15 @@ export function RecycleConfirmModal({
   if (!paths || paths.length === 0) return null;
 
   const execute = async () => {
+    if (!currentPreview?.plan || !eligibleItems.length || executing.current) return;
+    executing.current = true;
     setBusy(true);
     try {
-      const planResp = await apiFetch('/api/recycle/plan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths, group_hash: groupHash || undefined, duplicate_only: duplicateOnly }),
-      });
-      const planData = await planResp.json();
-      if (!planResp.ok || !planData.plan_id) {
-        throw new Error(planData.error || t('prompt.execError'));
-      }
-      const itemIds = (planData.items || [])
-        .filter((it: any) => it.exists_live && !it.blocked_reason && !it.excluded_by_rule)
-        .map((it: any) => it.id);
-      if (!itemIds.length) {
-        throw new Error(planData.items?.find((it: any) => it.blocked_reason)?.blocked_reason || t('prompt.execError'));
-      }
-      const body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
+      const body = {
+        confirmed: true,
+        plan_id: currentPreview.plan.plan_id,
+        item_ids: eligibleItems.map((item) => item.id),
+      };
 
       const r = await apiFetch('/api/recycle', {
         method: 'POST',
@@ -346,10 +365,11 @@ export function RecycleConfirmModal({
       });
       const data = await r.json();
       setResult(data);
-      onDone(data);
+      if (r.ok && !data.error) onDone(data);
     } catch (e: any) {
       setResult({ error: e.message || t('prompt.execError') });
     } finally {
+      executing.current = false;
       setBusy(false);
     }
   };
@@ -384,9 +404,14 @@ export function RecycleConfirmModal({
         </div>
 
         <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-1">
-          {paths.map((p) => (
-            <div key={p} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">• {p}</div>
+          {currentPreview?.plan?.items.map((item) => (
+            <div key={item.id} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">
+              {item.target}
+              {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || 'Unavailable'}</span>}
+            </div>
           ))}
+          {!currentPreview && <div role="status">Preparing cleanup preview…</div>}
+          {currentPreview?.error && <div role="alert" className="text-rose-700">{currentPreview.error}</div>}
         </div>
 
         {result && (
@@ -433,12 +458,12 @@ export function RecycleConfirmModal({
           {!result && (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || eligibleItems.length === 0}
               onClick={execute}
               className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}
-              {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: paths.length })}
+              {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: eligibleItems.length })}
             </button>
           )}
         </div>
