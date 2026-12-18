@@ -377,8 +377,7 @@ async fn storage_stream_emits_sse_status_and_delta_events() {
 #[tokio::test]
 async fn history_and_restore_end_to_end_via_http() {
     let (app, state) = test_app();
-    let work_dir =
-        std::env::temp_dir().join(format!("atlas_http_undo_e2e_{}", std::process::id()));
+    let work_dir = std::env::temp_dir().join(format!("atlas_http_undo_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
     fs::create_dir_all(&work_dir).unwrap();
 
@@ -401,8 +400,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
     assert_eq!(plan_resp.status(), StatusCode::OK);
     let plan_json: Value =
-        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let plan_id = plan_json["plan_id"].as_str().unwrap().to_string();
     let item_ids: Vec<String> = plan_json["items"]
         .as_array()
@@ -429,8 +427,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let exec_resp = app.clone().oneshot(exec_req).await.unwrap();
     assert_eq!(exec_resp.status(), StatusCode::OK);
     let exec_json: Value =
-        serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(exec_json["moved_count"].as_u64(), Some(1));
     assert!(!f1.exists());
 
@@ -445,8 +442,7 @@ async fn history_and_restore_end_to_end_via_http() {
     let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
     assert_eq!(hist_resp.status(), StatusCode::OK);
     let hist_json: Value =
-        serde_json::from_slice(&hist_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&hist_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let session_id = hist_json["last_restorable_session_id"]
         .as_str()
         .expect("last_restorable_session_id present")

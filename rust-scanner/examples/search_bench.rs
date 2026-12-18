@@ -98,13 +98,34 @@ fn sample(queries: &[String], search: impl Fn(&str) -> Vec<usize>) -> Value {
 
 fn folders(rows: Vec<Row>) -> Value {
     let volume = VolumeIndex {
-        version: 1, volume_serial: 1, journal_id: 1, last_usn: 0,
-        drive_root:"e:\\".into(), updated_at_unix:0,
-        entries: rows.into_iter().enumerate().map(|(i, row)| {
-            let frn = i as u64 + 1;
-            (frn, IndexedEntry{frn, parent_frn:0, name:row.name, path:row.path, is_dir:false,
-            attributes:0, allocated_size:1,mtime:0,ctime:0,in_recycle_bin:false})
-        }).collect(),
+        version: 1,
+        volume_serial: 1,
+        journal_id: 1,
+        last_usn: 0,
+        drive_root: "e:\\".into(),
+        updated_at_unix: 0,
+        entries: rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let frn = i as u64 + 1;
+                (
+                    frn,
+                    IndexedEntry {
+                        frn,
+                        parent_frn: 0,
+                        name: row.name,
+                        path: row.path,
+                        is_dir: false,
+                        attributes: 0,
+                        allocated_size: 1,
+                        mtime: 0,
+                        ctime: 0,
+                        in_recycle_bin: false,
+                    },
+                )
+            })
+            .collect(),
     };
     let mut times = vec![];
     for _ in 0..5 {
@@ -118,24 +139,37 @@ fn folders(rows: Vec<Row>) -> Value {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut arg = |n| args.next().map(|s| s.parse::<usize>().expect("integer")).unwrap_or(n);
+    let mut arg = |n| {
+        args.next()
+            .map(|s| s.parse::<usize>().expect("integer"))
+            .unwrap_or(n)
+    };
     let (n, count, rounds) = (arg(10000), arg(20), arg(2));
     assert!(n > 0 && count > 0 && rounds > 0);
     let rows = corpus(n);
     let queries = cases(count);
     std::hint::black_box(reference(&rows, &queries[0]));
-    let runs: Vec<_> = (0..rounds).map(|_| sample(&queries, |q| reference(&rows,q))).collect();
-    assert!(runs.iter().all(|r| r["ordered_ids"] == runs[0]["ordered_ids"]));
-    println!("{}",json!({"fixture":"atlas-v1","rows":n,"queries":count,"linear":runs,"folder":folders(rows)}));
+    let runs: Vec<_> = (0..rounds)
+        .map(|_| sample(&queries, |q| reference(&rows, q)))
+        .collect();
+    assert!(runs
+        .iter()
+        .all(|r| r["ordered_ids"] == runs[0]["ordered_ids"]));
+    println!(
+        "{}",
+        json!({"fixture":"atlas-v1","rows":n,"queries":count,"linear":runs,"folder":folders(rows)})
+    );
 }
 
 #[test]
 fn includes_small_file_beyond_dashboard_summary_and_keeps_stable_order() {
     let rows = corpus(350);
     let q = &rows[310].name;
-    assert_eq!(reference(&rows,q), vec![310]);
-    let mut expected:Vec<_>=(0..350).filter(|&i|rows[i].name.starts_with("حسن")).collect();
+    assert_eq!(reference(&rows, q), vec![310]);
+    let mut expected: Vec<_> = (0..350)
+        .filter(|&i| rows[i].name.starts_with("حسن"))
+        .collect();
     expected.sort_by_key(|&i| &rows[i].path);
-    assert_eq!(reference(&rows,"حسن"),expected);
-    assert!(reference(&rows,"missing").is_empty());
+    assert_eq!(reference(&rows, "حسن"), expected);
+    assert!(reference(&rows, "missing").is_empty());
 }

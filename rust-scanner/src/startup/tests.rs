@@ -3,8 +3,8 @@ use super::*;
 use crate::safety::SafetyContext;
 use std::collections::HashMap;
 use std::env;
-use std::path::PathBuf;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -246,9 +246,7 @@ fn test_format_reg_backup_escaping_and_types() {
     assert!(reg_text.contains(&format!("[{}]\r\n", key_path)));
     assert!(reg_text.contains("@=\"Default Value\"\r\n"));
     assert!(reg_text.contains("\"DisplayName\"=\"Acme \\\"Pro\\\" Widget\"\r\n"));
-    assert!(
-        reg_text.contains("\"InstallLocation\"=\"C:\\\\Program Files\\\\Acme\\\\Widget\"\r\n")
-    );
+    assert!(reg_text.contains("\"InstallLocation\"=\"C:\\\\Program Files\\\\Acme\\\\Widget\"\r\n"));
     assert!(reg_text.contains("\"EstimatedSize\"=dword:00001a2b\r\n"));
     assert!(reg_text.contains("\"ExpandPath\"=hex(2):"));
     assert!(reg_text.contains("\"RawFlags\"=hex:02,00,ff\r\n"));

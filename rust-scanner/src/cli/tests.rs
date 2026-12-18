@@ -613,18 +613,27 @@ fn mcp_guides_match_discovery() {
     let tools = mcp_tools_schema();
     let resources = mcp_resources_schema();
     let names = |rows: &serde_json::Value, field: &str| {
-        rows.as_array().unwrap().iter()
+        rows.as_array()
+            .unwrap()
+            .iter()
             .map(|t| format!("`{}`", t[field].as_str().unwrap()))
-            .collect::<Vec<_>>().join(", ")
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let expected = format!("ATLAS exposes {}. Resources include {}.",
-        names(&tools,"name"), names(&resources,"uri"));
+    let expected = format!(
+        "ATLAS exposes {}. Resources include {}.",
+        names(&tools, "name"),
+        names(&resources, "uri")
+    );
     for guide in [
         include_str!("../../../README.md"),
         include_str!("../../../llms.txt"),
         include_str!("../../../docs/AGENTS.md"),
         include_str!("../../../docs/skills/atlas/SKILL.md"),
     ] {
-        assert!(guide.contains(&expected), "Update the MCP contract to {expected}");
+        assert!(
+            guide.contains(&expected),
+            "Update the MCP contract to {expected}"
+        );
     }
 }

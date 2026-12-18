@@ -1,8 +1,6 @@
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 use super::plan_types::PlannedItem;
-use super::recycle::{
-    is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target,
-};
+use super::recycle::{is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target};
 use super::CREATE_NO_WINDOW;
 use crate::journal::{self, JournalRecord};
 use crate::safety::{

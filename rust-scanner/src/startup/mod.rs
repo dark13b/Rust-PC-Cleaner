@@ -25,9 +25,7 @@ pub use leftovers::{
 pub use reg_backup::{
     export_uninstall_key_reg_backup, format_reg_backup, remove_uninstall_key_with_backup,
 };
-pub use uninstaller::{
-    launch_app_uninstall, parse_uninstall_command, validate_uninstall_subkey,
-};
+pub use uninstaller::{launch_app_uninstall, parse_uninstall_command, validate_uninstall_subkey};
 
 use crate::platform::registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use serde::{Deserialize, Serialize};

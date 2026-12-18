@@ -946,4 +946,3 @@ fn cmd_status(data_dir: &Path, json_mode: bool) -> CliOutcome {
 
     CliOutcome::ok(data, human, json_mode)
 }
-

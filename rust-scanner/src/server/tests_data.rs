@@ -68,7 +68,7 @@ async fn storage_stream_broadcasts_folder_deltas_with_token_auth() {
 }
 
 #[tokio::test]
-async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
+async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
     let work_dir =
         std::env::temp_dir().join(format!("atlas_danger_mode_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
@@ -126,8 +126,10 @@ async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
     assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
     assert!(victim.exists());
 
-    // 4. Exact phrase with C:\Windows + temp file: C:\Windows MUST still be blocked,
-    //    temp file deleted, and both logged in journal.jsonl with irreversible=true!
+    // Only disposable fixtures may reach an irreversible route, even in negative tests.
+    // Windows system paths have separate validation-only coverage.
+    let protected = work_dir.join("master.rvt");
+    fs::write(&protected, b"synthetic BIM project").unwrap();
     let ok_req = HttpRequest::builder()
         .method(Method::POST)
         .uri("/api/danger/delete")
@@ -138,7 +140,7 @@ async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
             json!({
                 "confirmed": true,
                 "confirmation_phrase": "PERMANENT DELETE 2 FILES",
-                "paths": [r"C:\Windows", victim.to_string_lossy().to_string()],
+                "paths": [protected.to_string_lossy(), victim.to_string_lossy()],
                 "reason": "Exceeds Recycle Bin quota"
             })
             .to_string(),
@@ -152,6 +154,7 @@ async fn danger_mode_enforces_opt_in_phrase_system_protection_and_audit_log() {
     assert_eq!(json3["failed_count"], 1);
     assert_eq!(json3["irreversible"], true);
     assert!(!victim.exists());
+    assert_eq!(fs::read(&protected).unwrap(), b"synthetic BIM project");
 
     // Verify journal.jsonl contains irreversible audit marker and reason
     let j_raw = fs::read_to_string(data_dir.join("journal.jsonl")).unwrap();
@@ -295,8 +298,7 @@ async fn api_data_supports_pagination_filters_and_cache_invalidation() {
     let resp_full = app.clone().oneshot(req_full).await.unwrap();
     assert_eq!(resp_full.status(), StatusCode::OK);
     let full_json: Value =
-        serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(full_json["largest_files"].as_array().unwrap().len(), 3);
     assert!(state.dataset_cache.contains_key("storage"));
 
@@ -311,8 +313,7 @@ async fn api_data_supports_pagination_filters_and_cache_invalidation() {
     let resp_page = app.clone().oneshot(req_page).await.unwrap();
     assert_eq!(resp_page.status(), StatusCode::OK);
     let page_json: Value =
-        serde_json::from_slice(&resp_page.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_page.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(page_json["total"], 2);
     assert_eq!(page_json["offset"], 1);
     assert_eq!(page_json["limit"], 1);
@@ -330,8 +331,7 @@ async fn api_data_supports_pagination_filters_and_cache_invalidation() {
         .unwrap();
     let resp_sec = app.clone().oneshot(req_sec).await.unwrap();
     let sec_json: Value =
-        serde_json::from_slice(&resp_sec.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_sec.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(sec_json["section"], "largest_dirs");
     assert_eq!(sec_json["total"], 1);
     assert_eq!(sec_json["items"][0]["path"], "C:\\Videos");
@@ -381,7 +381,10 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
     let encoded_live = live_dir.to_string_lossy().replace('\\', "%5C");
     let req_live = HttpRequest::builder()
         .method(Method::GET)
-        .uri(format!("/api/index/children?path={}&limit=10", encoded_live))
+        .uri(format!(
+            "/api/index/children?path={}&limit=10",
+            encoded_live
+        ))
         .header(header::HOST, "127.0.0.1:8742")
         .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
         .body(Body::empty())
@@ -389,8 +392,7 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
     let resp_live = app.clone().oneshot(req_live).await.unwrap();
     assert_eq!(resp_live.status(), StatusCode::OK);
     let live_json: Value =
-        serde_json::from_slice(&resp_live.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_live.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(live_json["source"], "live_fs");
     let live_children = live_json["children"].as_array().unwrap();
     assert_eq!(live_children.len(), 3);
@@ -465,8 +467,7 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
     let resp_idx = app.oneshot(req_idx).await.unwrap();
     assert_eq!(resp_idx.status(), StatusCode::OK);
     let idx_json: Value =
-        serde_json::from_slice(&resp_idx.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_idx.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(idx_json["source"], "volume_index");
     assert_eq!(idx_json["total"], 2);
     let idx_children = idx_json["children"].as_array().unwrap();
@@ -498,7 +499,11 @@ async fn api_bundle_scope_simple_returns_only_simple_datasets() {
     let simple_obj = simple_json.as_object().unwrap();
     assert_eq!(simple_obj.len(), SIMPLE_DATASETS.len());
     for ds in SIMPLE_DATASETS {
-        assert!(simple_obj.contains_key(*ds), "missing simple dataset {}", ds);
+        assert!(
+            simple_obj.contains_key(*ds),
+            "missing simple dataset {}",
+            ds
+        );
     }
     assert!(!simple_obj.contains_key("git_repos"));
     assert!(!simple_obj.contains_key("tools_registry"));
@@ -513,8 +518,7 @@ async fn api_bundle_scope_simple_returns_only_simple_datasets() {
     let resp_all = app.oneshot(req_all).await.unwrap();
     assert_eq!(resp_all.status(), StatusCode::OK);
     let all_json: Value =
-        serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(all_json.as_object().unwrap().len(), DATASETS.len());
 
     let _ = fs::remove_dir_all(&state.data_dir);

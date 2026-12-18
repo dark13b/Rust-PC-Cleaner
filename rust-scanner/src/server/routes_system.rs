@@ -346,17 +346,14 @@ pub(super) async fn api_open_folder(Json(payload): Json<Value>) -> (StatusCode, 
     }
     let is_file = p.is_file();
     let open_target = target.clone();
-    let res = tokio::task::spawn_blocking(move || open_in_windows_explorer(&open_target, is_file))
-        .await;
+    let res =
+        tokio::task::spawn_blocking(move || open_in_windows_explorer(&open_target, is_file)).await;
     match res {
         Ok(Ok(())) => (
             StatusCode::OK,
             Json(json!({"opened": true, "path": target})),
         ),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e})),
-        ),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),

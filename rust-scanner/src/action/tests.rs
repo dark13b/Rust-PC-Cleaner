@@ -382,6 +382,9 @@ fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets()
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
+    // ATLAS protects its own data root. Keep test candidates outside that scope.
+    let data_dir = dir.join("state");
+    fs::create_dir(&data_dir).unwrap();
     let log_file = dir.join("old.log");
     let dwg_file = dir.join("blueprint.dwg");
     let psd_file = dir.join("poster.psd");
@@ -392,7 +395,7 @@ fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets()
     fs::write(&blend_file, "blend data").unwrap();
 
     atomic_write_json(
-        &dir.join("forgotten_files.json"),
+        &data_dir.join("forgotten_files.json"),
         &json!({
             "large_forgotten_files": [
                 {
@@ -425,7 +428,7 @@ fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets()
     .unwrap();
 
     let plan = build_section_plan(
-        &dir,
+        &data_dir,
         "forgotten",
         "delete *.log *.dwg *.psd *.blend older than 90 days > 100 MB",
     );

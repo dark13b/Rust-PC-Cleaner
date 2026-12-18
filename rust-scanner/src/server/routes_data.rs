@@ -50,7 +50,10 @@ pub(crate) fn load_dataset_cached(state: &AppState, name: &str) -> Option<Arc<Va
     }
 }
 
-fn load_volume_index_for_path_cached(state: &AppState, target_path: &str) -> Option<Arc<VolumeIndex>> {
+fn load_volume_index_for_path_cached(
+    state: &AppState,
+    target_path: &str,
+) -> Option<Arc<VolumeIndex>> {
     let files = VolumeIndex::list_index_files(&state.data_dir);
     for fp in files {
         let Ok(meta) = fs::metadata(&fp) else {
@@ -369,7 +372,10 @@ fn resolve_dataset_array_field<'a>(
 ) -> (&'a str, Vec<Value>) {
     if let Some(sec) = requested_section.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(obj) = data.as_object() {
-            if let Some((k, arr)) = obj.get_key_value(sec).and_then(|(k, v)| Some((k, v.as_array()?))) {
+            if let Some((k, arr)) = obj
+                .get_key_value(sec)
+                .and_then(|(k, v)| Some((k, v.as_array()?)))
+            {
                 return (k.as_str(), arr.clone());
             }
         }
@@ -506,7 +512,10 @@ fn item_matches_query(item: &Value, q_lower: &str) -> bool {
 
 fn item_matches_ext(item: &Value, ext_norm: &str) -> bool {
     if let Some(e) = item.get("ext").and_then(|x| x.as_str()) {
-        if e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext_norm) {
+        if e.trim()
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(ext_norm)
+        {
             return true;
         }
     }

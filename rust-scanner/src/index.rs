@@ -430,8 +430,7 @@ impl VolumeIndex {
 
     /// Loads an LZ4-compressed binary index directly from a file path.
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let compressed =
-            fs::read(path).map_err(|e| format!("failed to read index file: {}", e))?;
+        let compressed = fs::read(path).map_err(|e| format!("failed to read index file: {}", e))?;
         let raw = decompress_index_bounded(&compressed, MAX_INDEX_DECOMPRESSED_BYTES)?;
         Self::decode_binary(&raw)
     }
@@ -512,10 +511,7 @@ impl VolumeIndex {
                 continue;
             }
             let entry_norm = entry.path.replace('/', "\\");
-            let entry_segs: Vec<&str> = entry_norm
-                .split('\\')
-                .filter(|s| !s.is_empty())
-                .collect();
+            let entry_segs: Vec<&str> = entry_norm.split('\\').filter(|s| !s.is_empty()).collect();
             if entry_segs.len() <= target_segs.len() {
                 continue;
             }
