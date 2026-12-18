@@ -488,6 +488,7 @@ mod tests {
 
     #[test]
     fn revit_backups_keep_newest_3_and_masters_stay_protected() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("revit");
         let master_rvt = root.join("tower.rvt");
         let master_rfa = root.join("door.rfa");
@@ -561,6 +562,7 @@ mod tests {
 
     #[test]
     fn autocad_backups_require_newer_sibling_dwg() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("autocad");
 
         // Case 1: sibling .dwg is NEWER -> .bak, .sv$, .dwl, .dwl2 are cleanable; .dwg is protected
@@ -605,6 +607,7 @@ mod tests {
 
     #[test]
     fn blender_backups_exempt_blend1_to_blend32_and_protect_master() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("blender");
         let master = root.join("scene.blend");
         let b1 = root.join("scene.blend1");

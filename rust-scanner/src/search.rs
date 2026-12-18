@@ -660,6 +660,52 @@ mod tests {
     }
 
     #[test]
+    fn fixed_width_limits_and_fractional_comparisons_match_integer_reference() {
+        for (unit, factor) in [
+            ("B", 1u128),
+            ("KB", 1000),
+            ("MiB", 1 << 20),
+            ("GB", 1_000_000_000),
+            ("TiB", 1 << 40),
+        ] {
+            let max = u128::from(u64::MAX) / factor;
+            for n in [0, 1, 2, max - 1, max, max + 1, max + 2] {
+                let exact = n * factor;
+                let got = parse_size(&format!("={n}{unit}")).ok().map(|(_, v)| v);
+                assert_eq!(got, u64::try_from(exact).ok());
+            }
+        }
+        for tenth in 0..=100 {
+            for bytes in 0..=11u64 {
+                for (symbol, expected) in [
+                    ("<", bytes * 10 < tenth),
+                    ("<=", bytes * 10 <= tenth),
+                    (">", bytes * 10 > tenth),
+                    (">=", bytes * 10 >= tenth),
+                ] {
+                    let q = SearchQuery::parse(
+                        &format!("size:{symbol}{}.{}B", tenth / 10, tenth % 10),
+                        "",
+                    )
+                    .unwrap();
+                    let mut item = row(1, "n", "e:/n".into());
+                    item.size_bytes = bytes;
+                    assert_eq!(
+                        q.allows(&Entry {
+                            row: item,
+                            name: "n".into(),
+                            path: "e:/n".into()
+                        }),
+                        expected
+                    );
+                }
+            }
+        }
+        assert!(parse_size("16777216TiB").is_err());
+        assert!(parse_size("18446744073709551.616KB").is_err());
+    }
+
+    #[test]
     fn common_prefix_uses_path_order_across_pages_and_filters() {
         let rows = (0..1500)
             .map(|i| {

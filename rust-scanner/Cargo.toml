@@ -23,6 +23,11 @@ path = "src/main.rs"
 name = "atlas_action"
 path = "src/bin/atlas_action.rs"
 
+[features]
+default = ["dashboard-tests"]
+# Disabling this only affects the library test harness. Shipped binaries still embed the SPA.
+dashboard-tests = []
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 blake3 = "1.5"
@@ -32,7 +37,6 @@ futures-core = "0.3"
 getrandom = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rayon = "1.10"
-rust-embed = "8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 subtle = { version = "2", default-features = false }

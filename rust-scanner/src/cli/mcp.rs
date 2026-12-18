@@ -62,6 +62,11 @@ pub fn mcp_tools_schema() -> Value {
                         "maximum": 250,
                         "default": 25,
                         "description": "Maximum number of duplicate groups to return"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Return counts and recoverable bytes only. Omit or set false for full details."
                     }
                 },
                 "additionalProperties": false
@@ -356,6 +361,12 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                         .and_then(|v| v.as_array())
                         .map(|arr| arr.iter().take(limit).cloned().collect())
                         .unwrap_or_default();
+                    let groups = if arguments.get("compact").and_then(Value::as_bool) == Some(true) {
+                        groups.iter().enumerate().map(|(i, group)| json!({
+                            "position":i+1, "copies":group["copies"],
+                            "recoverable_bytes":group["recoverable_bytes"]
+                        })).collect()
+                    } else { groups };
                     let payload = json!({
                         "generated_at": dups.as_ref().and_then(|v| v.get("generated_at")).cloned().unwrap_or(Value::Null),
                         "summary": dups.as_ref().and_then(|v| v.get("summary")).cloned().unwrap_or(Value::Null),

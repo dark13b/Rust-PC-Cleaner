@@ -167,6 +167,28 @@ pub fn new_item_id() -> String {
     format!("itm_{}_{}", ms, seq)
 }
 
+/// Reserve a plan before executing any of its effects. The reservation is never
+/// removed automatically: a crash or uncertain result requires a new review.
+/// `create_new` arbitrates concurrent processes sharing the same data directory.
+pub fn reserve_plan_execution(data_dir: &Path, plan_id: &str) -> std::io::Result<()> {
+    if plan_id.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty plan id",
+        ));
+    }
+    let reservations = data_dir.join("execution-reservations");
+    fs::create_dir_all(&reservations)?;
+    let name = blake3::hash(plan_id.as_bytes()).to_hex().to_string();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reservations.join(name))?;
+    file.write_all(plan_id.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Atomically appends a single JSONL record to `<data_dir>/journal.jsonl`.
 /// The journal file is strictly append-only and is never rewritten or truncated.
 pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result<()> {
@@ -181,7 +203,7 @@ pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(&line)?;
     file.flush()?;
-    let _ = file.sync_data();
+    file.sync_data()?;
     Ok(())
 }
 
@@ -211,7 +233,7 @@ pub fn append_permanent_delete_audit(
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(&line)?;
     file.flush()?;
-    let _ = file.sync_data();
+    file.sync_data()?;
     Ok(())
 }
 
@@ -589,7 +611,7 @@ fn find_matching_entry_index(
     let record_unix = parse_rfc3339_unix_secs(&record.timestamp);
     let is_dir_action = record.action_kind == "recycle_dir";
 
-    let mut best: Option<(usize, u64)> = None;
+    let mut best: Option<usize> = None;
 
     for (idx, entry) in entries.iter().enumerate() {
         if claimed.contains(&idx) {
@@ -600,13 +622,12 @@ fn find_matching_entry_index(
             continue;
         }
         // 2. Deletion timestamp match (must be within tolerance when both timestamps exist)
-        let time_delta = match (record_unix, entry.deleted_unix_secs) {
+        match (record_unix, entry.deleted_unix_secs) {
             (Some(rec_t), Some(del_t)) => {
                 let d = rec_t.abs_diff(del_t);
                 if d > DELETION_TIME_TOLERANCE_SECS {
                     continue;
                 }
-                d
             }
             // If deletion timestamp is missing from Shell metadata, refuse ambiguous match
             _ => continue,
@@ -621,14 +642,15 @@ fn find_matching_entry_index(
             continue;
         }
 
-        match best {
-            None => best = Some((idx, time_delta)),
-            Some((_, best_delta)) if time_delta < best_delta => best = Some((idx, time_delta)),
-            _ => {}
+        // A second plausible match makes the identity uncertain, even if one
+        // timestamp happens to be closer. Never restore an arbitrary item.
+        if best.is_some() {
+            return None;
         }
+        best = Some(idx);
     }
 
-    best.map(|(idx, _)| idx)
+    best
 }
 
 /// Moves a Recycle Bin `IShellItem` to `dest_path` using `IFileOperation::MoveItem`
@@ -714,6 +736,11 @@ pub fn restore_items(
     item_ids: Option<&[String]>,
 ) -> Result<RestoreSummary, String> {
     let all_records = read_all_records(data_dir);
+    let restored_ids: HashSet<String> = all_records
+        .iter()
+        .filter(|r| r.action_kind == "restore" && r.result == "ok")
+        .filter_map(|r| r.restored_item_id.clone())
+        .collect();
 
     let targets: Vec<JournalRecord> = if let Some(ids) = item_ids.filter(|v| !v.is_empty()) {
         let id_set: HashSet<&str> = ids.iter().map(|s| s.trim()).collect();
@@ -721,6 +748,7 @@ pub fn restore_items(
             .into_iter()
             .filter(|r| {
                 id_set.contains(r.item_id.as_str())
+                    && !restored_ids.contains(&r.item_id)
                     && is_recycle_action_kind(&r.action_kind)
                     && r.result == "ok"
             })
@@ -729,7 +757,10 @@ pub fn restore_items(
         all_records
             .into_iter()
             .filter(|r| {
-                r.session_id == sid && is_recycle_action_kind(&r.action_kind) && r.result == "ok"
+                r.session_id == sid
+                    && !restored_ids.contains(&r.item_id)
+                    && is_recycle_action_kind(&r.action_kind)
+                    && r.result == "ok"
             })
             .collect()
     } else {
@@ -800,12 +831,22 @@ pub fn restore_items(
                 }
             };
 
-        match move_recycle_item_to_path(&entries[entry_idx].shell_item, &dest_path, &new_name) {
-            Ok(()) => {
-                claimed.insert(entry_idx);
-                restored_count += 1;
-                let dest_str = dest_path.to_string_lossy().to_string();
-                let _ = append_record(
+        let dest_str = dest_path.to_string_lossy().to_string();
+        match crate::action::receipts::with_receipt(
+            Some(data_dir),
+            "restore",
+            &rec.original_path,
+            || {
+                // Another restore may have completed after this request read history.
+                if read_all_records(data_dir).iter().any(|r| {
+                    r.action_kind == "restore"
+                        && r.result == "ok"
+                        && r.restored_item_id.as_deref() == Some(rec.item_id.as_str())
+                }) {
+                    return Err("Item was already restored".to_string());
+                }
+                move_recycle_item_to_path(&entries[entry_idx].shell_item, &dest_path, &new_name)?;
+                append_record(
                     data_dir,
                     &JournalRecord {
                         item_id: new_item_id(),
@@ -821,7 +862,16 @@ pub fn restore_items(
                         restored_path: Some(dest_str.clone()),
                         restored_item_id: Some(rec.item_id.clone()),
                     },
-                );
+                )
+                .map_err(|e| {
+                    format!("Restore completed but journal could not be persisted: {e}")
+                })?;
+                Ok(())
+            },
+        ) {
+            Ok(()) => {
+                claimed.insert(entry_idx);
+                restored_count += 1;
                 results.push(RestoreItemResult {
                     item_id: rec.item_id.clone(),
                     original_path: rec.original_path.clone(),
@@ -1110,5 +1160,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&work_dir);
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_prevents_concurrent_and_later_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-reservation-{}-{}",
+            std::process::id(),
+            new_item_id()
+        ));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || reserve_plan_execution(&dir, "synthetic-plan").is_ok())
+            })
+            .collect();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+        assert!(reserve_plan_execution(&dir, "synthetic-plan").is_err());
+        assert!(reserve_plan_execution(&dir, "another-plan").is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

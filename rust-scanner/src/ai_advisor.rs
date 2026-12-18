@@ -579,13 +579,88 @@ pub fn extract_provider_reply(provider: LlmProvider, resp: &Value) -> Result<Str
         .ok_or_else(|| "LLM provider returned an empty or unrecognized response".to_string())
 }
 
+/// A preview binds the exact outbound body and destination to the selected
+/// inputs. No credentials or filenames are kept in the server's ticket cache.
+pub(crate) struct PreviewConsent {
+    digest: blake3::Hash,
+    issued: std::time::Instant,
+}
+
+impl PreviewConsent {
+    pub(crate) fn expired(&self) -> bool {
+        self.issued.elapsed() >= std::time::Duration::from_secs(900)
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        !self.expired() && self.digest == current.digest
+    }
+}
+
+fn bind_preview(
+    cfg: &AiConfig,
+    targets: &[String],
+    preview: &MetadataPreview,
+) -> Result<(Value, PreviewConsent), String> {
+    // Only the ignored auth header depends on a credential. Never load one on preview.
+    let (url, body, _) = build_provider_request(cfg, Some(""), preview)?;
+    let bytes = serde_json::to_vec(&(cfg.provider, &cfg.model, &url, &body, targets, preview))
+        .map_err(|e| e.to_string())?;
+    let consent = PreviewConsent {
+        digest: blake3::hash(&bytes),
+        issued: std::time::Instant::now(),
+    };
+    Ok((
+        json!({"provider":cfg.provider,"model":cfg.model,"destination":url,"body":body}),
+        consent,
+    ))
+}
+
+pub(crate) fn prepare_review(
+    data_dir: &Path,
+    targets: &[String],
+    question: Option<&str>,
+) -> Result<(Value, PreviewConsent), String> {
+    let cfg = load_ai_config(data_dir);
+    let preview = build_metadata_preview(targets, question);
+    let (request, consent) = bind_preview(&cfg, targets, &preview)?;
+    let mut response = serde_json::to_value(preview).map_err(|e| e.to_string())?;
+    response["outbound"] = request;
+    Ok((response, consent))
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn approval_tracks_destination_body_selection_and_deadline() {
+        let mut cfg = AiConfig::default();
+        let mut p = build_metadata_preview(&[], Some("one"));
+        let (view, mut first) = bind_preview(&cfg, &[], &p).unwrap();
+        assert!(first.matches(&bind_preview(&cfg, &[], &p).unwrap().1));
+        assert!(view.get("headers").is_none());
+        assert!(!first.matches(&bind_preview(&cfg, &["other".into()], &p).unwrap().1));
+        cfg.model.push('2');
+        assert!(!first.matches(&bind_preview(&cfg, &[], &p).unwrap().1));
+        cfg = AiConfig::default();
+        cfg.endpoint.push('/');
+        assert!(!first.matches(&bind_preview(&cfg, &[], &p).unwrap().1));
+        cfg = AiConfig::default();
+        p.prompt_text.push('!');
+        assert!(!first.matches(&bind_preview(&cfg, &[], &p).unwrap().1));
+        first.issued -= std::time::Duration::from_secs(900);
+        assert!(!first.matches(&first));
+    }
+}
+
 /// Executes a strictly opt-in, user-confirmed read-only advisory request.
 /// Refuses immediately with zero network activity if `enabled == false` or `confirmed_preview == false`.
-pub fn analyze_with_llm(
+pub(crate) fn analyze_with_llm(
     data_dir: &Path,
     targets: &[String],
     question: Option<&str>,
     confirmed_preview: bool,
+    consent: Option<PreviewConsent>,
 ) -> Result<AiAnalyzeResponse, String> {
     let cfg = load_ai_config(data_dir);
     if !cfg.enabled {
@@ -601,16 +676,20 @@ pub fn analyze_with_llm(
         );
     }
 
+    let preview = build_metadata_preview(targets, question);
+    if preview.item_count == 0 {
+        return Err("No readable non-sensitive items found in selection".to_string());
+    }
+
+    let (_, current) = bind_preview(&cfg, targets, &preview)?;
+    if !consent.is_some_and(|c| c.matches(&current)) {
+        return Err("Review the current payload and destination again".into());
+    }
     let api_key = if cfg.provider.requires_api_key() {
         load_api_key(data_dir)?
     } else {
         None
     };
-
-    let preview = build_metadata_preview(targets, question);
-    if preview.item_count == 0 {
-        return Err("No readable non-sensitive items found in selection".to_string());
-    }
 
     let (url, body, auth_header) = build_provider_request(&cfg, api_key.as_deref(), &preview)?;
     let raw_json = send_json_post_via_stdin(&url, &body, auth_header, cfg.provider)?;
@@ -766,7 +845,7 @@ mod tests {
         let dir = make_temp("disabled");
         let cfg = load_ai_config(&dir);
         assert!(!cfg.enabled);
-        let err = analyze_with_llm(&dir, &[], None, true).unwrap_err();
+        let err = analyze_with_llm(&dir, &[], None, true, None).unwrap_err();
         assert!(err.contains("disabled"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -795,7 +874,7 @@ mod tests {
         assert_eq!(loaded_key.as_deref(), Some("sk-test-super-secret-9876"));
 
         // Must refuse if preview is not confirmed
-        let err = analyze_with_llm(&dir, &[], None, false).unwrap_err();
+        let err = analyze_with_llm(&dir, &[], None, false, None).unwrap_err();
         assert!(err.contains("confirmed_preview"));
 
         let _ = fs::remove_dir_all(&dir);
