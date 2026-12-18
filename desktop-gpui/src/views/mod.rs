@@ -20,10 +20,16 @@ pub use chrome::{
 };
 pub use cleaners::OrganizerCachedScan;
 pub use modals::{
-    filtered_palette_commands, render_command_palette_modal, render_dry_run_modal,
-    render_inspector_drawer, render_restore_confirm_modal, PaletteAction,
+    filtered_palette_commands, render_command_palette_modal, render_compress_confirm_modal,
+    render_dry_run_modal, render_inspector_drawer, render_restore_confirm_modal,
+    render_startup_confirm_modal, PaletteAction,
 };
 pub use primitives::{render_toast_overlay, PrecisionFilterState, ToastNotification, ToastVariant};
+pub(crate) use storage::resolve_current_entries;
+pub use treemap::{
+    aggregate_and_layout_treemap, resolve_treemap_enter_action, step_treemap_index,
+    step_treemap_zoom, treemap_layout_height, TreemapEnterAction,
+};
 
 use crate::app::AtlasDesktopApp;
 use crate::nav::NavTab;

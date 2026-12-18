@@ -389,4 +389,54 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("toast.langChanged", "语言已切换为 {lang}。"),
     ("toast.modeAdvanced", "已启用高级模式 — 全部视图已解锁。"),
     ("toast.modeSimple", "已启用简洁模式 — 清爽的 4 标签视图。"),
+    // Treemap zoom & keyboard navigation (#142)
+    ("storage.zoomIn", "放大"),
+    ("storage.zoomOut", "缩小"),
+    ("storage.zoomReset", "重置"),
+    ("storage.drillIn", "进入"),
+    // Apps & Startup localization & confirmation (#141, #143)
+    ("apps.bootUnavailable", "不可用"),
+    ("apps.bootLoading", "正在加载 Windows 启动耗时和启动项..."),
+    ("apps.bootTotal", "总计: {time}"),
+    ("apps.bootMainPath", "主路径: {time}"),
+    ("apps.bootPostBoot", "启动后: {time}"),
+    ("apps.impactHigh", "高"),
+    ("apps.impactMedium", "中"),
+    ("apps.impactLow", "低"),
+    ("apps.impactNotMeasured", "未测量"),
+    ("apps.startupEmpty", "未检测到启动项。"),
+    ("apps.startupEnabled", "已启用"),
+    ("apps.startupDisabled", "已禁用"),
+    ("apps.startupConfirmTitle", "确认更改启动项"),
+    (
+        "apps.startupConfirmEnable",
+        "确定启用启动项 '{name}' ({scope})？",
+    ),
+    (
+        "apps.startupConfirmDisable",
+        "确定禁用启动项 '{name}' ({scope})？",
+    ),
+    (
+        "apps.startupConfirmUndo",
+        "此更改已记录到 journal.jsonl，可一键撤销。",
+    ),
+    // NTFS LZX compression confirmation (#143)
+    ("compress.confirmTitle", "确认 NTFS LZX 压缩"),
+    (
+        "compress.confirmSub",
+        "确定原地压缩 {files} 个文件（预计节省 {mb} MB），且不删除任何文件？",
+    ),
+    (
+        "compress.confirmUndo",
+        "随时可通过 compact.exe /U 还原，并已记录到 journal.jsonl。",
+    ),
+    // Duplicates localization (#141)
+    ("duplicates.algorithm", "算法:"),
+    ("duplicates.maxDistance", "最大汉明距离:"),
+    ("duplicates.distanceLabel", "距离: {dist}"),
+    ("duplicates.keepCopy", "[ ] 保留"),
+    ("duplicates.recycleCopy", "[x] 回收站"),
+    // Command Palette file search (#145)
+    ("modal.paletteFilesHeading", "文件与文件夹 ({count})"),
+    ("modal.paletteSearching", "正在搜索已索引文件..."),
 ];

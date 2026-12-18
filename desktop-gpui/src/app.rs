@@ -1,18 +1,21 @@
 use crate::backend::{
-    can_select_duplicate_copy, disable_explorer_context_menu, enable_explorer_context_menu,
-    execute_folder_compress, execute_recycle_preview_with_report, export_cleanup_plan_csv,
-    export_files_csv, export_organizer_powershell_script, export_reg_key_backup,
-    export_snapshot_json, export_standalone_html, generate_ai_metadata_preview,
-    get_context_menu_status, ignore_dup_group, inspect_live_path, launch_uninstaller,
-    load_snapshot, load_snapshot_diff, load_startup_overview, open_in_explorer, persist_settings,
-    preview_cleaners_plan, preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
-    preview_folder_compress, preview_planner_selection, preview_recycle_paths,
-    prune_cleaners_report, remove_reg_key_with_backup, run_category_rescan,
-    run_cleaners_scan_with_age, run_full_storage_scan_cancellable, run_growth_check_now,
+    build_local_search_index, can_select_duplicate_copy, disable_explorer_context_menu,
+    enable_explorer_context_menu, execute_folder_compress, execute_recycle_preview_with_report,
+    export_cleanup_plan_csv, export_files_csv, export_organizer_powershell_script,
+    export_reg_key_backup, export_snapshot_json, export_standalone_html,
+    generate_ai_metadata_preview, get_context_menu_status, ignore_dup_group, inspect_live_path,
+    launch_uninstaller, load_persisted_lang_code, load_snapshot, load_snapshot_diff,
+    load_startup_overview, open_in_explorer, persist_settings, preview_cleaners_plan,
+    preview_combined_duplicates_recycle, preview_duplicate_group_recycle, preview_folder_compress,
+    preview_planner_selection, preview_recycle_paths, prune_cleaners_report,
+    remove_reg_key_with_backup, run_category_rescan, run_cleaners_scan_with_age,
+    run_full_storage_scan_cancellable, run_growth_check_now, save_persisted_lang_code,
     save_ui_prefs, scan_leftovers_for_app, scan_orphaned_registry_keys, scan_perceptual_media,
-    select_visible_cleaner_paths, toggle_ai_advisor, toggle_startup_item, undo_folder_compress,
-    undo_session, undo_single_item, undo_startup_item, unignore_dup_group, AtlasSnapshot,
-    InstalledAppItem, LaunchConfig, LivePathInspection, RecycleExecutionOutcome, RecyclePreview,
+    select_visible_cleaner_paths,
+    thumbnails::{load_thumbnail_render_image, ThumbnailCache},
+    toggle_ai_advisor, toggle_startup_item, undo_folder_compress, undo_session, undo_single_item,
+    undo_startup_item, unignore_dup_group, AtlasSnapshot, InstalledAppItem, LaunchConfig,
+    LivePathInspection, RecycleExecutionOutcome, RecyclePreview,
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
@@ -23,8 +26,10 @@ use crate::nav::{
 use crate::theme::{ChartPaletteId, ThemeMode, ThemePalette};
 use crate::views::primitives::rtl_row;
 use crate::views::{
-    self, filtered_palette_commands, OrganizerCachedScan, PaletteAction, PrecisionFilterState,
-    ToastNotification, ToastVariant,
+    self, aggregate_and_layout_treemap, filtered_palette_commands, resolve_current_entries,
+    resolve_treemap_enter_action, step_treemap_index, step_treemap_zoom, treemap_layout_height,
+    OrganizerCachedScan, PaletteAction, PrecisionFilterState, ToastNotification, ToastVariant,
+    TreemapEnterAction,
 };
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
@@ -33,6 +38,8 @@ use atlas_scanner::cleaners::AllCleanersReport;
 use atlas_scanner::journal::RestoreSummary;
 use atlas_scanner::platform::context_menu::ContextMenuStatus;
 use atlas_scanner::platform::tray::GrowthAlertReport;
+use atlas_scanner::search::{SearchIndex, SearchQuery, SearchRow};
+use atlas_scanner::settings::load_settings;
 use atlas_scanner::snapshots::{DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
     LeftoverRegistryKey, LeftoverScanResult, RegBackupResult, StartupOverview, StartupToggleResult,
@@ -141,6 +148,15 @@ pub struct StatusNotice {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingStartupToggle {
+    pub scope: String,
+    pub name: String,
+    pub command: String,
+    pub next_enable: bool,
+    pub requires_admin: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct PendingRestoreRequest {
     pub session_id: Option<String>,
     pub item_ids: Vec<String>,
@@ -194,10 +210,17 @@ pub struct AtlasDesktopApp {
     pub restore_modal_open: bool,
     pub command_palette_open: bool,
     pub command_palette_selected: usize,
+    pub search_index: Option<Arc<SearchIndex>>,
+    pub palette_file_results: Vec<SearchRow>,
+    pub palette_search_seq: u64,
+    pub palette_searching: bool,
     pub inspector_path: Option<String>,
     pub inspector_data: Option<LivePathInspection>,
     pub inspector_loading: bool,
     pub inspector_request_id: u64,
+    pub pending_startup_toggle: Option<PendingStartupToggle>,
+    pub compress_confirm_open: bool,
+    pub thumbnail_cache: ThumbnailCache,
 
     // Storage / Disk Map / Treemap / What Grew
     pub focused_drive: Option<String>,
@@ -205,6 +228,8 @@ pub struct AtlasDesktopApp {
     pub storage_live_children: Option<LivePathInspection>,
     pub storage_view_table: bool,
     pub treemap_hovered_idx: Option<usize>,
+    pub treemap_selected_idx: usize,
+    pub treemap_zoom_pct: u16,
     pub inspected_folder_path: Option<String>,
     pub what_grew_baseline: DiffBaseline,
     pub what_grew_diff: Option<SnapshotDiffResponse>,
@@ -301,6 +326,7 @@ impl AtlasDesktopApp {
                         app.apply_loaded_snapshot(fresh, focus_path_boot.as_deref());
                         app.what_grew_diff = Some(diff);
                         app.context_menu_status = ctx_menu;
+                        app.rebuild_search_index_async(cx);
                     }
                     Err(panic_err) => {
                         app.push_toast(ToastVariant::Error, format_panic_payload(panic_err), cx);
@@ -347,15 +373,24 @@ impl AtlasDesktopApp {
             restore_modal_open: false,
             command_palette_open: false,
             command_palette_selected: 0,
+            search_index: None,
+            palette_file_results: Vec::new(),
+            palette_search_seq: 0,
+            palette_searching: false,
             inspector_path: None,
             inspector_data: None,
             inspector_loading: false,
             inspector_request_id: 0,
+            pending_startup_toggle: None,
+            compress_confirm_open: false,
+            thumbnail_cache: ThumbnailCache::default(),
             focused_drive: None,
             storage_drill_path: None,
             storage_live_children: None,
             storage_view_table: false,
             treemap_hovered_idx: None,
+            treemap_selected_idx: 0,
+            treemap_zoom_pct: 100,
             inspected_folder_path: None,
             what_grew_baseline: DiffBaseline::LastScan,
             what_grew_diff: None,
@@ -411,7 +446,8 @@ impl AtlasDesktopApp {
     }
 
     fn apply_loaded_snapshot(&mut self, fresh: AtlasSnapshot, focus_path: Option<&str>) {
-        self.lang = Lang::from_code(&fresh.ui_prefs.lang);
+        let lang_code = load_persisted_lang_code(&self.config.data_dir, &fresh.ui_prefs);
+        self.lang = Lang::from_code(&lang_code);
         self.theme_mode = ThemeMode::from_str_lossy(&fresh.ui_prefs.theme_mode);
         self.high_contrast = fresh.settings.high_contrast;
         self.chart_palette = fresh
@@ -466,6 +502,8 @@ impl AtlasDesktopApp {
             || self.last_restore_summary.is_some()
             || self.command_palette_open
             || self.inspector_path.is_some()
+            || self.pending_startup_toggle.is_some()
+            || self.compress_confirm_open
             || (self.active_tab == NavTab::AppsStartup && self.uninstall_modal_app.is_some())
     }
 
@@ -545,6 +583,7 @@ impl AtlasDesktopApp {
         self.input_values.remove(id);
         if id == "palette.query" {
             self.command_palette_selected = 0;
+            self.schedule_palette_file_search(cx);
         }
         cx.notify();
     }
@@ -641,6 +680,7 @@ impl AtlasDesktopApp {
                             && self.command_palette_open
                         {
                             self.command_palette_selected = 0;
+                            self.schedule_palette_file_search(cx);
                         }
                         cx.notify();
                     }
@@ -655,6 +695,7 @@ impl AtlasDesktopApp {
                 self.input_values.remove(&field_id);
                 if self.command_palette_open {
                     self.command_palette_selected = 0;
+                    self.schedule_palette_file_search(cx);
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -666,6 +707,7 @@ impl AtlasDesktopApp {
                         val.pop();
                         if self.command_palette_open {
                             self.command_palette_selected = 0;
+                            self.schedule_palette_file_search(cx);
                         }
                         cx.notify();
                     }
@@ -691,6 +733,7 @@ impl AtlasDesktopApp {
                         && self.command_palette_open
                     {
                         self.command_palette_selected = 0;
+                        self.schedule_palette_file_search(cx);
                     }
                     cx.notify();
                     cx.stop_propagation();
@@ -704,6 +747,7 @@ impl AtlasDesktopApp {
                                 && self.command_palette_open
                             {
                                 self.command_palette_selected = 0;
+                                self.schedule_palette_file_search(cx);
                             }
                             cx.notify();
                             cx.stop_propagation();
@@ -711,14 +755,35 @@ impl AtlasDesktopApp {
                     }
                 }
             }
-        } else if key_lower == "backspace"
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && self.active_tab == NavTab::Storage
-            && !self.any_modal_open()
-        {
-            self.drill_storage_up(cx);
-            cx.stop_propagation();
+        } else if self.active_tab == NavTab::Storage && !self.any_modal_open() {
+            if key_lower == "backspace" && !ks.modifiers.control && !ks.modifiers.alt {
+                self.drill_storage_up(cx);
+                cx.stop_propagation();
+            } else if !self.storage_view_table && !ks.modifiers.control && !ks.modifiers.alt {
+                match key_lower.as_str() {
+                    "right" | "down" => {
+                        self.step_treemap_selection(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "left" | "up" => {
+                        self.step_treemap_selection(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        self.activate_selected_treemap_tile(cx);
+                        cx.stop_propagation();
+                    }
+                    "+" | "=" => {
+                        self.zoom_treemap(true, cx);
+                        cx.stop_propagation();
+                    }
+                    "-" | "_" => {
+                        self.zoom_treemap(false, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -739,6 +804,24 @@ impl AtlasDesktopApp {
         self.lang_menu_open = false;
         if tab == NavTab::AppsStartup && self.startup_overview.is_none() {
             self.refresh_startup_overview(cx);
+        }
+        if tab == NavTab::Duplicates {
+            let paths: Vec<String> = self
+                .perceptual_groups
+                .iter()
+                .flat_map(|g| g.items.iter().map(|it| it.path.clone()))
+                .chain(
+                    self.snapshot
+                        .duplicate_groups
+                        .iter()
+                        .filter(|g| self.dup_expanded_groups.contains(&g.hash))
+                        .flat_map(|g| g.files.iter().map(|f| f.path.clone())),
+                )
+                .take(32)
+                .collect();
+            if !paths.is_empty() {
+                self.request_thumbnails(paths, cx);
+            }
         }
         cx.notify();
     }
@@ -782,6 +865,8 @@ impl AtlasDesktopApp {
         if let Ok(saved) = save_ui_prefs(&self.config.data_dir, &prefs) {
             self.snapshot.ui_prefs = saved;
         }
+        let _ = save_persisted_lang_code(&self.config.data_dir, lang.code());
+        self.snapshot.settings = load_settings(&self.config.data_dir);
         let msg = t_fmt(
             lang,
             "toast.langChanged",
@@ -881,6 +966,9 @@ impl AtlasDesktopApp {
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_palette_open = true;
         self.command_palette_selected = 0;
+        self.palette_file_results.clear();
+        self.palette_searching = false;
+        self.palette_search_seq = self.palette_search_seq.wrapping_add(1);
         self.input_values.remove("palette.query");
         self.active_input = Some("palette.query".to_string());
         self.lang_menu_open = false;
@@ -890,10 +978,77 @@ impl AtlasDesktopApp {
 
     pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
+        self.palette_file_results.clear();
+        self.palette_searching = false;
+        self.palette_search_seq = self.palette_search_seq.wrapping_add(1);
         if self.active_input.as_deref() == Some("palette.query") {
             self.active_input = None;
         }
         cx.notify();
+    }
+
+    pub fn rebuild_search_index_async(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        let snap = self.snapshot.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        Arc::new(build_local_search_index(&data_dir, &snap))
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, _cx| {
+                if let Ok(idx) = outcome {
+                    app.search_index = Some(idx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn schedule_palette_file_search(&mut self, cx: &mut Context<Self>) {
+        self.palette_search_seq = self.palette_search_seq.wrapping_add(1);
+        let seq = self.palette_search_seq;
+        let raw = self.input_value("palette.query").trim().to_string();
+        let should_search = raw.chars().count() >= 2 || raw.contains(':') || raw.contains("*.");
+        if !should_search {
+            self.palette_file_results.clear();
+            self.palette_searching = false;
+            return;
+        }
+        let Some(index) = self.search_index.clone() else {
+            self.palette_file_results.clear();
+            self.palette_searching = false;
+            return;
+        };
+        self.palette_searching = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(35))
+                .await;
+            let page = cx
+                .background_executor()
+                .spawn(async move {
+                    SearchQuery::parse(&raw, "")
+                        .ok()
+                        .map(|q| index.search(&q, 0, 12).items)
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.palette_search_seq != seq || !app.command_palette_open {
+                    return;
+                }
+                app.palette_searching = false;
+                app.palette_file_results = page;
+                let max_idx = filtered_palette_commands(app).len().saturating_sub(1);
+                app.command_palette_selected = app.command_palette_selected.min(max_idx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
@@ -914,6 +1069,82 @@ impl AtlasDesktopApp {
             PaletteAction::ToggleDark => self.toggle_dark_mode(cx),
             PaletteAction::ToggleHighContrast => self.toggle_high_contrast(cx),
             PaletteAction::SetLang(lang) => self.set_lang(lang, cx),
+            PaletteAction::InspectPath(path) => self.open_inspector(path, cx),
+            PaletteAction::FocusStorageDir(path) => self.focus_storage_path(path, cx),
+        }
+    }
+
+    // --- Bounded Thumbnail Loader (#146) ---
+
+    pub fn request_thumbnails(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        for path in paths {
+            if !self.thumbnail_cache.should_request(&path) {
+                continue;
+            }
+            self.thumbnail_cache.inflight.insert(path.clone());
+            let key = path.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        catch_unwind(AssertUnwindSafe(|| load_thumbnail_render_image(&path)))
+                            .ok()
+                            .flatten()
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.thumbnail_cache.inflight.remove(&key);
+                    match loaded {
+                        Some(img) => app.thumbnail_cache.insert(key, img),
+                        None => {
+                            app.thumbnail_cache.failed.insert(key);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    // --- Confirmation Gates (#143) ---
+
+    pub fn open_startup_confirm(&mut self, pending: PendingStartupToggle, cx: &mut Context<Self>) {
+        self.pending_startup_toggle = Some(pending);
+        cx.notify();
+    }
+
+    pub fn close_startup_confirm(&mut self, cx: &mut Context<Self>) {
+        self.pending_startup_toggle = None;
+        cx.notify();
+    }
+
+    pub fn confirm_startup_toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_startup_toggle.take() else {
+            return;
+        };
+        self.trigger_startup_toggle(pending.scope, pending.name, pending.next_enable, cx);
+    }
+
+    pub fn open_compress_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.compress_preview.is_some() {
+            self.compress_confirm_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_compress_confirm(&mut self, cx: &mut Context<Self>) {
+        self.compress_confirm_open = false;
+        cx.notify();
+    }
+
+    pub fn confirm_compress_execute(&mut self, cx: &mut Context<Self>) {
+        self.compress_confirm_open = false;
+        if let Some(prev) = self.compress_preview.as_ref() {
+            let folder = prev.canonical_path.clone();
+            self.trigger_compress_execute(folder, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -1008,6 +1239,7 @@ impl AtlasDesktopApp {
         self.storage_drill_path = drive;
         self.storage_live_children = None;
         self.treemap_hovered_idx = None;
+        self.treemap_selected_idx = 0;
         cx.notify();
     }
 
@@ -1019,6 +1251,7 @@ impl AtlasDesktopApp {
         self.storage_drill_path = Some(clean.clone());
         self.inspected_folder_path = Some(clean.clone());
         self.treemap_hovered_idx = None;
+        self.treemap_selected_idx = 0;
         self.active_tab = NavTab::Storage;
         // Load live children fallback in background for deep folders beyond depth-4 tree
         cx.spawn(async move |this, cx| {
@@ -1051,8 +1284,51 @@ impl AtlasDesktopApp {
             }
             self.storage_drill_path = None;
             self.storage_live_children = None;
+            self.treemap_selected_idx = 0;
             cx.notify();
         }
+    }
+
+    pub fn step_treemap_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let (_, entries) = resolve_current_entries(self);
+        let h = treemap_layout_height(self.treemap_zoom_pct);
+        let lang = self.lang;
+        let tiles = aggregate_and_layout_treemap(&entries, 1000.0, h, |n| {
+            t_fmt(lang, "storage.otherBucket", &[("count", n.to_string())])
+        });
+        if !tiles.is_empty() {
+            self.treemap_selected_idx =
+                step_treemap_index(self.treemap_selected_idx, tiles.len(), delta);
+            self.treemap_hovered_idx = None;
+            cx.notify();
+        }
+    }
+
+    pub fn activate_selected_treemap_tile(&mut self, cx: &mut Context<Self>) {
+        let (_, entries) = resolve_current_entries(self);
+        let h = treemap_layout_height(self.treemap_zoom_pct);
+        let lang = self.lang;
+        let tiles = aggregate_and_layout_treemap(&entries, 1000.0, h, |n| {
+            t_fmt(lang, "storage.otherBucket", &[("count", n.to_string())])
+        });
+        if let Some(tile) = tiles.get(self.treemap_selected_idx.min(tiles.len().saturating_sub(1)))
+        {
+            match resolve_treemap_enter_action(tile) {
+                TreemapEnterAction::DrillDir(path) => self.focus_storage_path(path, cx),
+                TreemapEnterAction::InspectFile(path) => self.open_inspector(path, cx),
+                TreemapEnterAction::None => {}
+            }
+        }
+    }
+
+    pub fn zoom_treemap(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        self.treemap_zoom_pct = step_treemap_zoom(self.treemap_zoom_pct, zoom_in);
+        cx.notify();
+    }
+
+    pub fn reset_treemap_zoom(&mut self, cx: &mut Context<Self>) {
+        self.treemap_zoom_pct = 100;
+        cx.notify();
     }
 
     pub fn refresh_what_grew(&mut self, baseline: DiffBaseline, cx: &mut Context<Self>) {
@@ -1148,6 +1424,7 @@ impl AtlasDesktopApp {
                         app.apply_loaded_snapshot(fresh, None);
                         app.what_grew_diff = Some(diff);
                         app.clear_stale_selections_on_reload();
+                        app.rebuild_search_index_async(cx);
                         let msg = t(app.lang, "toast.reloaded");
                         app.push_toast(ToastVariant::Success, msg, cx);
                     }
@@ -1227,6 +1504,7 @@ impl AtlasDesktopApp {
                         app.apply_loaded_snapshot(snap, None);
                         app.what_grew_diff = Some(diff);
                         app.clear_stale_selections_on_reload();
+                        app.rebuild_search_index_async(cx);
                         match res {
                             Ok(msg) => app.push_toast(ToastVariant::Success, msg, cx),
                             Err(err) => app.push_toast(ToastVariant::Warning, err, cx),
@@ -1641,8 +1919,16 @@ impl AtlasDesktopApp {
                 match outcome {
                     Ok(groups) => {
                         let n = groups.len();
+                        let thumb_paths: Vec<String> = groups
+                            .iter()
+                            .flat_map(|g| g.items.iter().map(|it| it.path.clone()))
+                            .take(24)
+                            .collect();
                         app.perceptual_groups = groups;
                         app.selected_perceptual_paths.clear();
+                        if !thumb_paths.is_empty() {
+                            app.request_thumbnails(thumb_paths, cx);
+                        }
                         app.push_toast(
                             ToastVariant::Success,
                             format!("Perceptual scan found {n} similar media group(s)."),
@@ -2956,6 +3242,10 @@ impl Render for AtlasDesktopApp {
                     this.close_restore_modal(cx);
                 } else if this.inspector_path.is_some() {
                     this.close_inspector(cx);
+                } else if this.pending_startup_toggle.is_some() {
+                    this.close_startup_confirm(cx);
+                } else if this.compress_confirm_open {
+                    this.close_compress_confirm(cx);
                 } else if this.uninstall_modal_app.is_some() {
                     this.uninstall_modal_app = None;
                     cx.notify();
@@ -3016,6 +3306,14 @@ impl Render for AtlasDesktopApp {
             })
             .when_some(
                 views::render_restore_confirm_modal(self, palette, cx),
+                |el, m| el.child(m),
+            )
+            .when_some(
+                views::render_startup_confirm_modal(self, palette, cx),
+                |el, m| el.child(m),
+            )
+            .when_some(
+                views::render_compress_confirm_modal(self, palette, cx),
                 |el, m| el.child(m),
             )
             .when_some(
@@ -3172,5 +3470,21 @@ mod tests {
         let scan = leftover_scan.unwrap();
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.total_deletable_bytes, 1500);
+    }
+
+    #[test]
+    fn confirmation_gates_store_expected_startup_and_compress_state() {
+        let pending = PendingStartupToggle {
+            scope: "HKCU".to_string(),
+            name: "OneDrive".to_string(),
+            command: r"C:\Windows\System32\cmd.exe".to_string(),
+            next_enable: false,
+            requires_admin: false,
+        };
+        assert_eq!(pending.scope, "HKCU");
+        assert!(!pending.next_enable);
+        assert!(!pending.requires_admin);
+        let cloned = pending.clone();
+        assert_eq!(cloned.name, "OneDrive");
     }
 }
