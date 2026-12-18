@@ -424,16 +424,22 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
     item_id: string;
     preview: CompressPreview;
   } | null>(null);
-  const [execResult, setExecResult] = useState<any>(null);
-  const [undoResult, setUndoResult] = useState<any>(null);
+  const [execResult, setExecResult] = useState<{ savedMb: number } | null>(null);
+  const [undoResult, setUndoResult] = useState(false);
+  const busy = loading || executing || undoing;
+
+  const resetPreview = () => {
+    setPreviewData(null);
+    setError(null);
+    setExecResult(null);
+    setUndoResult(false);
+  };
 
   const runPreview = async () => {
     const trimmed = folderPath.trim();
-    if (!trimmed) return;
+    if (!trimmed || busy) return;
+    resetPreview();
     setLoading(true);
-    setError(null);
-    setExecResult(null);
-    setUndoResult(null);
     try {
       const res = await apiFetch('/api/cleaners/compress/preview', {
         method: 'POST',
@@ -454,7 +460,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
   };
 
   const runExecute = async () => {
-    if (!previewData) return;
+    if (!previewData || busy || execResult) return;
     setExecuting(true);
     setError(null);
     try {
@@ -468,12 +474,18 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         }),
       });
       const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data.error || 'Compression failed');
+      // The executor returns HTTP 200 for failed items too. Use the
+      // per-folder measurement, independent of other activity on the drive.
+      const result = data.logs?.find((entry: { id: string }) => entry.id === previewData.item_id);
+      if (!res.ok || data.error || data.ok === false || data.failed !== 0 ||
+          data.succeeded !== 1 || result?.ok !== true ||
+          !Number.isFinite(result.measured_saved_mb) || result.measured_saved_mb < 0) {
+        throw new Error(data.error || result?.message || 'Compression failed');
       }
-      setExecResult(data);
+      setExecResult({ savedMb: result.measured_saved_mb });
       onToast?.('NTFS LZX compression completed (reversible via 1-click Undo)');
     } catch (e: any) {
+      setPreviewData(null);
       setError(e?.message || 'Compression execution failed');
     } finally {
       setExecuting(false);
@@ -481,8 +493,8 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
   };
 
   const runUndo = async () => {
-    const targetPath = previewData?.preview?.canonical_path || folderPath.trim();
-    if (!targetPath) return;
+    const targetPath = previewData?.preview?.canonical_path;
+    if (!targetPath || busy || !execResult) return;
     setUndoing(true);
     setError(null);
     try {
@@ -492,11 +504,11 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         body: JSON.stringify({ confirmed: true, path: targetPath }),
       });
       const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data.error || 'Decompression undo failed');
+      if (!res.ok || data.error || data.ok !== true) {
+        throw new Error(data.error || data.message || 'Decompression undo failed');
       }
-      setUndoResult(data);
-      setExecResult(null);
+      resetPreview();
+      setUndoResult(true);
       onToast?.('Restored folder to uncompressed state (compact /U)');
     } catch (e: any) {
       setError(e?.message || 'Undo failed');
@@ -518,7 +530,8 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
             type="text"
             aria-label="Folder path to compress"
             value={folderPath}
-            onChange={(e) => setFolderPath(e.target.value)}
+            disabled={busy}
+            onChange={(e) => { resetPreview(); setFolderPath(e.target.value); }}
             placeholder="Enter cold folder path (e.g. D:\Archives\2024)"
             className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
@@ -533,13 +546,14 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               min={0}
               max={3650}
               value={minAgeDays}
-              onChange={(e) => setMinAgeDays(Math.max(0, Number(e.target.value) || 0))}
+              disabled={busy}
+              onChange={(e) => { resetPreview(); setMinAgeDays(Math.max(0, Number(e.target.value) || 0)); }}
               className="w-20 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono"
               dir="ltr"
             />
             <button
               type="button"
-              disabled={loading || !folderPath.trim()}
+              disabled={busy || !folderPath.trim()}
               onClick={runPreview}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
             >
@@ -600,7 +614,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={executing}
+                disabled={busy || !!execResult}
                 onClick={runExecute}
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
@@ -609,7 +623,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               </button>
               <button
                 type="button"
-                disabled={undoing}
+                disabled={busy || !execResult}
                 onClick={runUndo}
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
@@ -627,8 +641,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               Compression executed cleanly
             </div>
             <div className="font-mono text-[11px]" dir="ltr">
-              Succeeded: {execResult.succeeded ?? 1} · Actual measured saved:{' '}
-              {execResult.measured_freed_mb ?? execResult.measured_saved_mb ?? 0} MB
+              Succeeded: 1 · Actual measured saved: {execResult.savedMb} MB
             </div>
           </div>
         )}
