@@ -147,7 +147,7 @@ mod tests {
             last_usn: 0,
             drive_root: "E:\\".into(),
             updated_at_unix: 0,
-            entries: HashMap::new(),
+            entries: crate::index::VolumeEntries::default(),
         };
         for (frn, (path, is_dir, bytes, in_recycle_bin)) in [
             (r"E:\CAD", true, 0, false),

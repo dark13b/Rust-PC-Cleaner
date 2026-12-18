@@ -237,6 +237,22 @@ fn find_nearest_git_root_hint(path: &Path) -> Option<PathBuf> {
     None
 }
 
+const COMMAND_LIMIT: u64 = 4 * 1024 * 1024;
+fn bounded_command_output(reader: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(COMMAND_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= COMMAND_LIMIT).then_some(bytes)
+}
+
+#[test]
+fn command_output_rejects_overflow_instead_of_truncating() {
+    assert_eq!(bounded_command_output(&b"ok"[..]).unwrap(), b"ok");
+    assert!(bounded_command_output(std::io::repeat(1)).is_none());
+}
+
 /// Runs a prepared `Command` with a strict timeout, draining stdout/stderr concurrently
 /// to avoid pipe-buffer deadlocks. If the process exceeds `timeout`, it is killed and
 /// `None` is returned (fail-closed).
@@ -251,24 +267,12 @@ pub(crate) fn run_command_with_timeout(
         .spawn()
         .ok()?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut out) = stdout_pipe {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut err) = stderr_pipe {
-            let _ = err.read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Untrusted or large worktrees must not grow either captured stream
+    // without bound. An overflow or read failure invalidates the whole result.
+    let stdout_pipe = child.stdout.take()?;
+    let stderr_pipe = child.stderr.take()?;
+    let stdout_thread = std::thread::spawn(move || bounded_command_output(stdout_pipe));
+    let stderr_thread = std::thread::spawn(move || bounded_command_output(stderr_pipe));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -290,8 +294,14 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    while !stdout_thread.is_finished() || !stderr_thread.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stdout = stdout_thread.join().ok()??;
+    let stderr = stderr_thread.join().ok()??;
     Some(std::process::Output {
         status,
         stdout,
@@ -299,7 +309,7 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
-fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+pub(crate) fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_dir)

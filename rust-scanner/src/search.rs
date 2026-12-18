@@ -1,6 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SearchRow {
@@ -131,7 +131,7 @@ impl SearchQuery {
 
         match key {
             "drive" => {
-                let value = value.trim_end_matches(':');
+                let value = value.strip_suffix(':').unwrap_or(value);
                 if value.len() != 1 || !value.as_bytes()[0].is_ascii_alphabetic() {
                     return Err("Drive filter requires one drive letter.".into());
                 }
@@ -488,19 +488,19 @@ impl SearchIndex {
     }
 
     pub fn search(&self, query: &SearchQuery, offset: usize, limit: usize) -> SearchPage {
-        Self::search_many([self], query, offset, limit)
+        Self::search_many([(self, None)], query, offset, limit)
     }
 
     pub(crate) fn search_many<'a>(
-        indexes: impl IntoIterator<Item = &'a Self>,
+        indexes: impl IntoIterator<Item = (&'a Self, Option<&'a HashSet<String>>)>,
         query: &SearchQuery,
         offset: usize,
         limit: usize,
     ) -> SearchPage {
         let wanted = offset.saturating_add(limit).saturating_add(1);
         let mut matches = Vec::new();
-        for index in indexes {
-            matches.extend(index.top_matches(query, wanted));
+        for (index, hidden) in indexes {
+            matches.extend(index.top_matches(query, wanted, hidden));
         }
         // A single index has already emitted results in rank and path order.
         if !matches.is_sorted_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path_cmp(b.1)).is_le()) {
@@ -517,7 +517,15 @@ impl SearchIndex {
         }
     }
 
-    fn top_matches(&self, query: &SearchQuery, wanted: usize) -> Vec<(usize, &Entry)> {
+    fn top_matches(
+        &self,
+        query: &SearchQuery,
+        wanted: usize,
+        hidden: Option<&HashSet<String>>,
+    ) -> Vec<(usize, &Entry)> {
+        let allows = |entry: &Entry| {
+            query.allows(entry) && hidden.is_none_or(|ids| !ids.contains(&entry.row.id))
+        };
         let mut smallest: Option<&Posting> = None;
         for posting in query
             .drive
@@ -547,7 +555,7 @@ impl SearchIndex {
                 exact
                     .iter()
                     .map(|&id| &self.entries[id as usize])
-                    .filter(|entry| query.allows(entry))
+                    .filter(|entry| allows(entry))
                     .take(wanted),
             );
 
@@ -585,7 +593,7 @@ impl SearchIndex {
                     {
                         continue;
                     }
-                    if query.allows(entry) {
+                    if allows(entry) {
                         if best_prefixes.len() == slots {
                             best_prefixes.pop();
                         }
@@ -607,7 +615,7 @@ impl SearchIndex {
             let path_only = query.text.contains('\\');
             let mut scan = |id: usize| {
                 let entry = &self.entries[id];
-                if query.allows(entry) {
+                if allows(entry) {
                     match query.rank(entry) {
                         Some(0) if query.text.is_empty() => ranks[0].push(entry),
                         Some(2) => ranks[2].push(entry),

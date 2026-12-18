@@ -4,7 +4,13 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { I18nProvider } from '../i18n';
 import { GlobalFileSearch } from './GlobalFileSearch';
-vi.mock('../utils/storageStream', () => ({ subscribeStorageStream: () => () => {} }));
+let publish: (version: { generation: number; revision: number }) => void;
+vi.mock('../utils/storageStream', () => ({
+  subscribeStorageStream: (callbacks: { onRevision: typeof publish }) => {
+    publish = callbacks.onRevision;
+    return () => {};
+  },
+}));
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it('aborts a superseded search and ignores its late response', async () => {
@@ -79,4 +85,27 @@ it('opens a selected indexed result through the existing local endpoint', async 
   const view = render(<I18nProvider><GlobalFileSearch query="target" /></I18nProvider>);
   fireEvent.click(await view.findByText('target.txt'));
   expect(fetcher).toHaveBeenCalledWith('/api/open-folder', expect.objectContaining({ method: 'POST', body: JSON.stringify({ path: 'C:\\test\\target.txt' }) }));
+});
+
+
+it('catches a live revision during the first request without mixing it with the page cursor', async () => {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const fetcher = vi.fn(async (url: string) => {
+    const id = new URL(url, 'http://localhost').searchParams.get('request_id');
+    if (id === '1') await wait;
+    return { ok: true, json: async () => ({
+      request_id: id, generation: 1, revision: 1, live_generation: 7, live_revision: Number(id),
+      items: [{ id, name: 'file-' + id, path: 'root/' + id }], status: 'ready',
+      coverage: { indexed_roots: [], fallback_roots: [], indexed_entries: 1 },
+    }) };
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const view = render(<I18nProvider><GlobalFileSearch query="file" /></I18nProvider>);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  publish({ generation: 7, revision: 2 });
+  release();
+  expect(await view.findByText('file-2')).toBeTruthy();
+  expect(view.queryByText('file-1')).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });

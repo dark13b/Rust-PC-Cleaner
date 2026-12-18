@@ -627,9 +627,9 @@ pub(super) async fn api_index_children(
     let st = Arc::clone(&state);
 
     let result = tokio::task::spawn_blocking(move || {
-        let volumes = super::volume_cache::load_persisted_volumes(&st);
+        let snapshot = super::volume_cache::read_volumes(&st);
         let volume = crate::search::drive_key(&target)
-            .and_then(|root| volumes.get(&root.to_ascii_uppercase()));
+            .and_then(|root| snapshot.volumes.get(&root.to_ascii_uppercase()));
         if let Some(volume) = volume {
             if let Some((total, entries)) = volume.listing().list_direct_children(&target, limit) {
                 let children: Vec<Value> = entries
@@ -656,6 +656,8 @@ pub(super) async fn api_index_children(
                 return Ok(json!({
                     "path": target,
                     "source": "volume_index",
+                    "generation": snapshot.live.generation,
+                    "revision": snapshot.live.revision,
                     "total": total,
                     "limit": limit,
                     "children": children,

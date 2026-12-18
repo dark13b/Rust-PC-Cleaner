@@ -1,7 +1,6 @@
 use super::{round_dp, AppState};
 use crate::collectors::query_nvidia_smi_live;
-use crate::index::{FolderSizeDelta, VolumeIndex};
-use crate::mft;
+use crate::index::FolderSizeDelta;
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
@@ -150,124 +149,20 @@ pub fn broadcast_folder_deltas(
     sent
 }
 
-/// Spawns a background NTFS USN Journal delta producer that polls fixed NTFS volumes
-/// and broadcasts live `FolderSizeDelta` updates to `/api/storage/stream`.
-/// Returns `None` (graceful degradation) when not running elevated.
-pub fn spawn_usn_delta_producer(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
-    if !mft::is_elevated() {
-        return None;
-    }
-
-    Some(tokio::spawn(async move {
-        struct WatchedVolume {
-            drive: String,
-            index: VolumeIndex,
-        }
-
-        let data_dir = state.data_dir.clone();
-        let mut watched: Vec<WatchedVolume> = tokio::task::spawn_blocking(move || {
-            let mut vols = Vec::new();
-            for letter in b'C'..=b'Z' {
-                let drive = format!("{}:\\", letter as char);
-                let Ok(vol) = mft::query_volume_info(&drive) else {
-                    continue;
-                };
-                if !vol.is_ntfs {
-                    continue;
-                }
-                let Ok(journal) = mft::query_usn_journal(&drive) else {
-                    continue;
-                };
-                let index = VolumeIndex::load(&data_dir, vol.volume_serial, journal.journal_id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| VolumeIndex {
-                        version: 1,
-                        volume_serial: vol.volume_serial,
-                        journal_id: journal.journal_id,
-                        last_usn: journal.next_usn,
-                        drive_root: vol.root_path.clone(),
-                        updated_at_unix: mft::unix_now_secs(),
-                        entries: std::collections::HashMap::new(),
-                    });
-                vols.push(WatchedVolume { drive, index });
-            }
-            vols
-        })
-        .await
-        .unwrap_or_default();
-
-        if watched.is_empty() {
-            return;
-        }
-
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
-        loop {
-            ticker.tick().await;
-            if state.storage_delta_tx.receiver_count() == 0 {
-                continue;
-            }
-
-            let polled = tokio::task::spawn_blocking(move || {
-                let mut out_deltas: Vec<FolderSizeDelta> = Vec::new();
-                let mut surviving = Vec::with_capacity(watched.len());
-                for mut w in watched {
-                    match mft::read_usn_deltas(
-                        &w.drive,
-                        w.index.journal_id,
-                        w.index.last_usn,
-                        mft::DEFAULT_MAX_USN_DELTAS,
-                    ) {
-                        Ok((deltas, new_usn)) => {
-                            if !deltas.is_empty() {
-                                let summary = w.index.apply_deltas(
-                                    &deltas,
-                                    new_usn,
-                                    mft::resolve_file_metadata,
-                                );
-                                out_deltas.extend(summary.folder_deltas);
-                            } else if new_usn > w.index.last_usn {
-                                w.index.last_usn = new_usn;
-                            }
-                            surviving.push(w);
-                        }
-                        Err(mft::MftError::JournalChanged | mft::MftError::DeltasTooLarge(_)) => {
-                            if let Ok(j) = mft::query_usn_journal(&w.drive) {
-                                w.index.journal_id = j.journal_id;
-                                w.index.last_usn = j.next_usn;
-                                surviving.push(w);
-                            }
-                        }
-                        Err(
-                            mft::MftError::NotElevated
-                            | mft::MftError::NotNtfs(_)
-                            | mft::MftError::JournalNotActive,
-                        ) => {
-                            // Gracefully drop volume if USN is unavailable
-                        }
-                        Err(_) => {
-                            surviving.push(w);
-                        }
-                    }
-                }
-                (surviving, out_deltas)
-            })
-            .await;
-
-            match polled {
-                Ok((surviving, deltas)) => {
-                    watched = surviving;
-                    if !deltas.is_empty() {
-                        broadcast_folder_deltas(&state.storage_delta_tx, deltas);
-                    }
-                    if watched.is_empty() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    }))
+fn storage_status(state: &AppState, reason: Option<&str>, reset: bool) -> Event {
+    let snapshot = state.volume_snapshots.read();
+    let payload = json!({
+        "usn_active": snapshot.coverage.values().any(|volume| matches!(volume.status, "ready" | "partial") && volume.checkpoint_usn.is_some()),
+        "stream": "storage_deltas",
+        "timestamp": Utc::now().to_rfc3339(),
+        "reason": reason,
+        "worker": state.volume_snapshots.worker_status(),
+        "generation": snapshot.generation,
+        "revision": snapshot.revision,
+        "coverage": snapshot.coverage,
+        "reset": reset,
+    });
+    Event::default().event("status").data(payload.to_string())
 }
 
 /// WS12 #9: Live treemap SSE stream (`/api/storage/stream`), protected by WS1
@@ -277,38 +172,62 @@ pub(super) async fn api_storage_stream(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let mut delta_rx = state.storage_delta_tx.subscribe();
-    let usn_active = mft::is_elevated();
-
-    let init_payload = json!({
-        "usn_active": usn_active,
-        "stream": "storage_deltas",
-        "timestamp": Utc::now().to_rfc3339(),
-    });
-    let _ = tx.try_send(Ok(Event::default()
-        .event("status")
-        .data(init_payload.to_string())));
+    let mut status_rx = state.volume_snapshots.subscribe();
+    let mut resets = status_rx.borrow_and_update().resets;
+    let _ = tx.try_send(Ok(storage_status(&state, None, false)));
 
     tokio::spawn(async move {
         loop {
-            match delta_rx.recv().await {
-                Ok(delta) => {
-                    if let Ok(payload) = serde_json::to_string(&delta) {
-                        if tx
-                            .send(Ok(Event::default().event("delta").data(payload)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+            let event = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                changed = status_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let notice = *status_rx.borrow_and_update();
+                    if notice.resets != resets {
+                        resets = notice.resets;
+                        delta_rx = state.storage_delta_tx.subscribe();
+                        storage_status(&state, Some("live_coverage_changed"), true)
+                    } else {
+                        let snapshot = state.volume_snapshots.read();
+                        Event::default().event("revision").data(json!({
+                            "generation": snapshot.generation,
+                            "revision": snapshot.revision,
+                        }).to_string())
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                received = delta_rx.recv() => match received {
+                    Ok(delta) => {
+                        let Ok(payload) = serde_json::to_string(&delta) else { continue; };
+                        Event::default().event("delta").data(payload)
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        delta_rx = state.storage_delta_tx.subscribe();
+                        storage_status(&state, Some("subscriber_lag"), true)
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if tx.send(Ok(event)).await.is_err() {
+                break;
             }
         }
     });
 
     Sse::new(MpscSseStream(rx)).keep_alive(KeepAlive::default())
+}
+
+pub(super) async fn api_index_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let snapshot = state.volume_snapshots.read();
+    Json(json!({
+        "worker": state.volume_snapshots.worker_status(),
+        "generation": snapshot.generation,
+        "revision": snapshot.revision,
+        "coverage": snapshot.coverage,
+        "activity": state.volume_snapshots.activity(),
+    }))
 }
 
 pub(super) async fn api_live_telemetry(State(state): State<Arc<AppState>>) -> Json<Value> {

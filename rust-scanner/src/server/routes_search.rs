@@ -1,5 +1,6 @@
+use super::live_index::{PublishedVolumes, VolumeCoverage};
 use super::routes_data::load_dataset_cached;
-use super::volume_cache::{load_persisted_volumes, CachedVolumeIndex};
+use super::volume_cache::{read_volumes, CachedVolumeIndex};
 use super::AppState;
 use crate::search::{drive_key, SearchIndex, SearchQuery, SearchRow};
 use axum::extract::{Query, State};
@@ -29,6 +30,7 @@ struct SearchCoverage {
     indexed_roots: Vec<String>,
     fallback_roots: Vec<String>,
     indexed_entries: usize,
+    volumes: BTreeMap<String, VolumeCoverage>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +38,8 @@ struct SearchResponse {
     items: Vec<SearchRow>,
     next_cursor: Option<String>,
     request_id: String,
+    live_generation: u64,
+    live_revision: u64,
     generation: u64,
     revision: u64,
     status: &'static str,
@@ -49,6 +53,8 @@ pub(super) struct SearchState {
     volumes: BTreeMap<String, Arc<CachedVolumeIndex>>,
     storage: Option<Arc<Value>>,
     fallback: Option<Arc<FallbackSearch>>,
+    live_generation: u64,
+    live_revision: u64,
 }
 
 struct FallbackSearch {
@@ -59,16 +65,27 @@ struct FallbackSearch {
 fn fallback_from_storage(
     storage: Option<&Value>,
     volumes: &BTreeMap<String, Arc<CachedVolumeIndex>>,
+    live: &PublishedVolumes,
 ) -> FallbackSearch {
     let mut rows = Vec::new();
-    let mut roots = BTreeSet::new();
+    let unavailable = |root: &str| {
+        live.coverage
+            .get(root)
+            .is_some_and(|volume| volume.reason.as_deref() == Some("volume_unavailable"))
+    };
+    let mut roots: BTreeSet<_> = live
+        .coverage
+        .keys()
+        .filter(|&root| !volumes.contains_key(root) && !unavailable(root))
+        .cloned()
+        .collect();
     let mut paths = BTreeSet::new();
 
     if let Some(storage) = storage {
         for drive in storage["drives"].as_array().into_iter().flatten() {
             if let Some(root) = drive["drive"].as_str().and_then(drive_key) {
                 let root = root.to_ascii_uppercase();
-                if !volumes.contains_key(&root) {
+                if !volumes.contains_key(&root) && !unavailable(&root) {
                     roots.insert(root);
                 }
             }
@@ -82,7 +99,7 @@ fn fallback_from_storage(
                     continue;
                 };
                 let root = root.to_ascii_uppercase();
-                if volumes.contains_key(&root) {
+                if volumes.contains_key(&root) || unavailable(&root) {
                     continue;
                 }
                 let path_key = path.replace('/', "\\").to_lowercase();
@@ -140,6 +157,7 @@ struct SearchSnapshot {
     revision: u64,
     volumes: Vec<(String, Arc<CachedVolumeIndex>)>,
     fallback: Arc<FallbackSearch>,
+    live: Arc<PublishedVolumes>,
 }
 
 fn search_snapshot(state: &AppState) -> SearchSnapshot {
@@ -147,25 +165,31 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
         .search_state
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let volumes = load_persisted_volumes(state);
+    let read = read_volumes(state);
+    let volumes = read.volumes;
     let storage = load_dataset_cached(state, "storage");
 
     let volumes_changed = !same_volumes(&current.volumes, &volumes);
     let scope_changed = current.volumes.keys().ne(volumes.keys());
-    if volumes_changed
-        || !same_storage(current.storage.as_ref(), storage.as_ref())
-        || current.fallback.is_none()
-    {
-        current.fallback = Some(Arc::new(fallback_from_storage(
-            storage.as_deref(),
-            &volumes,
-        )));
+    let storage_changed = !same_storage(current.storage.as_ref(), storage.as_ref());
+    let publication_changed = current.live_revision != read.live.revision;
+    let generation_changed = current.live_generation != read.live.generation;
+    if volumes_changed || storage_changed || publication_changed || current.fallback.is_none() {
+        if scope_changed || storage_changed || publication_changed || current.fallback.is_none() {
+            current.fallback = Some(Arc::new(fallback_from_storage(
+                storage.as_deref(),
+                &volumes,
+                &read.live,
+            )));
+        }
         current.revision += 1;
-        if scope_changed || current.generation == 0 {
+        if scope_changed || generation_changed || current.generation == 0 {
             current.generation += 1;
         }
         current.volumes = volumes;
         current.storage = storage;
+        current.live_generation = read.live.generation;
+        current.live_revision = read.live.revision;
     }
 
     SearchSnapshot {
@@ -177,6 +201,42 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
             .map(|(root, volume)| (root.clone(), Arc::clone(volume)))
             .collect(),
         fallback: Arc::clone(current.fallback.as_ref().expect("fallback is initialized")),
+        live: read.live,
+    }
+}
+
+fn overall_status(coverage: &SearchCoverage) -> &'static str {
+    if coverage
+        .volumes
+        .values()
+        .any(|volume| volume.status == "repairing")
+    {
+        "repairing"
+    } else if coverage
+        .volumes
+        .values()
+        .any(|volume| volume.status == "building")
+    {
+        "building"
+    } else if coverage.indexed_roots.is_empty()
+        && !coverage.volumes.is_empty()
+        && coverage
+            .volumes
+            .values()
+            .all(|volume| volume.status == "failed")
+    {
+        "failed"
+    } else if coverage.indexed_roots.is_empty() || !coverage.fallback_roots.is_empty() {
+        "partial"
+    } else if coverage.indexed_roots.iter().all(|root| {
+        coverage
+            .volumes
+            .get(root)
+            .is_some_and(|volume| volume.status == "ready")
+    }) {
+        "ready"
+    } else {
+        "stale"
     }
 }
 
@@ -248,19 +308,19 @@ pub(super) async fn api_search(
                 .map(|(root, _)| root.clone())
                 .collect(),
             fallback_roots: snapshot.fallback.roots.clone(),
-            indexed_entries: indexes.iter().map(|index| index.len()).sum(),
+            indexed_entries: indexes.iter().map(|index| index.count).sum(),
+            volumes: snapshot.live.coverage.clone(),
         };
         let page = SearchIndex::search_many(
-            indexes.into_iter().chain([&snapshot.fallback.index]),
+            indexes
+                .into_iter()
+                .flat_map(|index| index.indexes())
+                .chain([(&snapshot.fallback.index, None)]),
             &query,
             offset,
             limit,
         );
-        let status = if coverage.indexed_roots.is_empty() || !coverage.fallback_roots.is_empty() {
-            "partial"
-        } else {
-            "stale"
-        };
+        let status = overall_status(&coverage);
 
         (
             [(header::CACHE_CONTROL, "no-store")],
@@ -270,6 +330,8 @@ pub(super) async fn api_search(
                     .next_offset
                     .map(|offset| cursor(&state, &query, &snapshot, offset)),
                 request_id: params.request_id,
+                live_generation: snapshot.live.generation,
+                live_revision: snapshot.live.revision,
                 generation: snapshot.generation,
                 revision: snapshot.revision,
                 status,
@@ -448,5 +510,64 @@ mod tests {
 
         let (status, _) = fixture.get("/api/search?q=duplicate%3Atrue", true).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    #[tokio::test]
+    async fn search_api_uses_published_journal_advances_and_invalidates_the_prior_cursor() {
+        use super::super::live_index::PublishedChange;
+
+        let fixture = Fixture::new();
+        let mut volume = VolumeIndex {
+            version: crate::index::INDEX_VERSION,
+            volume_serial: 100,
+            journal_id: 200,
+            last_usn: 300,
+            drive_root: "E:\\".into(),
+            updated_at_unix: 1000,
+            entries: [
+                (1, indexed_row(1, "report".into())),
+                (2, indexed_row(2, "report copy".into())),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        // A separate foreground cache deliberately still has the older name.
+        volume.save(&fixture.data_dir).unwrap();
+        fixture
+            .state
+            .volume_snapshots
+            .publish_search_fixture("E:", Arc::new(volume.clone()), None);
+        let (status, first) = fixture.get("/api/search?q=report&limit=1", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["status"], "ready");
+        assert_eq!(first["items"][0]["name"], "report");
+        let cursor = first["next_cursor"].as_str().unwrap();
+
+        volume.entries.insert(1, indexed_row(1, "final".into()));
+        volume.last_usn = 310;
+        fixture.state.volume_snapshots.publish_search_fixture(
+            "E:",
+            Arc::new(volume),
+            Some(PublishedChange {
+                from: 300,
+                to: 310,
+                frns: Arc::from([1]),
+            }),
+        );
+
+        let (status, _) = fixture
+            .get(&format!("/api/search?q=report&cursor={cursor}"), true)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, refreshed) = fixture.get("/api/search?q=report", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refreshed["generation"], first["generation"]);
+        assert!(refreshed["revision"].as_u64().unwrap() > first["revision"].as_u64().unwrap());
+        assert_eq!(refreshed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(refreshed["items"][0]["name"], "report copy");
+        let (status, children) = fixture.get("/api/index/children?path=E:%5C", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(children["source"], "volume_index");
+        assert_eq!(children["children"][1]["name"], "final");
     }
 }

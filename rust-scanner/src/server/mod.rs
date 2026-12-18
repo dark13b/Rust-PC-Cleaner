@@ -1,3 +1,4 @@
+pub(crate) mod live_index;
 mod middleware;
 mod routes_actions;
 mod routes_cleaners;
@@ -14,9 +15,9 @@ mod volume_cache;
 
 #[allow(unused_imports)]
 pub(crate) use routes_data::load_dataset_cached;
-pub use telemetry::{
-    broadcast_folder_deltas, compute_disk_throughput_mb_s, spawn_usn_delta_producer,
-};
+pub use telemetry::{broadcast_folder_deltas, compute_disk_throughput_mb_s};
+
+pub use live_index::spawn_usn_delta_producer;
 
 use crate::action::PlanStore;
 use crate::index::FolderSizeDelta;
@@ -53,7 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Networks, System};
 use telemetry::{
-    api_live_telemetry, api_storage_stream, sample_windows_disk_io_bytes, LiveTelemetryState,
+    api_index_diagnostics, api_live_telemetry, api_storage_stream, sample_windows_disk_io_bytes,
+    LiveTelemetryState,
 };
 use tokio::sync::broadcast;
 pub const DATASETS: &[&str] = &[
@@ -108,6 +110,7 @@ pub struct AppState {
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
     index_cache: Mutex<volume_cache::PersistedIndexCache>,
     search_state: Mutex<routes_search::SearchState>,
+    pub(crate) volume_snapshots: live_index::VolumeSnapshots,
     telemetry: Mutex<LiveTelemetryState>,
 }
 
@@ -129,6 +132,7 @@ impl AppState {
             dataset_cache: DashMap::new(),
             index_cache: Mutex::default(),
             search_state: Mutex::default(),
+            volume_snapshots: live_index::VolumeSnapshots::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys,
                 networks,
@@ -151,6 +155,7 @@ impl AppState {
             dataset_cache: DashMap::new(),
             index_cache: Mutex::default(),
             search_state: Mutex::default(),
+            volume_snapshots: live_index::VolumeSnapshots::default(),
             telemetry: Mutex::new(LiveTelemetryState {
                 sys: System::new(),
                 networks: Networks::new(),
@@ -166,6 +171,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/live-telemetry", get(api_live_telemetry))
         .route("/api/storage/stream", get(api_storage_stream))
+        .route("/api/index/diagnostics", get(api_index_diagnostics))
         .route("/api/overview", get(api_overview))
         .route("/api/bundle", get(api_bundle))
         .route("/api/data/{name}", get(api_data))
