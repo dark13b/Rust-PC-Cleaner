@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Filter, CheckSquare, Square, AlertCircle } from 'lucide-react';
 import { fmtGB } from '../types';
+import { useI18n } from '../i18n';
 
 export interface PrecisionFilterItem {
   id: string;
@@ -241,7 +242,7 @@ export function PrecisionFilterBar({
   onChangeFilter,
   onSelectMatching,
   onDeselectMatching,
-  title = 'Precision Filter & Selection Builder',
+  title,
 }: {
   items: PrecisionFilterItem[];
   selectedIds: Set<string>;
@@ -251,6 +252,8 @@ export function PrecisionFilterBar({
   onDeselectMatching: (matchedIds: string[]) => void;
   title?: string;
 }) {
+  const { t } = useI18n();
+  const resolvedTitle = title || t('filter.defaultTitle');
   const { matched, error } = useMemo(() => filterPrecisionItems(items, filter), [items, filter]);
 
   const selectedBytes = useMemo(
@@ -265,20 +268,20 @@ export function PrecisionFilterBar({
 
   return (
     <section
-      aria-label={title}
+      aria-label={resolvedTitle}
       className="bento-card p-3.5 space-y-2.5 border-slate-200/90"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
           <Filter className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
-          <span>{title}</span>
+          <span>{resolvedTitle}</span>
           <span className="font-mono text-[11px] font-normal text-slate-500">
-            ({matched.length} matching · {fmtGB(matchedBytes / 1_073_741_824)})
+            {t('filter.matchingMeta', { count: matched.length, size: fmtGB(matchedBytes / 1_073_741_824) })}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="font-mono text-[11px] font-semibold text-blue-700" dir="ltr">
-            Selected: {selectedIds.size} ({fmtGB(selectedBytes / 1_073_741_824)})
+            {t('filter.selectedMeta', { count: selectedIds.size, size: fmtGB(selectedBytes / 1_073_741_824) })}
           </span>
           <button
             type="button"
@@ -286,7 +289,7 @@ export function PrecisionFilterBar({
             onClick={() => onSelectMatching(matched.map((m) => m.id))}
             className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
           >
-            <CheckSquare className="h-3 w-3" aria-hidden="true" /> Select Matching
+            <CheckSquare className="h-3 w-3" aria-hidden="true" /> {t('filter.selectMatching')}
           </button>
           <button
             type="button"
@@ -294,14 +297,14 @@ export function PrecisionFilterBar({
             onClick={() => onDeselectMatching(matched.map((m) => m.id))}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
-            <Square className="h-3 w-3" aria-hidden="true" /> Deselect Matching
+            <Square className="h-3 w-3" aria-hidden="true" /> {t('filter.deselectMatching')}
           </button>
           <button
             type="button"
             onClick={() => onChangeFilter(EMPTY_PRECISION_FILTER)}
             className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
           >
-            Reset
+            {t('filter.reset')}
           </button>
         </div>
       </div>
@@ -309,8 +312,8 @@ export function PrecisionFilterBar({
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-xs">
         <input
           type="text"
-          aria-label="Include extensions"
-          placeholder="Include ext (.log, .tmp)"
+          aria-label={t('filter.includeExtAria')}
+          placeholder={t('filter.includeExtPlaceholder')}
           value={filter.includeExts}
           onChange={(e) => onChangeFilter({ ...filter, includeExts: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -318,8 +321,8 @@ export function PrecisionFilterBar({
         />
         <input
           type="text"
-          aria-label="Exclude extensions"
-          placeholder="Exclude ext (.pdf, .docx)"
+          aria-label={t('filter.excludeExtAria')}
+          placeholder={t('filter.excludeExtPlaceholder')}
           value={filter.excludeExts}
           onChange={(e) => onChangeFilter({ ...filter, excludeExts: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -329,8 +332,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Minimum size in MB"
-            placeholder="Min MB"
+            aria-label={t('filter.minSizeAria')}
+            placeholder={t('filter.minSizePlaceholder')}
             value={filter.minSizeMb}
             onChange={(e) => onChangeFilter({ ...filter, minSizeMb: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -339,8 +342,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Maximum size in MB"
-            placeholder="Max MB"
+            aria-label={t('filter.maxSizeAria')}
+            placeholder={t('filter.maxSizePlaceholder')}
             value={filter.maxSizeMb}
             onChange={(e) => onChangeFilter({ ...filter, maxSizeMb: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -351,8 +354,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Minimum age in days"
-            placeholder="Min days"
+            aria-label={t('filter.minAgeAria')}
+            placeholder={t('filter.minAgePlaceholder')}
             value={filter.minAgeDays}
             onChange={(e) => onChangeFilter({ ...filter, minAgeDays: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -361,8 +364,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Maximum age in days"
-            placeholder="Max days"
+            aria-label={t('filter.maxAgeAria')}
+            placeholder={t('filter.maxAgePlaceholder')}
             value={filter.maxAgeDays}
             onChange={(e) => onChangeFilter({ ...filter, maxAgeDays: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -371,8 +374,8 @@ export function PrecisionFilterBar({
         </div>
         <input
           type="text"
-          aria-label="Parent folder scope"
-          placeholder="Folder scope (e.g. C:\\Users)"
+          aria-label={t('filter.folderScopeAria')}
+          placeholder={t('filter.folderScopePlaceholder')}
           value={filter.folderScope}
           onChange={(e) => onChangeFilter({ ...filter, folderScope: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -380,20 +383,20 @@ export function PrecisionFilterBar({
         />
         <div className="flex gap-1">
           <select
-            aria-label="Pattern mode"
+            aria-label={t('filter.patternModeAria')}
             value={filter.patternMode}
             onChange={(e) =>
               onChangeFilter({ ...filter, patternMode: e.target.value as 'glob' | 'regex' })
             }
             className="rounded-lg border border-slate-200 bg-white px-1.5 py-1.5 text-[11px] text-slate-700"
           >
-            <option value="glob">Glob</option>
-            <option value="regex">Regex</option>
+            <option value="glob">{t('filter.modeGlob')}</option>
+            <option value="regex">{t('filter.modeRegex')}</option>
           </select>
           <input
             type="text"
-            aria-label="Include pattern"
-            placeholder="Match pattern"
+            aria-label={t('filter.includePatternAria')}
+            placeholder={t('filter.includePatternPlaceholder')}
             value={filter.includePattern}
             onChange={(e) => onChangeFilter({ ...filter, includePattern: e.target.value })}
             className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"

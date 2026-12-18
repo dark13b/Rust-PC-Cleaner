@@ -61,6 +61,8 @@ export interface SnapshotDiffResponse {
 }
 
 export type ChartPaletteId = 'default' | 'okabe-ito' | 'viridis' | 'cividis';
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ToastVariant = 'success' | 'warning' | 'error';
 
 export interface AtlasSettings {
   exclusions: string[];
@@ -70,7 +72,11 @@ export interface AtlasSettings {
   reduced_motion: boolean;
   high_contrast?: boolean;
   chart_palette?: ChartPaletteId;
+  theme_mode?: ThemeMode;
   advanced_mode?: boolean;
+  tray_alerts_enabled?: boolean;
+  tray_alert_threshold_gb?: number;
+  tray_alert_interval_hours?: number;
 }
 
 export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
@@ -81,7 +87,11 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   reduced_motion: false,
   high_contrast: false,
   chart_palette: 'default',
+  theme_mode: 'system',
   advanced_mode: false,
+  tray_alerts_enabled: false,
+  tray_alert_threshold_gb: 5,
+  tray_alert_interval_hours: 6,
 };
 
 export interface CleanupPlanItem {
@@ -124,6 +134,27 @@ export function parseCleanupPlan(value: unknown): CleanupPlan {
 export function isEligibleRecycleItem(item: CleanupPlanItem): boolean {
   return ['recycle_file', 'recycle_dir', 'recycle_duplicate'].includes(item.kind)
     && item.exists_live && !item.excluded_by_rule && !item.blocked_reason;
+}
+
+/**
+ * Shared wire contract for cleaner item eligibility:
+ * ONLY items that are not info-only, not blocked, and have `action_kind` of
+ * `recycle_file` or `recycle_dir` are checkable, preselectable, or summed in reclaimable totals.
+ */
+export function isExecutableCleanerItem(item: CleanerItem): boolean {
+  return (
+    !item.info_only &&
+    !item.blocked_reason &&
+    (item.action_kind === 'recycle_file' || item.action_kind === 'recycle_dir')
+  );
+}
+
+/**
+ * Items that are info-only with a `command_preview` render as Guided CLI Action rows
+ * with a Copy Command button (never broken checkboxes).
+ */
+export function isGuidedCliCleanerItem(item: CleanerItem): boolean {
+  return Boolean(item.info_only && item.command_preview);
 }
 
 export interface CleanerItem {
@@ -312,13 +343,18 @@ export interface CommonProps {
   lang?: Lang;
   onSetLang?: (l: Lang) => void;
   onTriggerRescan?: (cat: string) => void;
+  onCancelRescan?: () => void;
   onRefreshBundle?: () => void;
+  onFocusStoragePath?: (path: string) => void;
+  focusPath?: string | null;
+  onClearFocusPath?: () => void;
+  initialView?: string | null;
   scanStatus?: any;
   settings?: AtlasSettings;
   onSaveSettings?: (next: AtlasSettings) => Promise<void>;
   onIgnoreDuplicate?: (hash: string) => Promise<void>;
   onUnignoreDuplicate?: (hash: string) => Promise<void>;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
 }
 
 export function fmtTime(iso?: string | null): string {

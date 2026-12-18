@@ -81,6 +81,7 @@ export function FileIntelligencePage({
           <div className="flex flex-wrap items-center gap-2">
             <input
               value={query}
+              aria-label={t('files.searchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('files.searchPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-400"
@@ -136,7 +137,20 @@ export function FileIntelligencePage({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.slice(0, 80).map((f: any) => (
-                <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
+                <tr
+                  key={f.path}
+                  tabIndex={0}
+                  aria-label={`${t('common.liveInspect')}: ${f.name}`}
+                  onClick={() => onInspectPath(f.path)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onInspectPath(f.path);
+                    }
+                  }}
+                  className="hover:bg-blue-50/40 focus-visible:bg-blue-50/50 cursor-pointer transition-colors"
+                >
                   <td className="py-2.5 pe-3 max-w-md">
                     <div className="font-medium text-slate-900 truncate flex items-center gap-1.5">
                       {liveExists[f.path] === true && <CheckCircle2 className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />}
