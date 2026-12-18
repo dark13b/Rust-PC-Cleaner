@@ -16,12 +16,13 @@ use atlas_scanner::collectors::{
 };
 use atlas_scanner::journal::read_history;
 use atlas_scanner::paths::safe_read_json;
-use atlas_scanner::scanner::run_storage_scan;
+use atlas_scanner::scanner::run_storage_scan_with_cancel;
 use atlas_scanner::settings::load_settings;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Maximum cleaner rows rendered per category before the user clicks "Show all" (UI-06).
 pub const CLEANER_INITIAL_LIMIT: usize = 15;
@@ -733,21 +734,21 @@ pub fn run_cleaners_scan_with_age(min_age_days: Option<u64>) -> Result<AllCleane
 
 #[allow(dead_code)]
 pub fn run_full_storage_scan(data_dir: &Path) -> Result<String, String> {
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     run_full_storage_scan_cancellable(data_dir, &cancel, |_| {})
 }
 
 pub fn run_full_storage_scan_cancellable(
     data_dir: &Path,
-    cancel_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
     on_log: impl Fn(String),
 ) -> Result<String, String> {
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Acquire) {
         return Err("Scan cancelled before start.".to_string());
     }
     on_log("Scanning local drives and indexing files...".to_string());
-    run_storage_scan(data_dir, &on_log)?;
-    if cancel_flag.load(Ordering::Relaxed) {
+    run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
+    if cancel_flag.load(Ordering::Acquire) {
         return Err("Scan cancelled after storage phase.".to_string());
     }
     on_log("Classifying findings and updating cleanup plan...".to_string());
@@ -759,11 +760,11 @@ pub fn run_full_storage_scan_cancellable(
 pub fn run_category_rescan(
     data_dir: &Path,
     category: &str,
-    cancel_flag: &AtomicBool,
+    cancel_flag: &Arc<AtomicBool>,
     on_log: impl Fn(String),
 ) -> Result<String, String> {
     let cat = category.trim().to_ascii_lowercase();
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Acquire) {
         return Err("Scan cancelled before start.".to_string());
     }
     match cat.as_str() {
@@ -773,7 +774,7 @@ pub fn run_category_rescan(
         }
         "storage" => {
             on_log("Scanning local storage volumes...".to_string());
-            run_storage_scan(data_dir, &on_log)?;
+            run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
         }
         "git" => {
             on_log("Auditing Git repositories & dev caches...".to_string());
@@ -786,24 +787,24 @@ pub fn run_category_rescan(
         _ => {
             on_log("Step 1/4: Collecting system telemetry...".to_string());
             let _ = collect_system_full(data_dir, &|line| on_log(line));
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("Audit cancelled during system phase.".to_string());
             }
             on_log("Step 2/4: Scanning local storage & duplicates...".to_string());
-            run_storage_scan(data_dir, &on_log)?;
-            if cancel_flag.load(Ordering::Relaxed) {
+            run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("Audit cancelled during storage phase.".to_string());
             }
             on_log("Step 3/4: Auditing installed software & startup...".to_string());
             let _ = collect_software_and_security(data_dir, &|line| on_log(line));
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err("Audit cancelled during software phase.".to_string());
             }
             on_log("Step 4/4: Auditing Git & developer caches...".to_string());
             let _ = collect_git_and_dev(data_dir, &|line| on_log(line));
         }
     }
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Acquire) {
         return Err("Audit cancelled before final classification.".to_string());
     }
     let _ = collect_classify_and_plan(data_dir, &|line| on_log(line));

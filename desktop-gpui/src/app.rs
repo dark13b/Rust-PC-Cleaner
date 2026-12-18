@@ -1111,9 +1111,8 @@ impl AtlasDesktopApp {
         if !self.active_scan_cancellable {
             return;
         }
-        self.scan_cancel_flag.store(true, Ordering::Relaxed);
-        self.scan_live_log =
-            Some("Cancellation requested — stopping after current phase...".into());
+        self.scan_cancel_flag.store(true, Ordering::Release);
+        self.scan_live_log = Some("Cancellation requested — stopping scan...".into());
         self.push_toast(
             ToastVariant::Warning,
             t(self.lang, "toast.scanCancelled"),
@@ -1166,7 +1165,7 @@ impl AtlasDesktopApp {
         if self.busy_label.is_some() {
             return;
         }
-        self.scan_cancel_flag.store(false, Ordering::Relaxed);
+        self.scan_cancel_flag.store(false, Ordering::Release);
         self.active_scan_cancellable = true;
         self.busy_label = Some("Running native Rust storage scan...".into());
         self.scan_live_log = Some("Indexing local volumes...".into());
@@ -1247,7 +1246,7 @@ impl AtlasDesktopApp {
         if self.busy_label.is_some() {
             return;
         }
-        self.scan_cancel_flag.store(false, Ordering::Relaxed);
+        self.scan_cancel_flag.store(false, Ordering::Release);
         self.active_scan_cancellable = true;
         let cat = category.to_string();
         self.busy_label = Some(format!("Running {cat} audit...").into());
