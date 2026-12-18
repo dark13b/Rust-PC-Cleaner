@@ -361,7 +361,7 @@ impl DirectFolderTotals {
         } else if let std::collections::hash_map::Entry::Occupied(mut total) =
             self.0.entry(entry.parent_frn)
         {
-            *total.get_mut() -= bytes;
+            *total.get_mut() = total.get().saturating_sub(bytes);
             if *total.get() == 0 {
                 total.remove();
             }

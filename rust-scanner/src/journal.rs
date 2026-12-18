@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::{Interface, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE};
+use windows::core::{implement, Error as WinError, Interface, GUID, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{E_ABORT, FILETIME, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -19,8 +19,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_RecycleBinFolder, FileOperation, IEnumShellItems, IFileOperation,
-    IShellItem, IShellItem2, SHCreateItemFromParsingName, SHGetKnownFolderItem, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, IShellItem2,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 
 pub const JOURNAL_FILENAME: &str = "journal.jsonl";
@@ -164,7 +165,53 @@ pub fn new_item_id() -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("itm_{}_{}", ms, seq)
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::getrandom(&mut rnd);
+    format!(
+        "itm_{}_{}_{:02x}{:02x}{:02x}{:02x}_{}",
+        ms,
+        std::process::id(),
+        rnd[0],
+        rnd[1],
+        rnd[2],
+        rnd[3],
+        seq
+    )
+}
+
+struct CrossProcessJournalLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl CrossProcessJournalLock {
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        let global: Vec<u16> = "Global\\ATLAS_Journal_Write_v1\0".encode_utf16().collect();
+        let mut handle = unsafe { CreateMutexW(std::ptr::null(), 0, global.as_ptr()) };
+        if handle.is_null() {
+            let local: Vec<u16> = "Local\\ATLAS_Journal_Write_v1\0".encode_utf16().collect();
+            handle = unsafe { CreateMutexW(std::ptr::null(), 0, local.as_ptr()) };
+        }
+        if handle.is_null() {
+            return None;
+        }
+        match unsafe { WaitForSingleObject(handle, 5_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Self(handle)),
+            _ => {
+                unsafe { CloseHandle(handle) };
+                None
+            }
+        }
+    }
+}
+
+impl Drop for CrossProcessJournalLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 /// Reserve a plan before executing any of its effects. The reservation is never
@@ -200,6 +247,7 @@ pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result
     line.push(b'\n');
 
     let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ipc_guard = CrossProcessJournalLock::acquire();
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(&line)?;
     file.flush()?;
@@ -230,6 +278,7 @@ pub fn append_permanent_delete_audit(
     line.push(b'\n');
 
     let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ipc_guard = CrossProcessJournalLock::acquire();
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(&line)?;
     file.flush()?;
@@ -509,8 +558,21 @@ struct RecycleBinEntry {
     is_dir: bool,
 }
 
+fn long_path_for_stat(p: &str) -> PathBuf {
+    if p.len() >= 248 && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\") {
+        if let Some(unc) = p.strip_prefix(r"\\") {
+            PathBuf::from(format!(r"\\?\UNC\{}", unc))
+        } else {
+            PathBuf::from(format!(r"\\?\{}", p))
+        }
+    } else {
+        PathBuf::from(p)
+    }
+}
+
 /// Enumerates all items currently in `FOLDERID_RecycleBinFolder` via Windows Shell API
 /// (`SHGetKnownFolderItem` + `IEnumShellItems` + `IShellItem2` property queries).
+/// Requests 1 item per `Next` call so multi-volume merged Recycle Bins cannot truncate early.
 fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
     unsafe {
         let rb_folder: IShellItem =
@@ -523,10 +585,10 @@ fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
 
         let mut entries = Vec::new();
         loop {
-            let mut batch: [Option<IShellItem>; 16] = Default::default();
+            let mut batch: [Option<IShellItem>; 1] = [None];
             let mut fetched = 0u32;
             let hr = enum_items.Next(&mut batch, Some(&mut fetched));
-            if fetched == 0 {
+            if hr.is_err() || fetched == 0 {
                 break;
             }
             for item in batch.into_iter().take(fetched as usize).flatten() {
@@ -574,7 +636,7 @@ fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
 
                 let fs_meta = fs_path
                     .as_deref()
-                    .and_then(|p| fs::symlink_metadata(p).ok());
+                    .and_then(|p| fs::symlink_metadata(long_path_for_stat(p)).ok());
                 let is_dir = fs_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
 
                 // Size: prefer PKEY_Size, fallback to actual `$R` file metadata len
@@ -590,10 +652,6 @@ fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
                     size_bytes,
                     is_dir,
                 });
-            }
-
-            if hr.is_err() || fetched < 16 {
-                break;
             }
         }
 
@@ -653,8 +711,132 @@ fn find_matching_entry_index(
     best
 }
 
+#[implement(IFileOperationProgressSink)]
+struct SafeRestoreProgressSink {
+    dest_path: PathBuf,
+}
+
+impl IFileOperationProgressSink_Impl for SafeRestoreProgressSink {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _hrresult: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrrename: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        // Abort if anything appeared at `dest_path` right before Shell executes the move.
+        if fs::symlink_metadata(&self.dest_path).is_ok() {
+            return Err(WinError::from(E_ABORT));
+        }
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrmove: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrcopy: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _hrdelete: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _psztemplatename: &PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: HRESULT,
+        _psinewitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
 /// Moves a Recycle Bin `IShellItem` to `dest_path` using `IFileOperation::MoveItem`
-/// without overwriting any existing file.
+/// without overwriting any existing file (`FOF_RENAMEONCOLLISION` + collision-aborting sink).
 fn move_recycle_item_to_path(
     shell_item: &IShellItem,
     dest_path: &Path,
@@ -681,39 +863,52 @@ fn move_recycle_item_to_path(
 
     let parent_wide = to_wide_null(parent.as_os_str());
     let new_name_wide = to_wide_null(OsStr::new(new_name));
+    let sink: IFileOperationProgressSink = SafeRestoreProgressSink {
+        dest_path: dest_path.to_path_buf(),
+    }
+    .into();
 
     unsafe {
         let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
             .map_err(|e| format!("Failed to create IFileOperation for restore: {}", e))?;
 
-        let flags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        // FOF_RENAMEONCOLLISION ensures Shell never silently replaces an existing file even under TOCTOU.
+        let flags = FOF_RENAMEONCOLLISION | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
         file_op
             .SetOperationFlags(flags)
             .map_err(|e| format!("IFileOperation::SetOperationFlags failed: {}", e))?;
 
+        let cookie = file_op
+            .Advise(&sink)
+            .map_err(|e| format!("IFileOperation::Advise failed: {}", e))?;
+
         let dest_folder: IShellItem =
-            SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
-                .map_err(|e| format!("SHCreateItemFromParsingName(dest) failed: {}", e))?;
+            SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None).map_err(|e| {
+                let _ = file_op.Unadvise(cookie);
+                format!("SHCreateItemFromParsingName(dest) failed: {}", e)
+            })?;
 
-        file_op
-            .MoveItem(
-                shell_item,
-                &dest_folder,
-                PCWSTR(new_name_wide.as_ptr()),
-                None,
-            )
-            .map_err(|e| format!("IFileOperation::MoveItem failed: {}", e))?;
+        if let Err(e) = file_op.MoveItem(
+            shell_item,
+            &dest_folder,
+            PCWSTR(new_name_wide.as_ptr()),
+            None,
+        ) {
+            let _ = file_op.Unadvise(cookie);
+            return Err(format!("IFileOperation::MoveItem failed: {}", e));
+        }
 
-        file_op
-            .PerformOperations()
-            .map_err(|e| format!("IFileOperation::PerformOperations (restore) failed: {}", e))?;
-
+        let perf_res = file_op.PerformOperations();
         let aborted = file_op
             .GetAnyOperationsAborted()
             .map(|b| b.as_bool())
             .unwrap_or(false);
+        let _ = file_op.Unadvise(cookie);
+
+        perf_res
+            .map_err(|e| format!("IFileOperation::PerformOperations (restore) failed: {}", e))?;
         if aborted {
-            return Err("Restore operation was aborted by Windows Shell".to_string());
+            return Err("Restore operation was aborted to prevent overwriting an existing destination".to_string());
         }
     }
 
@@ -832,43 +1027,73 @@ pub fn restore_items(
             };
 
         let dest_str = dest_path.to_string_lossy().to_string();
-        match crate::action::receipts::with_receipt(
+        let receipt_run = || -> Result<(), crate::action::receipts::EffectError> {
+            use crate::action::receipts::EffectError;
+            // Another restore may have completed after this request read history.
+            if read_all_records(data_dir).iter().any(|r| {
+                r.action_kind == "restore"
+                    && r.result == "ok"
+                    && r.restored_item_id.as_deref() == Some(rec.item_id.as_str())
+            }) {
+                return Err(EffectError::CleanAbort(
+                    "Item was already restored".to_string(),
+                ));
+            }
+            if let Err(err) =
+                move_recycle_item_to_path(&entries[entry_idx].shell_item, &dest_path, &new_name)
+            {
+                // If the destination still does not exist, the move did not complete.
+                return Err(if fs::symlink_metadata(&dest_path).is_err() {
+                    EffectError::CleanAbort(err)
+                } else {
+                    EffectError::Uncertain(err)
+                });
+            }
+            append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: new_item_id(),
+                    session_id: restore_session_id.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: "restore".to_string(),
+                    original_path: rec.original_path.clone(),
+                    size: rec.size,
+                    mtime: rec.mtime,
+                    plan_id: rec.plan_id.clone(),
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: Some(dest_str.clone()),
+                    restored_item_id: Some(rec.item_id.clone()),
+                },
+            )
+            .map_err(|e| {
+                EffectError::Uncertain(format!(
+                    "Restore completed but journal could not be persisted: {e}"
+                ))
+            })?;
+            Ok(())
+        };
+        let needs_dest_lock =
+            normalize_path_lower(&dest_str) != normalize_path_lower(&rec.original_path);
+        let outcome = crate::action::receipts::with_receipt_classified(
             Some(data_dir),
             "restore",
             &rec.original_path,
             || {
-                // Another restore may have completed after this request read history.
-                if read_all_records(data_dir).iter().any(|r| {
-                    r.action_kind == "restore"
-                        && r.result == "ok"
-                        && r.restored_item_id.as_deref() == Some(rec.item_id.as_str())
-                }) {
-                    return Err("Item was already restored".to_string());
+                if needs_dest_lock {
+                    crate::action::receipts::with_receipt_classified(
+                        Some(data_dir),
+                        "restore_dest",
+                        &dest_str,
+                        receipt_run,
+                    )
+                    .map_err(crate::action::receipts::EffectError::CleanAbort)
+                } else {
+                    receipt_run()
                 }
-                move_recycle_item_to_path(&entries[entry_idx].shell_item, &dest_path, &new_name)?;
-                append_record(
-                    data_dir,
-                    &JournalRecord {
-                        item_id: new_item_id(),
-                        session_id: restore_session_id.clone(),
-                        timestamp: now_rfc3339(),
-                        action_kind: "restore".to_string(),
-                        original_path: rec.original_path.clone(),
-                        size: rec.size,
-                        mtime: rec.mtime,
-                        plan_id: rec.plan_id.clone(),
-                        result: "ok".to_string(),
-                        error: None,
-                        restored_path: Some(dest_str.clone()),
-                        restored_item_id: Some(rec.item_id.clone()),
-                    },
-                )
-                .map_err(|e| {
-                    format!("Restore completed but journal could not be persisted: {e}")
-                })?;
-                Ok(())
             },
-        ) {
+        );
+        match outcome {
             Ok(()) => {
                 claimed.insert(entry_idx);
                 restored_count += 1;

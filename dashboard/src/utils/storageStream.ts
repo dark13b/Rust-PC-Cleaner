@@ -55,6 +55,8 @@ export function parseSseBuffer(buffer: string): {
   return { events, rest };
 }
 
+const MAX_SSE_BUFFER_CHARS = 512 * 1024;
+
 /**
  * Consumes `/api/storage/stream` via `fetch()` + `ReadableStream` with `X-Atlas-Token`
  * in request headers (never in URL query parameters), with exponential backoff reconnect
@@ -63,6 +65,7 @@ export function parseSseBuffer(buffer: string): {
 export function subscribeStorageStream(callbacks: StorageStreamCallbacks): () => void {
   let closed = false;
   let controller: AbortController | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
 
@@ -103,34 +106,46 @@ export function subscribeStorageStream(callbacks: StorageStreamCallbacks): () =>
       }
 
       const reader = resp.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder();
       let buffer = '';
       attempt = 0;
 
-      while (!closed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const { events, rest } = parseSseBuffer(buffer);
-        buffer = rest;
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            buffer = '';
+            break;
+          }
+          const { events, rest } = parseSseBuffer(buffer);
+          buffer = rest;
 
-        for (const ev of events) {
-          try {
-            const parsed = JSON.parse(ev.data);
-            if (ev.event === 'status') {
-              callbacks.onStatus?.(parsed);
-              callbacks.onStateChange(parsed.usn_active ? 'live' : 'unavailable');
+          for (const ev of events) {
+            try {
+              const parsed = JSON.parse(ev.data);
+              if (ev.event === 'status') {
+                callbacks.onStatus?.(parsed);
+                callbacks.onStateChange(parsed.usn_active ? 'live' : 'unavailable');
+              }
+              if ((ev.event === 'status' || ev.event === 'revision')
+                && Number.isSafeInteger(parsed.generation) && Number.isSafeInteger(parsed.revision)) {
+                callbacks.onRevision?.({ generation: parsed.generation, revision: parsed.revision });
+              } else if (ev.event === 'delta') {
+                callbacks.onDelta(parsed);
+              }
+            } catch {
+              // ignore malformed JSON frame
             }
-            if ((ev.event === 'status' || ev.event === 'revision')
-              && Number.isSafeInteger(parsed.generation) && Number.isSafeInteger(parsed.revision)) {
-              callbacks.onRevision?.({ generation: parsed.generation, revision: parsed.revision });
-            } else if (ev.event === 'delta') {
-              callbacks.onDelta(parsed);
-            }
-          } catch {
-            // ignore malformed JSON frame
           }
         }
+      } finally {
+        if (activeReader === reader) {
+          activeReader = null;
+        }
+        void reader.cancel().catch(() => {});
       }
 
       if (!closed) {
@@ -148,6 +163,11 @@ export function subscribeStorageStream(callbacks: StorageStreamCallbacks): () =>
   return () => {
     closed = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (activeReader) {
+      const r = activeReader;
+      activeReader = null;
+      void r.cancel().catch(() => {});
+    }
     if (controller) controller.abort();
   };
 }

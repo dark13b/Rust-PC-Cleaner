@@ -147,27 +147,104 @@ async fn oversized_body_exceeding_1mb_is_rejected() {
 
 #[tokio::test]
 #[cfg(feature = "dashboard-tests")]
-async fn index_html_injects_session_token_meta_tag() {
+async fn index_html_hides_token_unauthenticated_and_bootstraps_via_nonce_cookie() {
     let (app, state) = test_app();
-    let req = HttpRequest::builder()
+
+    // 1. Unauthenticated GET / must NEVER disclose session_token
+    let unauth_req = HttpRequest::builder()
         .method(Method::GET)
         .uri("/")
         .header(header::HOST, "127.0.0.1:8742")
         .body(Body::empty())
         .unwrap();
+    let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::OK);
+    let unauth_bytes = unauth_resp.into_body().collect().await.unwrap().to_bytes();
+    let unauth_html = String::from_utf8_lossy(&unauth_bytes);
+    assert!(
+        !unauth_html.contains(&state.session_token),
+        "unauthenticated GET / must never leak session_token"
+    );
+    assert!(unauth_html.contains("<meta name=\"atlas-token\" content=\"\" />"));
 
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8_lossy(&bytes);
+    // 2. Single-use bootstrap nonce exchanges for HttpOnly cookie + token
+    let nonce = state.issue_bootstrap_nonce();
+    let boot_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(&SEC_FETCH_SITE_HEADER, "same-origin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": nonce}).to_string()))
+        .unwrap();
+    let boot_resp = app.clone().oneshot(boot_req).await.unwrap();
+    assert_eq!(boot_resp.status(), StatusCode::OK);
+    let set_cookie = boot_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header present")
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let boot_json: Value =
+        serde_json::from_slice(&boot_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(boot_json["token"], state.session_token);
+
+    // 3. Replaying the same bootstrap nonce must fail with 401
+    let replay_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(&SEC_FETCH_SITE_HEADER, "same-origin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": nonce}).to_string()))
+        .unwrap();
+    let replay_resp = app.clone().oneshot(replay_req).await.unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Reloading GET / with the HttpOnly cookie injects session_token
+    let authed_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::COOKIE, &cookie_pair)
+        .body(Body::empty())
+        .unwrap();
+    let authed_resp = app.clone().oneshot(authed_req).await.unwrap();
+    assert_eq!(authed_resp.status(), StatusCode::OK);
+    let authed_bytes = authed_resp.into_body().collect().await.unwrap().to_bytes();
+    let authed_html = String::from_utf8_lossy(&authed_bytes);
     let expected_meta = format!(
         "<meta name=\"atlas-token\" content=\"{}\" />",
         state.session_token
     );
-    assert!(
-        html.contains(&expected_meta),
-        "index.html should contain injected atlas-token meta tag"
-    );
+    assert!(authed_html.contains(&expected_meta));
+
+    // 5. POST /api/auth/session with valid cookie returns token; without cookie returns 401
+    let sess_ok = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/session")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::COOKIE, &cookie_pair)
+        .body(Body::empty())
+        .unwrap();
+    let sess_resp = app.clone().oneshot(sess_ok).await.unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+
+    let sess_no_cookie = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/session")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    let sess_fail = app.oneshot(sess_no_cookie).await.unwrap();
+    assert_eq!(sess_fail.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -758,4 +835,323 @@ fn explorer_path_normalization_handles_spaces_slashes_and_verbatim_prefixes() {
         build_explorer_select_raw_arg(r"C:\Program Files\My App\file, 1.txt"),
         r#"/select,"C:\Program Files\My App\file, 1.txt""#
     );
+}
+
+#[tokio::test]
+async fn middleware_blocks_same_site_api_and_missing_origin_on_browser_mutations() {
+    let (app, state) = test_app();
+
+    // Another localhost port sends Sec-Fetch-Site: same-site -> must be 403 on /api/*
+    let same_site_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&SEC_FETCH_SITE_HEADER, "same-site")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(same_site_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Browser POST /api/* with Sec-Fetch-Site but missing Origin -> must be 403
+    let missing_origin_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/verify-paths")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&SEC_FETCH_SITE_HEADER, "same-origin")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"paths":[]}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(missing_origin_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Port 80 allows portless localhost Host and Origin
+    assert!(middleware::is_allowed_host("localhost", 80));
+    assert!(middleware::is_allowed_host("127.0.0.1", 80));
+    assert!(middleware::is_allowed_origin("http://localhost", 80));
+    assert!(!middleware::is_allowed_host("localhost", 8742));
+}
+
+#[tokio::test]
+async fn health_challenge_and_issue_bootstrap_enforce_instance_hmac() {
+    let (app, state) = test_app();
+    let challenge = "deadbeef0123456789abcdef";
+    let req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/health?challenge={challenge}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["proof"],
+        compute_health_proof(state.instance_secret(), challenge)
+    );
+
+    // Forged instance proof must return 401
+    let bad_issue = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/issue-bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header("x-atlas-instance-proof", "0.forged")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad_issue).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Valid instance proof returns a working bootstrap nonce
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let proof = compute_issue_bootstrap_proof(state.instance_secret(), ts);
+    let ok_issue = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/issue-bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header("x-atlas-instance-proof", format!("{ts}.{proof}"))
+        .body(Body::empty())
+        .unwrap();
+    let ok_resp = app.oneshot(ok_issue).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&ok_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let nonce = ok_body["nonce"].as_str().expect("nonce string");
+    assert!(state.consume_bootstrap_nonce(nonce));
+}
+
+#[tokio::test]
+async fn mutating_system_endpoints_require_explicit_confirmed_flag() {
+    let (app, state) = test_app();
+    let cases = [
+        (
+            "/api/startup/toggle",
+            r#"{"scope":"HKCU","name":"Fake","enable":false}"#,
+        ),
+        ("/api/startup/undo", r#"{"item_id":"it_1"}"#),
+        (
+            "/api/apps/uninstall",
+            r#"{"hive":"HKCU","subkey":"FakeApp"}"#,
+        ),
+        ("/api/platform/context-menu", r#"{"enabled":true}"#),
+    ];
+    for (uri, payload) in cases {
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{uri} must require confirmed: true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn path_endpoints_reject_unc_device_and_quoted_paths_and_cleaners_reject_scan_roots() {
+    let (app, state) = test_app();
+    let bad_paths = [
+        r"\\evil.example\share\file.txt",
+        r"\\?\UNC\evil.example\share\file.txt",
+        r"\\.\PhysicalDrive0",
+        r"\\?\GLOBALROOT\Device\Harddisk0",
+        "C:\\Users\\bad\"quote",
+    ];
+    for bad in bad_paths {
+        for uri in ["/api/open-folder", "/api/inspect-path"] {
+            let req = HttpRequest::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8742")
+                .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"path": bad}).to_string()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "{uri} must reject {bad}"
+            );
+        }
+    }
+
+    // /api/index/children rejects UNC path
+    let idx_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/index/children?path=%5C%5Cevil.example%5Cshare")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(idx_req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // /api/cleaners/plan rejects arbitrary client-supplied scan_roots
+    let plan_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/cleaners/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"category": "pro_apps", "scan_roots": ["C:\\"]}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(plan_req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // PUT /api/settings requires confirm_danger_mode and confirm_clear_exclusions
+    let enable_danger_no_confirm = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"danger_mode_enabled": true}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(enable_danger_no_confirm)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let add_excl = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"exclusions": ["D:\\Keep"]}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(add_excl).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let clear_excl_no_confirm = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"exclusions": []}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(clear_excl_no_confirm).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn storage_stream_enforces_max_concurrent_sse_connections() {
+    let (app, state) = test_app();
+    let mut guards = Vec::new();
+    for _ in 0..MAX_SSE_CONNECTIONS {
+        guards.push(
+            Arc::clone(&state.sse_permits)
+                .try_acquire_owned()
+                .expect("acquire SSE permit"),
+        );
+    }
+    let req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/storage/stream")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(guards);
+}
+
+#[tokio::test]
+async fn issue_bootstrap_is_blocked_when_elevated_hr01() {
+    let (app, state) = test_app();
+    state
+        .elevated_auth_lockdown
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let proof = compute_issue_bootstrap_proof(state.instance_secret(), ts);
+    let req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/issue-bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header("x-atlas-instance-proof", format!("{ts}.{proof}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn open_folder_rejects_ntfs_directory_junction_hr02() {
+    let (app, state) = test_app();
+    let target_dir = state.data_dir.join("real_target");
+    let junction_dir = state.data_dir.join("junction_link");
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let status = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction_dir.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+        ])
+        .status()
+        .expect("invoke mklink /J");
+    assert!(status.success(), "mklink /J failed in test fixture");
+
+    let req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/open-folder")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"path": junction_dir.to_string_lossy().to_string()}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args(["/C", "rmdir", &junction_dir.to_string_lossy()])
+        .status();
+    let _ = fs::remove_dir_all(&state.data_dir);
 }

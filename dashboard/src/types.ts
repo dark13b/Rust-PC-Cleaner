@@ -354,14 +354,26 @@ export function exportJSON(data: any, filename: string) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * Neutralizes spreadsheet formula injection (DDE / `=`, `+`, `-`, `@`, `\t`, `\r`)
+ * by prefixing dangerous cell values with a leading single quote (`'`).
+ */
+export function sanitizeCsvFormula(raw: string): string {
+  if (/^[\s\t\r\n]*[=+\-@]/.test(raw) || raw.startsWith('\t') || raw.startsWith('\r')) {
+    return `'${raw}`;
+  }
+  return raw;
+}
+
 export function exportCSV(rows: Record<string, any>[], filename: string) {
   if (!rows.length) return;
   const headers = Object.keys(rows[0]);
   const esc = (v: any) => {
-    const s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return `"${s.replace(/"/g, '""')}"`;
+    const raw = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const safe = sanitizeCsvFormula(raw);
+    return `"${safe.replace(/"/g, '""')}"`;
   };
-  const lines = [headers.join(','), ...rows.map((r) => headers.map((h) => esc(r[h])).join(','))];
+  const lines = [headers.map(esc).join(','), ...rows.map((r) => headers.map((h) => esc(r[h])).join(','))];
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

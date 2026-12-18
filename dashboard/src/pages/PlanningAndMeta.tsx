@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { HorizontalBarChart } from '../components/Charts';
 import { Download, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
 import {
@@ -430,12 +430,26 @@ export function SettingsPage({
   const { t } = useI18n();
   const [newRule, setNewRule] = useState('');
   const [saving, setSaving] = useState(false);
+  const [confirmClearRule, setConfirmClearRule] = useState<string | null>(null);
+  const [draftFontScale, setDraftFontScale] = useState<number>(settings.font_scale);
+  const [draftProjectAge, setDraftProjectAge] = useState<number>(settings.min_project_age_days);
 
-  const commitSettings = async (next: AtlasSettings) => {
+  useEffect(() => {
+    setDraftFontScale(settings.font_scale);
+  }, [settings.font_scale]);
+
+  useEffect(() => {
+    setDraftProjectAge(settings.min_project_age_days);
+  }, [settings.min_project_age_days]);
+
+  const commitSettings = async (
+    next: AtlasSettings,
+    extra?: { confirm_clear_exclusions?: boolean; confirm_danger_mode?: boolean }
+  ) => {
     if (!onSaveSettings) return;
     setSaving(true);
     try {
-      await onSaveSettings(next);
+      await onSaveSettings(extra ? ({ ...next, ...extra } as AtlasSettings) : next);
     } finally {
       setSaving(false);
     }
@@ -449,17 +463,28 @@ export function SettingsPage({
       return;
     }
     setNewRule('');
+    setConfirmClearRule(null);
     await commitSettings({
       ...settings,
       exclusions: [...settings.exclusions, trimmed],
     });
   };
 
-  const removeExclusion = async (rule: string) => {
-    await commitSettings({
-      ...settings,
-      exclusions: settings.exclusions.filter((r) => r !== rule),
-    });
+  const removeExclusion = async (rule: string, confirmedClear = false) => {
+    const nextExclusions = settings.exclusions.filter((r) => r !== rule);
+    // API-02: clearing the final non-empty exclusion requires explicit confirmation
+    if (nextExclusions.length === 0 && settings.exclusions.length > 0 && !confirmedClear) {
+      setConfirmClearRule(rule);
+      return;
+    }
+    setConfirmClearRule(null);
+    await commitSettings(
+      {
+        ...settings,
+        exclusions: nextExclusions,
+      },
+      nextExclusions.length === 0 ? { confirm_clear_exclusions: true } : undefined
+    );
   };
 
   return (
@@ -526,6 +551,31 @@ export function SettingsPage({
           </button>
         </div>
 
+        {confirmClearRule && (
+          <div role="alert" className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Removing &ldquo;<code className="font-mono">{confirmClearRule}</code>&rdquo; will clear all custom exclusions. Confirm clearing all exclusions?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => removeExclusion(confirmClearRule, true)}
+                className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 cursor-pointer"
+              >
+                Confirm Clear Exclusions
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearRule(null)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                {t('common.cancel')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {settings.exclusions.length === 0 ? (
           <p className="mt-3 text-xs text-slate-500">{t('settings.exclusionsEmpty')}</p>
         ) : (
@@ -560,7 +610,7 @@ export function SettingsPage({
                 <label htmlFor="atlas-font-scale" className="font-semibold text-slate-800">
                   {t('settings.fontScaleLabel')}
                 </label>
-                <span className="font-mono font-bold text-blue-700" dir="ltr">{settings.font_scale}%</span>
+                <span className="font-mono font-bold text-blue-700" dir="ltr">{draftFontScale}%</span>
               </div>
               <input
                 id="atlas-font-scale"
@@ -568,10 +618,23 @@ export function SettingsPage({
                 min={90}
                 max={150}
                 step={5}
-                value={settings.font_scale}
-                onChange={(e) =>
-                  commitSettings({ ...settings, font_scale: Number(e.target.value) })
-                }
+                value={draftFontScale}
+                onChange={(e) => setDraftFontScale(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
+                onKeyUp={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
+                onBlur={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
                 className="w-full accent-blue-600 cursor-pointer"
               />
               <div className="mt-2 flex flex-wrap gap-1.5">
@@ -681,10 +744,15 @@ export function SettingsPage({
               type="number"
               min={1}
               max={365}
-              value={settings.min_project_age_days}
+              value={draftProjectAge}
               onChange={(e) => {
                 const v = Math.max(1, Math.min(365, Number(e.target.value) || 14));
-                commitSettings({ ...settings, min_project_age_days: v });
+                setDraftProjectAge(v);
+              }}
+              onBlur={() => {
+                if (draftProjectAge !== settings.min_project_age_days) {
+                  void commitSettings({ ...settings, min_project_age_days: draftProjectAge });
+                }
               }}
               className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
               dir="ltr"

@@ -19,9 +19,11 @@ pub struct ContextMenuStatus {
 }
 
 /// Builds the safe quoted command string used by Explorer to invoke ATLAS scoped to a folder.
+/// Appends `\.` inside the quoted placeholder (`"%1\."` / `"%V\."`) so drive roots like `C:\`
+/// never end with `\"` (which Windows `CommandLineToArgvW` would parse as an escaped quote — SYS-16).
 pub fn format_explorer_command(exe_path: &Path, placeholder: &str) -> String {
     format!(
-        "\"{}\" --focus-path \"{}\"",
+        "\"{}\" --focus-path \"{}\\.\"",
         exe_path.to_string_lossy(),
         placeholder
     )
@@ -175,7 +177,7 @@ mod tests {
         let cmd = format_explorer_command(Path::new(r"C:\Program Files\ATLAS\atlas.exe"), "%1");
         assert_eq!(
             cmd,
-            "\"C:\\Program Files\\ATLAS\\atlas.exe\" --focus-path \"%1\""
+            "\"C:\\Program Files\\ATLAS\\atlas.exe\" --focus-path \"%1\\.\""
         );
     }
 

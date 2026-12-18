@@ -1,8 +1,8 @@
 use super::duplicate_proof::attach_proofs;
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 use super::plan_types::{
-    capture_live_snapshot, classify_path_risk, file_age_days, generate_plan_id, load_json,
-    path_matches_extensions, PlannedItem, StoredPlan,
+    capture_live_snapshot, classify_path_risk, file_age_days, generate_danger_challenge,
+    generate_plan_id, load_json, path_matches_extensions, PlannedItem, StoredPlan,
 };
 use super::prompt_parser::{
     extract_extension_filters, parse_thresholds, prompt_mentions_ai_models,
@@ -19,6 +19,8 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
+
+pub const MAX_DANGER_PLAN_PATHS: usize = 200;
 
 /// Builds a server-side recycle plan for arbitrary user-inspected paths (e.g. File Intelligence,
 /// Forgotten Files, Inspector drawer). Every path is checked with `safety::check_deletable` and
@@ -40,6 +42,119 @@ pub fn build_duplicate_recycle_plan(
     group_hash: Option<&str>,
 ) -> (StoredPlan, Value) {
     build_recycle_plan(paths, Some(data_dir), group_hash, true)
+}
+
+/// Builds a two-step server-side Danger Mode permanent-deletion plan with `PathEvidence`,
+/// `DuplicateProof`, `check_deletable_with_context`, and a random CSPRNG per-plan challenge token.
+pub fn build_danger_delete_plan(paths: &[String], data_dir: &Path) -> Result<(StoredPlan, Value), String> {
+    let policy = crate::settings::SafetyPolicy::load(data_dir)?;
+    if !policy.settings.danger_mode_enabled {
+        return Err(
+            "Danger Mode is disabled. Enable it explicitly in Settings before planning permanent deletion."
+                .to_string(),
+        );
+    }
+    if paths.is_empty() {
+        return Err("No target paths provided for permanent deletion".to_string());
+    }
+    if paths.len() > MAX_DANGER_PLAN_PATHS {
+        return Err(format!(
+            "Danger Mode batch exceeds maximum limit of {} paths per plan",
+            MAX_DANGER_PLAN_PATHS
+        ));
+    }
+
+    let plan_id = generate_plan_id();
+    let challenge = generate_danger_challenge();
+    let safety_ctx = SafetyContext::for_data_dir(Some(data_dir));
+    let mut items: Vec<PlannedItem> = Vec::with_capacity(paths.len());
+    let mut excluded_by_rules_count = 0usize;
+
+    for (idx, raw) in paths.iter().enumerate() {
+        let p = raw.trim().to_string();
+        let path_obj = Path::new(&p);
+        let meta_opt = fs::symlink_metadata(path_obj).ok();
+        let exists = meta_opt.is_some();
+        let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
+        let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
+        let (size_mb, blocked, excluded_by_rule) =
+            match check_deletable_with_context(path_obj, &safety_ctx) {
+                Ok(target) => (
+                    ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
+                    None,
+                    false,
+                ),
+                Err(reason) => {
+                    let is_user_ex = reason.code == "user_excluded";
+                    if is_user_ex {
+                        excluded_by_rules_count += 1;
+                    }
+                    (
+                        snap_sz
+                            .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
+                            .unwrap_or(0.0),
+                        Some(reason.message),
+                        is_user_ex,
+                    )
+                }
+            };
+        let label = path_obj
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.clone());
+        items.push(PlannedItem {
+            id: format!("DNG-{}", idx + 1),
+            kind: if is_dir {
+                "danger_delete_dir".to_string()
+            } else {
+                "danger_delete_file".to_string()
+            },
+            label,
+            target: p,
+            size_mb,
+            reason: "Danger Mode permanent deletion (irreversible, bypasses Recycle Bin)".to_string(),
+            risk: "advanced".to_string(),
+            category: "Danger Mode".to_string(),
+            excluded_by_rule,
+            exists_live: exists,
+            blocked_reason: blocked,
+            snapshot_size_bytes: snap_sz,
+            snapshot_mtime_secs: snap_mtime,
+            duplicate_proof: None,
+        });
+    }
+
+    let report = load_json(data_dir, "duplicates.json");
+    attach_proofs(&mut items, &report, None, false);
+
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        "danger_delete".to_string(),
+        "permanent_delete".to_string(),
+        items,
+        &safety_ctx,
+    )
+    .with_danger_challenge(challenge.clone());
+
+    let safe_count = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_none())
+        .count();
+    let blocked_count = stored.items.len() - safe_count;
+    let body = json!({
+        "plan_id": plan_id,
+        "challenge_code": challenge,
+        "danger_challenge": challenge,
+        "permanent": true,
+        "irreversible": true,
+        "expires_in_seconds": PLAN_TTL.as_secs(),
+        "executable_count": safe_count,
+        "blocked_protected_count": blocked_count,
+        "excluded_by_rules_count": excluded_by_rules_count,
+        "items": stored.items,
+    });
+    Ok((stored, body))
 }
 
 fn build_recycle_plan(
@@ -314,8 +429,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     continue;
                 }
                 let st = w["status"].as_str().unwrap_or("");
-                let dirty = w["dirty_changes"].as_u64().unwrap_or(0)
-                    + w["untracked_files"].as_u64().unwrap_or(0);
+                let dirty = w["dirty_changes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(w["untracked_files"].as_u64().unwrap_or(0));
                 let path = w["path"].as_str().unwrap_or("").to_string();
                 let repo = w["repo_root"].as_str().unwrap_or("").to_string();
                 let mb = w["size_mb"].as_f64().unwrap_or(0.0);
@@ -332,12 +449,19 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     continue;
                 }
                 let (blocked, excluded_by_rule) =
-                    match crate::settings::check_exclusions_list(&path, &settings.exclusions) {
+                    match crate::settings::check_exclusions_list(&path, &settings.exclusions)
+                        .and_then(|()| {
+                            crate::settings::check_exclusions_list(&repo, &settings.exclusions)
+                        }) {
                         Err(r) => (Some(r.message), true),
                         Ok(()) => (
-                            crate::project_guard::validate_worktree_removal(&repo, &path)
-                                .err()
-                                .map(|r| r.to_block_reason().message),
+                            crate::project_guard::validate_worktree_removal_with_data_dir(
+                                &repo,
+                                &path,
+                                Some(data_dir),
+                            )
+                            .err()
+                            .map(|r| r.to_block_reason().message),
                             false,
                         ),
                     };
@@ -534,35 +658,61 @@ pub(crate) fn build_section_plan_with_minimum_age(
             }
             if let Ok(temp_dir) = env::var("TEMP") {
                 if Path::new(&temp_dir).exists() && is_allowlisted_cache_dir(Path::new(&temp_dir)) {
-                    let mut t_bytes = 0u64;
-                    let mut t_cnt = 0usize;
+                    // Expand Windows User Temp into explicit per-file `recycle_file` items with
+                    // full `PathEvidence` & `check_deletable_with_context` instead of opaque `run_cache_clean`.
                     if let Ok(rd) = fs::read_dir(&temp_dir) {
+                        let mut temp_files: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
                         for e in rd.flatten().take(500) {
-                            if let Ok(m) = e.metadata() {
-                                if m.is_file() {
-                                    t_bytes += m.len();
-                                    t_cnt += 1;
+                            let p = e.path();
+                            if let Ok(m) = fs::symlink_metadata(&p) {
+                                use std::os::windows::fs::MetadataExt;
+                                if m.is_file()
+                                    && (m.file_attributes()
+                                        & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0)
+                                        == 0
+                                {
+                                    temp_files.push((
+                                        m.len(),
+                                        p,
+                                        e.file_name().to_string_lossy().to_string(),
+                                    ));
                                 }
                             }
                         }
-                    }
-                    if t_cnt > 0 {
-                        items.push(PlannedItem {
-                            id: "TMP-001".to_string(),
-                            kind: "run_cache_clean".to_string(),
-                            label: format!("Windows User Temp ({} files)", t_cnt),
-                            target: temp_dir,
-                            size_mb: ((t_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
-                            reason: "Transient temporary files safe to purge".to_string(),
-                            risk: "safe".to_string(),
-                            category: "Temp & Caches".to_string(),
-                            excluded_by_rule: false,
-                            exists_live: true,
-                            blocked_reason: None,
-                            snapshot_size_bytes: None,
-                            snapshot_mtime_secs: None,
-                            duplicate_proof: None,
-                        });
+                        temp_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        for (t_idx, (sz, p, fname)) in temp_files.into_iter().take(50).enumerate() {
+                            let p_str = p.to_string_lossy().to_string();
+                            let mb = ((sz as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+                            if !matches_size(mb) {
+                                continue;
+                            }
+                            let (blocked, excluded_by_rule) =
+                                match check_deletable_with_context(&p, &safety_ctx) {
+                                    Ok(_) => (None, false),
+                                    Err(r) => {
+                                        let is_ex = r.code == "user_excluded";
+                                        (Some(r.message), is_ex)
+                                    }
+                                };
+                            let (snap_sz, snap_mtime) = capture_live_snapshot(&p_str);
+                            items.push(PlannedItem {
+                                id: format!("TMP-{:03}", t_idx + 1),
+                                kind: "recycle_file".to_string(),
+                                label: fname,
+                                target: p_str,
+                                size_mb: mb,
+                                reason: "Transient temporary file in %TEMP% safe to recycle"
+                                    .to_string(),
+                                risk: "safe".to_string(),
+                                category: "Temp & Caches".to_string(),
+                                excluded_by_rule,
+                                exists_live: true,
+                                blocked_reason: blocked,
+                                snapshot_size_bytes: snap_sz,
+                                snapshot_mtime_secs: snap_mtime,
+                                duplicate_proof: None,
+                            });
+                        }
                     }
                 }
             }
@@ -644,13 +794,17 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 if repo_path.is_empty() {
                     continue;
                 }
-                let dirty = repo["uncommitted_changes"].as_u64().unwrap_or(0)
-                    + repo["untracked_files"].as_u64().unwrap_or(0);
+                let dirty = repo["uncommitted_changes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(repo["untracked_files"].as_u64().unwrap_or(0));
                 live_checked += 1;
                 if dirty > 0 {
                     continue;
                 }
                 let path_obj = Path::new(repo_path);
+                let repo_excl =
+                    crate::settings::check_exclusions_list(repo_path, &settings.exclusions).err();
                 let safe_branches = if path_obj.exists() {
                     list_safe_merged_branches(path_obj)
                 } else {
@@ -667,9 +821,16 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 };
                 for br in safe_branches {
                     br_idx += 1;
-                    let blocked = validate_safe_branch_delete(repo_path, &br)
-                        .err()
-                        .map(|s| s.to_string());
+                    let (blocked, excluded_by_rule) = if let Some(ref r) = repo_excl {
+                        (Some(r.message.clone()), true)
+                    } else {
+                        (
+                            validate_safe_branch_delete(repo_path, &br)
+                                .err()
+                                .map(|s| s.to_string()),
+                            false,
+                        )
+                    };
                     items.push(PlannedItem {
                         id: format!("BR-{}", br_idx),
                         kind: "git_branch_delete".to_string(),
@@ -681,7 +842,7 @@ pub(crate) fn build_section_plan_with_minimum_age(
                                 .to_string(),
                         risk: "moderate".to_string(),
                         category: "Git Branches".to_string(),
-                        excluded_by_rule: false,
+                        excluded_by_rule,
                         exists_live: path_obj.exists(),
                         blocked_reason: blocked,
                         snapshot_size_bytes: None,
@@ -760,8 +921,19 @@ pub(crate) fn build_section_plan_with_minimum_age(
         }
     };
 
+    fn age_target_for(item: &PlannedItem) -> Option<&str> {
+        match item.kind.as_str() {
+            "git_worktree_remove" => item.target.split_once("||").map(|(_, wt)| wt),
+            "git_branch_delete" | "info" => None,
+            _ => Some(item.target.as_str()),
+        }
+    }
     if let Some(days) = minimum_live_age {
-        items.retain(|item| file_age_days(None, &item.target).is_some_and(|age| age >= days));
+        items.retain(|item| {
+            age_target_for(item)
+                .and_then(|p| file_age_days(None, p))
+                .is_some_and(|age| age >= days)
+        });
     }
     let section_uses_scanned_age = matches!(
         section.trim().to_ascii_lowercase().as_str(),
@@ -771,8 +943,11 @@ pub(crate) fn build_section_plan_with_minimum_age(
         matches_size(item.size_mb)
             && (section_uses_scanned_age
                 || age_filter.is_none_or(|(comparison, days)| {
-                    file_age_days(None, &item.target)
-                        .is_some_and(|age| comparison.matches(age, days))
+                    age_target_for(item)
+                        .is_none_or(|p| {
+                            file_age_days(None, p)
+                                .is_some_and(|age| comparison.matches(age, days))
+                        })
                 }))
     });
     let stored = StoredPlan::new(

@@ -64,8 +64,14 @@ pub fn summarize_apfs_metrics(entries: &[ApfsFileMetrics]) -> InodeAccounting {
 /// Returns the resulting Trash path when available.
 #[cfg(target_os = "macos")]
 pub fn move_to_macos_trash(path: &Path) -> Result<PathBuf, String> {
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", path.display()));
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Path does not exist or is inaccessible ({}): {}", path.display(), e))?;
+    // Never canonicalize/follow symlinks into Finder Trash (prevents trashing symlink target — SYS-06).
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to move symlink '{}' via Finder Trash (would dereference target)",
+            path.display()
+        ));
     }
     let abs = std::fs::canonicalize(path)
         .map_err(|e| format!("Failed to canonicalize {}: {}", path.display(), e))?;
@@ -82,12 +88,13 @@ pub fn move_to_macos_trash(path: &Path) -> Result<PathBuf, String> {
         end tell
     end run"#;
 
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .arg(abs_str)
-        .output()
-        .map_err(|e| format!("Failed to invoke osascript for macOS Trash: {}", e))?;
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script).arg("--").arg(abs_str);
+    let output = crate::project_guard::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(30),
+    )
+    .ok_or_else(|| "osascript timed out or failed to invoke macOS Trash".to_string())?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -203,18 +210,22 @@ pub fn scan_macos_cleaners(home_dir: &Path) -> Vec<PlatformCleanerTarget> {
         }
     }
     if ds_count > 0 {
+        // Never mark `$HOME` as `safe` / `reversible_trash: true` — summary is advisory only (SYS-06).
         results.push(PlatformCleanerTarget {
             id: "macos_ds_store_hygiene".to_string(),
             platform: PlatformKind::MacOs,
             category: "hygiene".to_string(),
             label: ".DS_Store Metadata Files (Desktop/Downloads)".to_string(),
-            path: home_dir.to_string_lossy().to_string(),
+            path: home_dir.join("Downloads").to_string_lossy().to_string(),
             size_bytes: ds_bytes,
             file_count: ds_count,
-            risk: "safe".to_string(),
-            reversible_trash: true,
-            advisory_command: None,
-            notes: "Finder folder-view metadata files recreated automatically if needed."
+            risk: "advisory".to_string(),
+            reversible_trash: false,
+            advisory_command: Some(
+                "find ~/Desktop ~/Downloads -maxdepth 5 -name '.DS_Store' -type f -delete"
+                    .to_string(),
+            ),
+            notes: "Advisory summary of Finder .DS_Store files under Desktop/Downloads (never trash parent directories)."
                 .to_string(),
         });
     }

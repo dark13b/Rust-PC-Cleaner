@@ -2,10 +2,55 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AtlasBundle, AtlasSettings, DatasetName } from './types';
 
 let cachedToken: string | null = null;
+let bootstrapPromise: Promise<string> | null = null;
+let sessionRefreshPromise: Promise<string> | null = null;
 
 /**
- * Reads the per-launch session token injected into index.html by the local ATLAS server:
- * `<meta name="atlas-token" content="..." />`
+ * Extracts and immediately scrubs `#atlas-bootstrap=<nonce>` (or `#<route>&atlas-bootstrap=<nonce>`)
+ * from `window.location.hash` via `history.replaceState` so the single-use nonce never lingers
+ * in browser history or the address bar (API-01).
+ */
+function consumeBootstrapNonceFromHash(): string | null {
+  if (typeof window === 'undefined' || !window.location?.hash) {
+    return null;
+  }
+  const rawHash = window.location.hash.replace(/^#/, '');
+  if (!rawHash) return null;
+  const parts = rawHash.split('&');
+  let nonce: string | null = null;
+  const remaining: string[] = [];
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    const key = eq >= 0 ? part.slice(0, eq) : part;
+    if (key === 'atlas-bootstrap' && eq >= 0) {
+      const val = decodeURIComponent(part.slice(eq + 1)).trim();
+      if (val) nonce = val;
+    } else if (part) {
+      remaining.push(part);
+    }
+  }
+  if (!nonce) return null;
+  try {
+    const cleanHash = remaining.length > 0 ? `#${remaining.join('&')}` : '';
+    const nextUrl = `${window.location.pathname}${window.location.search}${cleanHash}`;
+    window.history.replaceState(null, '', nextUrl);
+  } catch {
+    // ignore history API errors in restricted environments
+  }
+  return nonce;
+}
+
+/**
+ * Resets cached auth state (used by unit tests).
+ */
+export function resetAtlasAuthForTest(): void {
+  cachedToken = null;
+  bootstrapPromise = null;
+  sessionRefreshPromise = null;
+}
+
+/**
+ * Reads the per-launch session token from memory or `<meta name="atlas-token">`.
  */
 export function getAtlasToken(): string {
   if (cachedToken !== null) {
@@ -13,28 +58,188 @@ export function getAtlasToken(): string {
   }
   if (typeof document !== 'undefined') {
     const meta = document.querySelector<HTMLMetaElement>('meta[name="atlas-token"]');
-    cachedToken = meta?.content?.trim() ?? '';
-  } else {
-    cachedToken = '';
+    const content = meta?.content?.trim() ?? '';
+    if (content) {
+      cachedToken = content;
+      return cachedToken;
+    }
   }
-  return cachedToken;
+  return '';
+}
+
+/**
+ * Exchanges a single-use `#atlas-bootstrap=<nonce>` fragment via `POST /api/auth/bootstrap`
+ * (setting the `HttpOnly; SameSite=Strict` `atlas_session` cookie and caching the token in memory).
+ */
+export async function ensureAtlasBootstrap(): Promise<string> {
+  const nonce = consumeBootstrapNonceFromHash();
+  if (cachedToken) return cachedToken;
+
+  if (nonce) {
+    if (!bootstrapPromise) {
+      bootstrapPromise = (async () => {
+        try {
+          const res = await fetch('/api/auth/bootstrap', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nonce }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && typeof data.token === 'string' && data.token.trim()) {
+              const tok = data.token.trim();
+              cachedToken = tok;
+              return tok;
+            }
+          }
+        } catch {
+          // fall through to meta/session fallback
+        } finally {
+          bootstrapPromise = null;
+        }
+        return getAtlasToken();
+      })();
+    }
+    return bootstrapPromise;
+  }
+
+  if (bootstrapPromise) {
+    return bootstrapPromise;
+  }
+
+  return getAtlasToken();
+}
+
+function hasPendingBootstrap(): boolean {
+  if (bootstrapPromise) return true;
+  if (typeof window !== 'undefined' && window.location?.hash?.includes('atlas-bootstrap=')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Recovers the in-memory session token from an existing `HttpOnly` `atlas_session` cookie
+ * via `POST /api/auth/session` (used when `index.html` was cached without `<meta>` token).
+ */
+async function refreshTokenFromSessionCookie(): Promise<string> {
+  if (!sessionRefreshPromise) {
+    sessionRefreshPromise = (async () => {
+      try {
+        const res = await fetch('/api/auth/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && typeof data.token === 'string' && data.token.trim()) {
+            const tok = data.token.trim();
+            cachedToken = tok;
+            return tok;
+          }
+        }
+      } catch {
+        // ignore network errors
+      } finally {
+        sessionRefreshPromise = null;
+      }
+      return '';
+    })();
+  }
+  return sessionRefreshPromise;
 }
 
 /**
  * Shared same-origin fetch helper for all `/api/*` requests.
- * Automatically attaches `X-Atlas-Token` from the injected `<meta name="atlas-token">` tag.
+ * Awaits `#atlas-bootstrap` exchange if present, attaches `X-Atlas-Token`,
+ * and automatically recovers via `POST /api/auth/session` on a 401 if a valid
+ * `HttpOnly` `atlas_session` cookie is present (API-01).
  */
 export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
-  const headers = new Headers(init?.headers);
-  const token = getAtlasToken();
-  if (token) {
-    headers.set('X-Atlas-Token', token);
+  const buildHeaders = (tok: string) => {
+    const headers = new Headers(init?.headers);
+    if (tok) {
+      headers.set('X-Atlas-Token', tok);
+    }
+    return headers;
+  };
+
+  const executeWithToken = (tok: string): Promise<Response> => {
+    const firstPromise = fetch(input, {
+      ...init,
+      credentials: 'same-origin',
+      headers: buildHeaders(tok),
+    });
+    if (!tok && input.startsWith('/api/') && !input.startsWith('/api/auth/')) {
+      return firstPromise.then(async (res) => {
+        if (res && res.status === 401) {
+          const recovered = await refreshTokenFromSessionCookie();
+          if (recovered) {
+            return fetch(input, {
+              ...init,
+              credentials: 'same-origin',
+              headers: buildHeaders(recovered),
+            });
+          }
+        }
+        return res;
+      });
+    }
+    return firstPromise;
+  };
+
+  if (hasPendingBootstrap()) {
+    return ensureAtlasBootstrap().then((tok) => executeWithToken(tok));
   }
-  return fetch(input, {
-    ...init,
-    credentials: 'same-origin',
-    headers,
+
+  return executeWithToken(getAtlasToken());
+}
+
+export interface DangerPlanResponse {
+  plan_id: string;
+  expires_in_seconds: number;
+  challenge_code: string;
+  executable_count: number;
+  blocked_protected_count: number;
+  items: any[];
+}
+
+export async function planDangerDelete(paths: string[], reason?: string): Promise<DangerPlanResponse> {
+  const res = await apiFetch('/api/danger/plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths, reason }),
   });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data as DangerPlanResponse;
+}
+
+export async function executeDangerDelete(params: {
+  plan_id: string;
+  item_ids: string[];
+  challenge_code: string;
+  reason?: string;
+}): Promise<any> {
+  const res = await apiFetch('/api/danger/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      confirmed: true,
+      plan_id: params.plan_id,
+      item_ids: params.item_ids,
+      challenge_code: params.challenge_code,
+      reason: params.reason,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
 }
 
 export interface DatasetQueryParams {

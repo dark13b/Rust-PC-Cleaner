@@ -2,8 +2,8 @@ use crate::backend::{
     can_select_duplicate_copy, execute_recycle_preview, generate_ai_metadata_preview,
     ignore_dup_group, load_snapshot, persist_settings, preview_duplicate_group_recycle,
     preview_duplicate_groups_recycle, preview_recycle_paths, prune_cleaners_report,
-    run_cleaners_scan, run_full_storage_scan, toggle_ai_advisor, undo_session, undo_single_item,
-    AtlasSnapshot, LaunchConfig, RecyclePreview,
+    run_cleaners_scan, run_full_storage_scan, select_visible_cleaner_paths, toggle_ai_advisor,
+    undo_session, undo_single_item, AtlasSnapshot, LaunchConfig, RecyclePreview,
 };
 use crate::nav::{
     DismissModal, NavCleaners, NavDuplicates, NavHistory, NavOverview, NavSettings, NavStorage,
@@ -15,6 +15,17 @@ use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::AllCleanersReport;
 use gpui::{div, prelude::*, px, Context, FocusHandle, SharedString, Window};
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("Unexpected background error: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("Unexpected background error: {s}")
+    } else {
+        "Unexpected background panic — state unlocked safely.".to_string()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct StatusNotice {
@@ -33,6 +44,12 @@ pub struct AtlasDesktopApp {
     pub selected_cleaner_paths: HashSet<String>,
     /// Selected paths per duplicate group hash (strictly enforced to keep >= 1 copy).
     pub selected_dup_paths: HashMap<String, HashSet<String>>,
+    /// Folder path inspected via Storage Explorer Treemap click (read-only, UI-08).
+    pub inspected_folder_path: Option<String>,
+    /// Cleaner categories expanded past `CLEANER_INITIAL_LIMIT` (UI-06).
+    pub cleaners_expanded_cats: HashSet<String>,
+    /// History sessions expanded past the initial 10 items (UI-10).
+    pub history_expanded_sessions: HashSet<String>,
     pub pending_preview: Option<RecyclePreview>,
     pub ai_metadata_preview: Option<MetadataPreview>,
     pub busy_label: Option<SharedString>,
@@ -46,24 +63,79 @@ impl AtlasDesktopApp {
         } else {
             NavTab::Overview
         };
-        let snapshot = load_snapshot(&config.data_dir, config.server_url.as_deref());
         let focus_handle = cx.focus_handle();
+        let data_dir = config.data_dir.clone();
+        let server_url = config.server_url.clone();
+
+        // Offload startup snapshot + loopback probe off the GPUI UI thread (UI-11)
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        load_snapshot(&data_dir, server_url.as_deref())
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_label = None;
+                match outcome {
+                    Ok(fresh) => {
+                        app.snapshot = fresh;
+                    }
+                    Err(panic_err) => {
+                        app.set_notice(true, format_panic_payload(panic_err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
 
         Self {
             config,
             focus_handle,
             active_tab: initial_tab,
             high_contrast: false,
-            snapshot,
+            snapshot: AtlasSnapshot::empty(),
             cleaners_report: None,
             selected_storage_paths: HashSet::new(),
             selected_cleaner_paths: HashSet::new(),
             selected_dup_paths: HashMap::new(),
+            inspected_folder_path: None,
+            cleaners_expanded_cats: HashSet::new(),
+            history_expanded_sessions: HashSet::new(),
             pending_preview: None,
             ai_metadata_preview: None,
-            busy_label: None,
+            busy_label: Some("Loading ATLAS datasets...".into()),
             notice: None,
         }
+    }
+
+    pub fn clear_stale_selections_on_reload(&mut self) {
+        self.selected_storage_paths.clear();
+        self.selected_dup_paths.clear();
+        self.pending_preview = None;
+        self.inspected_folder_path = None;
+    }
+
+    pub fn inspect_storage_folder(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.inspected_folder_path = path;
+        cx.notify();
+    }
+
+    pub fn toggle_cleaner_category_expanded(&mut self, cleaner: &str, cx: &mut Context<Self>) {
+        if !self.cleaners_expanded_cats.remove(cleaner) {
+            self.cleaners_expanded_cats.insert(cleaner.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_history_session_expanded(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.history_expanded_sessions.remove(session_id) {
+            self.history_expanded_sessions.insert(session_id.to_string());
+        }
+        cx.notify();
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -103,14 +175,26 @@ impl AtlasDesktopApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let fresh = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move { load_snapshot(&data_dir, server_url.as_deref()) })
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        load_snapshot(&data_dir, server_url.as_deref())
+                    }))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.snapshot = fresh;
                 app.busy_label = None;
-                app.set_notice(false, "Reloaded latest ATLAS datasets.");
+                match outcome {
+                    Ok(fresh) => {
+                        app.snapshot = fresh;
+                        app.clear_stale_selections_on_reload();
+                        app.set_notice(false, "Reloaded latest ATLAS datasets.");
+                    }
+                    Err(panic_err) => {
+                        app.set_notice(true, format_panic_payload(panic_err));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -130,17 +214,27 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = run_full_storage_scan(&data_dir);
-                    let snap = load_snapshot(&data_dir, server_url.as_deref());
-                    (res, snap)
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let res = run_full_storage_scan(&data_dir);
+                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        (res, snap)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.snapshot = outcome.1;
-                match outcome.0 {
-                    Ok(msg) => app.set_notice(false, msg),
-                    Err(err) => app.set_notice(true, err),
+                match outcome {
+                    Ok((res, snap)) => {
+                        app.snapshot = snap;
+                        app.clear_stale_selections_on_reload();
+                        match res {
+                            Ok(msg) => app.set_notice(false, msg),
+                            Err(err) => app.set_notice(true, err),
+                        }
+                    }
+                    Err(panic_err) => {
+                        app.set_notice(true, format_panic_payload(panic_err));
+                    }
                 }
                 cx.notify();
             });
@@ -156,30 +250,37 @@ impl AtlasDesktopApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let report = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move { run_cleaners_scan() })
+                .spawn(async move { catch_unwind(AssertUnwindSafe(run_cleaners_scan)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.selected_cleaner_paths.clear();
-                for cat in &report.reports {
-                    for item in &cat.items {
-                        if item.preselected
-                            && !item.info_only
-                            && !item.requires_admin
-                            && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
-                        {
-                            app.selected_cleaner_paths.insert(item.path.clone());
-                        }
+                match outcome {
+                    Ok(Ok(report)) => {
+                        app.cleaners_expanded_cats.clear();
+                        // Only preselect visible rendered safe items (UI-06), never hidden rows >15 or blocked items
+                        app.selected_cleaner_paths = select_visible_cleaner_paths(
+                            &report,
+                            &app.cleaners_expanded_cats,
+                            true,
+                        );
+                        let summary = format!(
+                            "Cleaners scan found {} items ({:.1} MB reclaimable); {} visible safe item(s) preselected.",
+                            report.total_items,
+                            report.total_cleanable_mb,
+                            app.selected_cleaner_paths.len()
+                        );
+                        app.cleaners_report = Some(report);
+                        app.set_notice(false, summary);
+                    }
+                    Ok(Err(err)) => {
+                        app.set_notice(true, format!("Cleaners scan failed: {err}"));
+                    }
+                    Err(panic_err) => {
+                        app.set_notice(true, format_panic_payload(panic_err));
                     }
                 }
-                let summary = format!(
-                    "Cleaners scan found {} items ({:.1} MB reclaimable).",
-                    report.total_items, report.total_cleanable_mb
-                );
-                app.cleaners_report = Some(report);
-                app.set_notice(false, summary);
                 cx.notify();
             });
         })
@@ -192,17 +293,53 @@ impl AtlasDesktopApp {
         source_label: &str,
         cx: &mut Context<Self>,
     ) {
-        match preview_recycle_paths(&self.config.data_dir, &paths, source_label) {
-            Ok(preview) => {
-                self.pending_preview = Some(preview);
-                self.notice = None;
-            }
-            Err(e) => self.set_notice(true, e),
+        if self.busy_label.is_some() {
+            self.set_notice(
+                true,
+                "Another operation is currently in progress. Wait for it to finish before previewing.",
+            );
+            cx.notify();
+            return;
         }
+        self.busy_label = Some("Building dry-run safety preview...".into());
+        let data_dir = self.config.data_dir.clone();
+        let label = source_label.to_string();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        preview_recycle_paths(&data_dir, &paths, &label)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_label = None;
+                match outcome {
+                    Ok(Ok(preview)) => {
+                        app.pending_preview = Some(preview);
+                        app.notice = None;
+                    }
+                    Ok(Err(e)) => app.set_notice(true, e),
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_duplicate_dry_run(&mut self, group_hash: &str, cx: &mut Context<Self>) {
+        if self.busy_label.is_some() {
+            self.set_notice(
+                true,
+                "Another operation is currently in progress. Wait for it to finish before previewing.",
+            );
+            cx.notify();
+            return;
+        }
         let selected: Vec<String> = self
             .selected_dup_paths
             .get(group_hash)
@@ -216,29 +353,82 @@ impl AtlasDesktopApp {
             cx.notify();
             return;
         }
-        match preview_duplicate_group_recycle(&self.config.data_dir, group_hash, &selected) {
-            Ok(preview) => {
-                self.pending_preview = Some(preview);
-                self.notice = None;
-            }
-            Err(e) => self.set_notice(true, e),
-        }
+        self.busy_label = Some("Verifying duplicate safety guard...".into());
+        let data_dir = self.config.data_dir.clone();
+        let hash = group_hash.to_string();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        preview_duplicate_group_recycle(&data_dir, &hash, &selected)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_label = None;
+                match outcome {
+                    Ok(Ok(preview)) => {
+                        app.pending_preview = Some(preview);
+                        app.notice = None;
+                    }
+                    Ok(Err(e)) => app.set_notice(true, e),
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_all_duplicates_dry_run(&mut self, cx: &mut Context<Self>) {
-        match preview_duplicate_groups_recycle(&self.config.data_dir, &self.selected_dup_paths) {
-            Ok(preview) => {
-                self.pending_preview = Some(preview);
-                self.notice = None;
-            }
-            Err(e) => self.set_notice(true, e),
+        if self.busy_label.is_some() {
+            self.set_notice(
+                true,
+                "Another operation is currently in progress. Wait for it to finish before previewing.",
+            );
+            cx.notify();
+            return;
         }
+        self.busy_label = Some("Verifying duplicate selection safety guard...".into());
+        let data_dir = self.config.data_dir.clone();
+        let selections = self.selected_dup_paths.clone();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        preview_duplicate_groups_recycle(&data_dir, &selections)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_label = None;
+                match outcome {
+                    Ok(Ok(preview)) => {
+                        app.pending_preview = Some(preview);
+                        app.notice = None;
+                    }
+                    Ok(Err(e)) => app.set_notice(true, e),
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn confirm_pending_recycle(&mut self, cx: &mut Context<Self>) {
         if self.busy_label.is_some() {
+            self.set_notice(
+                true,
+                "Another operation is currently in progress. Wait for it to finish first.",
+            );
+            cx.notify();
             return;
         }
         let Some(preview) = self.pending_preview.take() else {
@@ -253,37 +443,46 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = execute_recycle_preview(&data_dir, &preview);
-                    let snap = load_snapshot(&data_dir, server_url.as_deref());
-                    (res, snap)
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let res = execute_recycle_preview(&data_dir, &preview);
+                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        (res, snap)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.snapshot = outcome.1;
-                match outcome.0 {
-                    Ok(exec) => {
-                        let recycled_lower: HashSet<String> = exec
-                            .succeeded_paths
-                            .iter()
-                            .map(|p| p.trim().to_ascii_lowercase())
-                            .collect();
-                        app.selected_storage_paths
-                            .retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
-                        app.selected_cleaner_paths
-                            .retain(|p| !recycled_lower.contains(&p.trim().to_ascii_lowercase()));
-                        for paths in app.selected_dup_paths.values_mut() {
-                            paths.retain(|p| {
-                                !recycled_lower.contains(&p.trim().to_ascii_lowercase())
-                            });
+                match outcome {
+                    Ok((res, snap)) => {
+                        app.snapshot = snap;
+                        match res {
+                            Ok(exec) => {
+                                let recycled_lower: HashSet<String> = exec
+                                    .succeeded_paths
+                                    .iter()
+                                    .map(|p| p.trim().to_ascii_lowercase())
+                                    .collect();
+                                app.selected_storage_paths.retain(|p| {
+                                    !recycled_lower.contains(&p.trim().to_ascii_lowercase())
+                                });
+                                app.selected_cleaner_paths.retain(|p| {
+                                    !recycled_lower.contains(&p.trim().to_ascii_lowercase())
+                                });
+                                for paths in app.selected_dup_paths.values_mut() {
+                                    paths.retain(|p| {
+                                        !recycled_lower.contains(&p.trim().to_ascii_lowercase())
+                                    });
+                                }
+                                app.selected_dup_paths.retain(|_, paths| !paths.is_empty());
+                                if let Some(report) = app.cleaners_report.as_mut() {
+                                    prune_cleaners_report(report, &exec.succeeded_paths);
+                                }
+                                app.set_notice(exec.sync_warning.is_some(), exec.summary_message);
+                            }
+                            Err(err) => app.set_notice(true, err),
                         }
-                        app.selected_dup_paths.retain(|_, paths| !paths.is_empty());
-                        if let Some(report) = app.cleaners_report.as_mut() {
-                            prune_cleaners_report(report, &exec.succeeded_paths);
-                        }
-                        app.set_notice(false, exec.summary_message);
                     }
-                    Err(err) => app.set_notice(true, err),
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
                 }
                 cx.notify();
             });
@@ -372,17 +571,8 @@ impl AtlasDesktopApp {
     pub fn select_all_safe_cleaners(&mut self, cx: &mut Context<Self>) {
         self.selected_cleaner_paths.clear();
         if let Some(report) = &self.cleaners_report {
-            for cat in &report.reports {
-                for item in &cat.items {
-                    if item.risk == "safe"
-                        && !item.info_only
-                        && !item.requires_admin
-                        && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
-                    {
-                        self.selected_cleaner_paths.insert(item.path.clone());
-                    }
-                }
-            }
+            self.selected_cleaner_paths =
+                select_visible_cleaner_paths(report, &self.cleaners_expanded_cats, false);
         }
         cx.notify();
     }
@@ -454,23 +644,30 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = undo_session(&data_dir, &session_id);
-                    let snap = load_snapshot(&data_dir, server_url.as_deref());
-                    (res, snap)
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let res = undo_session(&data_dir, &session_id);
+                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        (res, snap)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.snapshot = outcome.1;
-                match outcome.0 {
-                    Ok(summary) => app.set_notice(
-                        false,
-                        format!(
-                            "Undo complete: {} restored, {} failed.",
-                            summary.restored_count, summary.failed_count
-                        ),
-                    ),
-                    Err(e) => app.set_notice(true, e),
+                match outcome {
+                    Ok((res, snap)) => {
+                        app.snapshot = snap;
+                        match res {
+                            Ok(summary) => app.set_notice(
+                                false,
+                                format!(
+                                    "Undo complete: {} restored, {} failed.",
+                                    summary.restored_count, summary.failed_count
+                                ),
+                            ),
+                            Err(e) => app.set_notice(true, e),
+                        }
+                    }
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
                 }
                 cx.notify();
             });
@@ -491,23 +688,30 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = undo_single_item(&data_dir, &item_id);
-                    let snap = load_snapshot(&data_dir, server_url.as_deref());
-                    (res, snap)
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let res = undo_single_item(&data_dir, &item_id);
+                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        (res, snap)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.snapshot = outcome.1;
-                match outcome.0 {
-                    Ok(summary) => app.set_notice(
-                        false,
-                        format!(
-                            "Item restore: {} restored, {} failed.",
-                            summary.restored_count, summary.failed_count
-                        ),
-                    ),
-                    Err(e) => app.set_notice(true, e),
+                match outcome {
+                    Ok((res, snap)) => {
+                        app.snapshot = snap;
+                        match res {
+                            Ok(summary) => app.set_notice(
+                                false,
+                                format!(
+                                    "Item restore: {} restored, {} failed.",
+                                    summary.restored_count, summary.failed_count
+                                ),
+                            ),
+                            Err(e) => app.set_notice(true, e),
+                        }
+                    }
+                    Err(panic_err) => app.set_notice(true, format_panic_payload(panic_err)),
                 }
                 cx.notify();
             });
@@ -676,7 +880,29 @@ impl Render for AtlasDesktopApp {
                     ),
             )
             .when_some(self.pending_preview.clone(), |el, preview| {
-                el.child(views::render_dry_run_modal(preview, palette, cx))
+                el.child(views::render_dry_run_modal(
+                    preview,
+                    self.busy_label.is_some(),
+                    palette,
+                    cx,
+                ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_panic_payload_handles_str_string_and_unknown() {
+        let msg_str = format_panic_payload(Box::new("scanner boom"));
+        assert!(msg_str.contains("scanner boom"));
+
+        let msg_owned = format_panic_payload(Box::new(String::from("owned boom")));
+        assert!(msg_owned.contains("owned boom"));
+
+        let msg_other = format_panic_payload(Box::new(42usize));
+        assert!(msg_other.contains("unlocked safely"));
     }
 }

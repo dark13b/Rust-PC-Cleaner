@@ -1,8 +1,12 @@
 use super::{BootDurationInfo, CREATE_NO_WINDOW};
+use crate::platform::resolve_system32_exe;
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+const WEVTUTIL_TIMEOUT: Duration = Duration::from_secs(10);
 // ============================================================================
 // Event Log (read-only) boot duration & startup impact parsing
 // ============================================================================
@@ -93,18 +97,18 @@ pub fn parse_startup_degradation_xml(xml: &str) -> HashMap<String, u64> {
 
 fn run_wevtutil_query(query: &str, count: usize) -> Result<String, String> {
     let count_arg = format!("/c:{}", count);
-    let out = Command::new("wevtutil")
-        .args([
-            "qe",
-            "Microsoft-Windows-Diagnostics-Performance/Operational",
-            query,
-            &count_arg,
-            "/rd:true",
-            "/f:xml",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("wevtutil unavailable: {}", e))?;
+    let mut cmd = Command::new(resolve_system32_exe("wevtutil.exe"));
+    cmd.args([
+        "qe",
+        "Microsoft-Windows-Diagnostics-Performance/Operational",
+        query,
+        &count_arg,
+        "/rd:true",
+        "/f:xml",
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    let out = crate::project_guard::run_command_with_timeout(&mut cmd, WEVTUTIL_TIMEOUT)
+        .ok_or_else(|| "wevtutil timed out or unavailable".to_string())?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {

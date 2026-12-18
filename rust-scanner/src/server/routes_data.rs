@@ -500,110 +500,118 @@ pub(super) async fn api_data(
 
     let st = Arc::clone(&state);
     let clean_for_load = clean.clone();
-    let loaded = tokio::task::spawn_blocking(move || load_dataset_cached(&st, &clean_for_load))
-        .await
-        .ok()
-        .flatten();
+    let result = tokio::task::spawn_blocking(move || {
+        let Some(data) = load_dataset_cached(&st, &clean_for_load) else {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Dataset not yet generated"}),
+            );
+        };
 
-    let Some(data) = loaded else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Dataset not yet generated"})),
-        );
-    };
-
-    if !query.has_query_params() {
-        return (StatusCode::OK, Json((*data).clone()));
-    }
-
-    let (section_name, mut items) =
-        resolve_dataset_array_field(&clean, &data, query.section.as_deref());
-
-    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let q_lower = q.to_lowercase();
-        items.retain(|it| item_matches_query(it, &q_lower));
-    }
-
-    if let Some(min_mb) = query.min_mb.filter(|v| v.is_finite() && *v > 0.0) {
-        items.retain(|it| extract_item_size_mb(it) >= min_mb);
-    }
-
-    if let Some(ext) = query
-        .ext
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches('.'))
-        .filter(|s| !s.is_empty())
-    {
-        items.retain(|it| item_matches_ext(it, ext));
-    }
-
-    if let Some(sort) = query
-        .sort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match sort.to_lowercase().as_str() {
-            "size" | "size_desc" => items.sort_by(|a, b| {
-                extract_item_size_mb(b)
-                    .partial_cmp(&extract_item_size_mb(a))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            "size_asc" => items.sort_by(|a, b| {
-                extract_item_size_mb(a)
-                    .partial_cmp(&extract_item_size_mb(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            "name" | "name_asc" => items.sort_by_key(extract_item_name),
-            "name_desc" => items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry))),
-            "age" | "age_desc" => items.sort_by(|a, b| {
-                b.get("age_days")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0)
-                    .cmp(&a.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
-            }),
-            "age_asc" => items.sort_by(|a, b| {
-                a.get("age_days")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0)
-                    .cmp(&b.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
-            }),
-            "mtime_desc" => items.sort_by(|a, b| {
-                b.get("mtime")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .cmp(a.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
-            }),
-            "mtime_asc" => items.sort_by(|a, b| {
-                a.get("mtime")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .cmp(b.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
-            }),
-            _ => {}
+        if !query.has_query_params() {
+            return (StatusCode::OK, (*data).clone());
         }
+
+        let (section_name, mut items) =
+            resolve_dataset_array_field(&clean_for_load, &data, query.section.as_deref());
+
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let q_lower = q.to_lowercase();
+            items.retain(|it| item_matches_query(it, &q_lower));
+        }
+
+        if let Some(min_mb) = query.min_mb.filter(|v| v.is_finite() && *v > 0.0) {
+            items.retain(|it| extract_item_size_mb(it) >= min_mb);
+        }
+
+        if let Some(ext) = query
+            .ext
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('.'))
+            .filter(|s| !s.is_empty())
+        {
+            items.retain(|it| item_matches_ext(it, ext));
+        }
+
+        if let Some(sort) = query
+            .sort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match sort.to_lowercase().as_str() {
+                "size" | "size_desc" => items.sort_by(|a, b| {
+                    extract_item_size_mb(b)
+                        .partial_cmp(&extract_item_size_mb(a))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "size_asc" => items.sort_by(|a, b| {
+                    extract_item_size_mb(a)
+                        .partial_cmp(&extract_item_size_mb(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "name" | "name_asc" => items.sort_by_key(extract_item_name),
+                "name_desc" => {
+                    items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry)))
+                }
+                "age" | "age_desc" => items.sort_by(|a, b| {
+                    b.get("age_days")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .cmp(&a.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+                }),
+                "age_asc" => items.sort_by(|a, b| {
+                    a.get("age_days")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .cmp(&b.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+                }),
+                "mtime_desc" => items.sort_by(|a, b| {
+                    b.get("mtime")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .cmp(a.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+                }),
+                "mtime_asc" => items.sort_by(|a, b| {
+                    a.get("mtime")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .cmp(b.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+                }),
+                _ => {}
+            }
+        }
+
+        let total = items.len();
+        let offset = query.offset.unwrap_or(0);
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset.saturating_add(page.len()) < total;
+
+        (
+            StatusCode::OK,
+            json!({
+                "dataset": clean_for_load,
+                "section": section_name,
+                "generated_at": data.get("generated_at").cloned().unwrap_or(Value::Null),
+                "summary": data.get("summary").cloned().unwrap_or(Value::Null),
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "items": page,
+            }),
+        )
+    })
+    .await;
+
+    match result {
+        Ok((status, body)) => (status, Json(body)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to query dataset"})),
+        ),
     }
-
-    let total = items.len();
-    let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
-    let has_more = offset.saturating_add(page.len()) < total;
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dataset": clean,
-            "section": section_name,
-            "generated_at": data.get("generated_at").cloned().unwrap_or(Value::Null),
-            "summary": data.get("summary").cloned().unwrap_or(Value::Null),
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": has_more,
-            "items": page,
-        })),
-    )
 }
 
 #[derive(Deserialize)]
@@ -616,13 +624,12 @@ pub(super) async fn api_index_children(
     State(state): State<Arc<AppState>>,
     Query(query): Query<IndexChildrenQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let target = query.path.trim().to_string();
-    if target.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Missing path query parameter"})),
-        );
-    }
+    let target = match super::validate_local_fs_path(&query.path) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let st = Arc::clone(&state);
 
@@ -777,7 +784,10 @@ pub(super) async fn api_rescan_trigger(
         );
     }
 
-    let settings = load_settings(&state.data_dir);
+    let data_dir_for_settings = state.data_dir.clone();
+    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir_for_settings))
+        .await
+        .unwrap_or_default();
     let run_full_all = should_run_full_rescan_all(settings.advanced_mode, query.full);
     let scope = if cat == "all" && !run_full_all {
         "simple"
@@ -807,9 +817,39 @@ pub(super) async fn api_rescan_trigger(
         )];
     }
 
+    struct ScanStateGuard {
+        state: Arc<AppState>,
+        disarmed: bool,
+    }
+
+    impl Drop for ScanStateGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let mut st = self
+                    .state
+                    .scan_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.log_tail
+                    .push("[ERROR] Rescan task aborted unexpectedly.".to_string());
+                if st.log_tail.len() > 40 {
+                    let drain = st.log_tail.len() - 40;
+                    st.log_tail.drain(0..drain);
+                }
+                st.running = false;
+                st.finished_at = Some(unix_now_f64());
+                st.last_exit_code = Some(1);
+            }
+        }
+    }
+
     let bg_state = Arc::clone(&state);
     let bg_cat = cat.clone();
     tokio::task::spawn_blocking(move || {
+        let mut guard = ScanStateGuard {
+            state: Arc::clone(&bg_state),
+            disarmed: false,
+        };
         let push_log = |msg: String| {
             let mut st = bg_state
                 .scan_state
@@ -872,6 +912,7 @@ pub(super) async fn api_rescan_trigger(
         st.running = false;
         st.finished_at = Some(unix_now_f64());
         st.last_exit_code = Some(rc);
+        guard.disarmed = true;
     });
 
     (

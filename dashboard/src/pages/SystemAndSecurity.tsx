@@ -52,7 +52,7 @@ export function ApplicationsPage({ bundle }: CommonProps) {
               <div key={ov.category} className="rounded-xl border border-slate-100 bg-slate-50/60 p-3 text-xs">
                 <div className="font-semibold text-slate-900 mb-1.5">{ov.category} ({ov.count})</div>
                 <div className="flex flex-wrap gap-1">
-                  {ov.apps.map((n: string) => <Badge key={n} tone="neutral">{n}</Badge>)}
+                  {(ov.apps || []).map((n: string) => <Badge key={n} tone="neutral">{n}</Badge>)}
                 </div>
               </div>
             ))}

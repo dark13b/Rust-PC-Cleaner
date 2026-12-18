@@ -311,7 +311,24 @@ pub(super) fn parse_thresholds(prompt: &str) -> Result<(Threshold, Threshold), S
         && tokens.iter().any(|token| {
             matches!(
                 *token,
-                "not" | "except" | "or" | "between" | "إلا" | "ليس" | "أو" | "بين"
+                "not"
+                    | "don't"
+                    | "dont"
+                    | "doesn't"
+                    | "doesnt"
+                    | "never"
+                    | "without"
+                    | "exclude"
+                    | "keep"
+                    | "skip"
+                    | "except"
+                    | "or"
+                    | "between"
+                    | "إلا"
+                    | "ليس"
+                    | "لا"
+                    | "أو"
+                    | "بين"
             )
         })
     {
@@ -373,14 +390,82 @@ pub fn extract_extension_filters(prompt: &str) -> Vec<String> {
     exts
 }
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
+fn is_latin_or_ascii_word(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, 'ä' | 'ö' | 'ü' | 'ß' | 'é' | 'í' | 'á' | 'ó' | 'ú' | 'ı' | 'ş' | 'ç' | 'ğ' | ' ' | '-' | '\''))
+}
+
+/// Checks whether `needle` appears in `haystack` respecting word boundaries for Latin/ASCII
+/// tokens (preventing `"ai"` matching `"daily"`/`"email"`/`"main"` or `"sil"` matching `"silent"`).
+/// When `exact_end` is true, requires both leading and trailing word boundaries; otherwise requires
+/// a leading word boundary so inflected stems (`"duplikat"` -> `"duplikate"`, `"temporal"` -> `"temporales"`) still match.
+fn contains_word_aware(haystack: &str, needle: &str, exact_end: bool) -> bool {
+    if !is_latin_or_ascii_word(needle) {
+        return haystack.contains(needle);
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = !exact_end
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_any_word(haystack: &str, exact: &[&str], stems: &[&str]) -> bool {
+    exact
+        .iter()
+        .any(|n| contains_word_aware(haystack, n, true))
+        || stems
+            .iter()
+            .any(|n| contains_word_aware(haystack, n, false))
+}
+
+fn prompt_has_negation(pl: &str) -> bool {
+    contains_any_word(
+        pl,
+        &[
+            "don't",
+            "dont",
+            "do not",
+            "doesn't",
+            "doesnt",
+            "never",
+            "not",
+            "without",
+            "exclude",
+            "keep",
+            "skip",
+            "no delete",
+            "no clean",
+        ],
+        &["لا تحذف", "لا تمسح", "لا تنظف", "لا تزيل"],
+    )
 }
 
 pub fn prompt_wants_mutation(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    if prompt_has_negation(&pl) {
+        return false;
+    }
+    contains_any_word(
         &pl,
+        &[
+            // Short exact words (must not match substrings like "silent", "silver")
+            "sil",
+        ],
         &[
             // English
             "delete",
@@ -426,7 +511,6 @@ pub fn prompt_wants_mutation(prompt: &str) -> bool {
             "删掉",
             "清空",
             // Turkish
-            "sil",
             "temizle",
             "kaldır",
             "kaldir",
@@ -452,11 +536,11 @@ pub fn prompt_wants_mutation(prompt: &str) -> bool {
 
 pub fn prompt_mentions_duplicates(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &["dup", "dups"],
         &[
             "duplicate",
-            "dup",
             "مكرر",
             "المكررة",
             "duplikat",
@@ -473,8 +557,9 @@ pub fn prompt_mentions_duplicates(prompt: &str) -> bool {
 
 pub fn prompt_mentions_cache(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &[],
         &[
             "cache",
             "كاش",
@@ -492,12 +577,10 @@ pub fn prompt_mentions_cache(prompt: &str) -> bool {
 
 pub fn prompt_mentions_temp(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &["temp", "temps", "temporary", "tmp", "dump", "dumps"],
         &[
-            "temp",
-            "tmp",
-            "dump",
             "مؤقت",
             "مؤقتة",
             "temporär",
@@ -514,8 +597,9 @@ pub fn prompt_mentions_temp(prompt: &str) -> bool {
 
 pub fn prompt_mentions_downloads(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &[],
         &[
             "download",
             "تنزيل",
@@ -531,8 +615,9 @@ pub fn prompt_mentions_downloads(prompt: &str) -> bool {
 
 pub fn prompt_mentions_worktrees(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &[],
         &[
             "worktree",
             "شجرة عمل",
@@ -549,8 +634,9 @@ pub fn prompt_mentions_worktrees(prompt: &str) -> bool {
 
 pub fn prompt_mentions_branches(prompt: &str) -> bool {
     let pl = prompt.to_lowercase();
-    contains_any(
+    contains_any_word(
         &pl,
+        &["dal", "dallar"],
         &[
             "branch",
             "branches",
@@ -563,8 +649,6 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
             "rama",
             "ramas",
             "分支",
-            "dal",
-            "dallar",
             "ブランチ",
             "브랜치",
         ],
@@ -572,8 +656,9 @@ pub fn prompt_mentions_branches(prompt: &str) -> bool {
 }
 
 pub(super) fn prompt_mentions_video(pl: &str) -> bool {
-    contains_any(
+    contains_any_word(
         pl,
+        &[],
         &[
             "video",
             "فيديو",
@@ -587,8 +672,9 @@ pub(super) fn prompt_mentions_video(pl: &str) -> bool {
 }
 
 pub(super) fn prompt_mentions_image(pl: &str) -> bool {
-    contains_any(
+    contains_any_word(
         pl,
+        &[],
         &[
             "image",
             "photo",
@@ -608,10 +694,10 @@ pub(super) fn prompt_mentions_image(pl: &str) -> bool {
 }
 
 pub(super) fn prompt_mentions_ai_models(pl: &str) -> bool {
-    contains_any(
+    contains_any_word(
         pl,
+        &["ai"],
         &[
-            "ai",
             "model",
             "hugging",
             "ollama",

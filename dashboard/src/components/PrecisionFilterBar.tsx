@@ -37,10 +37,116 @@ export const EMPTY_PRECISION_FILTER: PrecisionFilterState = {
 };
 
 const MAX_PATTERN_LEN = 128;
+const MAX_MATCH_INPUT_LEN = 4096;
 
 /**
- * Compiles a safe linear-time matcher (glob or bounded regex) that rejects
- * ReDoS-prone constructs like nested quantifiers `(a+)+` or backreferences (#65).
+ * Structural static analyzer that rejects ReDoS-prone regex constructs at ANY
+ * parenthesis nesting depth:
+ *  - Quantified groups containing inner quantifiers (`(a+)+`, `((a)+)+`, `(a{1,5})+`)
+ *  - Quantified groups containing alternation (`(a|aa)+`, `(a|b)*`)
+ *  - Backreferences (`\1`–`\9`) and lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`)
+ *  - Excessive bounded quantifiers (`{n,m}` > 100) or adjacent wildcards (`.*.*`, `.+.+`)
+ */
+function detectUnsafeRegex(pattern: string): string | null {
+  if (/\\[1-9]/.test(pattern)) {
+    return 'Unsafe regex rejected (backreferences disabled to prevent ReDoS)';
+  }
+  if (/\(\?[=!<]/.test(pattern)) {
+    return 'Unsafe regex rejected (lookarounds disabled to prevent ReDoS)';
+  }
+  if (/(?:\.\*|\.\+){2,}/.test(pattern)) {
+    return 'Unsafe regex rejected (adjacent wildcards disabled to prevent ReDoS)';
+  }
+
+  interface Frame {
+    hasQuantifier: boolean;
+    hasAlternation: boolean;
+  }
+  const stack: Frame[] = [];
+  let inCharClass = false;
+
+  const isQuantifierAt = (idx: number): { isQuant: boolean; end: number; huge: boolean } => {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return { isQuant: true, end: idx, huge: false };
+    if (ch === '?') return { isQuant: true, end: idx, huge: false };
+    if (ch === '{') {
+      const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m) {
+        const min = Number(m[1]);
+        const max = m[2] === undefined ? min : m[2] === '' ? Infinity : Number(m[2]);
+        const huge = min > 100 || (Number.isFinite(max) && max > 100);
+        return { isQuant: true, end: idx + m[0].length - 1, huge };
+      }
+    }
+    return { isQuant: false, end: idx, huge: false };
+  };
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === '|') {
+      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop();
+      if (!frame) continue;
+      const q = isQuantifierAt(i + 1);
+      if (q.huge) {
+        return 'Unsafe regex rejected (excessive quantifier bound disabled to prevent ReDoS)';
+      }
+      if (q.isQuant) {
+        if (frame.hasQuantifier || frame.hasAlternation) {
+          return 'Unsafe regex rejected (nested quantifiers or quantified alternation disabled to prevent ReDoS)';
+        }
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasQuantifier = true;
+        }
+        i = q.end;
+      } else if (stack.length > 0) {
+        if (frame.hasQuantifier) stack[stack.length - 1].hasQuantifier = true;
+        if (frame.hasAlternation) stack[stack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+    const q = isQuantifierAt(i);
+    if (q.huge) {
+      return 'Unsafe regex rejected (excessive quantifier bound disabled to prevent ReDoS)';
+    }
+    if (q.isQuant) {
+      // Check immediately chained quantifiers like a++ or a*+
+      const nextCh = pattern[q.end + 1];
+      if (nextCh === '+' || nextCh === '*' || nextCh === '{') {
+        return 'Unsafe regex rejected (chained quantifiers disabled to prevent ReDoS)';
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      i = q.end;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compiles a safe linear-time matcher (glob or structurally validated regex) that rejects
+ * ReDoS-prone constructs like nested quantifiers (`(a+)+`, `((a)+)+`, `(a{1,5})+`),
+ * quantified alternation (`(a|aa)+`), lookarounds, or backreferences (#65).
  */
 export function compileSafePattern(
   raw: string,
@@ -58,27 +164,20 @@ export function compileSafePattern(
     const regexStr = escaped.replace(/\*+/g, '[^]*?').replace(/\?/g, '.');
     try {
       const re = new RegExp(regexStr, 'i');
-      return { matcher: (s: string) => re.test(s), error: null };
+      return { matcher: (s: string) => re.test(s.slice(0, MAX_MATCH_INPUT_LEN)), error: null };
     } catch {
       return { matcher: null, error: 'Invalid glob pattern' };
     }
   }
 
-  // ReDoS safety check: reject nested quantifiers, lookbehinds, and backreferences
-  if (
-    /(\([^)]*[+*][^)]*\))[+*{]/.test(trimmed) ||
-    /\\[1-9]/.test(trimmed) ||
-    /\(\?</.test(trimmed)
-  ) {
-    return {
-      matcher: null,
-      error: 'Unsafe regex rejected (nested quantifiers/backreferences disabled to prevent ReDoS)',
-    };
+  const unsafeErr = detectUnsafeRegex(trimmed);
+  if (unsafeErr) {
+    return { matcher: null, error: unsafeErr };
   }
 
   try {
     const re = new RegExp(trimmed, 'i');
-    return { matcher: (s: string) => re.test(s), error: null };
+    return { matcher: (s: string) => re.test(s.slice(0, MAX_MATCH_INPUT_LEN)), error: null };
   } catch {
     return { matcher: null, error: 'Invalid regular expression' };
   }

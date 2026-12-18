@@ -415,7 +415,7 @@ pub fn reconstruct_paths(root_path: &str, records: &[MftRawRecord]) -> HashMap<u
         let mut cur = rec.frn;
         let mut base_path: Option<String> = None;
 
-        for _ in 0..256 {
+        for _ in 0..1024 {
             if let Some(p) = resolved.get(&cur) {
                 base_path = Some(p.clone());
                 break;
@@ -451,16 +451,30 @@ pub fn reconstruct_paths(root_path: &str, records: &[MftRawRecord]) -> HashMap<u
     resolved
 }
 
+fn long_path_for_win32(path: &Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if s.len() >= 248 && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\") {
+        if let Some(unc) = s.strip_prefix(r"\\") {
+            std::path::PathBuf::from(format!(r"\\?\UNC\{}", unc))
+        } else {
+            std::path::PathBuf::from(format!(r"\\?\{}", s))
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Resolves allocated size (via `GetCompressedFileSizeW`), mtime, and ctime for a file path.
-/// NEVER opens cloud placeholders or reparse points.
+/// NEVER opens cloud placeholders or reparse points. Handles >260-char paths via `\\?\`.
 pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
     if is_cloud_placeholder(attrs) || is_reparse_point(attrs) {
         return None;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+    let long_p = long_path_for_win32(path);
+    let meta = fs::symlink_metadata(&long_p).ok()?;
     let logical_sz = meta.len();
     let alloc_sz = if logical_sz >= 65536 || (attrs & 0x800) != 0 || (attrs & 0x200) != 0 {
-        let wide = to_wide(path.as_os_str());
+        let wide = to_wide(long_p.as_os_str());
         let mut high: u32 = 0;
         let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
         if low == INVALID_FILE_SIZE {
@@ -758,12 +772,19 @@ pub fn read_usn_deltas(
             )));
         }
         let n = bytes_returned as usize;
-        if n < 8 {
+        if n < 8 || n > buf.len() {
             return Err(MftError::JournalMalformed);
         }
         let next_usn = i64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
+        if n == 8 {
+            if next_usn < cursor_usn {
+                return Err(MftError::JournalMalformed);
+            }
+            cursor_usn = next_usn;
+            break;
+        }
         let parsed = parse_usn_batch(&buf[..n], 8)?;
         if next_usn <= cursor_usn
             || parsed

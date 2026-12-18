@@ -257,8 +257,44 @@ pub fn prune_cleaners_report(report: &mut AllCleanersReport, recycled_paths: &[S
     report.total_cleanable_mb = grand_mb;
 }
 
-pub fn run_cleaners_scan() -> AllCleanersReport {
-    scan_cleaners(None, &CleanerOptions::default()).expect("default cleaner category is valid")
+/// Maximum cleaner rows rendered per category before the user clicks "Show all" (UI-06).
+pub const CLEANER_INITIAL_LIMIT: usize = 15;
+
+/// Computes selectable cleaner paths strictly from currently rendered rows (respecting
+/// `CLEANER_INITIAL_LIMIT` for unexpanded categories) and excluding blocked/admin/info items (UI-06).
+pub fn select_visible_cleaner_paths(
+    report: &AllCleanersReport,
+    expanded_cats: &HashSet<String>,
+    require_preselected: bool,
+) -> HashSet<String> {
+    let mut selected = HashSet::new();
+    for cat in &report.reports {
+        let limit = if expanded_cats.contains(&cat.cleaner) {
+            cat.items.len()
+        } else {
+            CLEANER_INITIAL_LIMIT
+        };
+        for item in cat.items.iter().take(limit) {
+            let tier_ok = if require_preselected {
+                item.preselected
+            } else {
+                item.risk == "safe"
+            };
+            if tier_ok
+                && item.blocked_reason.is_none()
+                && !item.info_only
+                && !item.requires_admin
+                && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
+            {
+                selected.insert(item.path.clone());
+            }
+        }
+    }
+    selected
+}
+
+pub fn run_cleaners_scan() -> Result<AllCleanersReport, String> {
+    scan_cleaners(None, &CleanerOptions::default())
 }
 
 pub fn run_full_storage_scan(data_dir: &Path) -> Result<String, String> {
@@ -324,5 +360,71 @@ mod tests {
         assert!((report.total_cleanable_mb - 2.0).abs() < 1e-6);
         assert_eq!(report.reports[0].item_count, 1);
         assert_eq!(report.reports[0].items[0].path, r"C:\Temp\OldB.tmp");
+    }
+
+    #[test]
+    fn select_visible_cleaner_paths_skips_unrendered_and_blocked_items() {
+        use atlas_scanner::cleaners::{CleanerItem, CleanerScanReport};
+
+        let mut items = Vec::new();
+        for i in 0..20 {
+            items.push(CleanerItem {
+                id: format!("C-{i}"),
+                cleaner: "Temp".to_string(),
+                subcategory: "User".to_string(),
+                label: format!("item-{i}"),
+                path: format!(r"C:\Temp\f{i}.tmp"),
+                size_bytes: 1024,
+                size_mb: 0.001,
+                age_days: Some(30),
+                last_used: None,
+                risk: "safe".to_string(),
+                preselected: true,
+                action_kind: "recycle_file".to_string(),
+                command_preview: None,
+                requires_admin: false,
+                info_only: false,
+                reason: "Temp".to_string(),
+                blocked_reason: if i == 0 {
+                    Some("Excluded by policy".to_string())
+                } else {
+                    None
+                },
+                model_name: None,
+                is_dir: false,
+            });
+        }
+        let report = AllCleanersReport {
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            total_cleanable_bytes: 20_480,
+            total_cleanable_mb: 0.02,
+            total_items: 20,
+            reports: vec![CleanerScanReport {
+                cleaner: "Temp".to_string(),
+                min_age_days: 7,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 20_480,
+                total_cleanable_mb: 0.02,
+                item_count: 20,
+                info_items: vec![],
+                items,
+                notes: vec![],
+            }],
+        };
+
+        // Unexpanded: only first 15 rows considered, and blocked item #0 is excluded -> 14 selected
+        let collapsed = select_visible_cleaner_paths(&report, &HashSet::new(), true);
+        assert_eq!(collapsed.len(), 14);
+        assert!(!collapsed.contains(r"C:\Temp\f0.tmp"));
+        assert!(!collapsed.contains(r"C:\Temp\f15.tmp"));
+
+        // Expanded: all 20 rows considered minus blocked item #0 -> 19 selected
+        let expanded = select_visible_cleaner_paths(
+            &report,
+            &HashSet::from(["Temp".to_string()]),
+            false,
+        );
+        assert_eq!(expanded.len(), 19);
+        assert!(expanded.contains(r"C:\Temp\f19.tmp"));
     }
 }

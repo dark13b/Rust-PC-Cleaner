@@ -648,9 +648,14 @@ pub fn scan_python_cuda_and_comfyui_with_roots(
                     continue;
                 }
                 let fname = entry.file_name().to_string_lossy().to_lowercase();
-                if matches!(fname.as_str(), ".venv" | "venv" | "env")
-                    || p.join("pyvenv.cfg").is_file()
-                    || p.join("conda-meta").is_dir()
+                // Never flag base Conda/Miniconda/Anaconda installations as disposable venvs (SYS-12)
+                let is_base_conda = p.join("condabin").is_dir()
+                    || p.join("Scripts").join("conda.exe").is_file()
+                    || p.join("bin").join("conda").is_file();
+                if !is_base_conda
+                    && (matches!(fname.as_str(), ".venv" | "venv" | "env")
+                        || p.join("pyvenv.cfg").is_file()
+                        || p.join("conda-meta").is_dir())
                 {
                     if let Some(sp) = find_site_packages(&p) {
                         let (total_sz, newest_mt, fc) = dir_stats_bounded(&p, MAX_DEV_WALK_ENTRIES);
@@ -737,13 +742,39 @@ pub fn scan_python_cuda_and_comfyui_with_roots(
             }
             let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_lowercase();
-            // Unconditionally protect shared models, custom_nodes, and user workflows
+            // Unconditionally protect shared models, custom_nodes, user outputs/inputs, and workflows (SYS-12)
             if lower.contains("shared")
-                || lower == "models"
-                || lower == "custom_nodes"
-                || lower == "user"
-                || lower == "workflows"
+                || matches!(
+                    lower.as_str(),
+                    "models"
+                        | "custom_nodes"
+                        | "user"
+                        | "workflows"
+                        | "output"
+                        | "outputs"
+                        | "input"
+                        | "inputs"
+                        | "temp"
+                        | "logs"
+                )
             {
+                continue;
+            }
+            // Require the folder to actually look like a ComfyUI application install
+            // (contains an `.exe` / `resources` dir or matches a versioned folder name)
+            let looks_like_app_install = fs::read_dir(&p)
+                .ok()
+                .map(|sub| {
+                    sub.flatten().any(|e| {
+                        let sn = e.file_name().to_string_lossy().to_ascii_lowercase();
+                        sn.ends_with(".exe") || sn == "resources" || sn == "comfyui"
+                    })
+                })
+                .unwrap_or(false)
+                || lower.starts_with("app-")
+                || (lower.starts_with('v')
+                    && lower.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()));
+            if !looks_like_app_install {
                 continue;
             }
             let (sz, newest_mt, _) = dir_stats_bounded(&p, MAX_DEV_WALK_ENTRIES);

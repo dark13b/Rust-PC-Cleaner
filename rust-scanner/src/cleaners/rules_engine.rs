@@ -20,10 +20,20 @@ use crate::safety::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, OPEN_EXISTING,
+};
 
 const MAX_RULE_WALK_ENTRIES: usize = 50_000;
 
@@ -415,12 +425,234 @@ pub fn parse_rule_pack(toml_src: &str) -> Result<RulePack, Vec<RuleValidationErr
 // Strict safety validation (`atlas rules verify`)
 // ============================================================================
 
+const PROTECTED_SYSTEM_ROOT_SEGMENTS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "boot",
+    "efi",
+    "recovery",
+    "system volume information",
+    "$recycle.bin",
+];
+
+const USER_KNOWN_FOLDER_SEGMENTS: &[&str] = &[
+    "desktop",
+    "documents",
+    "downloads",
+    "pictures",
+    "videos",
+    "music",
+    "onedrive",
+    "contacts",
+    "favorites",
+    "links",
+    "saved games",
+    "searches",
+];
+
 fn is_drive_root_template(lower: &str) -> bool {
     let trimmed = lower.trim_end_matches(['\\', '/']);
     let b = trimmed.as_bytes();
     (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
         || trimmed.is_empty()
         || trimmed == "*"
+}
+
+fn is_drive_letter_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn validate_rule_path_candidate(
+    raw_path: &str,
+    p_trimmed: &str,
+    rid: &str,
+    is_info_only: bool,
+    errors: &mut Vec<RuleValidationError>,
+) {
+    if is_drive_root_template(p_trimmed) {
+        errors.push(RuleValidationError {
+            rule_id: rid.to_string(),
+            field: "paths".to_string(),
+            message: format!("Drive root or wildcard root is forbidden: '{}'", raw_path),
+        });
+        return;
+    }
+    if p_trimmed.starts_with("\\\\") || p_trimmed.starts_with("//") {
+        errors.push(RuleValidationError {
+            rule_id: rid.to_string(),
+            field: "paths".to_string(),
+            message: format!("UNC or device path prefix is forbidden: '{}'", raw_path),
+        });
+    }
+    if p_trimmed.contains("**") {
+        errors.push(RuleValidationError {
+            rule_id: rid.to_string(),
+            field: "paths".to_string(),
+            message: format!("Recursive '**' wildcard is forbidden: '{}'", raw_path),
+        });
+    }
+    if has_path_traversal(raw_path) {
+        errors.push(RuleValidationError {
+            rule_id: rid.to_string(),
+            field: "paths".to_string(),
+            message: format!("Path traversal ('..') is forbidden: '{}'", raw_path),
+        });
+    }
+    if BARE_ENV_ROOTS.contains(&p_trimmed) {
+        errors.push(RuleValidationError {
+            rule_id: rid.to_string(),
+            field: "paths".to_string(),
+            message: format!(
+                "Bare environment root '{}' is forbidden; specify a cache subdirectory",
+                raw_path
+            ),
+        });
+    }
+
+    let segments: Vec<&str> = p_trimmed
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !is_info_only {
+        // Block wildcards immediately beneath a drive root (`C:\*`, `C:\Win*`) or bare env root
+        // (`%USERPROFILE%\*`, `%APPDATA%\*`, `%LOCALAPPDATA%\*`, `%SystemDrive%\*`) (SYS-03).
+        if segments.len() >= 2
+            && (is_drive_letter_segment(segments[0]) || BARE_ENV_ROOTS.contains(&segments[0]))
+            && (segments[1].contains('*') || segments[1].contains('?'))
+        {
+            errors.push(RuleValidationError {
+                rule_id: rid.to_string(),
+                field: "paths".to_string(),
+                message: format!(
+                    "Wildcard in top-level root segment is forbidden: '{}'",
+                    raw_path
+                ),
+            });
+        }
+
+        // Block `%SystemDrive%` templates and system root directories on ANY drive letter
+        if segments
+            .first()
+            .is_some_and(|s| *s == "%systemdrive%" || *s == "%systemroot%" || *s == "%windir%")
+        {
+            errors.push(RuleValidationError {
+                rule_id: rid.to_string(),
+                field: "paths".to_string(),
+                message: format!(
+                    "System drive/root template '{}' cannot use action='recycle'",
+                    raw_path
+                ),
+            });
+        }
+        if segments.len() >= 2
+            && is_drive_letter_segment(segments[0])
+            && PROTECTED_SYSTEM_ROOT_SEGMENTS.contains(&segments[1])
+        {
+            errors.push(RuleValidationError {
+                rule_id: rid.to_string(),
+                field: "paths".to_string(),
+                message: format!(
+                    "System directory '{}' cannot use action='recycle' (use action='info')",
+                    raw_path
+                ),
+            });
+        }
+        // Protect `<drive>:\Users`, `<drive>:\Users\<profile>`, `<drive>:\Users\*`,
+        // `<drive>:\Users\<profile>\*`, and bare `AppData\{Local,Roaming}` roots.
+        if segments.len() >= 2
+            && is_drive_letter_segment(segments[0])
+            && segments[1] == "users"
+        {
+            let unsafe_users_target = segments.len() <= 3
+                || segments[2].contains('*')
+                || segments[2].contains('?')
+                || (segments.len() == 4
+                    && (segments[3].contains('*')
+                        || segments[3].contains('?')
+                        || segments[3] == "appdata"))
+                || (segments.len() == 5
+                    && segments[3] == "appdata"
+                    && matches!(segments[4], "local" | "roaming" | "locallow" | "*"))
+                || (segments.len() == 6
+                    && segments[3] == "appdata"
+                    && matches!(segments[4], "local" | "roaming" | "locallow")
+                    && (segments[5].contains('*') || segments[5].contains('?')));
+            if unsafe_users_target {
+                errors.push(RuleValidationError {
+                    rule_id: rid.to_string(),
+                    field: "paths".to_string(),
+                    message: format!(
+                        "User profile or bare AppData root '{}' cannot use action='recycle'",
+                        raw_path
+                    ),
+                });
+            }
+        }
+
+        for sys in PROTECTED_SYSTEM_PREFIXES {
+            if p_trimmed == *sys || p_trimmed.starts_with(&format!("{}\\", sys)) {
+                errors.push(RuleValidationError {
+                    rule_id: rid.to_string(),
+                    field: "paths".to_string(),
+                    message: format!(
+                        "System directory '{}' cannot use action='recycle' (use action='info')",
+                        raw_path
+                    ),
+                });
+            }
+        }
+
+        // Block user Known Folder roots (`%USERPROFILE%\Documents`, `%USERPROFILE%\Desktop\*`,
+        // `C:\Users\Alice\Documents`, etc.) unless targeting a specific nested app cache leaf.
+        let known_folder_idx = if segments.first() == Some(&"%userprofile%") {
+            Some(1usize)
+        } else if segments.len() >= 3
+            && is_drive_letter_segment(segments[0])
+            && segments[1] == "users"
+        {
+            Some(3usize)
+        } else {
+            None
+        };
+        if let Some(kf_idx) = known_folder_idx {
+            if let Some(kf_seg) = segments.get(kf_idx) {
+                if USER_KNOWN_FOLDER_SEGMENTS.contains(kf_seg) {
+                    let is_bare_or_wildcard_child = segments.len() == kf_idx + 1
+                        || (segments.len() == kf_idx + 2
+                            && (segments[kf_idx + 1].contains('*')
+                                || segments[kf_idx + 1].contains('?')));
+                    if is_bare_or_wildcard_child {
+                        errors.push(RuleValidationError {
+                            rule_id: rid.to_string(),
+                            field: "paths".to_string(),
+                            message: format!(
+                                "User Known Folder '{}' cannot be targeted directly or with a broad wildcard",
+                                raw_path
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Reject auth/session/cookie/credential/save paths
+    for forbidden in FORBIDDEN_AUTH_SEGMENTS {
+        if segments.contains(forbidden) || p_trimmed.contains(forbidden) {
+            errors.push(RuleValidationError {
+                rule_id: rid.to_string(),
+                field: "paths".to_string(),
+                message: format!(
+                    "Protected auth/session/config path segment '{}' is forbidden in '{}'",
+                    forbidden, raw_path
+                ),
+            });
+        }
+    }
 }
 
 /// Validates a parsed `RulePack`, rejecting unsafe paths, globs, system directories,
@@ -499,58 +731,31 @@ pub fn validate_rule_pack(pack: &RulePack) -> Vec<RuleValidationError> {
         for raw_path in &rule.paths {
             let p_norm = raw_path.trim().replace('/', "\\").to_lowercase();
             let p_trimmed = p_norm.trim_end_matches('\\');
+            validate_rule_path_candidate(raw_path, p_trimmed, &rid, is_info_only, &mut errors);
 
-            if is_drive_root_template(p_trimmed) {
-                errors.push(RuleValidationError {
-                    rule_id: rid.clone(),
-                    field: "paths".to_string(),
-                    message: format!("Drive root or wildcard root is forbidden: '{}'", raw_path),
-                });
-                continue;
-            }
-            if has_path_traversal(raw_path) {
-                errors.push(RuleValidationError {
-                    rule_id: rid.clone(),
-                    field: "paths".to_string(),
-                    message: format!("Path traversal ('..') is forbidden: '{}'", raw_path),
-                });
-            }
-            if BARE_ENV_ROOTS.contains(&p_trimmed) {
-                errors.push(RuleValidationError {
-                    rule_id: rid.clone(),
-                    field: "paths".to_string(),
-                    message: format!(
-                        "Bare environment root '{}' is forbidden; specify a cache subdirectory",
-                        raw_path
-                    ),
-                });
-            }
-            if !is_info_only {
-                for sys in PROTECTED_SYSTEM_PREFIXES {
-                    if p_trimmed == *sys || p_trimmed.starts_with(&format!("{}\\", sys)) {
-                        errors.push(RuleValidationError {
-                            rule_id: rid.clone(),
-                            field: "paths".to_string(),
-                            message: format!(
-                                "System directory '{}' cannot use action='recycle' (use action='info')",
-                                raw_path
-                            ),
-                        });
+            // Also validate expanded env-var form so sneaky env vars (e.g., %WINDIR%, %COMSPEC%,
+            // %SYSTEMDRIVE%\Windows) cannot bypass static template checks (SYS-03).
+            if raw_path.contains('%') {
+                if let Some(expanded) = expand_env_vars(raw_path, None) {
+                    let exp_norm = expanded.trim().replace('/', "\\").to_lowercase();
+                    let exp_trimmed = exp_norm.trim_end_matches('\\');
+                    if exp_trimmed != p_trimmed {
+                        let before_len = errors.len();
+                        validate_rule_path_candidate(
+                            raw_path,
+                            exp_trimmed,
+                            &rid,
+                            is_info_only,
+                            &mut errors,
+                        );
+                        // Avoid duplicating identical errors if raw validation already caught it
+                        if errors.len() > before_len && before_len > 0 {
+                            let mut seen_msgs = std::collections::HashSet::new();
+                            errors.retain(|e| {
+                                seen_msgs.insert((e.rule_id.clone(), e.field.clone(), e.message.clone()))
+                            });
+                        }
                     }
-                }
-            }
-            // Reject auth/session/cookie/credential/save paths
-            let segments: Vec<&str> = p_trimmed.split('\\').collect();
-            for forbidden in FORBIDDEN_AUTH_SEGMENTS {
-                if segments.contains(forbidden) || p_trimmed.contains(forbidden) {
-                    errors.push(RuleValidationError {
-                        rule_id: rid.clone(),
-                        field: "paths".to_string(),
-                        message: format!(
-                            "Protected auth/session/config path segment '{}' is forbidden in '{}'",
-                            forbidden, raw_path
-                        ),
-                    });
                 }
             }
         }
@@ -648,12 +853,23 @@ fn expand_env_vars(
     Some(out)
 }
 
-/// Expands path templates that may contain `*` in intermediate directory segments.
+fn is_reparse_point_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+        .unwrap_or(true)
+}
+
+/// Expands path templates that may contain `*` in intermediate directory segments,
+/// strictly refusing to traverse symlinks/junctions at ANY segment (SYS-03).
 fn resolve_wildcard_paths(expanded: &str) -> Vec<PathBuf> {
     let unified = expanded.replace('/', "\\");
     if !unified.contains('*') && !unified.contains('?') {
         let p = PathBuf::from(&unified);
-        return if p.exists() { vec![p] } else { Vec::new() };
+        return if p.exists() && !is_reparse_point_path(&p) {
+            vec![p]
+        } else {
+            Vec::new()
+        };
     }
 
     let parts: Vec<&str> = unified.split('\\').collect();
@@ -678,16 +894,20 @@ fn resolve_wildcard_paths(expanded: &str) -> Vec<PathBuf> {
                     continue;
                 };
                 for entry in rd.flatten() {
+                    let ep = entry.path();
+                    if is_reparse_point_path(&ep) {
+                        continue;
+                    }
                     let name = entry.file_name().to_string_lossy().to_string();
                     if glob_matches(seg, &name) {
-                        next.push(entry.path());
+                        next.push(ep);
                     }
                 }
             }
         } else {
             for base in &current {
                 let candidate = base.join(seg);
-                if candidate.exists() {
+                if candidate.exists() && !is_reparse_point_path(&candidate) {
                     next.push(candidate);
                 }
             }
@@ -702,11 +922,78 @@ fn resolve_wildcard_paths(expanded: &str) -> Vec<PathBuf> {
 }
 
 fn is_file_locked(path: &Path) -> bool {
-    // Attempt opening with write access (non-mutating) to detect active locks on Windows.
-    OpenOptions::new().write(true).open(path).is_err()
-        && fs::symlink_metadata(path)
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
+    // Never open with write access during dry-run scans and never hydrate cloud placeholders (SYS-16).
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let attrs = meta.file_attributes();
+    if (attrs
+        & (FILE_ATTRIBUTE_REPARSE_POINT.0
+            | FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0))
+        != 0
+    {
+        return true;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Exclusive read-only probe (dwShareMode = 0) detects active read OR write locks without mutating.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle != INVALID_HANDLE_VALUE {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return false;
+    }
+    let err = unsafe { GetLastError() };
+    err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION
+}
+
+/// Recursively checks whether a directory contains any protected file, forbidden auth segment,
+/// or reparse point (fail-closed if entry budget exceeded — SYS-03).
+fn dir_contains_protected_file(dir: &Path, rule: &CleanerRule, max_entries: usize) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            return true;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > max_entries {
+                return true;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                return true;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return true;
+            }
+            if is_protected_file(&p, rule) {
+                return true;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    false
 }
 
 fn is_protected_file(path: &Path, rule: &CleanerRule) -> bool {
@@ -745,8 +1032,17 @@ pub fn scan_rule_pack(
     opts: &CleanerOptions,
     env_overrides: Option<&HashMap<String, String>>,
 ) -> CleanerScanReport {
+    scan_rule_pack_inner(pack, opts, env_overrides, false)
+}
+
+fn scan_rule_pack_inner(
+    pack: &RulePack,
+    opts: &CleanerOptions,
+    env_overrides: Option<&HashMap<String, String>>,
+    is_community: bool,
+) -> CleanerScanReport {
     let now_secs = now_unix_secs();
-    let safety_ctx = SafetyContext::default();
+    let safety_ctx = SafetyContext::for_data_dir(None);
     let mut scanned_roots = Vec::new();
     let mut items = Vec::new();
     let mut info_items = Vec::new();
@@ -837,6 +1133,10 @@ pub fn scan_rule_pack(
                     if is_protected_file(&p, rule) {
                         continue;
                     }
+                    if emeta.is_dir() && dir_contains_protected_file(&p, rule, MAX_RULE_WALK_ENTRIES)
+                    {
+                        continue;
+                    }
 
                     let fname = entry.file_name().to_string_lossy().to_string();
                     if !rule.globs.is_empty() && !rule.globs.iter().any(|g| glob_matches(g, &fname))
@@ -882,7 +1182,8 @@ pub fn scan_rule_pack(
                         age_days,
                         last_used,
                         risk: rule.risk.clone(),
-                        preselected: rule.risk == "safe"
+                        preselected: !is_community
+                            && rule.risk == "safe"
                             && !rule.requires_admin
                             && blocked.is_none(),
                         action_kind: if is_dir {
@@ -1443,6 +1744,6 @@ pub fn scan_builtin_pack(pack_src: &str, opts: &CleanerOptions) -> CleanerScanRe
 pub fn scan_community_rules(opts: &CleanerOptions) -> Vec<CleanerScanReport> {
     load_community_rule_packs(None)
         .iter()
-        .map(|pack| scan_rule_pack(pack, opts, None))
+        .map(|pack| scan_rule_pack_inner(pack, opts, None, true))
         .collect()
 }

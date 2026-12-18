@@ -1529,4 +1529,127 @@ Treiberversion:             06/10/2024 31.0.15.5123
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn sys03_rules_engine_rejects_dangerous_wildcards_known_folders_and_system_roots() {
+        use crate::cleaners::rules_engine::{
+            builtin_rule_packs, validate_rule_pack, verify_rule_pack_str,
+        };
+
+        // All built-in rule packs must continue to pass strict validation.
+        let builtins = builtin_rule_packs();
+        assert!(!builtins.is_empty());
+        for pack in &builtins {
+            let errs = validate_rule_pack(pack);
+            assert!(
+                errs.is_empty(),
+                "Built-in pack '{}' failed validation: {:?}",
+                pack.name,
+                errs
+            );
+        }
+
+        for bad_path in [
+            r"C:\*",
+            r"%USERPROFILE%\*",
+            r"%USERPROFILE%\Documents",
+            r"%USERPROFILE%\Documents\202*",
+            r"%USERPROFILE%\Desktop\a*",
+            r"%SystemDrive%\Windows",
+            r"D:\Windows\Temp",
+            r"\\server\share\cache",
+        ] {
+            let toml = format!(
+                "[pack]\nname = \"BadPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"BAD-1\"\napp = \"Bad\"\nsubcategory = \"bad\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
+                bad_path.replace('\\', "\\\\")
+            );
+            let rep = verify_rule_pack_str(&toml, None);
+            assert!(
+                !rep.ok,
+                "Expected dangerous rule path '{}' to be rejected",
+                bad_path
+            );
+        }
+    }
+
+    #[test]
+    fn sys08_driver_store_handles_dd_mm_yyyy_dates_and_numeric_oem_sorting() {
+        use crate::cleaners::windows::audit_driver_store_from_outputs;
+
+        let drivers = r#"
+Veröffentlichter Name:      oem9.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             15.01.2025 32.0.15.7200
+
+Veröffentlichter Name:      oem100.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             15.01.2025 32.0.15.7200
+
+Veröffentlichter Name:      oem5.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             20.03.2024 31.0.15.5100
+"#;
+        // Unrelated active driver so the fail-closed non-empty active check passes while
+        // proving numeric sorting (100 > 9) keeps oem100.inf rather than lexicographical oem9.inf.
+        let active = "Driver Name: oem1.inf\n";
+        let rep = audit_driver_store_from_outputs(drivers, active, None);
+        let flagged: Vec<&str> = rep.items.iter().map(|i| i.path.as_str()).collect();
+        assert!(!flagged.contains(&"oem100.inf"));
+        assert!(flagged.contains(&"oem9.inf"));
+        assert!(flagged.contains(&"oem5.inf"));
+    }
+
+    #[test]
+    fn sys09_hygiene_never_preselects_and_decodes_url_and_zero_unicode_lnk() {
+        use crate::cleaners::hygiene::{
+            parse_lnk_target_bytes, parse_url_local_target, scan_hygiene_with_roots,
+        };
+
+        // Percent-decoding for '#', '&', and spaces in .url shortcuts
+        let decoded = parse_url_local_target(
+            "[InternetShortcut]\nURL=file:///C:/Users/Dev/R%26D%20%231/notes.txt\n",
+        );
+        assert_eq!(
+            decoded.as_deref(),
+            Some(r"C:\Users\Dev\R&D #1\notes.txt")
+        );
+
+        // Synthetic MS-SHLLINK with LinkInfoHeaderSize=0x24, Unicode offsets=0, valid ANSI offset
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x0000_004Cu32.to_le_bytes());
+        lnk[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo only
+        let ansi_target = b"C:\\Tools\\app.exe\0";
+        let li_header_size: u32 = 0x24;
+        let ansi_off: u32 = li_header_size;
+        let li_size: u32 = li_header_size + ansi_target.len() as u32;
+        let mut li = vec![0u8; li_header_size as usize];
+        li[0x00..0x04].copy_from_slice(&li_size.to_le_bytes());
+        li[0x04..0x08].copy_from_slice(&li_header_size.to_le_bytes());
+        li[0x08..0x0C].copy_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        li[0x10..0x14].copy_from_slice(&ansi_off.to_le_bytes()); // LocalBasePathOffset (ANSI)
+        // 0x1C and 0x20 remain 0 (absent Unicode offsets) -> must fall back to ANSI
+        lnk.extend_from_slice(&li);
+        lnk.extend_from_slice(ansi_target);
+        assert_eq!(
+            parse_lnk_target_bytes(&lnk, None).as_deref(),
+            Some(r"C:\Tools\app.exe")
+        );
+
+        // Hygiene items must never be preselected
+        let root = make_temp_dir("sys09_hygiene");
+        fs::create_dir_all(root.join("empty_one")).unwrap();
+        let rep = scan_hygiene_with_roots(std::slice::from_ref(&root), 0);
+        assert!(!rep.items.is_empty());
+        assert!(rep.items.iter().all(|i| !i.preselected));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

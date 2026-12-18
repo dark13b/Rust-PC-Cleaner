@@ -1,4 +1,4 @@
-import { AtlasBundle, AtlasSettings, PageId, fmtGB } from '../types';
+import { AtlasBundle, AtlasSettings, PageId, fmtGB, sanitizeCsvFormula } from '../types';
 
 export type ReportFormat = 'pdf' | 'csv' | 'md';
 
@@ -50,13 +50,15 @@ function escapeHtml(raw: unknown): string {
 
 function escapeMdCell(raw: unknown): string {
   return String(raw ?? '')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/\|/g, '\\|')
     .replace(/\r?\n/g, ' ')
     .trim();
 }
 
 function csvCell(raw: unknown): string {
-  const s = String(raw ?? '');
+  const s = sanitizeCsvFormula(String(raw ?? ''));
   return `"${s.replace(/"/g, '""')}"`;
 }
 

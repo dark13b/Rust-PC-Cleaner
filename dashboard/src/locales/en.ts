@@ -51,7 +51,7 @@ export const en = {
   'app.refreshAudit': 'Refresh Audit',
   'app.scanning': 'Scanning...',
   'app.localOnly': '127.0.0.1 · Local Only',
-  'app.rustReadOnly': 'Rust + Read-Only',
+  'app.rustReadOnly': 'Local · Dry-Run Guarded',
   'app.commandPalette': 'Command Palette (Ctrl+K)',
   'app.muteSound': 'Mute Tactile Sound FX',
   'app.enableSound': 'Enable Tactile Sound FX',

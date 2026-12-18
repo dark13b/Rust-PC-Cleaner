@@ -158,7 +158,7 @@ pub(super) fn render_overview(
         .child(card_header(
             "Overall System Health",
             Some("Weighted score across storage, safety, and duplicates"),
-            Some(pill_badge("Read-Only Audit", BadgeTone::Blue, p)),
+            Some(pill_badge("Local · Dry-Run Guarded", BadgeTone::Blue, p)),
             p,
         ))
         .child(

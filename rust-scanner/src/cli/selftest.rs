@@ -1,6 +1,8 @@
 use super::commands::cmd_clean;
 use super::mcp::handle_mcp_request;
-use super::plan_store::save_persisted_plan;
+use super::plan_store::{
+    load_persisted_plan, prune_expired_persisted_plans, save_persisted_plan,
+};
 use super::{
     CliEnvelope, CliError, CliOutcome, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MCP_READONLY_TOOLS,
 };
@@ -10,19 +12,30 @@ use crate::safety::{check_ai_agent_protection, check_deletable, check_path_synta
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Runs isolated temp-dir self-checks covering safety rules, protection checks, plan persistence,
 /// dry-run default enforcement, JSON envelope contract, and MCP read-only tool surface.
 /// Never touches any real user folder.
 pub fn run_selftest() -> (bool, Value) {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp_root =
-        env::temp_dir().join(format!("atlas_selftest_{}_{}", std::process::id(), nanos));
-    let _ = fs::create_dir_all(&temp_root);
+    let mut rnd = [0u8; 16];
+    let _ = getrandom::getrandom(&mut rnd);
+    let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
+    let temp_root = env::temp_dir().join(format!("atlas_selftest_{}_{}", std::process::id(), hex));
+    if fs::create_dir(&temp_root).is_err() {
+        return (
+            false,
+            json!({
+                "all_passed": false,
+                "passed_count": 0,
+                "total_checks": 1,
+                "checks": [{
+                    "name": "selftest_temp_dir",
+                    "passed": false,
+                    "detail": "Failed to create exclusive isolated temp directory"
+                }]
+            }),
+        );
+    }
 
     let mut checks: Vec<Value> = Vec::new();
     let mut all_passed = true;
@@ -189,6 +202,32 @@ pub fn run_selftest() -> (bool, Value) {
         format!(
             "tools={:?}, mutating_rejected={}",
             tool_names, mutate_rejected
+        ),
+    );
+
+    // 8. Persisted plan integrity (MAC tampering rejected) & unrelated JSON preserved on prune
+    let unrelated_json = test_data_dir.join("plans").join("user_notes.json");
+    let _ = fs::write(&unrelated_json, br#"{"keep":"user_data"}"#);
+    let _ = prune_expired_persisted_plans(&test_data_dir);
+    let unrelated_preserved = unrelated_json.exists();
+
+    let plan_file = test_data_dir.join("plans").join(format!("{plan_id}.json"));
+    let tampered_rejected = if let Ok(raw) = fs::read_to_string(&plan_file) {
+        let tampered = raw.replace("selftest", "tampered");
+        let _ = fs::write(&plan_file, tampered);
+        matches!(
+            load_persisted_plan(&test_data_dir, &plan_id),
+            Err((EXIT_BLOCKED, "PLAN_TAMPERED", _))
+        )
+    } else {
+        false
+    };
+    record(
+        "plan_store_integrity_and_safe_prune",
+        unrelated_preserved && tampered_rejected,
+        format!(
+            "unrelated_preserved={}, tampered_rejected={}",
+            unrelated_preserved, tampered_rejected
         ),
     );
 

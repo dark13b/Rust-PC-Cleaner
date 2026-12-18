@@ -105,7 +105,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                         json_flag,
                     ));
                 };
-                data_dir_override = Some(PathBuf::from(val));
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!("Invalid path value for --data-dir: '{}'", val),
+                        json_flag,
+                    ));
+                }
+                data_dir_override = Some(PathBuf::from(trimmed));
                 i += 2;
             }
             other => {

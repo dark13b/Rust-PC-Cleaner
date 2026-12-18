@@ -39,10 +39,16 @@ pub(super) struct RecycleLock(HANDLE);
 
 impl RecycleLock {
     pub(super) fn acquire() -> Result<Self, String> {
-        let name: Vec<u16> = "Global\\ATLAS_Recycle_Execution_v1\0"
+        let global_name: Vec<u16> = "Global\\ATLAS_Recycle_Execution_v1\0"
             .encode_utf16()
             .collect();
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let mut handle = unsafe { CreateMutexW(std::ptr::null(), 0, global_name.as_ptr()) };
+        if handle.is_null() {
+            let local_name: Vec<u16> = "Local\\ATLAS_Recycle_Execution_v1\0"
+                .encode_utf16()
+                .collect();
+            handle = unsafe { CreateMutexW(std::ptr::null(), 0, local_name.as_ptr()) };
+        }
         if handle.is_null() {
             return Err(format!(
                 "Cannot coordinate recycle operations: {}",
@@ -246,6 +252,12 @@ impl RecycleScope {
     }
 }
 
+fn canonical_key(path: &str) -> String {
+    crate::safety::canonicalize_with_winapi(Path::new(path))
+        .map(|p| normalize_path_lower(&p.to_string_lossy()))
+        .unwrap_or_else(|_| normalize_path_lower(path))
+}
+
 /// Attach live duplicate evidence before publishing the plan. Generic recycle selections
 /// also use this check when a selected path is a known duplicate member.
 pub(super) fn attach_proofs(
@@ -257,17 +269,24 @@ pub(super) fn attach_proofs(
     let scope = RecycleScope::new(items);
     let requested: HashSet<_> = items
         .iter()
-        .map(|it| normalize_path_lower(&it.target))
+        .flat_map(|it| [normalize_path_lower(&it.target), canonical_key(&it.target)])
         .collect();
     let mut groups_by_path = HashMap::new();
     for group in report["verified_groups"].as_array().into_iter().flatten() {
         for path in members(group) {
-            let key = normalize_path_lower(path);
-            if requested.contains(&key) {
+            let key = canonical_key(path);
+            let raw_key = normalize_path_lower(path);
+            if requested.contains(&key) || requested.contains(&raw_key) {
                 groups_by_path
                     .entry(key)
                     .or_insert_with(Vec::new)
                     .push(group);
+                if raw_key != canonical_key(path) {
+                    groups_by_path
+                        .entry(raw_key)
+                        .or_insert_with(Vec::new)
+                        .push(group);
+                }
             }
         }
     }
@@ -277,16 +296,20 @@ pub(super) fn attach_proofs(
         .flatten()
         .flat_map(|g| g["folders"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
-        .map(normalize_path_lower)
+        .flat_map(|p| [normalize_path_lower(p), canonical_key(p)])
         .collect();
     // A keeper can be shared by several selected items in one group. Hash it at most once
     // per preview. The execution check always reopens and hashes the files again.
     let mut keepers = HashMap::new();
     for item in items.iter_mut().filter(|it| it.blocked_reason.is_none()) {
-        let key = normalize_path_lower(&item.target);
-        let groups = groups_by_path.get(&key).map_or(&[][..], Vec::as_slice);
+        let key = canonical_key(&item.target);
+        let raw_key = normalize_path_lower(&item.target);
+        let groups = groups_by_path
+            .get(&key)
+            .or_else(|| groups_by_path.get(&raw_key))
+            .map_or(&[][..], Vec::as_slice);
         let Some(&group) = groups.first() else {
-            if advisory_folders.contains(&key) {
+            if advisory_folders.contains(&key) || advisory_folders.contains(&raw_key) {
                 item.blocked_reason = Some(
                     "Folder matches are advisory until the entire trees can be verified."
                         .to_string(),
@@ -297,7 +320,9 @@ pub(super) fn attach_proofs(
             }
             continue;
         };
-        item.kind = DUPLICATE_ACTION.to_string();
+        if item.kind == "recycle_file" {
+            item.kind = DUPLICATE_ACTION.to_string();
+        }
         let proof = (|| {
             let group_id = group["hash_sha256"]
                 .as_str()
@@ -368,12 +393,20 @@ impl DuplicateProof {
             .flatten()
             .find(|group| group["hash_sha256"] == self.group);
         let target_key = normalize_path_lower(original_target);
+        let canon_target_key = normalize_path_lower(&canonical_target.to_string_lossy());
         let survivor_key = normalize_path_lower(&self.survivor_path.to_string_lossy());
+        let canon_survivor_key = canonical_key(&self.survivor_path.to_string_lossy());
         if scan_revision != self.scan_revision.as_deref()
             || !group.is_some_and(|group| {
-                members(group).any(|path| normalize_path_lower(path) == target_key)
-                    && members(group).any(|path| normalize_path_lower(path) == survivor_key)
-                    && matches_scan_digest(group, &self.digest)
+                members(group).any(|path| {
+                    let k = normalize_path_lower(path);
+                    let ck = canonical_key(path);
+                    k == target_key || k == canon_target_key || ck == canon_target_key
+                }) && members(group).any(|path| {
+                    let k = normalize_path_lower(path);
+                    let ck = canonical_key(path);
+                    k == survivor_key || k == canon_survivor_key || ck == canon_survivor_key
+                }) && matches_scan_digest(group, &self.digest)
             })
         {
             return Err("Duplicate scan evidence changed. Create a new preview.".to_string());

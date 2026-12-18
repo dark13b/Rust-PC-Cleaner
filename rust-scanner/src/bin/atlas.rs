@@ -1,49 +1,311 @@
 use atlas_scanner::collectors::collect_system_bootstrap;
 use atlas_scanner::paths::{
-    ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, set_portable_mode,
+    atomic_write_json, ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path,
+    safe_read_json, set_portable_mode,
 };
-use atlas_scanner::server::{build_router, spawn_usn_delta_producer, AppState};
+use atlas_scanner::server::{
+    build_router, compute_health_proof, compute_issue_bootstrap_proof, spawn_usn_delta_producer,
+    AppState,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::env;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8742;
+const INSTANCE_LOCK_FILE: &str = "instance.lock";
+
+#[derive(Serialize, Deserialize)]
+struct InstanceLock {
+    pid: u32,
+    port: u16,
+    secret_protected_hex: String,
+}
 
 fn open_url_in_browser(url: &str) {
-    let _ = Command::new("rundll32.exe")
+    let exe = atlas_scanner::platform::resolve_system32_exe("rundll32.exe");
+    let _ = Command::new(exe)
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
 }
 
-/// Probe `http://127.0.0.1:<port>/api/health` with a 500ms timeout to detect an existing ATLAS instance.
-async fn is_atlas_already_running(port: u16) -> bool {
+fn append_bootstrap_fragment(url: &str, nonce: &str) -> String {
+    if url.contains('#') {
+        format!("{url}&atlas-bootstrap={nonce}")
+    } else {
+        format!("{url}#atlas-bootstrap={nonce}")
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let s = hex.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        let byte = u8::from_str_radix(pair, 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn protect_lock_secret(plaintext: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+    }
+    Some(encrypted)
+}
+
+#[cfg(target_os = "windows")]
+fn unprotect_lock_secret(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: ciphertext.len() as u32,
+        pbData: ciphertext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let plain =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+    }
+    Some(plain)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn protect_lock_secret(plaintext: &[u8]) -> Option<Vec<u8>> {
+    Some(plaintext.to_vec())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unprotect_lock_secret(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    Some(ciphertext.to_vec())
+}
+
+fn write_instance_lock(data_dir: &Path, port: u16, secret: &str) {
+    let Some(protected) = protect_lock_secret(secret.as_bytes()) else {
+        return;
+    };
+    let lock = InstanceLock {
+        pid: std::process::id(),
+        port,
+        secret_protected_hex: bytes_to_hex(&protected),
+    };
+    if let Ok(val) = serde_json::to_value(&lock) {
+        let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
+        let _ = atomic_write_json(&lock_path, &val);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+struct InstanceLockGuard {
+    lock_path: PathBuf,
+    pid: u32,
+}
+
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        if let Some(val) = safe_read_json(&self.lock_path) {
+            if val.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(self.pid)) {
+                let _ = fs::remove_file(&self.lock_path);
+            }
+        }
+    }
+}
+
+fn read_http_response_json(mut stream: StdTcpStream) -> Option<(String, Value)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?.to_string();
+    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
+    Some((status_line, parsed))
+}
+
+/// Verifies an existing ATLAS instance on `port` using the DPAPI-protected `instance.lock`
+/// secret and a fresh CSPRNG HMAC challenge to `/api/health?challenge=...` (prevents port
+/// squatting / desktop window hijacking by unrelated or malicious local processes).
+async fn verify_existing_atlas_instance(data_dir: PathBuf, port: u16) -> Option<String> {
     tokio::task::spawn_blocking(move || {
+        let lock_val = safe_read_json(&data_dir.join(INSTANCE_LOCK_FILE))?;
+        let lock: InstanceLock = serde_json::from_value(lock_val).ok()?;
+        if lock.port != port {
+            return None;
+        }
+        let protected = hex_to_bytes(&lock.secret_protected_hex)?;
+        let secret_bytes = unprotect_lock_secret(&protected)?;
+        let secret = String::from_utf8(secret_bytes).ok()?;
+
+        let mut challenge_bytes = [0u8; 16];
+        getrandom::getrandom(&mut challenge_bytes).ok()?;
+        let challenge = bytes_to_hex(&challenge_bytes);
+        let expected_proof = compute_health_proof(&secret, &challenge);
+
         let addr: SocketAddr = format!("{}:{}", DEFAULT_HOST, port).parse().ok()?;
         let timeout = Duration::from_millis(500);
         let mut stream = StdTcpStream::connect_timeout(&addr, timeout).ok()?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let req = format!(
-            "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            addr
+            "GET /api/health?challenge={} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            challenge, addr
         );
         stream.write_all(req.as_bytes()).ok()?;
-        let mut buf = [0u8; 1024];
-        let n = stream.read(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf[..n]);
-        Some(
-            text.contains("200 OK")
-                && (text.contains("\"status\":\"ok\"") || text.contains("\"status\": \"ok\"")),
-        )
+
+        let (status_line, json_body) = read_http_response_json(stream)?;
+        if !status_line.contains("200") || json_body.get("status").and_then(Value::as_str) != Some("ok") {
+            return None;
+        }
+        let proof = json_body.get("proof").and_then(Value::as_str)?;
+        let matches = proof.len() == expected_proof.len()
+            && bool::from(proof.as_bytes().ct_eq(expected_proof.as_bytes()));
+        if matches {
+            Some(secret)
+        } else {
+            None
+        }
     })
     .await
     .ok()
     .flatten()
-    .unwrap_or(false)
+}
+
+/// Requests a fresh single-use bootstrap nonce from a verified running ATLAS instance.
+async fn request_existing_instance_nonce(port: u16, secret: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let proof = compute_issue_bootstrap_proof(&secret, ts);
+        let addr: SocketAddr = format!("{}:{}", DEFAULT_HOST, port).parse().ok()?;
+        let timeout = Duration::from_millis(500);
+        let mut stream = StdTcpStream::connect_timeout(&addr, timeout).ok()?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "POST /api/auth/issue-bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nX-Atlas-Instance-Proof: {}.{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            addr, addr, ts, proof
+        );
+        stream.write_all(req.as_bytes()).ok()?;
+
+        let (status_line, json_body) = read_http_response_json(stream)?;
+        if !status_line.contains("200") {
+            return None;
+        }
+        json_body
+            .get("nonce")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn parse_server_data_dir_arg(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--data-dir" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("Flag --data-dir requires a path value".to_string());
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(format!("Invalid path value for --data-dir: '{}'", val));
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
+        } else if let Some(rest) = a.strip_prefix("--data-dir=") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(format!("Invalid path value for --data-dir: '{}'", rest));
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -135,6 +397,19 @@ async fn main() {
     if portable {
         set_portable_mode(true);
     }
+    let data_dir_override = match parse_server_data_dir_arg(&args) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    };
+    let data_dir = data_dir_override.unwrap_or_else(|| resolve_data_dir_path(portable));
+    if let Err(e) = ensure_writable_data_dir(&data_dir) {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+
     let tray_mode = args.iter().any(|a| a == "--tray");
     let prefer_gpui = args.iter().any(|a| a == "--gpui");
     let desktop_mode = !args.iter().any(|a| a == "--browser");
@@ -154,33 +429,44 @@ async fn main() {
         })
         .unwrap_or(DEFAULT_PORT);
 
-    // Bind localhost only: try requested port, detect existing ATLAS, or auto-pick 8743..=8752
+    // Bind localhost only: try requested port, verify existing ATLAS via HMAC handshake,
+    // or auto-pick an unused localhost port (never trust an unauthenticated port squatter).
     let listener = match TcpListener::bind((DEFAULT_HOST, requested_port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
-            if is_atlas_already_running(requested_port).await {
+            if let Some(instance_secret) =
+                verify_existing_atlas_instance(data_dir.clone(), requested_port).await
+            {
                 let base_url = format!("http://{}:{}", DEFAULT_HOST, requested_port);
                 let existing_url = match focus_path.as_deref() {
                     Some(fp) => atlas_scanner::platform::context_menu::build_focus_dashboard_url(
                         &base_url, fp,
                     ),
-                    None => base_url,
+                    None => base_url.clone(),
                 };
                 println!(
                     "ATLAS is already running at {} — focusing window...",
                     existing_url
                 );
+                let launch_existing = match request_existing_instance_nonce(
+                    requested_port,
+                    instance_secret,
+                )
+                .await
+                {
+                    Some(nonce) => append_bootstrap_fragment(&existing_url, &nonce),
+                    None => existing_url,
+                };
                 if !no_browser {
                     if desktop_mode {
-                        let dd = resolve_data_dir_path(portable);
                         let _ = atlas_scanner::platform::desktop::launch_desktop_window(
-                            &existing_url,
-                            &dd,
+                            &launch_existing,
+                            &data_dir,
                             prefer_gpui,
                             focus_path.as_deref(),
                         );
                     } else {
-                        open_url_in_browser(&existing_url);
+                        open_url_in_browser(&launch_existing);
                     }
                 }
                 return;
@@ -211,12 +497,6 @@ async fn main() {
         .unwrap_or(requested_port);
     let url = format!("http://{}:{}", DEFAULT_HOST, actual_port);
 
-    let data_dir = resolve_data_dir_path(portable);
-    if let Err(e) = ensure_writable_data_dir(&data_dir) {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    }
-
     // Instant first-run bootstrap (<500ms) if summary.json is missing
     if !data_dir.join("summary.json").exists() {
         let dd = data_dir.clone();
@@ -238,14 +518,19 @@ async fn main() {
     println!("  Quit          : Press Ctrl+C");
     println!("================================================================");
 
-    let launch_url = match focus_path.as_deref() {
+    let state = AppState::new(DEFAULT_HOST.to_string(), actual_port, data_dir.clone());
+    write_instance_lock(&data_dir, actual_port, state.instance_secret());
+    let _instance_lock_guard = InstanceLockGuard {
+        lock_path: data_dir.join(INSTANCE_LOCK_FILE),
+        pid: std::process::id(),
+    };
+    let _usn_producer = spawn_usn_delta_producer(Arc::clone(&state));
+    let app = build_router(Arc::clone(&state));
+
+    let base_launch_url = match focus_path.as_deref() {
         Some(fp) => atlas_scanner::platform::context_menu::build_focus_dashboard_url(&url, fp),
         None => url.clone(),
     };
-
-    let state = AppState::new(DEFAULT_HOST.to_string(), actual_port, data_dir.clone());
-    let _usn_producer = spawn_usn_delta_producer(std::sync::Arc::clone(&state));
-    let app = build_router(state);
 
     let (tray_shutdown_tx, mut tray_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -253,6 +538,7 @@ async fn main() {
         println!("  Tray Mode     : Active (opt-in read-only growth monitor)");
         let tray_url = url.clone();
         let tray_data_dir = data_dir.clone();
+        let tray_state = Arc::clone(&state);
 
         // Scheduled read-only snapshot growth alert task (never deletes anything)
         let sched_url = url.clone();
@@ -282,21 +568,73 @@ async fn main() {
                 "ATLAS — Storage Guardian",
                 move |action| match action {
                     atlas_scanner::platform::tray::TrayAction::OpenDashboard => {
+                        let nonce = tray_state.issue_bootstrap_nonce();
+                        let authed_url = append_bootstrap_fragment(&tray_url, &nonce);
                         if desktop_mode {
                             let _ = atlas_scanner::platform::desktop::launch_desktop_window(
-                                &tray_url,
+                                &authed_url,
                                 &tray_data_dir,
                                 prefer_gpui,
                                 None,
                             );
                         } else {
-                            open_url_in_browser(&tray_url);
+                            open_url_in_browser(&authed_url);
                         }
                     }
                     atlas_scanner::platform::tray::TrayAction::QuickScan => {
+                        {
+                            let mut st = tray_state
+                                .scan_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if st.running {
+                                return;
+                            }
+                            st.running = true;
+                            st.category = Some("storage".to_string());
+                            st.started_at = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs_f64());
+                            st.finished_at = None;
+                            st.last_exit_code = None;
+                            st.log_tail =
+                                vec!["Starting tray quick storage scan...".to_string()];
+                        }
                         let dd = tray_data_dir.clone();
+                        let scan_state_ref = Arc::clone(&tray_state);
                         std::thread::spawn(move || {
-                            let _ = atlas_scanner::scanner::run_storage_scan(&dd, |_| {});
+                            struct TrayScanGuard(Arc<AppState>, bool);
+                            impl Drop for TrayScanGuard {
+                                fn drop(&mut self) {
+                                    if !self.1 {
+                                        let mut st = self
+                                            .0
+                                            .scan_state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        st.running = false;
+                                        st.finished_at = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .ok()
+                                            .map(|d| d.as_secs_f64());
+                                        st.last_exit_code = Some(1);
+                                    }
+                                }
+                            }
+                            let mut guard = TrayScanGuard(Arc::clone(&scan_state_ref), false);
+                            let res = atlas_scanner::scanner::run_storage_scan(&dd, |_| {});
+                            let mut st = scan_state_ref
+                                .scan_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            st.running = false;
+                            st.finished_at = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs_f64());
+                            st.last_exit_code = Some(if res.is_ok() { 0 } else { 1 });
+                            guard.1 = true;
                         });
                     }
                     atlas_scanner::platform::tray::TrayAction::CheckGrowthNow => {
@@ -320,7 +658,7 @@ async fn main() {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (tray_shutdown_tx, tray_url, tray_data_dir);
+            let _ = (tray_shutdown_tx, tray_url, tray_data_dir, tray_state);
         }
     } else {
         drop(tray_shutdown_tx);
@@ -330,7 +668,8 @@ async fn main() {
     let monitor_desktop_window = !no_browser && !tray_mode && desktop_mode;
 
     if !no_browser && !tray_mode {
-        let open_url = launch_url;
+        let nonce = state.issue_bootstrap_nonce();
+        let open_url = append_bootstrap_fragment(&base_launch_url, &nonce);
         let dd = data_dir.clone();
         let fp = focus_path.clone();
         tokio::spawn(async move {

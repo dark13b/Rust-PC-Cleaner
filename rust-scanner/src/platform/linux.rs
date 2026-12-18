@@ -9,8 +9,9 @@
 
 use crate::platform::{dir_size_no_follow, PlatformCleanerTarget, PlatformKind};
 use chrono::Utc;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 /// Percent-encodes a path per RFC 2396 / FreeDesktop.org Trash Spec v1.0 for `.trashinfo` `Path=`.
 pub fn encode_trashinfo_path(raw: &str) -> String {
@@ -66,12 +67,12 @@ pub fn resolve_freedesktop_trash_dir() -> Result<PathBuf, String> {
 }
 
 /// Moves `source` into `trash_root` following the FreeDesktop.org Trash Spec v1.0:
-/// writes `info/<unique>.trashinfo` atomically before moving into `files/<unique>`.
+/// writes `info/<unique>.trashinfo` exclusively (`create_new`) before moving into `files/<unique>`,
+/// without dereferencing symlinks via `canonicalize` (SYS-06).
 /// Returns the trashed file path inside `trash_root/files/`.
 pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<PathBuf, String> {
-    if !source.exists() {
-        return Err(format!("Source path does not exist: {}", source.display()));
-    }
+    let meta = fs::symlink_metadata(source)
+        .map_err(|e| format!("Source path does not exist or is inaccessible ({}): {}", source.display(), e))?;
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir)
@@ -84,17 +85,18 @@ pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<
         .filter(|n| !n.is_empty())
         .ok_or_else(|| "Cannot trash path without a valid filename".to_string())?;
 
-    // Find collision-free name in both files/ and info/
-    let mut candidate = orig_name.to_string();
-    let mut suffix = 1u32;
-    while files_dir.join(&candidate).exists()
-        || info_dir.join(format!("{}.trashinfo", candidate)).exists()
-    {
-        candidate = format!("{}.{}", orig_name, suffix);
-        suffix = suffix.saturating_add(1);
-    }
-
-    let abs_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    // Do NOT canonicalize symlinks (keep logical absolute path so we record the symlink, not target)
+    let abs_source = if meta.file_type().is_symlink() {
+        if source.is_absolute() {
+            source.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(source))
+                .unwrap_or_else(|_| source.to_path_buf())
+        }
+    } else {
+        fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf())
+    };
     let encoded_path = encode_trashinfo_path(&abs_source.to_string_lossy().replace('\\', "/"));
     let deletion_date = Utc::now().format("%Y-%m-%dT%H:%M:%S");
     let trashinfo_content = format!(
@@ -102,11 +104,32 @@ pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<
         encoded_path, deletion_date
     );
 
-    let info_path = info_dir.join(format!("{}.trashinfo", candidate));
-    let dest_path = files_dir.join(&candidate);
-
-    fs::write(&info_path, trashinfo_content)
-        .map_err(|e| format!("Failed to write .trashinfo: {}", e))?;
+    // Atomically reserve a collision-free `.trashinfo` file via `create_new(true)` (O_EXCL — SYS-06).
+    let mut candidate = orig_name.to_string();
+    let mut suffix = 1u32;
+    let (info_path, dest_path) = loop {
+        let info_p = info_dir.join(format!("{}.trashinfo", candidate));
+        let dest_p = files_dir.join(&candidate);
+        if dest_p.symlink_metadata().is_ok() {
+            candidate = format!("{}.{}", orig_name, suffix);
+            suffix = suffix.saturating_add(1);
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&info_p) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(trashinfo_content.as_bytes()) {
+                    let _ = fs::remove_file(&info_p);
+                    return Err(format!("Failed to write .trashinfo: {}", e));
+                }
+                break (info_p, dest_p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = format!("{}.{}", orig_name, suffix);
+                suffix = suffix.saturating_add(1);
+            }
+            Err(e) => return Err(format!("Failed to create .trashinfo: {}", e)),
+        }
+    };
 
     if let Err(rename_err) = fs::rename(source, &dest_path) {
         // Clean up orphan .trashinfo if rename fails (e.g. cross-device EXDEV)
@@ -122,19 +145,26 @@ pub fn move_to_freedesktop_trash_in(source: &Path, trash_root: &Path) -> Result<
 }
 
 /// Restores a previously trashed item from `trash_root` back to its recorded `Path=`,
-/// removing its `.trashinfo` file on success. Refuses to overwrite an existing file at target.
+/// removing its `.trashinfo` file on success. Refuses traversal, relative targets, or overwrites.
 pub fn restore_from_freedesktop_trash_in(
     trashed_name: &str,
     trash_root: &Path,
 ) -> Result<PathBuf, String> {
-    if trashed_name.contains('/') || trashed_name.contains('\\') || trashed_name.contains("..") {
+    if trashed_name.is_empty()
+        || trashed_name == "."
+        || trashed_name == ".."
+        || trashed_name.contains('/')
+        || trashed_name.contains('\\')
+        || trashed_name.contains("..")
+        || trashed_name.contains('\0')
+    {
         return Err("Invalid trashed item name".to_string());
     }
     let files_path = trash_root.join("files").join(trashed_name);
     let info_path = trash_root
         .join("info")
         .join(format!("{}.trashinfo", trashed_name));
-    if !files_path.exists() || !info_path.exists() {
+    if files_path.symlink_metadata().is_err() || !info_path.exists() {
         return Err(format!("Trash entry '{}' not found", trashed_name));
     }
     let info_raw =
@@ -143,8 +173,22 @@ pub fn restore_from_freedesktop_trash_in(
         .lines()
         .find_map(|l| l.strip_prefix("Path="))
         .ok_or_else(|| "Malformed .trashinfo: missing Path=".to_string())?;
-    let original = PathBuf::from(decode_trashinfo_path(encoded)?);
-    if original.exists() {
+    let decoded = decode_trashinfo_path(encoded)?;
+    if decoded.contains('\0') {
+        return Err("Invalid .trashinfo Path: contains NUL byte".to_string());
+    }
+    let original = PathBuf::from(&decoded);
+    if !original.is_absolute()
+        || original
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "Refusing unsafe .trashinfo restore path '{}': must be absolute with no '..'",
+            decoded
+        ));
+    }
+    if original.symlink_metadata().is_ok() {
         return Err(format!(
             "Refusing to overwrite existing path at {}",
             original.display()
@@ -264,12 +308,36 @@ pub fn scan_linux_cleaners(home_dir: &Path, root_dir: &Path) -> Vec<PlatformClea
         if !full.exists() {
             continue;
         }
-        let (size_bytes, file_count) = if *id == "linux_flatpak_user_cache" {
-            // Only measure `.var/app/*/cache` to avoid counting user app data/config
-            sum_flatpak_caches(&full)
-        } else {
-            dir_size_no_follow(&full, 8)
-        };
+        if *id == "linux_flatpak_user_cache" {
+            // Never emit `~/.var/app` as a trashable `safe` target (it contains app config/data).
+            // Emit individual `.var/app/<app>/cache` directories instead (SYS-06).
+            let cache_entries = collect_flatpak_cache_dirs(&full);
+            for (idx, (app_id, cache_dir, sz, fc)) in cache_entries.into_iter().enumerate() {
+                if sz == 0 && fc == 0 {
+                    continue;
+                }
+                let item_id = if idx == 0 {
+                    (*id).to_string()
+                } else {
+                    format!("{}:{}", id, app_id)
+                };
+                results.push(PlatformCleanerTarget {
+                    id: item_id,
+                    platform: PlatformKind::Linux,
+                    category: (*category).to_string(),
+                    label: format!("Flatpak Cache ({})", app_id),
+                    path: cache_dir.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    file_count: fc,
+                    risk: "safe".to_string(),
+                    reversible_trash: true,
+                    advisory_command: cmd.map(str::to_string),
+                    notes: (*notes).to_string(),
+                });
+            }
+            continue;
+        }
+        let (size_bytes, file_count) = dir_size_no_follow(&full, 8);
         if size_bytes == 0 && file_count == 0 {
             continue;
         }
@@ -296,21 +364,31 @@ pub fn scan_linux_cleaners(home_dir: &Path, root_dir: &Path) -> Vec<PlatformClea
     results
 }
 
-fn sum_flatpak_caches(var_app: &Path) -> (u64, u64) {
-    let mut total_bytes = 0u64;
-    let mut total_files = 0u64;
+fn collect_flatpak_cache_dirs(var_app: &Path) -> Vec<(String, PathBuf, u64, u64)> {
+    let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(var_app) else {
-        return (0, 0);
+        return out;
     };
     for entry in entries.flatten() {
-        let cache_dir = entry.path().join("cache");
-        if cache_dir.is_dir() {
+        let app_dir = entry.path();
+        if fs::symlink_metadata(&app_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let cache_dir = app_dir.join("cache");
+        if fs::symlink_metadata(&cache_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
             let (b, f) = dir_size_no_follow(&cache_dir, 8);
-            total_bytes = total_bytes.saturating_add(b);
-            total_files = total_files.saturating_add(f);
+            let app_id = entry.file_name().to_string_lossy().to_string();
+            out.push((app_id, cache_dir, b, f));
         }
     }
-    (total_bytes, total_files)
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 #[cfg(test)]

@@ -162,9 +162,12 @@ pub fn execute_recycle_preview(
         }
     }
 
-    if !succeeded_paths.is_empty() {
-        let _ = sync_after_recycle(&succeeded_paths, data_dir);
-    }
+    let sync_warning = if !succeeded_paths.is_empty() {
+        let sync_res = sync_after_recycle(&succeeded_paths, data_dir);
+        detect_sync_warning(&sync_res)
+    } else {
+        None
+    };
 
     if succeeded == 0 {
         let detail = failure_reasons
@@ -178,25 +181,31 @@ pub fn execute_recycle_preview(
         ));
     }
 
+    let sync_note = sync_warning
+        .as_deref()
+        .map(|w| format!(" Warning: dataset sync failed ({}) — press Reload (Ctrl+R) to refresh.", w))
+        .unwrap_or_default();
+
     let summary_message = if failed > 0 {
         let detail = failure_reasons
             .first()
             .map(|r| format!(" First error: {}", r))
             .unwrap_or_default();
         format!(
-            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed, {} failed).{} Undo is available in History.",
-            succeeded, freed_mb, failed, detail
+            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed, {} failed).{} Undo is available in History.{}",
+            succeeded, freed_mb, failed, detail, sync_note
         )
     } else {
         format!(
-            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed). Undo is available in History.",
-            succeeded, freed_mb
+            "Moved {} item(s) to Recycle Bin ({:.1} MB reclaimed). Undo is available in History.{}",
+            succeeded, freed_mb, sync_note
         )
     };
 
     Ok(RecycleExecutionOutcome {
         succeeded_paths,
         summary_message,
+        sync_warning,
     })
 }
 
@@ -220,6 +229,30 @@ pub fn can_select_duplicate_copy(
     } else {
         currently_selected_in_group + 1 < total_copies
     }
+}
+
+fn detect_sync_warning(sync_res: &serde_json::Value) -> Option<String> {
+    if let Some(err) = sync_res
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    let removed = sync_res
+        .get("removed_paths_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let updated_empty = sync_res
+        .get("updated_files")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.is_empty())
+        .unwrap_or(true);
+    if removed > 0 && updated_empty {
+        return Some("cached datasets could not be persisted to disk".to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -281,7 +314,26 @@ mod tests {
             "Storage Selection",
         )
         .expect("dry-run preview should succeed for safe temp file");
-        assert_eq!(preview.allowed_count, 1);
+        if preview.allowed_count == 0
+            && preview
+                .blocked_reasons
+                .iter()
+                .any(|r| r.contains("Recycle Bin unavailable"))
+        {
+            // Headless/sandboxed environment where $Recycle.Bin cannot be queried:
+            // verify fail-closed behavior (execution refuses and file stays intact).
+            let err = execute_recycle_preview(&data_dir, &preview)
+                .expect_err("recycle execution must refuse when Recycle Bin is unavailable");
+            assert!(err.contains("No eligible items"), "unexpected err: {err}");
+            assert!(sample_file.exists(), "file must remain untouched");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        assert_eq!(
+            preview.allowed_count, 1,
+            "blocked_reasons: {:?}",
+            preview.blocked_reasons
+        );
         assert_eq!(preview.blocked_count, 0);
         assert_eq!(preview.preview_paths, vec![sample_path.clone()]);
 
@@ -392,5 +444,34 @@ mod tests {
         let err = execute_recycle_preview(&temp_dir, &preview)
             .expect_err("executing a fully blocked plan must return Err");
         assert!(err.contains("No eligible items"));
+    }
+
+    #[test]
+    fn detect_sync_warning_flags_unpersisted_or_error_sync_results() {
+        assert_eq!(
+            detect_sync_warning(&serde_json::json!({
+                "updated_files": ["storage.json"],
+                "removed_paths_count": 1
+            })),
+            None
+        );
+        assert_eq!(
+            detect_sync_warning(&serde_json::json!({
+                "updated_files": [],
+                "removed_paths_count": 0
+            })),
+            None
+        );
+        assert!(detect_sync_warning(&serde_json::json!({
+            "updated_files": [],
+            "removed_paths_count": 2
+        }))
+        .is_some());
+        assert_eq!(
+            detect_sync_warning(&serde_json::json!({
+                "error": "disk full"
+            })),
+            Some("disk full".to_string())
+        );
     }
 }

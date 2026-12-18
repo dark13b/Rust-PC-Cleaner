@@ -1,34 +1,65 @@
 use super::classify::file_category;
 use super::fs_meta::{
-    fmt_mb, iso_from_unix, query_hardlink_identity, CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
+    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, CLOUD_FLAGS,
+    FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use dashmap::DashMap;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 pub(super) type DupCandidateEntry = (String, u64, u64);
 pub(super) type DupCandidatesMap = DashMap<u64, Mutex<Vec<DupCandidateEntry>>>;
-pub(super) fn quick_blake3(path: &str, size: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
+
+/// Opens a regular, local, non-reparse, non-cloud-placeholder file and returns `(File, logical_size)`.
+fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
+    let p = Path::new(path);
+    let sym = fs::symlink_metadata(p).ok()?;
+    let sym_attrs = sym.file_attributes();
+    if !sym.is_file()
+        || (sym_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || should_skip_cloud_placeholder(sym_attrs)
+    {
+        return None;
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    let attrs = meta.file_attributes();
+    if !meta.is_file()
+        || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || should_skip_cloud_placeholder(attrs)
+    {
+        return None;
+    }
+    Some((f, meta.len()))
+}
+
+pub(super) fn quick_blake3(path: &str, _hint_size: u64) -> Option<(String, u64)> {
+    let (mut f, logical_size) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 65536];
     let n = f.read(&mut buf).ok()?;
     hasher.update(&buf[..n]);
-    if size > 131072 {
-        f.seek(SeekFrom::Start(size - 65536)).ok()?;
+    if logical_size > 131072 {
+        f.seek(SeekFrom::Start(logical_size - 65536)).ok()?;
         let n2 = f.read(&mut buf).ok()?;
         hasher.update(&buf[..n2]);
     }
-    Some(hasher.finalize().to_hex().to_string())
+    Some((hasher.finalize().to_hex().to_string(), logical_size))
 }
 
 pub(super) fn full_blake3(path: &str) -> Option<String> {
-    let mut f = File::open(path).ok()?;
+    let (mut f, _) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -57,24 +88,23 @@ pub(super) fn verify_exact_duplicates(
             }
         })
         .collect();
-    size_groups.sort_by_key(|a| std::cmp::Reverse(a.0 * (a.1.len() as u64 - 1)));
+    size_groups.sort_by_key(|a| {
+        std::cmp::Reverse(a.0.saturating_mul((a.1.len() as u64).saturating_sub(1)))
+    });
 
     // Verify top 3,000 size groups in parallel with BLAKE3 (5x deeper than Python, 20x faster!)
     let dup_groups_raw: Vec<serde_json::Value> = size_groups
         .into_par_iter()
         .take(3000)
         .flat_map(|(sz, files)| {
-            let mut qmap: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
+            let mut qmap: HashMap<(String, u64), Vec<(String, u64, u64)>> = HashMap::new();
             for item in files.into_iter().take(40) {
-                if !Path::new(&item.0).exists() {
-                    continue;
-                }
-                if let Some(qh) = quick_blake3(&item.0, sz) {
-                    qmap.entry(qh).or_default().push(item);
+                if let Some((qh, logical_sz)) = quick_blake3(&item.0, sz) {
+                    qmap.entry((qh, logical_sz)).or_default().push(item);
                 }
             }
             let mut groups = Vec::new();
-            for (_, qitems) in qmap {
+            for ((_, logical_sz), qitems) in qmap {
                 if qitems.len() < 2 {
                     continue;
                 }
@@ -85,17 +115,15 @@ pub(super) fn verify_exact_duplicates(
                     }
                 }
                 for (fh, mut fitems) in fmap {
-                    // Re-verify existence and deduplicate hardlinks right before emitting
+                    // Re-verify existence, non-reparse identity, and deduplicate hardlinks (fail-closed)
                     let mut seen_inodes: HashSet<(u32, u64)> = HashSet::new();
                     fitems.retain(|it| {
                         let p = Path::new(&it.0);
-                        if !p.exists() {
+                        let Some((vs, fi, n_links)) = query_hardlink_identity(p) else {
                             return false;
-                        }
-                        if let Some((vs, fi, n_links)) = query_hardlink_identity(p) {
-                            if n_links > 1 && !seen_inodes.insert((vs, fi)) {
-                                return false;
-                            }
+                        };
+                        if n_links > 1 && !seen_inodes.insert((vs, fi)) {
+                            return false;
                         }
                         true
                     });
@@ -121,7 +149,7 @@ pub(super) fn verify_exact_duplicates(
                         .extension()
                         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
                         .unwrap_or_default();
-                    let rec_bytes = sz * (fitems.len() as u64 - 1);
+                    let rec_bytes = logical_sz.saturating_mul((fitems.len() as u64).saturating_sub(1));
                     let files_json: Vec<serde_json::Value> = fitems
                         .iter()
                         .map(|it| {
@@ -139,8 +167,8 @@ pub(super) fn verify_exact_duplicates(
                     groups.push(serde_json::json!({
                         "hash_sha256": &fh[..16],
                         "content_digest": {"algorithm": "blake3", "version": 1, "hex": fh},
-                        "file_size_bytes": sz,
-                        "file_size_mb": fmt_mb(sz),
+                        "file_size_bytes": logical_sz,
+                        "file_size_mb": fmt_mb(logical_sz),
                         "copies": fitems.len(),
                         "recoverable_bytes": rec_bytes,
                         "recoverable_mb": fmt_mb(rec_bytes),
@@ -166,11 +194,11 @@ pub(super) fn verify_exact_duplicates(
     let total_dup_rec: u64 = verified_dups
         .iter()
         .map(|g| g["recoverable_bytes"].as_u64().unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let total_dup_files: u64 = verified_dups
         .iter()
-        .map(|g| g["copies"].as_u64().unwrap_or(1) - 1)
-        .sum();
+        .map(|g| g["copies"].as_u64().unwrap_or(1).saturating_sub(1))
+        .fold(0u64, u64::saturating_add);
     (verified_dups, total_dup_rec, total_dup_files)
 }
 /// Scans a single directory tree with the same `GetFileInformationByHandle` hardlink deduplication

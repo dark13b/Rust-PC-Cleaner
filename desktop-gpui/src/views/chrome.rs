@@ -186,7 +186,7 @@ pub fn render_sidebar(
     let conn_label = if app.snapshot.server_connected {
         "API Live"
     } else {
-        "Rust Read-Only"
+        "Local · Dry-Run Guarded"
     };
     let conn_dot = if app.snapshot.server_connected {
         p.success
@@ -301,7 +301,7 @@ pub fn render_topbar(
     let status_pill = if app.snapshot.server_connected {
         pill_badge("API Connected", BadgeTone::Blue, p)
     } else {
-        pill_badge("Read-Only Safe", BadgeTone::Blue, p)
+        pill_badge("Local · Dry-Run Guarded", BadgeTone::Blue, p)
     };
 
     let bar = div()
@@ -581,10 +581,11 @@ pub fn render_selection_action_bar(
 
 pub fn render_dry_run_modal(
     preview: RecyclePreview,
+    is_busy: bool,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> gpui::Stateful<Div> {
-    let can_confirm = preview.allowed_count > 0;
+    let can_confirm = preview.allowed_count > 0 && !is_busy;
     let remaining_allowed = preview
         .allowed_count
         .saturating_sub(preview.preview_paths.len());
@@ -717,7 +718,9 @@ pub fn render_dry_run_modal(
                 .justify_between()
                 .gap(px(10.0))
                 .pt(px(4.0))
-                .child(if !can_confirm {
+                .child(if is_busy {
+                    pill_badge("Operation in progress — wait to confirm", BadgeTone::Amber, p)
+                } else if preview.allowed_count == 0 {
                     pill_badge(
                         "All selected items blocked by safety rules",
                         BadgeTone::Coral,

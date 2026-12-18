@@ -14,25 +14,31 @@ mod tests;
 use crate::safety::{self, check_path_syntactic, normalize_path_lower};
 use std::time::Duration;
 
+#[allow(dead_code)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub use approval::{execute_approved_selection, ApprovalError, ApprovedSelection, PlanRoute};
 pub use danger::{
-    expected_danger_confirmation_phrase, permanent_delete_paths_with_journal,
-    verify_danger_confirmation_phrase,
+    execute_approved_danger_delete, expected_danger_confirmation_phrase,
+    permanent_delete_paths_with_journal, verify_danger_confirmation_phrase,
 };
 pub(crate) use duplicate_proof::DuplicateProof;
 #[cfg(test)]
 pub(crate) use executor::execute_plan_items;
 pub use git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 pub(crate) use plan_types::PlanEvidence;
-pub use plan_types::{classify_path_risk, generate_plan_id, PlanStore, PlannedItem, StoredPlan};
+pub use plan_types::{
+    classify_path_risk, generate_danger_challenge, generate_plan_id, PlanStore, PlannedItem,
+    StoredPlan, MAX_STORED_PLANS,
+};
 pub(crate) use planner::build_section_plan_with_minimum_age;
 pub use planner::{
-    build_duplicate_recycle_plan, build_recycle_plan_for_paths,
+    build_danger_delete_plan, build_duplicate_recycle_plan, build_recycle_plan_for_paths,
     build_recycle_plan_for_paths_with_data_dir, build_section_plan, build_section_plan_with_store,
+    MAX_DANGER_PLAN_PATHS,
 };
+pub use receipts::reconcile_stale_receipts;
 pub use prompt_parser::{
     extract_age_days_threshold, extract_extension_filters, extract_mb_threshold,
     extract_size_threshold_bytes, prompt_mentions_branches, prompt_mentions_cache,

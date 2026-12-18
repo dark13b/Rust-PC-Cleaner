@@ -77,7 +77,7 @@ pub(super) fn render_storage(
                 .flex_col()
                 .gap(px(2.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_dry_run_preview(vec![path_for_click.clone()], "Treemap Folder", cx);
+                    this.inspect_storage_folder(Some(path_for_click.clone()), cx);
                 }))
                 .child(
                     div()
@@ -371,11 +371,115 @@ pub(super) fn render_storage(
             bento_card(p)
                 .child(card_header(
                     "Interactive Storage Treemap",
-                    Some("Proportional 2D squarified layout — click any tile for Dry-Run Recycle preview"),
+                    Some("Proportional 2D squarified layout — click any tile to inspect folder details"),
                     Some(pill_badge("All Local Drives", BadgeTone::Blue, p)),
                     p,
                 ))
-                .child(treemap_canvas),
+                .child(treemap_canvas)
+                .when_some(app.inspected_folder_path.clone(), |el, inspected_path| {
+                    let inspected_info = app
+                        .snapshot
+                        .largest_dirs
+                        .iter()
+                        .find(|d| d.path == inspected_path);
+                    let is_sel = app.selected_storage_paths.contains(&inspected_path);
+                    let path_sel = inspected_path.clone();
+                    let path_rec = inspected_path.clone();
+                    let meta_line = match inspected_info {
+                        Some(info) => format!(
+                            "{} · {} files",
+                            format_bytes(info.bytes),
+                            info.files
+                        ),
+                        None => "Folder details".to_string(),
+                    };
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .p(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(p.bg_surface_alt)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(pill_badge("Inspected Folder", BadgeTone::Blue, p))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(meta_line),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(inspected_path),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        subtle_button(
+                                            "tm-inspect-select",
+                                            if is_sel { "Deselect" } else { "Select" },
+                                            BadgeTone::Blue,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_storage_path(&path_sel, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        subtle_button(
+                                            "tm-inspect-recycle",
+                                            "Preview Recycle",
+                                            BadgeTone::Coral,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_dry_run_preview(
+                                                vec![path_rec.clone()],
+                                                "Inspected Folder",
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        subtle_button(
+                                            "tm-inspect-close",
+                                            "Close",
+                                            BadgeTone::Neutral,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspect_storage_folder(None, cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                }),
         )
         .child(
             bento_card(p)

@@ -11,6 +11,7 @@ use crate::journal::{
     append_record, new_item_id, new_session_id, now_rfc3339, read_all_records, JournalRecord,
 };
 use crate::platform::registry::{RegKey, RegValue, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY};
+use crate::platform::resolve_system32_exe;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -40,17 +41,48 @@ fn read_approved_state_for_entry(scope: StartupScope, name: &str) -> StartupAppr
     }
 }
 
-/// Returns true if a Scheduled Task name or command belongs to critical Windows/Microsoft OS
-/// infrastructure that should be flagged as protected and never auto-disabled.
+/// Normalizes a scheduled task name by converting `/` to `\`, collapsing consecutive
+/// backslashes, and ensuring a single leading `\` so prefix protections cannot be bypassed
+/// by omitting the leading backslash (`Microsoft\Windows\...` vs `\Microsoft\Windows\...`).
+fn normalize_task_name_for_protection(name: &str) -> String {
+    let unified = name.trim().replace('/', "\\");
+    let stripped = unified.trim_start_matches('\\');
+    let mut out = String::with_capacity(stripped.len() + 1);
+    out.push('\\');
+    let mut prev_sep = true;
+    for ch in stripped.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                out.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    out
+}
+
+/// Returns true if a Scheduled Task, Registry Run entry, or Startup Folder item belongs to
+/// critical Windows/Microsoft OS or security infrastructure that must never be disabled.
 pub fn is_protected_startup_item(name: &str, command: &str) -> bool {
     let n = name.trim().to_lowercase();
-    let c = command.trim().to_lowercase();
-    n.starts_with("\\microsoft\\windows\\")
-        || n.starts_with("\\microsoft\\office\\")
+    let n_task = normalize_task_name_for_protection(name).to_lowercase();
+    let c = crate::platform::expand_env_strings_win(command)
+        .trim()
+        .replace('/', "\\")
+        .to_lowercase();
+    n_task.starts_with("\\microsoft\\windows\\")
+        || n_task.starts_with("\\microsoft\\office\\")
         || n.contains("windows defender")
         || n.contains("securityhealth")
         || c.contains("\\windows\\system32\\securityhealthsystray.exe")
+        || c.contains("\\windows\\system32\\")
+        || c.contains("\\windows\\syswow64\\")
         || c.contains("\\windows defender\\")
+        || c.contains("mpcmdrun.exe")
+        || c.contains("msmpeng.exe")
 }
 
 /// Resolves the Windows user or common Startup Folder path.
@@ -235,8 +267,108 @@ pub fn parse_logon_scheduled_tasks_csv(
     entries
 }
 
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)?;
+    let after_open = &xml[start + open.len()..];
+    let gt = after_open.find('>')?;
+    let content = &after_open[gt + 1..];
+    let end = content.find(&close)?;
+    Some(content[..end].trim().to_string())
+}
+
+/// Locale-independent parser for `schtasks /Query /XML ONE` output (SYS-16).
+/// Works across all Windows display languages by inspecting standard Task Scheduler XML tags
+/// (`<URI>`, `<LogonTrigger>`, `<Enabled>`, `<Command>`, `<Arguments>`).
+pub fn parse_logon_scheduled_tasks_xml(
+    xml: &str,
+    impacts: &HashMap<String, u64>,
+) -> Vec<StartupEntry> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries = Vec::new();
+
+    for chunk in xml.split("</Task>") {
+        if !chunk.contains("<Task") || !chunk.contains("<LogonTrigger") {
+            continue;
+        }
+        let Some(task_name) = extract_xml_tag_text(chunk, "URI") else {
+            continue;
+        };
+        let task_name = task_name.trim();
+        if task_name.is_empty() {
+            continue;
+        }
+        if !seen.insert(task_name.to_lowercase()) {
+            continue;
+        }
+
+        // Check <Settings><Enabled>false</Enabled>
+        let enabled = chunk
+            .find("<Settings")
+            .and_then(|pos| extract_xml_tag_text(&chunk[pos..], "Enabled"))
+            .map(|v| !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
+        let cmd_part = extract_xml_tag_text(chunk, "Command").unwrap_or_default();
+        let args_part = extract_xml_tag_text(chunk, "Arguments").unwrap_or_default();
+        let command = if args_part.is_empty() {
+            cmd_part
+        } else {
+            format!("{} {}", cmd_part, args_part)
+        };
+        let impact_ms =
+            extract_exe_basename_lower(&command).and_then(|exe| impacts.get(&exe).copied());
+        let impact = classify_impact(impact_ms).to_string();
+        let protected = is_protected_startup_item(task_name, &command);
+
+        entries.push(StartupEntry {
+            id: format!("{}:{}", StartupScope::ScheduledTask.as_str(), task_name),
+            scope: StartupScope::ScheduledTask.as_str().to_string(),
+            source: StartupScope::ScheduledTask.source_badge().to_string(),
+            name: task_name.to_string(),
+            command,
+            enabled,
+            disabled_at: None,
+            impact,
+            impact_ms,
+            requires_admin: true,
+            protected,
+        });
+    }
+
+    entries
+}
+
+fn query_single_scheduled_task_xml(task_name: &str) -> Option<String> {
+    let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
+    cmd.args(["/Query", "/TN", task_name, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT)?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 fn query_logon_scheduled_tasks(impacts: &HashMap<String, u64>) -> Vec<StartupEntry> {
-    let mut cmd = Command::new("schtasks");
+    // Prefer locale-independent `/XML ONE` output (works on non-English Windows — SYS-16).
+    let mut xml_cmd = Command::new(resolve_system32_exe("schtasks.exe"));
+    xml_cmd
+        .args(["/Query", "/XML", "ONE"])
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(out) = crate::project_guard::run_command_with_timeout(&mut xml_cmd, SCHTASKS_TIMEOUT)
+    {
+        if out.status.success() {
+            let xml = String::from_utf8_lossy(&out.stdout);
+            if xml.contains("<Task") {
+                return parse_logon_scheduled_tasks_xml(&xml, impacts);
+            }
+        }
+    }
+
+    // Fallback to CSV output on older systems
+    let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
     cmd.args(["/Query", "/FO", "CSV", "/V"])
         .creation_flags(CREATE_NO_WINDOW);
     let Some(out) = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT)
@@ -352,13 +484,44 @@ pub fn toggle_startup_entry(
     };
 
     if matches!(scope, StartupScope::ScheduledTask) {
-        if trimmed_name.starts_with('-') {
+        if trimmed_name.starts_with('-') || trimmed_name.contains("..") || trimmed_name.contains('/')
+        {
             return Err("Invalid scheduled task name".to_string());
         }
-        let original_path = format!("{}\\Task\\{}", scope.as_str(), trimmed_name);
+        let norm_task_name = normalize_task_name_for_protection(trimmed_name);
+        if !enable && is_protected_startup_item(&norm_task_name, "") {
+            return Err(format!(
+                "Blocked: '{}' is a protected Windows/Microsoft OS startup item and cannot be disabled",
+                norm_task_name
+            ));
+        }
+        // Inspect the actual task XML to check its command/actions and verify protection (SYS-05)
+        let task_xml = query_single_scheduled_task_xml(&norm_task_name);
+        if let Some(ref xml) = task_xml {
+            let cmd_part = extract_xml_tag_text(xml, "Command").unwrap_or_default();
+            let args_part = extract_xml_tag_text(xml, "Arguments").unwrap_or_default();
+            let full_cmd = if args_part.is_empty() {
+                cmd_part
+            } else {
+                format!("{} {}", cmd_part, args_part)
+            };
+            if !enable && is_protected_startup_item(&norm_task_name, &full_cmd) {
+                return Err(format!(
+                    "Blocked: '{}' executes a protected OS/security binary and cannot be disabled",
+                    norm_task_name
+                ));
+            }
+            if !enable && !xml.contains("<LogonTrigger") {
+                return Err(format!(
+                    "Blocked: scheduled task '{}' is not a logon startup task",
+                    norm_task_name
+                ));
+            }
+        }
+        let original_path = format!("{}\\Task\\{}", scope.as_str(), norm_task_name);
         let flag = if enable { "/ENABLE" } else { "/DISABLE" };
-        let mut cmd = Command::new("schtasks");
-        cmd.args(["/Change", "/TN", trimmed_name, flag])
+        let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
+        cmd.args(["/Change", "/TN", &norm_task_name, flag])
             .creation_flags(CREATE_NO_WINDOW);
         let res = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT);
         return match res {
@@ -383,7 +546,7 @@ pub fn toggle_startup_entry(
                 Ok(StartupToggleResult {
                     ok: true,
                     scope: scope.as_str().to_string(),
-                    name: trimmed_name.to_string(),
+                    name: norm_task_name,
                     enabled: enable,
                     previous_enabled: !enable,
                     session_id,
@@ -396,7 +559,7 @@ pub fn toggle_startup_entry(
                 let err_msg = format!(
                     "Failed to {} scheduled task '{}' (Administrator privileges may be required): {}",
                     if enable { "enable" } else { "disable" },
-                    trimmed_name,
+                    norm_task_name,
                     stderr
                 );
                 let _ = append_record(
@@ -420,13 +583,13 @@ pub fn toggle_startup_entry(
             }
             None => Err(format!(
                 "Timed out or failed running schtasks for '{}'",
-                trimmed_name
+                norm_task_name
             )),
         };
     }
 
     let root = RegKey::predef(scope.hkey());
-    let original_path = match scope {
+    let (original_path, actual_command) = match scope {
         StartupScope::StartupFolderUser | StartupScope::StartupFolderCommon => {
             if trimmed_name.contains('\\')
                 || trimmed_name.contains('/')
@@ -436,32 +599,51 @@ pub fn toggle_startup_entry(
             }
             let folder = startup_folder_path(scope)
                 .ok_or_else(|| format!("Startup folder unavailable for {}", scope.as_str()))?;
-            if !folder.join(trimmed_name).is_file() {
+            let shortcut_path = folder.join(trimmed_name);
+            if !shortcut_path.is_file() {
                 return Err(format!(
                     "Startup shortcut '{}' not found in {}",
                     trimmed_name,
                     folder.display()
                 ));
             }
-            format!("{}\\StartupFolder\\{}", scope.as_str(), trimmed_name)
+            let resolved_target = fs::read(&shortcut_path)
+                .ok()
+                .and_then(|bytes| {
+                    crate::cleaners::hygiene::parse_lnk_target_bytes(&bytes, Some(&folder))
+                })
+                .unwrap_or_else(|| shortcut_path.to_string_lossy().to_string());
+            (
+                format!("{}\\StartupFolder\\{}", scope.as_str(), trimmed_name),
+                resolved_target,
+            )
         }
         _ => {
             let run_key = root
                 .open_subkey_with_flags(scope.run_subkey(), KEY_READ)
                 .map_err(|e| format!("Could not open {} Run key: {}", scope.as_str(), e))?;
 
-            // Verify the Run entry exists (never invent or delete Run entries).
-            if run_key.get_raw_value(trimmed_name).is_err() {
-                return Err(format!(
+            // Verify the Run entry exists (never invent or delete Run entries) and read its command.
+            let raw_val = run_key.get_raw_value(trimmed_name).map_err(|_| {
+                format!(
                     "Startup entry '{}' not found in {}\\{}",
                     trimmed_name,
                     scope.as_str(),
                     scope.run_subkey()
-                ));
-            }
-            format!("{}\\Run\\{}", scope.as_str(), trimmed_name)
+                )
+            })?;
+            let cmd_str = format!("{}", raw_val);
+            (format!("{}\\Run\\{}", scope.as_str(), trimmed_name), cmd_str)
         }
     };
+
+    // Enforce protection against the actual resolved command as well as the entry name (SYS-05).
+    if !enable && is_protected_startup_item(trimmed_name, &actual_command) {
+        return Err(format!(
+            "Blocked: '{}' executes a protected Windows/Microsoft OS startup binary and cannot be disabled",
+            trimmed_name
+        ));
+    }
 
     let prev = read_approved_state_for_entry(scope, trimmed_name);
     let encoded = encode_startup_approved(enable, None);

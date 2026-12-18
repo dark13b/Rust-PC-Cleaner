@@ -1,8 +1,11 @@
 use super::duplicate_proof::{RecycleLock, RecycleScope, DUPLICATE_ACTION};
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 use super::plan_types::{load_json, PlannedItem};
-use super::recycle::{is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target};
-use super::CREATE_NO_WINDOW;
+use super::receipts::{with_receipt_classified, EffectError};
+use super::recycle::{
+    is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target,
+    target_still_intact,
+};
 use crate::journal::{self, JournalRecord};
 use crate::safety::{
     check_deletable_with_context, check_path_syntactic, extract_volume_root, normalize_path_lower,
@@ -11,9 +14,7 @@ use crate::safety::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 #[cfg(test)]
@@ -100,28 +101,32 @@ pub(super) fn execute_plan_items_with_journal(
         }
     };
 
-    let record_recycle_success =
-        |kind: &str, path: &str, size: u64, mtime: Option<u64>| -> Result<(), String> {
-            let dir = data_dir.ok_or("A data directory is required for the journal")?;
-            journal::append_record(
-                dir,
-                &JournalRecord {
-                    item_id: journal::new_item_id(),
-                    session_id: session_id.clone(),
-                    timestamp: journal::now_rfc3339(),
-                    action_kind: kind.to_string(),
-                    original_path: path.to_string(),
-                    size,
-                    mtime,
-                    plan_id: plan_id.map(str::to_string),
-                    result: "ok".to_string(),
-                    error: None,
-                    restored_path: None,
-                    restored_item_id: None,
-                },
-            )
-            .map_err(|e| format!("Recycle completed but journal could not be persisted: {e}"))
-        };
+    let record_recycle_success = |kind: &str,
+                                  path: &str,
+                                  size: u64,
+                                  mtime: Option<u64>,
+                                  ts: String|
+     -> Result<(), String> {
+        let dir = data_dir.ok_or("A data directory is required for the journal")?;
+        journal::append_record(
+            dir,
+            &JournalRecord {
+                item_id: journal::new_item_id(),
+                session_id: session_id.clone(),
+                timestamp: ts,
+                action_kind: kind.to_string(),
+                original_path: path.to_string(),
+                size,
+                mtime,
+                plan_id: plan_id.map(str::to_string),
+                result: "ok".to_string(),
+                error: None,
+                restored_path: None,
+                restored_item_id: None,
+            },
+        )
+        .map_err(|e| format!("Recycle completed but journal could not be persisted: {e}"))
+    };
 
     // Snapshot disk free space per volume before execution
     let mut volume_free_before: HashMap<String, u64> = HashMap::new();
@@ -347,15 +352,24 @@ pub(super) fn execute_plan_items_with_journal(
                 } else {
                     None
                 };
+                let before_ts = journal::now_rfc3339();
                 let recycled =
-                    super::receipts::with_receipt(data_dir, "recycle", &canon_str, || {
-                        recycle_canonical_target(&canonical)?;
+                    with_receipt_classified(data_dir, "recycle", &canon_str, || {
+                        if let Err(err) = recycle_canonical_target(&canonical) {
+                            return Err(if target_still_intact(&canonical) {
+                                EffectError::CleanAbort(err)
+                            } else {
+                                EffectError::Uncertain(err)
+                            });
+                        }
                         record_recycle_success(
                             &it.kind,
                             &canon_str,
                             canonical.size_bytes,
                             canonical.mtime_secs,
+                            before_ts.clone(),
                         )
+                        .map_err(EffectError::Uncertain)
                     });
                 // The survivor cannot be opened for a write or delete during the recycle effect.
                 drop(duplicate_guard);
@@ -403,7 +417,9 @@ pub(super) fn execute_plan_items_with_journal(
                     continue;
                 }
                 let (repo, wt_path) = (parts[0].trim(), parts[1].trim());
-                match crate::project_guard::remove_worktree_safely(repo, wt_path) {
+                match crate::project_guard::remove_worktree_safely_with_data_dir(
+                    repo, wt_path, data_dir,
+                ) {
                     Ok(()) => {
                         succeeded += 1;
                         freed_mb += it.size_mb;
@@ -500,13 +516,13 @@ pub(super) fn execute_plan_items_with_journal(
                     );
                     continue;
                 }
-                // Strictly execute `git branch -d -- <branch>` (NEVER `-D`)
-                let out = Command::new("git")
-                    .args(["-C", repo, "branch", "-d", "--", branch])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                // Strictly execute `git branch -d -- <branch>` (NEVER `-D`) with bounded timeout & non-interactive env.
+                let out = crate::project_guard::run_git_output(
+                    repo_path,
+                    &["branch", "-d", "--", branch],
+                );
                 match out {
-                    Ok(o) if o.status.success() => {
+                    Some(o) if o.status.success() => {
                         succeeded += 1;
                         log_journal(
                             &it.kind,
@@ -518,7 +534,7 @@ pub(super) fn execute_plan_items_with_journal(
                         );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": true, "message": format!("Safely deleted merged local branch '{}' via `git branch -d`", branch)}));
                     }
-                    Ok(o) => {
+                    Some(o) => {
                         failed += 1;
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         log_journal(
@@ -531,9 +547,9 @@ pub(super) fn execute_plan_items_with_journal(
                         );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
-                    Err(e) => {
+                    None => {
                         failed += 1;
-                        let err = e.to_string();
+                        let err = "Failed or timed out executing `git branch -d`".to_string();
                         log_journal(
                             &it.kind,
                             format!("{} ({})", repo, branch),
@@ -587,18 +603,27 @@ pub(super) fn execute_plan_items_with_journal(
                                 if !target.is_dir {
                                     let canon_str =
                                         target.canonical_path.to_string_lossy().to_string();
-                                    match super::receipts::with_receipt(
+                                    let before_ts = journal::now_rfc3339();
+                                    match with_receipt_classified(
                                         data_dir,
                                         "recycle",
                                         &canon_str,
                                         || {
-                                            recycle_canonical_target(&target)?;
+                                            if let Err(err) = recycle_canonical_target(&target) {
+                                                return Err(if target_still_intact(&target) {
+                                                    EffectError::CleanAbort(err)
+                                                } else {
+                                                    EffectError::Uncertain(err)
+                                                });
+                                            }
                                             record_recycle_success(
                                                 "run_cache_clean_item",
                                                 &canon_str,
                                                 target.size_bytes,
                                                 target.mtime_secs,
+                                                before_ts.clone(),
                                             )
+                                            .map_err(EffectError::Uncertain)
                                         },
                                     ) {
                                         Ok(()) => {

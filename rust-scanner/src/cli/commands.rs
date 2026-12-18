@@ -1,6 +1,8 @@
 use super::mcp::run_mcp_stdio;
 use super::parser::{parse_cli_args, usage_text, CliCommand};
-use super::plan_store::{count_active_persisted_plans, load_persisted_plan, save_persisted_plan};
+use super::plan_store::{
+    consume_persisted_plan, count_active_persisted_plans, load_persisted_plan, save_persisted_plan,
+};
 use super::selftest::cmd_selftest;
 use super::{
     CliEnvelope, CliError, CliOutcome, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_PARTIAL,
@@ -17,8 +19,8 @@ use crate::collectors::{
 use crate::journal;
 use crate::mft;
 use crate::paths::{
-    ensure_data_dirs, ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path,
-    safe_read_json, set_portable_mode,
+    ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, safe_read_json,
+    set_portable_mode,
 };
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
@@ -46,7 +48,21 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
 
     let data_dir = match parsed.data_dir_override {
         Some(dir) => {
-            let _ = ensure_data_dirs(&dir);
+            if !matches!(
+                parsed.command,
+                CliCommand::Help | CliCommand::Version | CliCommand::Completions { .. }
+            ) {
+                if let Err(e) = ensure_writable_data_dir(&dir) {
+                    let outcome = CliOutcome::err(
+                        EXIT_ERROR,
+                        "DATA_DIR_NOT_WRITABLE",
+                        e.to_string(),
+                        parsed.json,
+                    );
+                    outcome.print();
+                    return outcome.exit_code;
+                }
+            }
             dir
         }
         None => {
@@ -611,12 +627,29 @@ pub(super) fn cmd_clean(
     apply: bool,
     json_mode: bool,
 ) -> CliOutcome {
-    let persisted = match load_persisted_plan(data_dir, plan_id) {
-        Ok(p) => p,
-        Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+    let persisted = if apply {
+        match consume_persisted_plan(data_dir, plan_id) {
+            Ok(p) => p,
+            Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+        }
+    } else {
+        match load_persisted_plan(data_dir, plan_id) {
+            Ok(p) => p,
+            Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+        }
     };
 
-    let stored = persisted.into_stored_plan();
+    let Some(stored) = persisted.into_stored_plan() else {
+        return CliOutcome::err(
+            EXIT_NOT_FOUND,
+            "PLAN_EXPIRED",
+            format!(
+                "Plan '{}' expired or predates the current system boot; re-run `atlas plan`",
+                plan_id
+            ),
+            json_mode,
+        );
+    };
     let approval = match stored.approve(plan_id, item_ids, PlanRoute::Cli, data_dir) {
         Ok(approval) => approval,
         Err(err) => return CliOutcome::err(EXIT_BLOCKED, err.code, err.message, json_mode),

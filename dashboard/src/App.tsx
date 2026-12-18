@@ -451,7 +451,11 @@ function AtlasShell() {
   const toggleFavorite = (p: string) => {
     const next = favorites.includes(p) ? favorites.filter((x) => x !== p) : [...favorites, p];
     setFavorites(next);
-    localStorage.setItem('atlas_favorites', JSON.stringify(next));
+    try {
+      localStorage.setItem('atlas_favorites', JSON.stringify(next));
+    } catch {
+      // ignore storage quota/privacy mode errors (UI-12)
+    }
   };
 
   // Global search results (Advanced Mode)
@@ -529,6 +533,7 @@ function AtlasShell() {
           return (
             <>
               <UndoLastCleanupBar
+                refreshKey={dataVersion}
                 onNavigateHistory={() => setPage('undo')}
                 onRestored={refreshAllData}
                 onToast={showToast}
@@ -553,6 +558,7 @@ function AtlasShell() {
           return (
             <>
               <UndoLastCleanupBar
+                refreshKey={dataVersion}
                 onNavigateHistory={() => setPage('undo')}
                 onRestored={refreshAllData}
                 onToast={showToast}
@@ -568,6 +574,7 @@ function AtlasShell() {
         return (
           <>
             <UndoLastCleanupBar
+              refreshKey={dataVersion}
               onNavigateHistory={() => setPage('undo')}
               onRestored={refreshAllData}
               onToast={showToast}
@@ -899,10 +906,47 @@ function AtlasShell() {
   );
 }
 
+class AtlasErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" className="min-h-screen flex items-center justify-center bg-[#FAF9F6] p-6">
+          <div className="max-w-md w-full rounded-2xl border border-rose-200 bg-white p-6 shadow-sm space-y-3 text-center">
+            <h1 className="text-base font-bold text-slate-900">ATLAS encountered a display error</h1>
+            <p className="text-xs text-rose-700 break-words">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+            >
+              Recover View
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <I18nProvider>
-      <AtlasShell />
-    </I18nProvider>
+    <AtlasErrorBoundary>
+      <I18nProvider>
+        <AtlasShell />
+      </I18nProvider>
+    </AtlasErrorBoundary>
   );
 }

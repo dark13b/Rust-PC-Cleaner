@@ -57,8 +57,11 @@ pub(super) fn to_wide(s: &OsStr) -> Vec<u16> {
 }
 
 /// Queries `(volume_serial, file_index, n_number_of_links)` via `GetFileInformationByHandle`.
-/// Uses a metadata-only handle (`dwDesiredAccess = 0`) so it never triggers data reads.
+/// Uses a metadata-only handle (`dwDesiredAccess = 0`) with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// so it never triggers data reads and never follows symlinks/junctions (returns `None` on reparse points).
 pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let wide = to_wide(path.as_os_str());
     let handle = unsafe {
         CreateFileW(
@@ -67,7 +70,7 @@ pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | 0x02000000, // FILE_FLAG_BACKUP_SEMANTICS opens directories.
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
     };
@@ -79,7 +82,7 @@ pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
     unsafe {
         CloseHandle(handle);
     }
-    if ok == 0 {
+    if ok == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return None;
     }
     let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);

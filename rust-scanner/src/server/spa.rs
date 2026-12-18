@@ -1,6 +1,7 @@
+use super::middleware::has_valid_session_cookie;
 use super::AppState;
 use axum::extract::State;
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use std::path::Path;
 use std::sync::Arc;
@@ -44,7 +45,11 @@ fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+pub(super) async fn serve_embedded_spa(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     let req_path = uri.path().trim_start_matches('/');
     let candidate = if req_path.is_empty() {
         "index.html"
@@ -59,7 +64,9 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, mime),
+                    (header::CONTENT_SECURITY_POLICY, OFFLINE_CSP),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
                     (header::REFERRER_POLICY, "no-referrer"),
                 ],
                 asset,
@@ -68,9 +75,16 @@ pub(super) async fn serve_embedded_spa(State(state): State<Arc<AppState>>, uri: 
         }
     }
 
-    // Serve index.html (both for root and SPA fallback) with per-launch session token injected
+    // Serve index.html (root and SPA fallback). Only inject session_token when the request
+    // already holds the valid HttpOnly atlas_session cookie (supports F5 reload while never
+    // disclosing the session token to unauthenticated local GET / probes).
     if let Some(index) = dashboard_asset("index.html") {
-        let body = inject_atlas_token(index, &state.session_token);
+        let token_for_meta = if has_valid_session_cookie(&headers, &state.session_cookie) {
+            state.session_token.as_str()
+        } else {
+            ""
+        };
+        let body = inject_atlas_token(index, token_for_meta);
         return (
             StatusCode::OK,
             [

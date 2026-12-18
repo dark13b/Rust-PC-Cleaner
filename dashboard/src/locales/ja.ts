@@ -53,7 +53,7 @@ export const ja: Partial<TranslationDict> = {
   'app.refreshAudit': '監査を更新',
   'app.scanning': 'スキャン中...',
   'app.localOnly': '127.0.0.1 · ローカル専用',
-  'app.rustReadOnly': 'Rust + 読み取り専用',
+  'app.rustReadOnly': 'ローカル · ドライラン保護',
   'app.commandPalette': 'コマンドパレット (Ctrl+K)',
   'app.muteSound': 'サウンドエフェクトをミュート',
   'app.enableSound': 'サウンドエフェクトを有効化',

@@ -16,8 +16,9 @@ pub use boot_events::{
 };
 pub use entries::{
     get_startup_overview, is_protected_startup_item, list_startup_entries,
-    list_startup_folder_entries_in, parse_logon_scheduled_tasks_csv, parse_startup_journal_path,
-    startup_folder_path, toggle_startup_entry, undo_startup_toggle,
+    list_startup_folder_entries_in, parse_logon_scheduled_tasks_csv,
+    parse_logon_scheduled_tasks_xml, parse_startup_journal_path, startup_folder_path,
+    toggle_startup_entry, undo_startup_toggle,
 };
 pub use leftovers::{
     scan_app_leftovers, scan_leftover_dirs_in_roots, scan_orphaned_uninstall_keys,
@@ -25,7 +26,10 @@ pub use leftovers::{
 pub use reg_backup::{
     export_uninstall_key_reg_backup, format_reg_backup, remove_uninstall_key_with_backup,
 };
-pub use uninstaller::{launch_app_uninstall, parse_uninstall_command, validate_uninstall_subkey};
+pub use uninstaller::{
+    launch_app_uninstall, parse_uninstall_command, validate_and_resolve_uninstall_exe,
+    validate_uninstall_subkey,
+};
 
 use crate::platform::registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use serde::{Deserialize, Serialize};
@@ -105,6 +109,29 @@ pub(super) const GENERIC_STOPWORDS: &[&str] = &[
     "free",
     "desktop",
     "launcher",
+    "mozilla",
+    "jetbrains",
+    "python",
+    "oracle",
+    "autodesk",
+    "vmware",
+    "docker",
+    "logitech",
+    "corsair",
+    "razer",
+    "valve",
+    "steam",
+    "epicgames",
+    "ubisoft",
+    "blizzard",
+    "rockstar",
+    "electronicarts",
+    "discord",
+    "github",
+    "cursor",
+    "openai",
+    "anthropic",
+    "dropbox",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
