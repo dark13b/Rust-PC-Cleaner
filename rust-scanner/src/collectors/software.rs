@@ -8,6 +8,17 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+/// Resolves the Windows Minidump directory from `%SystemRoot%` / `%WINDIR%`
+/// instead of hardcoding `C:\Windows\Minidump`.
+pub(crate) fn resolve_minidump_dir(system_root: Option<&str>, windir: Option<&str>) -> PathBuf {
+    let base = system_root
+        .or(windir)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows");
+    PathBuf::from(base).join("Minidump")
+}
+
 /// Evaluates Windows Defender Real-Time Protection status from both the standard
 /// registry key and Group Policy (`Policies\Microsoft\Windows Defender`) override key.
 /// Returns `Some(false)` if either explicitly disables RTP (`!= 0`), `Some(true)` only
@@ -211,8 +222,11 @@ pub fn collect_software_and_security(
     // 2. OS Health (native minidump check + non-fatal summary)
     let mut minidumps: Vec<Value> = Vec::new();
     let mut os_issues: Vec<Value> = Vec::new();
-    let md_dir = Path::new(r"C:\Windows\Minidump");
-    if let Ok(rd) = fs::read_dir(md_dir) {
+    let md_dir = resolve_minidump_dir(
+        env::var("SystemRoot").ok().as_deref(),
+        env::var("WINDIR").ok().as_deref(),
+    );
+    if let Ok(rd) = fs::read_dir(&md_dir) {
         for entry in rd.flatten().take(20) {
             let p = entry.path();
             if p.is_file() {
@@ -227,7 +241,7 @@ pub fn collect_software_and_security(
     }
     if !minidumps.is_empty() {
         os_issues.push(json!({
-            "title": format!("{} BSOD Minidump file(s) present in C:\\Windows\\Minidump", minidumps.len()),
+            "title": format!("{} BSOD Minidump file(s) present in {}", minidumps.len(), md_dir.display()),
             "severity": "High",
             "frequency": format!("{} dump(s)", minidumps.len()),
             "evidence": minidumps.iter().filter_map(|m| m["name"].as_str()).take(5).collect::<Vec<_>>().join(", "),
@@ -274,13 +288,19 @@ pub fn collect_software_and_security(
     let (std_readable, std_disabled) = match RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection")
     {
-        Ok(def_key) => (true, def_key.get_value::<u32>("DisableRealtimeMonitoring").ok()),
+        Ok(def_key) => (
+            true,
+            def_key.get_value::<u32>("DisableRealtimeMonitoring").ok(),
+        ),
         Err(_) => (false, None),
     };
     let (pol_readable, pol_disabled) = match RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")
     {
-        Ok(pol_key) => (true, pol_key.get_value::<u32>("DisableRealtimeMonitoring").ok()),
+        Ok(pol_key) => (
+            true,
+            pol_key.get_value::<u32>("DisableRealtimeMonitoring").ok(),
+        ),
         Err(_) => (false, None),
     };
     let realtime_enabled =

@@ -181,8 +181,45 @@ fn parse_csv_fields(line: &str) -> Vec<String> {
     fields
 }
 
+fn is_localized_logon_trigger(trigger_lower: &str) -> bool {
+    const LOGON_TOKENS: &[&str] = &[
+        "logon",
+        "log on",
+        "anmeld",
+        "ouverture de session",
+        "connexion",
+        "inicio de sesi",
+        "iniciar sesi",
+        "acceso",
+        "ログオン",
+        "登录",
+        "登入",
+        "로그온",
+        "oturum",
+        "تسجيل الدخول",
+    ];
+    LOGON_TOKENS.iter().any(|tok| trigger_lower.contains(tok))
+}
+
+fn is_localized_disabled_status(status_lower: &str) -> bool {
+    const DISABLED_TOKENS: &[&str] = &[
+        "disabled",
+        "deaktiviert",
+        "désactivé",
+        "deshabilitado",
+        "無効",
+        "已禁用",
+        "已停用",
+        "사용 안 함",
+        "devre dışı",
+        "معطل",
+    ];
+    DISABLED_TOKENS.iter().any(|tok| status_lower.contains(tok))
+}
+
 /// Parses `schtasks /Query /FO CSV /V` output and returns deduplicated logon-triggered
 /// Scheduled Tasks as `StartupEntry` items, flagging protected Microsoft/OS tasks.
+/// Supports both English header matching and positional fallback for non-English Windows locales.
 pub fn parse_logon_scheduled_tasks_csv(
     csv: &str,
     impacts: &HashMap<String, u64>,
@@ -193,7 +230,7 @@ pub fn parse_logon_scheduled_tasks_csv(
     };
     let headers: Vec<String> = parse_csv_fields(header_line)
         .into_iter()
-        .map(|h| h.trim().to_lowercase())
+        .map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase())
         .collect();
 
     let col_idx = |candidates: &[&str]| -> Option<usize> {
@@ -202,13 +239,23 @@ pub fn parse_logon_scheduled_tasks_csv(
             .position(|h| candidates.iter().any(|c| h == c))
     };
 
-    let Some(task_name_col) = col_idx(&["taskname", "task name"]) else {
-        return Vec::new();
-    };
-    let status_col = col_idx(&["scheduled task state", "status"]);
-    let trigger_col = col_idx(&["schedule type", "trigger"]);
-    let cmd_col = col_idx(&["task to run", "command"]);
+    // Match English headers first; fall back to the fixed `schtasks /Query /FO CSV /V`
+    // positional schema (19+ columns across all Windows locales).
+    let (task_name_col, status_col, trigger_col, cmd_col) =
+        if let Some(tn) = col_idx(&["taskname", "task name"]) {
+            (
+                tn,
+                col_idx(&["scheduled task state", "status"]),
+                col_idx(&["schedule type", "trigger"]),
+                col_idx(&["task to run", "command"]),
+            )
+        } else if headers.len() >= 19 {
+            (1usize, Some(11usize), Some(18usize), Some(8usize))
+        } else {
+            return Vec::new();
+        };
 
+    let header_task_label = headers.get(task_name_col).cloned().unwrap_or_default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut entries = Vec::new();
 
@@ -218,7 +265,10 @@ pub fn parse_logon_scheduled_tasks_csv(
             continue;
         };
         let task_name = task_name_raw.trim();
-        if task_name.is_empty() || task_name.eq_ignore_ascii_case("taskname") {
+        if task_name.is_empty()
+            || task_name.eq_ignore_ascii_case("taskname")
+            || (!header_task_label.is_empty() && task_name.to_lowercase() == header_task_label)
+        {
             continue;
         }
 
@@ -226,7 +276,7 @@ pub fn parse_logon_scheduled_tasks_csv(
             .and_then(|i| fields.get(i))
             .map(|s| s.trim().to_lowercase())
             .unwrap_or_default();
-        if !trigger.contains("logon") && !trigger.contains("log on") {
+        if !is_localized_logon_trigger(&trigger) {
             continue;
         }
 
@@ -239,7 +289,7 @@ pub fn parse_logon_scheduled_tasks_csv(
             .and_then(|i| fields.get(i))
             .map(|s| s.trim().to_lowercase())
             .unwrap_or_default();
-        let enabled = !status.contains("disabled");
+        let enabled = !is_localized_disabled_status(&status);
         let command = cmd_col
             .and_then(|i| fields.get(i))
             .map(|s| s.trim().to_string())
@@ -348,7 +398,12 @@ fn query_single_scheduled_task_xml(task_name: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
+    let decoded = crate::platform::decode_windows_cli_output(&out.stdout);
+    if decoded.trim().is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
 }
 
 fn query_logon_scheduled_tasks(impacts: &HashMap<String, u64>) -> Vec<StartupEntry> {
@@ -357,10 +412,11 @@ fn query_logon_scheduled_tasks(impacts: &HashMap<String, u64>) -> Vec<StartupEnt
     xml_cmd
         .args(["/Query", "/XML", "ONE"])
         .creation_flags(CREATE_NO_WINDOW);
-    if let Some(out) = crate::project_guard::run_command_with_timeout(&mut xml_cmd, SCHTASKS_TIMEOUT)
+    if let Some(out) =
+        crate::project_guard::run_command_with_timeout(&mut xml_cmd, SCHTASKS_TIMEOUT)
     {
         if out.status.success() {
-            let xml = String::from_utf8_lossy(&out.stdout);
+            let xml = crate::platform::decode_windows_cli_output(&out.stdout);
             if xml.contains("<Task") {
                 return parse_logon_scheduled_tasks_xml(&xml, impacts);
             }
@@ -378,8 +434,47 @@ fn query_logon_scheduled_tasks(impacts: &HashMap<String, u64>) -> Vec<StartupEnt
     if !out.status.success() {
         return Vec::new();
     }
-    let csv = String::from_utf8_lossy(&out.stdout);
+    let csv = crate::platform::decode_windows_cli_output(&out.stdout);
     parse_logon_scheduled_tasks_csv(&csv, impacts)
+}
+
+/// Validates scheduled task XML before toggling. Fails closed whenever `!enable` and XML
+/// metadata could not be queried, or when the task executes a protected OS/security binary
+/// or lacks a `<LogonTrigger>`.
+pub(crate) fn validate_scheduled_task_toggle(
+    norm_task_name: &str,
+    enable: bool,
+    task_xml: Option<&str>,
+) -> Result<(), String> {
+    if enable {
+        return Ok(());
+    }
+    let Some(xml) = task_xml else {
+        return Err(format!(
+            "Blocked: could not read scheduled task XML for '{}' (fail-closed; refusing to disable unverified task)",
+            norm_task_name
+        ));
+    };
+    let cmd_part = extract_xml_tag_text(xml, "Command").unwrap_or_default();
+    let args_part = extract_xml_tag_text(xml, "Arguments").unwrap_or_default();
+    let full_cmd = if args_part.is_empty() {
+        cmd_part
+    } else {
+        format!("{} {}", cmd_part, args_part)
+    };
+    if is_protected_startup_item(norm_task_name, &full_cmd) {
+        return Err(format!(
+            "Blocked: '{}' executes a protected OS/security binary and cannot be disabled",
+            norm_task_name
+        ));
+    }
+    if !xml.contains("<LogonTrigger") {
+        return Err(format!(
+            "Blocked: scheduled task '{}' is not a logon startup task",
+            norm_task_name
+        ));
+    }
+    Ok(())
 }
 
 /// Lists all Windows startup entries across Registry `Run` keys (HKCU, HKLM, HKLM32),
@@ -484,7 +579,9 @@ pub fn toggle_startup_entry(
     };
 
     if matches!(scope, StartupScope::ScheduledTask) {
-        if trimmed_name.starts_with('-') || trimmed_name.contains("..") || trimmed_name.contains('/')
+        if trimmed_name.starts_with('-')
+            || trimmed_name.contains("..")
+            || trimmed_name.contains('/')
         {
             return Err("Invalid scheduled task name".to_string());
         }
@@ -495,29 +592,10 @@ pub fn toggle_startup_entry(
                 norm_task_name
             ));
         }
-        // Inspect the actual task XML to check its command/actions and verify protection (SYS-05)
+        // Inspect the actual task XML to check its command/actions and verify protection (SYS-05).
+        // Fail closed when disabling if XML cannot be verified.
         let task_xml = query_single_scheduled_task_xml(&norm_task_name);
-        if let Some(ref xml) = task_xml {
-            let cmd_part = extract_xml_tag_text(xml, "Command").unwrap_or_default();
-            let args_part = extract_xml_tag_text(xml, "Arguments").unwrap_or_default();
-            let full_cmd = if args_part.is_empty() {
-                cmd_part
-            } else {
-                format!("{} {}", cmd_part, args_part)
-            };
-            if !enable && is_protected_startup_item(&norm_task_name, &full_cmd) {
-                return Err(format!(
-                    "Blocked: '{}' executes a protected OS/security binary and cannot be disabled",
-                    norm_task_name
-                ));
-            }
-            if !enable && !xml.contains("<LogonTrigger") {
-                return Err(format!(
-                    "Blocked: scheduled task '{}' is not a logon startup task",
-                    norm_task_name
-                ));
-            }
-        }
+        validate_scheduled_task_toggle(&norm_task_name, enable, task_xml.as_deref())?;
         let original_path = format!("{}\\Task\\{}", scope.as_str(), norm_task_name);
         let flag = if enable { "/ENABLE" } else { "/DISABLE" };
         let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
@@ -633,7 +711,10 @@ pub fn toggle_startup_entry(
                 )
             })?;
             let cmd_str = format!("{}", raw_val);
-            (format!("{}\\Run\\{}", scope.as_str(), trimmed_name), cmd_str)
+            (
+                format!("{}\\Run\\{}", scope.as_str(), trimmed_name),
+                cmd_str,
+            )
         }
     };
 

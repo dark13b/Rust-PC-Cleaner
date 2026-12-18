@@ -1,4 +1,4 @@
-use super::middleware::has_valid_session_cookie;
+use super::middleware::select_index_meta_token;
 use super::AppState;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -79,11 +79,7 @@ pub(super) async fn serve_embedded_spa(
     // already holds the valid HttpOnly atlas_session cookie (supports F5 reload while never
     // disclosing the session token to unauthenticated local GET / probes).
     if let Some(index) = dashboard_asset("index.html") {
-        let token_for_meta = if has_valid_session_cookie(&headers, &state.session_cookie) {
-            state.session_token.as_str()
-        } else {
-            ""
-        };
+        let token_for_meta = select_index_meta_token(&headers, &state);
         let body = inject_atlas_token(index, token_for_meta);
         return (
             StatusCode::OK,

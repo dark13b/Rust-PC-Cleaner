@@ -108,7 +108,10 @@ fn sys16_defender_realtime_status_checks_policy_and_never_fabricates_enabled() {
     use super::software::evaluate_defender_realtime_status;
 
     // Neither key readable -> None (unknown), NEVER fabricated Some(true)
-    assert_eq!(evaluate_defender_realtime_status(false, None, false, None), None);
+    assert_eq!(
+        evaluate_defender_realtime_status(false, None, false, None),
+        None
+    );
     // Group Policy override disables RTP even if standard key is readable and 0
     assert_eq!(
         evaluate_defender_realtime_status(true, Some(0), true, Some(1)),
@@ -124,4 +127,40 @@ fn sys16_defender_realtime_status_checks_policy_and_never_fabricates_enabled() {
         evaluate_defender_realtime_status(true, None, false, None),
         Some(true)
     );
+}
+
+#[test]
+fn minidump_dir_uses_system_root_and_system_telemetry_reports_real_fs_and_elevation() {
+    use super::software::resolve_minidump_dir;
+    use super::system::detect_drive_filesystem;
+
+    assert_eq!(
+        resolve_minidump_dir(Some(r"D:\WinOS"), None),
+        std::path::PathBuf::from(r"D:\WinOS\Minidump")
+    );
+    assert_eq!(
+        resolve_minidump_dir(None, Some(r"E:\Windows")),
+        std::path::PathBuf::from(r"E:\Windows\Minidump")
+    );
+    assert_eq!(
+        resolve_minidump_dir(None, None),
+        std::path::PathBuf::from(r"C:\Windows\Minidump")
+    );
+
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let fs_c = detect_drive_filesystem(r"C:\", &disks);
+    assert!(!fs_c.is_empty());
+
+    let dir = env::temp_dir().join(format!(
+        "atlas_telemetry_check_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    collect_system_bootstrap(&dir, &|_| {}).expect("bootstrap");
+    let inv: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("system_inventory.json")).unwrap())
+            .unwrap();
+    assert_eq!(inv["is_admin"].as_bool(), Some(crate::mft::is_elevated()));
+    let _ = fs::remove_dir_all(&dir);
 }

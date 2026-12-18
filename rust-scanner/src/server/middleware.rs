@@ -45,7 +45,8 @@ pub(super) fn is_allowed_origin(origin: &str, port: u16) -> bool {
     if origin == ip_origin || origin.eq_ignore_ascii_case(&local_origin) {
         return true;
     }
-    if port == 80 && (origin == "http://127.0.0.1" || origin.eq_ignore_ascii_case("http://localhost"))
+    if port == 80
+        && (origin == "http://127.0.0.1" || origin.eq_ignore_ascii_case("http://localhost"))
     {
         return true;
     }
@@ -82,6 +83,17 @@ pub(super) fn has_valid_session_cookie(headers: &HeaderMap, expected_cookie: &st
         }
     }
     false
+}
+
+/// Selects the `<meta name="atlas-token">` value for `GET /` responses:
+/// returns `session_token` ONLY when the request presents a valid HttpOnly `atlas_session` cookie,
+/// never disclosing the token to unauthenticated `GET /` probes (API-01).
+pub(crate) fn select_index_meta_token<'a>(headers: &HeaderMap, state: &'a AppState) -> &'a str {
+    if has_valid_session_cookie(headers, &state.session_cookie) {
+        state.session_token.as_str()
+    } else {
+        ""
+    }
 }
 
 fn is_token_exempt_api_path(path: &str) -> bool {
@@ -296,10 +308,8 @@ pub(super) async fn api_auth_issue_bootstrap(
             if now.abs_diff(ts) > 60 {
                 return None;
             }
-            let expected = compute_instance_proof(
-                &state.instance_secret,
-                &format!("issue-bootstrap:{ts}"),
-            );
+            let expected =
+                compute_instance_proof(&state.instance_secret, &format!("issue-bootstrap:{ts}"));
             Some(token_matches(mac, &expected))
         })
         .unwrap_or(false);
