@@ -25,6 +25,9 @@ export function useModalFocusTrap(
   containerRef: React.RefObject<HTMLElement | null>,
   onEscape?: () => void
 ) {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active) return;
     const previousFocus = document.activeElement as HTMLElement | null;
@@ -47,7 +50,7 @@ export function useModalFocusTrap(
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onEscape?.();
+        onEscapeRef.current?.();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -78,7 +81,7 @@ export function useModalFocusTrap(
         previousFocus.focus();
       }
     };
-  }, [active, containerRef, onEscape]);
+  }, [active, containerRef]);
 }
 
 export function InspectorDrawer({

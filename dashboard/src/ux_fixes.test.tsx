@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import React from 'react';
+import React, { useRef } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { render, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import App, { parseDeepLink } from './App';
 import { I18nProvider, loadLocale, translate, type Lang } from './i18n';
-import { resetAtlasAuthForTest } from './api';
+import { AtlasAuthError, apiFetch, getAtlasToken, invalidateDatasetCache, resetAtlasAuthForTest } from './api';
 import {
   AtlasBundle,
   DEFAULT_ATLAS_SETTINGS,
@@ -18,7 +18,7 @@ import { FileIntelligencePage } from './pages/FileIntelligencePage';
 import { ForgottenFilesPage } from './pages/ForgottenFilesPage';
 import { SettingsPage } from './pages/PlanningAndMeta';
 import { ToastBanner } from './components/ToastBanner';
-import { RecycleConfirmModal } from './components/InteractiveModals';
+import { RecycleConfirmModal, useModalFocusTrap } from './components/InteractiveModals';
 import { CommandPalette } from './components/CommandPalette';
 import { UninstallLeftoversModal } from './components/StartupAndUninstallPanel';
 
@@ -83,11 +83,13 @@ describe('Phase 2 UX, A11y, Auth, Deep-Link & i18n Regression Suite', () => {
     cleanup();
     localStorage.clear();
     resetAtlasAuthForTest();
+    invalidateDatasetCache();
     window.history.replaceState(null, '', '/');
     document.querySelectorAll('meta[name="atlas-token"]').forEach((m) => m.remove());
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -535,5 +537,293 @@ describe('Phase 2 UX, A11y, Auth, Deep-Link & i18n Regression Suite', () => {
     const status = warnView.getByRole('status');
     expect(status.getAttribute('data-toast-variant')).toBe('warning');
     warnView.unmount();
+  });
+
+  it('Phase 4 #8: index.css defines >=7:1 Dark Mode and High-Contrast ToastBanner overrides', async () => {
+    const fsMod = (await import(/* @vite-ignore */ ['node', 'fs'].join(':'))) as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const pathMod = (await import(/* @vite-ignore */ ['node', 'path'].join(':'))) as {
+      resolve: (...parts: string[]) => string;
+    };
+    const cwd = (globalThis as { process?: { cwd?: () => string } }).process?.cwd?.() ?? '.';
+    const css = fsMod.readFileSync(pathMod.resolve(cwd, 'src', 'index.css'), 'utf8');
+
+    // Dark mode overrides for all ToastBanner backgrounds and text colors
+    expect(css).toContain('html.dark:not(.high-contrast) .bg-white\\/95');
+    expect(css).toContain('html.dark:not(.high-contrast) .bg-rose-50\\/95');
+    expect(css).toContain('html.dark:not(.high-contrast) .bg-amber-50\\/95');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-rose-900');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-amber-950');
+
+    // High-contrast overrides for all ToastBanner backgrounds and text colors
+    expect(css).toContain('.high-contrast .bg-white\\/95');
+    expect(css).toContain('.high-contrast .bg-rose-50\\/95');
+    expect(css).toContain('.high-contrast .bg-amber-50\\/95');
+    expect(css).toContain('.high-contrast .text-rose-900');
+    expect(css).toContain('.high-contrast .text-amber-950');
+
+    // Verify WCAG AAA (>= 7:1) luminance contrast of the configured dark & high-contrast ToastBanner pairs
+    const relLum = (r: number, g: number, b: number) => {
+      const c = [r, g, b].map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+    const contrastRatio = (fg: [number, number, number], bg: [number, number, number]) => {
+      const l1 = relLum(...fg);
+      const l2 = relLum(...bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    // Dark mode: error (#FDA4AF on rgb(59,13,27)), warning (#FCD34D on rgb(58,28,7)), success (#F1F5F9 on #111827)
+    expect(contrastRatio([253, 164, 175], [59, 13, 27])).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio([252, 211, 77], [58, 28, 7])).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio([241, 245, 249], [17, 24, 39])).toBeGreaterThanOrEqual(7);
+    // High-contrast: error (#FCA5A5 on #111827), warning (#FDE047 on #111827), success (#FFFFFF on #111827)
+    expect(contrastRatio([252, 165, 165], [17, 24, 39])).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio([253, 224, 71], [17, 24, 39])).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio([255, 255, 255], [17, 24, 39])).toBeGreaterThanOrEqual(7);
+  });
+
+  it('Phase 4 #9: useModalFocusTrap keeps keyboard focus inside modal across parent re-renders with new onEscape closures', () => {
+    function PropDrivenModal({ tick, onEscape }: { tick: number; onEscape: () => void }) {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocusTrap(true, ref, onEscape);
+      return (
+        <div ref={ref} role="dialog" tabIndex={-1} data-tick={tick}>
+          <button type="button">Close X</button>
+          <button type="button">Keep Focused</button>
+        </div>
+      );
+    }
+
+    const calls: string[] = [];
+    const propView = render(<PropDrivenModal tick={1} onEscape={() => calls.push('v1')} />);
+    const closeX = propView.getByRole('button', { name: 'Close X' });
+    const keepBtn = propView.getByRole('button', { name: 'Keep Focused' });
+    expect(document.activeElement).toBe(closeX);
+
+    keepBtn.focus();
+    expect(document.activeElement).toBe(keepBtn);
+
+    // Re-render parent multiple times with new inline onEscape closures (e.g. 2s scan polls / toasts)
+    propView.rerender(<PropDrivenModal tick={2} onEscape={() => calls.push('v2')} />);
+    expect(document.activeElement).toBe(keepBtn);
+    propView.rerender(<PropDrivenModal tick={3} onEscape={() => calls.push('v3')} />);
+    expect(document.activeElement).toBe(keepBtn);
+
+    // Pressing Escape must invoke the latest closure ('v3'), not stale 'v1'
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(calls).toEqual(['v3']);
+  });
+
+  it('Phase 4 #10: apiFetch recovers stale cachedToken via cookie refresh on 401 and throws AtlasAuthError when cookie refresh fails', async () => {
+    // 1. Seed cachedToken via bootstrap
+    window.history.replaceState(null, '', '/#atlas-bootstrap=seed-nonce');
+    const seedFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ token: 'stale-tok-1' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', seedFetch);
+
+    await apiFetch('/api/overview');
+    expect(getAtlasToken()).toBe('stale-tok-1');
+
+    // 2. Server restarts -> stale-tok-1 gets 401 -> clears cachedToken, refreshes via cookie, retries once and succeeds
+    const recoverFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'stale token' }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ token: 'fresh-tok-2' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', recoverFetch);
+
+    const recoveredRes = await apiFetch('/api/overview');
+    expect(recoveredRes.status).toBe(200);
+    expect(recoverFetch).toHaveBeenCalledTimes(3);
+    expect((recoverFetch.mock.calls[0][1]?.headers as Headers).get('X-Atlas-Token')).toBe('stale-tok-1');
+    expect(recoverFetch.mock.calls[1][0]).toBe('/api/auth/session');
+    expect((recoverFetch.mock.calls[2][1]?.headers as Headers).get('X-Atlas-Token')).toBe('fresh-tok-2');
+    expect(getAtlasToken()).toBe('fresh-tok-2');
+
+    // 3. Cookie refresh fails -> clears cachedToken and throws AtlasAuthError
+    const failFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'expired' }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'no cookie' }), { status: 401 }));
+    vi.stubGlobal('fetch', failFetch);
+
+    await expect(apiFetch('/api/overview')).rejects.toBeInstanceOf(AtlasAuthError);
+    expect(getAtlasToken()).toBe('');
+
+    // 4. Cookie returns token but retry still returns 401 -> clears cachedToken and throws AtlasAuthError
+    const retry401Fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'expired' }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ token: 'bad-tok-3' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'still unauthorized' }), { status: 401 }));
+    vi.stubGlobal('fetch', retry401Fetch);
+
+    await expect(apiFetch('/api/overview')).rejects.toBeInstanceOf(AtlasAuthError);
+    expect(getAtlasToken()).toBe('');
+  });
+
+  it('Phase 4 #10: App surfaces 401 from lazy fetchDataset and scan status polling into Auth Recovery screen', async () => {
+    // Part A: lazy fetchDataset 401 on /?tab=storage
+    window.history.replaceState(null, '', '/?tab=storage');
+    const dataset401Fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/overview') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              summary: { machine_name: 'TEST-PC' },
+              storage_summary: { drives: [], total_used_gb: 100, total_free_gb: 200 },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/api/settings') {
+        return Promise.resolve(new Response(JSON.stringify({ advanced_mode: false }), { status: 200 }));
+      }
+      if (url.startsWith('/api/data/storage') || url === '/api/auth/session') {
+        return Promise.resolve(new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', dataset401Fetch);
+
+    const dsView = render(<App />);
+    await waitFor(() => expect(dsView.getByText(/ATLAS Session Authentication Required/i)).toBeTruthy());
+    dsView.unmount();
+
+    // Part B: scan status polling 401
+    resetAtlasAuthForTest();
+    invalidateDatasetCache();
+    window.history.replaceState(null, '', '/');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const poll401Fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/overview') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              summary: { machine_name: 'TEST-PC' },
+              storage_summary: { drives: [] },
+              scan_state: { running: true, category: 'storage', log_tail: ['Scanning drive C: step 1'] },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/api/settings') {
+        return Promise.resolve(new Response(JSON.stringify({ advanced_mode: false }), { status: 200 }));
+      }
+      if (url === '/api/rescan/status' || url === '/api/auth/session') {
+        return Promise.resolve(new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ reports: [], entries: [], sessions: [] }), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', poll401Fetch);
+
+    const pollView = render(<App />);
+    await waitFor(() => expect(pollView.getAllByText(/Scanning drive C: step 1/i).length).toBeGreaterThan(0));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    await waitFor(() => expect(pollView.getByText(/ATLAS Session Authentication Required/i)).toBeTruthy());
+    pollView.unmount();
+  });
+
+  it('Phase 4 #21: deep-linking to /?tab=cleaners is not clobbered before /api/settings loads', async () => {
+    window.history.replaceState(null, '', '/?tab=cleaners');
+    let resolveSettings!: (r: Response) => void;
+    const settingsPromise = new Promise<Response>((resolve) => {
+      resolveSettings = resolve;
+    });
+
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/settings') return settingsPromise;
+      if (url === '/api/overview') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              summary: { machine_name: 'TEST-PC' },
+              storage_summary: { drives: [], total_used_gb: 100, total_free_gb: 200 },
+              cleanup_summary: { safe_gb: 1.5, total_recoverable_gb: 1.5 },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/api/cleaners/scan')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generated_at: '2026-04-01T00:00:00Z',
+              total_cleanable_bytes: 0,
+              total_cleanable_mb: 0,
+              total_items: 0,
+              reports: [],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ reports: [], entries: [], sessions: [] }), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(<App />);
+
+    // Wait for /api/overview to complete while /api/settings is STILL pending
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/overview', expect.anything()));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/settings', expect.anything()));
+
+    // Now resolve /api/settings with advanced_mode: true
+    resolveSettings(new Response(JSON.stringify({ advanced_mode: true }), { status: 200 }));
+
+    // Must remain on Safe Cleaners & Organizer (NOT redirected to Command Center / Quick Clean)
+    await waitFor(() => {
+      const activeNav = view.container.querySelector('nav button[aria-current="page"]');
+      expect(activeNav?.textContent).toMatch(/Cleaners/i);
+    });
+    view.unmount();
+
+    // Conversely, if /api/settings resolves with advanced_mode: false, it redirects to Quick Clean
+    cleanup();
+    localStorage.clear();
+    resetAtlasAuthForTest();
+    invalidateDatasetCache();
+    window.history.replaceState(null, '', '/?tab=cleaners');
+    let resolveSimpleSettings!: (r: Response) => void;
+    const simpleSettingsPromise = new Promise<Response>((resolve) => {
+      resolveSimpleSettings = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/settings') return simpleSettingsPromise;
+        if (url === '/api/overview') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                summary: { machine_name: 'TEST-PC' },
+                storage_summary: { drives: [], total_used_gb: 100, total_free_gb: 200 },
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({ reports: [], entries: [], sessions: [] }), { status: 200 }));
+      })
+    );
+
+    const simpleView = render(<App />);
+    resolveSimpleSettings(new Response(JSON.stringify({ advanced_mode: false }), { status: 200 }));
+    await waitFor(() => {
+      const activeNav = simpleView.container.querySelector('nav button[aria-current="page"]');
+      expect(activeNav?.textContent).toMatch(/Quick Clean/i);
+    });
   });
 });
