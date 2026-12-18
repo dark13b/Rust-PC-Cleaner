@@ -10,6 +10,17 @@ permissions:
   contents: read
 
 jobs:
+  arithmetic:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check TiB arithmetic and confirm the unchecked control fails
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+          python3 verification/size_check.py
+
   policy:
     runs-on: windows-latest
     steps:
@@ -25,6 +36,8 @@ jobs:
       - name: Focused tests without a dashboard build
         working-directory: rust-scanner
         run: cargo test --locked --lib --no-default-features -- mcp_guides_match_discovery mcp_compact_duplicates approval_tests
+      - name: Detect seeded regressions in a disposable checkout
+        run: python verification/seeded_mutations.py
 
   dashboard:
     name: Dashboard Build
