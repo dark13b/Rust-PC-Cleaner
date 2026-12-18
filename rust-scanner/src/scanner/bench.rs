@@ -135,10 +135,21 @@ pub fn benchmark_drive(target: &str) -> BenchmarkReport {
 
     let rayon_stats = bench_rayon_walk(Path::new(&normalized_path));
 
-    let mft_stats = if !elevated {
+    // MFT enumeration operates on an entire volume. Never compare a
+    // directory walk with every record on its containing drive.
+    let volume_root = matches!(
+        normalized_path.as_bytes(),
+        [drive, b':', b'\\' | b'/'] if drive.is_ascii_alphabetic()
+    );
+    let mft_stats = if !volume_root || !elevated {
         BenchmarkBackendStats {
             backend: "mft_usn".to_string(),
-            status: "skipped (not elevated â€” run as Administrator for MFT)".to_string(),
+            status: if volume_root {
+                "skipped (not elevated - run as Administrator for MFT)"
+            } else {
+                "skipped (MFT requires a drive root)"
+            }
+            .to_string(),
             files: 0,
             dirs: 0,
             bytes: 0,
