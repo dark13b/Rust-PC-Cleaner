@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'framer-motion';
 import { ArrowRight, Search } from 'lucide-react';
 import { Lang, PageId } from '../types';
 import { SUPPORTED_LANGUAGES, getNavGroupLabel, getNavLabel, useI18n } from '../i18n';
+import { useModalFocusTrap } from './InteractiveModals';
 
 const ALL_PAGE_IDS: PageId[] = [
   'command', 'cleaners', 'storage', 'files', 'duplicates', 'forgotten', 'projects', 'git',
@@ -33,6 +34,9 @@ export function CommandPalette({
 }) {
   const { t, dir } = useI18n();
   const [q, setQ] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalFocusTrap(open, dialogRef, onClose);
 
   useEffect(() => {
     if (!open) setQ('');
@@ -100,6 +104,8 @@ export function CommandPalette({
             className="fixed inset-0 bg-slate-900/20 backdrop-blur-xs"
           />
           <m.div
+            ref={dialogRef}
+            tabIndex={-1}
             initial={{ opacity: 0, scale: 0.95, y: -14 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: -10 }}
@@ -113,7 +119,6 @@ export function CommandPalette({
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') onClose();
                   if (e.key === 'Enter' && filtered[0]) {
                     filtered[0].run();
                     onClose();

@@ -38,12 +38,15 @@ pub use planner::{
     build_recycle_plan_for_paths_with_data_dir, build_section_plan, build_section_plan_with_store,
     MAX_DANGER_PLAN_PATHS,
 };
-pub use receipts::reconcile_stale_receipts;
 pub use prompt_parser::{
     extract_age_days_threshold, extract_extension_filters, extract_mb_threshold,
     extract_size_threshold_bytes, prompt_mentions_branches, prompt_mentions_cache,
     prompt_mentions_downloads, prompt_mentions_duplicates, prompt_mentions_temp,
     prompt_mentions_worktrees, prompt_wants_mutation,
+};
+pub use receipts::{
+    lookup_recorded_operation_result, operation_id_for_plan, query_operation_status,
+    reconcile_stale_receipts, OperationRecord, OperationState,
 };
 pub use recycle::{
     allowlisted_cache_dirs, is_allowlisted_cache_dir, query_volume_free_bytes, recycle_path_native,

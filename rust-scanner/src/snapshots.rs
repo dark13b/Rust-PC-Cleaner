@@ -393,7 +393,9 @@ pub fn compute_snapshot_diff(data_dir: &Path, baseline: DiffBaseline) -> Snapsho
                     (dist, s.created_at_unix)
                 })
                 .expect("prior is non-empty when count >= 2");
-            let span_secs = current.created_at_unix.saturating_sub(chosen.created_at_unix);
+            let span_secs = current
+                .created_at_unix
+                .saturating_sub(chosen.created_at_unix);
             let note = if span_secs < WEEK_SECS - 3600 {
                 Some("No snapshot is 7 days old yet; comparing against the oldest available snapshot.".to_string())
             } else {

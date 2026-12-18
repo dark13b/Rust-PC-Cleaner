@@ -66,6 +66,12 @@ pub struct AtlasSettings {
     /// (defaults to `false` for calm Simple Mode).
     #[serde(default)]
     pub advanced_mode: bool,
+    /// High-contrast accessibility theme preference (defaults to `false`).
+    #[serde(default)]
+    pub high_contrast: bool,
+    /// Optional chart color palette identifier (e.g. `"default"`, `"colorblind"`, `"high-contrast"`).
+    #[serde(default)]
+    pub chart_palette: Option<String>,
 }
 
 impl Default for AtlasSettings {
@@ -81,6 +87,8 @@ impl Default for AtlasSettings {
             tray_alert_threshold_gb: crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB,
             tray_alert_interval_hours: crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS,
             advanced_mode: false,
+            high_contrast: false,
+            chart_palette: None,
         }
     }
 }
@@ -116,6 +124,11 @@ impl AtlasSettings {
             .filter(|s| !s.is_empty() && seen_dup.insert(s.to_lowercase()))
             .take(2000)
             .collect();
+
+        self.chart_palette = self
+            .chart_palette
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 64);
 
         self
     }
@@ -251,6 +264,7 @@ fn normalize_rule_lower(rule: &str) -> String {
 /// - `**` matches zero or more characters including `\`
 /// - `*` matches zero or more characters except `\`
 /// - `?` matches any single character except `\`
+///
 /// Uses O(n) rolling 1D DP to avoid quadratic memory allocation.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
@@ -507,6 +521,38 @@ mod tests {
         let raw = fs::read_to_string(settings_path(&dir)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["advanced_mode"], serde_json::json!(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_contrast_and_chart_palette_backward_compatible_and_roundtrip() {
+        let dir = make_temp_dir("a11y_fields");
+        // Legacy JSON omitting high_contrast & chart_palette must load cleanly with defaults
+        fs::write(settings_path(&dir), r#"{"font_scale":115}"#).unwrap();
+        let legacy = load_settings(&dir);
+        assert!(!legacy.high_contrast);
+        assert_eq!(legacy.chart_palette, None);
+        assert_eq!(legacy.font_scale, 115);
+
+        // Saving explicit values persists and sanitizes whitespace/empty
+        let custom = AtlasSettings {
+            high_contrast: true,
+            chart_palette: Some("  okabe-ito  ".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved = save_settings(&dir, &custom).expect("save a11y settings");
+        assert!(saved.high_contrast);
+        assert_eq!(saved.chart_palette.as_deref(), Some("okabe-ito"));
+        assert_eq!(load_settings(&dir), saved);
+
+        // Blank chart_palette normalizes to None
+        let blank = AtlasSettings {
+            chart_palette: Some("   ".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved_blank = save_settings(&dir, &blank).expect("save blank palette");
+        assert_eq!(saved_blank.chart_palette, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -153,11 +153,12 @@ struct PathEvidence {
 
 impl PathEvidence {
     fn read(path: &Path) -> Option<Self> {
-        let meta = fs::symlink_metadata(path).ok()?;
+        let win_path = crate::safety::to_win32_path(path);
+        let meta = fs::symlink_metadata(&win_path).ok()?;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             return None;
         }
-        let (volume, file_id, _) = crate::scanner::query_hardlink_identity(path)?;
+        let (volume, file_id, _) = crate::scanner::query_hardlink_identity(&win_path)?;
         Some(Self {
             volume,
             file_id,
@@ -315,7 +316,8 @@ impl PlanStore {
 
 pub fn generate_danger_challenge() -> String {
     let mut bytes = [0u8; 4];
-    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable for danger_challenge generation");
+    getrandom::getrandom(&mut bytes)
+        .expect("OS CSPRNG unavailable for danger_challenge generation");
     format!(
         "DELETE-{:02X}{:02X}{:02X}{:02X}",
         bytes[0], bytes[1], bytes[2], bytes[3]
@@ -335,7 +337,8 @@ pub fn generate_plan_id() -> String {
 }
 
 pub(super) fn capture_live_snapshot(path: &str) -> (Option<u64>, Option<u64>) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let win_path = crate::safety::to_win32_path(Path::new(path));
+    let Ok(meta) = fs::symlink_metadata(&win_path) else {
         return (None, None);
     };
     let size = if meta.is_dir() {

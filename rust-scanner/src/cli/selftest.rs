@@ -1,8 +1,6 @@
 use super::commands::cmd_clean;
 use super::mcp::handle_mcp_request;
-use super::plan_store::{
-    load_persisted_plan, prune_expired_persisted_plans, save_persisted_plan,
-};
+use super::plan_store::{load_persisted_plan, prune_expired_persisted_plans, save_persisted_plan};
 use super::{
     CliEnvelope, CliError, CliOutcome, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, MCP_READONLY_TOOLS,
 };
@@ -229,6 +227,221 @@ pub fn run_selftest() -> (bool, Value) {
             "unrelated_preserved={}, tampered_rejected={}",
             unrelated_preserved, tampered_rejected
         ),
+    );
+
+    // 9. PR #92 invariant: descendant `.git` inside parent workspace folder must be blocked
+    let ws_parent = temp_root.join("workspace_parent");
+    let nested_git = ws_parent.join("subrepo").join(".git");
+    let _ = fs::create_dir_all(&nested_git);
+    let _ = fs::write(nested_git.join("HEAD"), b"ref: refs/heads/main\n");
+    let descendant_git_blocked = check_deletable(&ws_parent).is_err();
+    record(
+        "pr92_descendant_git_blocked",
+        descendant_git_blocked,
+        format!("parent folder with descendant .git blocked={descendant_git_blocked}"),
+    );
+
+    // 10. PR #92 invariant: `[id]` literal pathspecs protect Next.js/SvelteKit dynamic routes
+    let bracket_ok = {
+        let repo = temp_root.join("bracket_route_repo");
+        let _ = fs::create_dir_all(&repo);
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if init_ok {
+            let route_dir = repo.join("app").join("[id]");
+            let _ = fs::create_dir_all(&route_dir);
+            let route_file = route_dir.join("page.tsx");
+            let _ = fs::write(
+                &route_file,
+                b"export default function Page() { return null; }\n",
+            );
+            let guard_res = crate::project_guard::check_path_guard(
+                &route_file,
+                &crate::project_guard::ProjectGuardConfig::default(),
+            );
+            guard_res.is_err()
+        } else {
+            // If git is unavailable in a minimal container, verify path guard still fails closed
+            let git_dir = repo.join(".git");
+            let _ = fs::create_dir_all(&git_dir);
+            let route_file = repo.join("app").join("[id]").join("page.tsx");
+            let _ = fs::create_dir_all(route_file.parent().unwrap());
+            let _ = fs::write(&route_file, b"export default null;");
+            crate::project_guard::check_path_guard(
+                &route_file,
+                &crate::project_guard::ProjectGuardConfig::default(),
+            )
+            .is_err()
+        }
+    };
+    record(
+        "pr92_bracket_literal_pathspecs",
+        bracket_ok,
+        format!("untracked app/[id]/page.tsx protected={bracket_ok}"),
+    );
+
+    // 11. PR #92 invariant: `*.2025.rvt` without sibling master stays protected; backup with sibling master allowed
+    let revit_dir = temp_root.join("revit_master_check");
+    let _ = fs::create_dir_all(&revit_dir);
+    let yearly_master = revit_dir.join("Tower.2025.rvt");
+    let _ = fs::write(&yearly_master, b"primary yearly model");
+    let yearly_blocked = check_deletable(&yearly_master).is_err();
+
+    let model_master = revit_dir.join("Model.rvt");
+    let model_backup = revit_dir.join("Model.0001.rvt");
+    let _ = fs::write(&model_master, b"primary model");
+    let _ = fs::write(&model_backup, b"autobackup");
+    let backup_allowed = check_deletable(&model_backup).is_ok();
+    let master_blocked = check_deletable(&model_master).is_err();
+    record(
+        "pr92_revit_sibling_master_invariant",
+        yearly_blocked && backup_allowed && master_blocked,
+        format!(
+            "yearly_master_blocked={yearly_blocked}, backup_with_master_allowed={backup_allowed}, master_blocked={master_blocked}"
+        ),
+    );
+
+    // 12. PR #92 invariant: `rules.d` top-level root wildcards must be rejected
+    let wildcard_pack_toml = r#"
+[pack]
+name = "Unsafe Wildcard"
+category = "test"
+description = "Selftest"
+
+[[rule]]
+id = "bad_root_wildcard"
+app = "Test"
+subcategory = "test"
+paths = ["C:\\*", "%USERPROFILE%\\*"]
+globs = []
+min_age_days = 0
+risk = "safe"
+action = "recycle"
+requires_admin = false
+protected_extensions = []
+exclude_names = []
+reason = "selftest"
+"#;
+    let rules_wildcard_blocked =
+        match crate::cleaners::rules_engine::parse_rule_pack(wildcard_pack_toml) {
+            Ok(pack) => !crate::cleaners::rules_engine::validate_rule_pack(&pack).is_empty(),
+            Err(_) => true,
+        };
+    record(
+        "pr92_rules_wildcard_blocking",
+        rules_wildcard_blocked,
+        format!("top-level wildcard rules rejected={rules_wildcard_blocked}"),
+    );
+
+    // 13. PR #92 invariant: `leftovers.rs` never flags multi-app vendor parent folders (`Mozilla Thunderbird` -> never `%APPDATA%\Mozilla`)
+    let leftovers_root = temp_root.join("leftovers_appdata");
+    let _ = fs::create_dir_all(leftovers_root.join("Mozilla").join("Firefox"));
+    let _ = fs::write(
+        leftovers_root
+            .join("Mozilla")
+            .join("Firefox")
+            .join("profiles.ini"),
+        b"[Profile0]\n",
+    );
+    let leftover_ctx = crate::safety::SafetyContext::for_data_dir(Some(&test_data_dir));
+    let moz_leftovers = crate::startup::scan_leftover_dirs_in_roots(
+        "Mozilla Thunderbird",
+        Some("Mozilla"),
+        &[("%APPDATA%", leftovers_root.clone())],
+        &leftover_ctx,
+    );
+    let vendor_folder_safe = !moz_leftovers.iter().any(|e| {
+        let lower = e.path.to_ascii_lowercase();
+        lower.ends_with(r"\mozilla") || lower.ends_with("/mozilla")
+    });
+    record(
+        "pr92_leftovers_vendor_folder_exclusion",
+        vendor_folder_safe,
+        format!("Mozilla vendor folder excluded={vendor_folder_safe}"),
+    );
+
+    // 14. PR #92 invariant: unprefixed `Microsoft\Windows\...` scheduled task name is protected
+    let unprefixed_task_protected = crate::startup::is_protected_startup_item(
+        r"Microsoft\Windows\WindowsUpdate\Scheduled Start",
+        "",
+    );
+    record(
+        "pr92_unprefixed_windows_task_protection",
+        unprefixed_task_protected,
+        format!("unprefixed Microsoft\\Windows\\ task protected={unprefixed_task_protected}"),
+    );
+
+    // 15. PR #92 invariant: unauthenticated `GET /` never discloses `session_token`
+    let srv_state =
+        crate::server::AppState::new("127.0.0.1".to_string(), 8742, test_data_dir.clone());
+    let empty_hdrs = axum::http::HeaderMap::new();
+    let unauth_meta_empty =
+        crate::server::select_index_meta_token(&empty_hdrs, &srv_state).is_empty();
+    let mut authed_hdrs = axum::http::HeaderMap::new();
+    if let Ok(cookie_val) =
+        axum::http::HeaderValue::from_str(&format!("atlas_session={}", srv_state.session_cookie))
+    {
+        authed_hdrs.insert(axum::http::header::COOKIE, cookie_val);
+    }
+    let authed_meta_matches =
+        crate::server::select_index_meta_token(&authed_hdrs, &srv_state) == srv_state.session_token;
+    record(
+        "pr92_index_non_disclosure_of_session_token",
+        unauth_meta_empty && authed_meta_matches,
+        format!("unauth_empty={unauth_meta_empty}, authed_cookie_matches={authed_meta_matches}"),
+    );
+
+    // 16. PR #92 invariant: Danger Mode disabled by default, single-use plan consumption & challenge check
+    let danger_victim = temp_root.join("danger_selftest.tmp");
+    let _ = fs::write(&danger_victim, b"selftest danger payload");
+    let disabled_by_default = crate::action::build_danger_delete_plan(
+        &[danger_victim.to_string_lossy().to_string()],
+        &test_data_dir,
+    )
+    .is_err();
+    let danger_data_dir = temp_root.join("danger_data");
+    let _ = ensure_data_dirs(&danger_data_dir);
+    let danger_settings = crate::settings::AtlasSettings {
+        danger_mode_enabled: true,
+        ..Default::default()
+    };
+    let _ = crate::settings::save_settings(&danger_data_dir, &danger_settings);
+    let danger_single_use_ok = disabled_by_default
+        && match crate::action::build_danger_delete_plan(
+            &[danger_victim.to_string_lossy().to_string()],
+            &danger_data_dir,
+        ) {
+            Ok((danger_stored, danger_body)) => {
+                let pid = danger_stored.plan_id.clone();
+                let item_ids: Vec<String> =
+                    danger_stored.items.iter().map(|i| i.id.clone()).collect();
+                let mut store = crate::action::PlanStore::default();
+                store.insert(danger_stored);
+                let first_take = store.take_valid(&pid);
+                let second_take = store.take_valid(&pid);
+                let wrong_challenge_rejected = match first_take {
+                    Ok(plan) => plan
+                        .approve_danger(&pid, &item_ids, "DELETE-WRONG000", &danger_data_dir)
+                        .is_err(),
+                    Err(_) => false,
+                };
+                let has_challenge = danger_body["challenge_code"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("DELETE-"));
+                has_challenge
+                    && second_take.is_err()
+                    && wrong_challenge_rejected
+                    && danger_victim.exists()
+            }
+            Err(_) => false,
+        };
+    record(
+        "pr92_danger_mode_single_use_plan",
+        danger_single_use_ok,
+        format!("danger_plan_single_use_and_challenge_enforced={danger_single_use_ok}"),
     );
 
     let _ = fs::remove_dir_all(&temp_root);

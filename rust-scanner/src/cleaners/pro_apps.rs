@@ -73,6 +73,21 @@ pub fn default_revit_collab_cache_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Checks whether a regular, non-reparse sibling master Revit file (`<model_stem>.<ext>`)
+/// exists in the same folder alongside `backup_path` (matching `safety.rs`).
+/// Prevents yearly-named master models (e.g. `Tower.2025.rvt`) without a sibling `Tower.rvt`
+/// from ever being flagged as Revit backups.
+fn has_sibling_revit_master(backup_path: &std::path::Path, model_stem: &str, ext: &str) -> bool {
+    let Some(parent) = backup_path.parent() else {
+        return false;
+    };
+    let master = parent.join(format!("{}.{}", model_stem, ext));
+    let Ok(meta) = fs::symlink_metadata(&master) else {
+        return false;
+    };
+    !meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+}
+
 /// Checks whether a sibling primary model file with any extension in `primary_exts`
 /// exists in the same folder and has a strictly newer mtime than `backup_mtime`.
 fn find_newer_sibling_primary(
@@ -201,10 +216,13 @@ pub fn scan_pro_app_project_roots(
                 let fname = entry.file_name().to_string_lossy().to_string();
                 let fname_lower = fname.to_lowercase();
 
-                // 1. Revit backups: *.NNNN.rvt / *.NNNN.rfa
+                // 1. Revit backups: *.NNNN.rvt / *.NNNN.rfa (ONLY when sibling master <model>.(rvt|rfa) exists)
                 if let Some((model_stem, backup_num, ext)) =
                     parse_revit_backup_filename(&fname_lower)
                 {
+                    if !has_sibling_revit_master(&path, model_stem, ext) {
+                        continue;
+                    }
                     let parent_norm = path
                         .parent()
                         .map(|p| normalize_path_lower(&p.to_string_lossy()))
@@ -242,8 +260,8 @@ pub fn scan_pro_app_project_roots(
                                     // AutoCAD `.dwl` / `.dwl2` lock files become older than `.dwg`
                                     // whenever an open drawing is saved — require >= 1 day age so
                                     // active session locks are never flagged (SYS-12).
-                                    let is_lock_file =
-                                        fname_lower.ends_with(".dwl") || fname_lower.ends_with(".dwl2");
+                                    let is_lock_file = fname_lower.ends_with(".dwl")
+                                        || fname_lower.ends_with(".dwl2");
                                     let effective_min_age = if is_lock_file {
                                         min_age_days.max(1)
                                     } else {
@@ -386,8 +404,14 @@ pub fn scan_pro_app_project_roots(
         }
     }
 
-    // Apply keep-newest-N rule per Revit model
+    // Apply keep-newest-N rule per Revit model (re-verifying sibling master presence)
     for ((_parent, model_stem, ext), mut entries) in revit_groups {
+        if entries
+            .first()
+            .is_none_or(|e| !has_sibling_revit_master(&e.path, &model_stem, &ext))
+        {
+            continue;
+        }
         // Sort newest first: highest mtime, then highest backup number, then filename
         entries.sort_by(|a, b| {
             b.mtime_secs

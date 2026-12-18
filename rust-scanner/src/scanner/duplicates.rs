@@ -1,7 +1,7 @@
 use super::classify::file_category;
 use super::fs_meta::{
-    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, CLOUD_FLAGS,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, win32_long_path,
+    CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use dashmap::DashMap;
 use rayon::prelude::*;
@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -19,8 +20,8 @@ pub(super) type DupCandidatesMap = DashMap<u64, Mutex<Vec<DupCandidateEntry>>>;
 
 /// Opens a regular, local, non-reparse, non-cloud-placeholder file and returns `(File, logical_size)`.
 fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
-    let p = Path::new(path);
-    let sym = fs::symlink_metadata(p).ok()?;
+    let long_p = win32_long_path(Path::new(path));
+    let sym = fs::symlink_metadata(&long_p).ok()?;
     let sym_attrs = sym.file_attributes();
     if !sym.is_file()
         || (sym_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -31,7 +32,7 @@ fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(p)
+        .open(&long_p)
         .ok()?;
     let meta = f.metadata().ok()?;
     let attrs = meta.file_attributes();
@@ -59,10 +60,20 @@ pub(super) fn quick_blake3(path: &str, _hint_size: u64) -> Option<(String, u64)>
 }
 
 pub(super) fn full_blake3(path: &str) -> Option<String> {
+    full_blake3_cancelable(path, None)
+}
+
+pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) -> Option<String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
     let (mut f, _) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
             break;
@@ -71,10 +82,16 @@ pub(super) fn full_blake3(path: &str) -> Option<String> {
     }
     Some(hasher.finalize().to_hex().to_string())
 }
+
 pub(super) fn verify_exact_duplicates(
     dup_candidates: DupCandidatesMap,
+    cancel: Option<&AtomicBool>,
     on_log: &impl Fn(String),
 ) -> (Vec<serde_json::Value>, u64, u64) {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return (Vec::new(), 0, 0);
+    }
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
     let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
@@ -88,6 +105,9 @@ pub(super) fn verify_exact_duplicates(
             }
         })
         .collect();
+    if is_cancelled() {
+        return (Vec::new(), 0, 0);
+    }
     size_groups.sort_by_key(|a| {
         std::cmp::Reverse(a.0.saturating_mul((a.1.len() as u64).saturating_sub(1)))
     });
@@ -97,20 +117,32 @@ pub(super) fn verify_exact_duplicates(
         .into_par_iter()
         .take(3000)
         .flat_map(|(sz, files)| {
-            let mut qmap: HashMap<(String, u64), Vec<(String, u64, u64)>> = HashMap::new();
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let mut qmap: HashMap<(String, u64), Vec<DupCandidateEntry>> = HashMap::new();
             for item in files.into_iter().take(40) {
+                if is_cancelled() {
+                    return Vec::new();
+                }
                 if let Some((qh, logical_sz)) = quick_blake3(&item.0, sz) {
                     qmap.entry((qh, logical_sz)).or_default().push(item);
                 }
             }
             let mut groups = Vec::new();
             for ((_, logical_sz), qitems) in qmap {
+                if is_cancelled() {
+                    return Vec::new();
+                }
                 if qitems.len() < 2 {
                     continue;
                 }
-                let mut fmap: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
+                let mut fmap: HashMap<String, Vec<DupCandidateEntry>> = HashMap::new();
                 for item in qitems {
-                    if let Some(fh) = full_blake3(&item.0) {
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    if let Some(fh) = full_blake3_cancelable(&item.0, cancel) {
                         fmap.entry(fh).or_default().push(item);
                     }
                 }
@@ -223,7 +255,8 @@ pub(super) fn scan_with_identity(
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let long_dir = win32_long_path(&dir);
+        let Ok(rd) = fs::read_dir(&long_dir) else {
             continue;
         };
         for entry in rd.flatten() {
@@ -234,7 +267,7 @@ pub(super) fn scan_with_identity(
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
-            let path = entry.path();
+            let path = dir.join(entry.file_name());
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() {

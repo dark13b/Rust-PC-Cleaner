@@ -5,7 +5,7 @@ use crate::collectors::{
     collect_system_full, collect_tools_registry,
 };
 use crate::paths::safe_read_json;
-use crate::scanner::run_storage_scan;
+use crate::scanner::run_storage_scan_with_cancel;
 use crate::settings::load_settings;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -672,9 +672,25 @@ pub(super) async fn api_index_children(
             }
         }
 
-        // 2. Fallback to live filesystem directory inspection
+        // 2. Fallback to live filesystem directory inspection (never follow reparse points/junctions)
         let p = Path::new(&target);
-        if !p.exists() || !p.is_dir() {
+        let p_win = crate::safety::to_win32_path(p);
+        let target_meta = match fs::symlink_metadata(&p_win) {
+            Ok(m) => m,
+            Err(_) => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "Directory not found", "path": target}),
+                ));
+            }
+        };
+        if crate::platform::is_reparse_or_symlink(&target_meta) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Refusing to inspect symlink or directory junction reparse point", "path": target}),
+            ));
+        }
+        if !target_meta.is_dir() {
             return Err((
                 StatusCode::NOT_FOUND,
                 json!({"error": "Directory not found", "path": target}),
@@ -682,7 +698,7 @@ pub(super) async fn api_index_children(
         }
 
         let mut raw_children: Vec<(u64, bool, String, Value)> = Vec::new();
-        let rd = match fs::read_dir(p) {
+        let rd = match fs::read_dir(&p_win) {
             Ok(r) => r,
             Err(e) => {
                 return Err((
@@ -693,13 +709,17 @@ pub(super) async fn api_index_children(
         };
 
         for entry in rd.flatten().take(2000) {
-            let Ok(em) = entry.metadata() else {
+            let child_buf = p.join(entry.file_name());
+            let Ok(em) = fs::symlink_metadata(crate::safety::to_win32_path(&child_buf)) else {
                 continue;
             };
+            if crate::platform::is_reparse_or_symlink(&em) {
+                continue;
+            }
             let is_dir = em.is_dir();
             let size_bytes = if is_dir { 0 } else { em.len() };
             let name = entry.file_name().to_string_lossy().to_string();
-            let child_path = entry.path().to_string_lossy().to_string();
+            let child_path = child_buf.to_string_lossy().to_string();
             let mtime = system_time_to_iso(em.modified());
             let name_lower = name.to_lowercase();
             raw_children.push((
@@ -768,6 +788,43 @@ pub(super) fn should_run_full_rescan_all(advanced_mode: bool, full_override: Opt
     full_override.unwrap_or(false) || advanced_mode
 }
 
+pub(super) async fn api_scan_cancel(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<Value>) {
+    state
+        .scan_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (was_running, snapshot) = {
+        let mut st = state.scan_state.lock().unwrap_or_else(|e| e.into_inner());
+        let running = st.running;
+        if running {
+            st.cancelled = true;
+            st.log_tail
+                .push("[CANCEL] Scan cancellation requested by user...".to_string());
+            if st.log_tail.len() > 40 {
+                let drain = st.log_tail.len() - 40;
+                st.log_tail.drain(0..drain);
+            }
+        }
+        (running, st.clone())
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "cancelled": was_running,
+            "running": snapshot.running,
+            "message": if was_running {
+                "Scan cancellation requested"
+            } else {
+                "No scan is currently running"
+            },
+            "state": snapshot,
+        })),
+    )
+}
+
 pub(super) async fn api_rescan_trigger(
     State(state): State<Arc<AppState>>,
     AxumPath(category): AxumPath<String>,
@@ -806,11 +863,16 @@ pub(super) async fn api_rescan_trigger(
                 })),
             );
         }
+        state
+            .scan_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         st.running = true;
         st.category = Some(cat.clone());
         st.started_at = Some(unix_now_f64());
         st.finished_at = None;
         st.last_exit_code = None;
+        st.last_error = None;
+        st.cancelled = false;
         st.log_tail = vec![format!(
             "Starting native Rust read-only rescan: {} ({} scope)...",
             cat, scope
@@ -839,6 +901,7 @@ pub(super) async fn api_rescan_trigger(
                 st.running = false;
                 st.finished_at = Some(unix_now_f64());
                 st.last_exit_code = Some(1);
+                st.last_error = Some("Rescan task aborted unexpectedly.".to_string());
             }
         }
     }
@@ -849,6 +912,18 @@ pub(super) async fn api_rescan_trigger(
         let mut guard = ScanStateGuard {
             state: Arc::clone(&bg_state),
             disarmed: false,
+        };
+        let is_cancelled = || {
+            bg_state
+                .scan_cancel
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let check_cancel = || -> Result<(), String> {
+            if is_cancelled() {
+                Err("Scan cancelled by user".to_string())
+            } else {
+                Ok(())
+            }
         };
         let push_log = |msg: String| {
             let mut st = bg_state
@@ -863,45 +938,75 @@ pub(super) async fn api_rescan_trigger(
         };
 
         let data_dir = bg_state.data_dir.clone();
-        let res: Result<(), String> = match bg_cat.as_str() {
+        let res: Result<(), String> = check_cancel().and_then(|_| match bg_cat.as_str() {
             "tools" => collect_tools_registry(&data_dir, &push_log),
             "system" => collect_system_full(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "storage" => run_storage_scan(&data_dir, push_log)
+            "storage" => run_storage_scan_with_cancel(
+                &data_dir,
+                Some(Arc::clone(&bg_state.scan_cancel)),
+                push_log,
+            )
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "git" => collect_git_and_dev(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "software" => collect_software_and_security(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
             "all" => {
                 if run_full_all {
                     collect_tools_registry(&data_dir, &push_log)
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_system_full(&data_dir, &push_log))
-                        .and_then(|_| run_storage_scan(&data_dir, push_log))
+                        .and_then(|_| check_cancel())
+                        .and_then(|_| {
+                            run_storage_scan_with_cancel(
+                                &data_dir,
+                                Some(Arc::clone(&bg_state.scan_cancel)),
+                                push_log,
+                            )
+                        })
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_software_and_security(&data_dir, &push_log))
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 } else {
                     push_log(
                         "[RUST] Simple Mode rescan: running storage + classification (pass ?full=true or enable Advanced Mode for full telemetry)"
                             .to_string(),
                     );
-                    run_storage_scan(&data_dir, push_log)
+                    run_storage_scan_with_cancel(
+                        &data_dir,
+                        Some(Arc::clone(&bg_state.scan_cancel)),
+                        push_log,
+                    )
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 }
             }
             _ => Err("Invalid category".to_string()),
-        };
+        });
 
-        let rc = match res {
-            Ok(()) => {
-                push_log(format!("[OK] Rescan '{}' completed cleanly.", bg_cat));
-                0
-            }
-            Err(e) => {
-                push_log(format!("[ERROR] Rescan '{}' failed: {}", bg_cat, e));
-                1
+        let was_cancelled = is_cancelled();
+        let (rc, last_error) = if was_cancelled {
+            push_log(format!("[CANCELLED] Rescan '{}' stopped by user.", bg_cat));
+            (130, Some("Scan cancelled by user".to_string()))
+        } else {
+            match res {
+                Ok(()) => {
+                    push_log(format!("[OK] Rescan '{}' completed cleanly.", bg_cat));
+                    (0, None)
+                }
+                Err(e) => {
+                    push_log(format!("[ERROR] Rescan '{}' failed: {}", bg_cat, e));
+                    (1, Some(e))
+                }
             }
         };
 
@@ -910,8 +1015,10 @@ pub(super) async fn api_rescan_trigger(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.running = false;
+        st.cancelled = was_cancelled;
         st.finished_at = Some(unix_now_f64());
         st.last_exit_code = Some(rc);
+        st.last_error = last_error;
         guard.disarmed = true;
     });
 

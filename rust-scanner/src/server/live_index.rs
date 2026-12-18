@@ -554,7 +554,9 @@ impl VolumeWorker {
             return;
         }
 
-        let index = self.index.as_ref().unwrap();
+        let Some(index) = self.index.as_ref() else {
+            return;
+        };
         let observed = self.observed.unwrap_or(index.last_usn);
         self.coverage.journal_next_usn = Some(journal.next_usn);
         self.coverage.lag_bytes = Some(journal.next_usn.saturating_sub(observed).max(0) as u64);
@@ -629,7 +631,9 @@ impl VolumeWorker {
         batch_size: usize,
         start: Instant,
     ) {
-        let index = self.index.as_ref().unwrap();
+        let Some(index) = self.index.as_ref() else {
+            return;
+        };
         let cursor = patch.to;
         if store.append(index, &patch).is_err() {
             self.fail(state, drive, "checkpoint_write_failed", false);
@@ -643,14 +647,19 @@ impl VolumeWorker {
             to: patch.to,
             frns: patch.entries.keys().copied().collect(),
         };
-        let index = Arc::make_mut(self.index.as_mut().unwrap());
+        let Some(index_arc) = self.index.as_mut() else {
+            return;
+        };
+        let index = Arc::make_mut(index_arc);
         if patch.apply(index).is_err() {
             self.fail(state, drive, "checkpoint_corrupt", true);
             return;
         }
         self.observed = Some(cursor);
         self.patches += 1;
-        let index = self.index.as_ref().unwrap().clone();
+        let Some(index) = self.index.clone() else {
+            return;
+        };
         self.mark_current(cursor, cursor, batch_size, start);
         self.report(state, drive, Publication::Advance(index.clone(), change));
         broadcast_folder_deltas(&state.storage_delta_tx, folder_deltas);

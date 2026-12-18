@@ -441,6 +441,7 @@ impl SearchIndex {
             })
             .collect();
         entries.sort_unstable_by(Entry::path_cmp);
+        entries.truncate(u32::MAX as usize);
 
         let mut index = Self {
             entries,
@@ -451,7 +452,9 @@ impl SearchIndex {
         };
         let mut row_grams = Vec::new();
         for (id, entry) in index.entries.iter().enumerate() {
-            let id = u32::try_from(id).expect("search index exceeds u32 row capacity");
+            let Ok(id) = u32::try_from(id) else {
+                break;
+            };
             index.names.push(id);
             row_grams.extend(grams(&entry.name));
             row_grams.extend(grams(&entry.path));

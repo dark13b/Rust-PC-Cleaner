@@ -56,6 +56,16 @@ pub(super) async fn api_cleaners_scan(
     }
 }
 
+/// Consistent eligibility check for cleaner plan items: only non-info recycle items
+/// (`recycle_file` / `recycle_dir`) that exist live, are unblocked, and are not excluded.
+pub(crate) fn is_cleaner_plan_item_actionable(item: &crate::action::PlannedItem) -> bool {
+    item.kind != "info"
+        && matches!(item.kind.as_str(), "recycle_file" | "recycle_dir")
+        && item.exists_live
+        && item.blocked_reason.is_none()
+        && !item.excluded_by_rule
+}
+
 pub(super) async fn api_cleaners_plan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CleanersPlanRequest>,
@@ -90,21 +100,28 @@ pub(super) async fn api_cleaners_plan(
                         .to_string(),
                 );
             }
-            let actionable = stored
-                .items
-                .iter()
-                .filter(|item| {
-                    matches!(item.kind.as_str(), "recycle_file" | "recycle_dir")
-                        && item.exists_live
-                        && item.blocked_reason.is_none()
-                        && !item.excluded_by_rule
-                })
-                .count();
+        }
+        let actionable = stored
+            .items
+            .iter()
+            .filter(|item| is_cleaner_plan_item_actionable(item))
+            .count();
+        let blocked = stored.items.len().saturating_sub(actionable);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("plan_id".to_string(), json!(stored.plan_id));
+            obj.insert(
+                "expires_in_seconds".to_string(),
+                json!(crate::action::PLAN_TTL.as_secs()),
+            );
+            obj.insert("executable_count".to_string(), json!(actionable));
+            obj.insert("blocked_protected_count".to_string(), json!(blocked));
+            obj.insert("items".to_string(), json!(stored.items));
+        } else {
             body = json!({
                 "plan_id": stored.plan_id,
                 "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
                 "executable_count": actionable,
-                "blocked_protected_count": stored.items.len() - actionable,
+                "blocked_protected_count": blocked,
                 "items": stored.items,
             });
         }

@@ -305,7 +305,9 @@ fn is_atlas_plan_value(val: &serde_json::Value, stem: &str) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
-    obj.get("atlas_plan_schema").and_then(|v| v.as_u64()).is_some()
+    obj.get("atlas_plan_schema")
+        .and_then(|v| v.as_u64())
+        .is_some()
         || obj.get("plan_id").and_then(|v| v.as_str()) == Some(stem)
 }
 

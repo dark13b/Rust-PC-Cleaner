@@ -169,18 +169,20 @@ pub fn parse_lnk_target_bytes(data: &[u8], shortcut_dir: Option<&Path>) -> Optio
                 let base_off = read_u32_le(data, li_start + 0x1C)? as usize;
                 let suffix_off = read_u32_le(data, li_start + 0x20)? as usize;
                 if base_off >= li_header_size {
-                    base = read_cstr_utf16(data, li_start.checked_add(base_off)?).unwrap_or_default();
+                    base =
+                        read_cstr_utf16(data, li_start.checked_add(base_off)?).unwrap_or_default();
                 }
                 if suffix_off >= li_header_size {
-                    suffix =
-                        read_cstr_utf16(data, li_start.checked_add(suffix_off)?).unwrap_or_default();
+                    suffix = read_cstr_utf16(data, li_start.checked_add(suffix_off)?)
+                        .unwrap_or_default();
                 }
             }
             if base.is_empty() {
                 let base_off = read_u32_le(data, li_start + 0x10)? as usize;
                 let suffix_off = read_u32_le(data, li_start + 0x18)? as usize;
                 if base_off >= 0x1C {
-                    base = read_cstr_ansi(data, li_start.checked_add(base_off)?).unwrap_or_default();
+                    base =
+                        read_cstr_ansi(data, li_start.checked_add(base_off)?).unwrap_or_default();
                 }
                 if suffix_off >= 0x1C {
                     suffix =

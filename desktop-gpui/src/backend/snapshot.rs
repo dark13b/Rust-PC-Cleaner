@@ -1,18 +1,87 @@
 use super::config::probe_loopback_health;
 use super::models::{
-    AtlasSnapshot, CategoryItem, DriveItem, DuplicateFileEntry, DuplicateGroupItem, FolderItem,
-    LargeFileItem, SummarySnapshot,
+    AgeBucketItem, ApplicationsDataset, AtlasSnapshot, AuditHistoryEntry, CategoryItem,
+    ClassificationItem, CleanupPlanActionItem, CleanupPlanDataset, ClutterCategorySummary,
+    DriveItem, DuplicateFileEntry, DuplicateFolderItem, DuplicateGroupItem, FolderItem,
+    ForgottenFileItem, ForgottenFilesDataset, InstalledAppItem, LargeFileItem,
+    OverlappingSoftwareItem, SpecialBucketItem, StorageTreeNode, SummarySnapshot,
+    UnnecessaryFilesSummary,
 };
+use super::settings::{is_process_elevated, load_ui_prefs};
 use atlas_scanner::ai_advisor::load_ai_config;
-use atlas_scanner::cleaners::{scan_cleaners, AllCleanersReport, CleanerOptions};
-use atlas_scanner::collectors::collect_system_bootstrap;
+use atlas_scanner::cleaners::{scan_cleaners, AllCleanersReport, CleanerItem, CleanerOptions};
+use atlas_scanner::collectors::{
+    collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
+    collect_system_bootstrap, collect_system_full,
+};
 use atlas_scanner::journal::read_history;
 use atlas_scanner::paths::safe_read_json;
-use atlas_scanner::scanner::run_storage_scan;
+use atlas_scanner::scanner::run_storage_scan_with_cancel;
 use atlas_scanner::settings::load_settings;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Maximum cleaner rows rendered per category before the user clicks "Show all" (UI-06).
+pub const CLEANER_INITIAL_LIMIT: usize = 15;
+
+/// Shared contract matching `dashboard/src/types.ts` (`isExecutableCleanerItem`):
+/// ONLY non-info, unblocked `recycle_file` / `recycle_dir` items are checkable and counted in reclaimable totals.
+pub fn is_executable_cleaner_item(item: &CleanerItem) -> bool {
+    !item.info_only
+        && item.blocked_reason.is_none()
+        && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
+}
+
+/// Items that are info-only with a `command_preview` render as Guided CLI Action rows.
+#[allow(dead_code)]
+pub fn is_guided_cli_cleaner_item(item: &CleanerItem) -> bool {
+    item.info_only
+        && item
+            .command_preview
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Computes total executable safe reclaimable bytes from an `AllCleanersReport`
+/// (strictly aligned between Quick Clean Hero and Safe Cleaners).
+#[allow(dead_code)]
+pub fn executable_safe_cleaners_bytes(report: &AllCleanersReport) -> u64 {
+    report
+        .reports
+        .iter()
+        .flat_map(|cat| cat.items.iter())
+        .filter(|it| is_executable_cleaner_item(it) && it.risk == "safe" && !it.requires_admin)
+        .map(|it| it.size_bytes)
+        .sum()
+}
+
+fn parse_tree_node(val: &Value) -> Option<StorageTreeNode> {
+    let path = val["path"].as_str()?.to_string();
+    let name = val["name"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| path.clone());
+    let bytes = val["bytes"].as_u64().unwrap_or(0);
+    let gb = val["gb"]
+        .as_f64()
+        .unwrap_or_else(|| (bytes as f64) / 1_073_741_824.0);
+    let files = val["files"].as_u64().unwrap_or(0);
+    let children = val["children"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_tree_node).collect())
+        .unwrap_or_default();
+    Some(StorageTreeNode {
+        name,
+        path,
+        bytes,
+        gb,
+        files,
+        children,
+    })
+}
 
 /// Loads all ATLAS datasets from `data_dir`, bootstrapping if `summary.json` is missing.
 pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot {
@@ -21,16 +90,29 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
     }
 
     let settings = load_settings(data_dir);
+    let ui_prefs = load_ui_prefs(data_dir);
     let ai_config = load_ai_config(data_dir);
-    let history = read_history(data_dir, Some(25));
+    let history = read_history(data_dir, Some(40));
     let server_connected = probe_loopback_health(server_url);
 
     let summary_json = safe_read_json(&data_dir.join("summary.json")).unwrap_or(Value::Null);
     let storage_json = safe_read_json(&data_dir.join("storage.json")).unwrap_or(Value::Null);
     let dups_json = safe_read_json(&data_dir.join("duplicates.json")).unwrap_or(Value::Null);
+    let unnec_json =
+        safe_read_json(&data_dir.join("unnecessary_files.json")).unwrap_or(Value::Null);
+    let forgotten_json =
+        safe_read_json(&data_dir.join("forgotten_files.json")).unwrap_or(Value::Null);
+    let apps_json = safe_read_json(&data_dir.join("applications.json")).unwrap_or(Value::Null);
+    let plan_json = safe_read_json(&data_dir.join("cleanup_plan.json")).unwrap_or(Value::Null);
+    let audit_hist_json =
+        safe_read_json(&data_dir.join("audit_history.json")).unwrap_or(Value::Null);
+    let class_json = safe_read_json(&data_dir.join("classification.json")).unwrap_or(Value::Null);
+    let cleaners_cached = safe_read_json(&data_dir.join("cleaners.json"))
+        .and_then(|v| serde_json::from_value::<AllCleanersReport>(v).ok());
 
     let kpis = &summary_json["kpis"];
     let scores = &summary_json["health_scores"];
+    let coverage = &summary_json["audit_coverage"];
     let summary = SummarySnapshot {
         generated_at: summary_json["generated_at"]
             .as_str()
@@ -52,6 +134,12 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
             .as_f64()
             .or_else(|| scores["overall_score"].as_f64())
             .unwrap_or(0.0),
+        storage_score: scores["storage"].as_f64().unwrap_or(0.0),
+        hardware_score: scores["hardware"].as_f64().unwrap_or(0.0),
+        os_score: scores["os_software"].as_f64().unwrap_or(0.0),
+        security_score: scores["security"].as_f64().unwrap_or(0.0),
+        performance_score: scores["performance"].as_f64().unwrap_or(0.0),
+        dev_score: scores["dev_environment"].as_f64().unwrap_or(0.0),
         drives_scanned: kpis["drives_scanned"]
             .as_u64()
             .or_else(|| storage_json["summary"]["drives_scanned"].as_u64())
@@ -74,6 +162,8 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
             .unwrap_or(0.0),
         estimated_recoverable_gb: kpis["estimated_recoverable_gb"].as_f64().unwrap_or(0.0),
         low_risk_recoverable_gb: kpis["low_risk_recoverable_gb"].as_f64().unwrap_or(0.0),
+        moderate_risk_recoverable_gb: kpis["moderate_risk_recoverable_gb"].as_f64().unwrap_or(0.0),
+        archive_recoverable_gb: kpis["archive_recoverable_gb"].as_f64().unwrap_or(0.0),
         verified_duplicate_groups: kpis["verified_duplicate_groups"]
             .as_u64()
             .or_else(|| dups_json["summary"]["verified_groups_count"].as_u64())
@@ -83,6 +173,17 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
             .or_else(|| dups_json["summary"]["verified_redundant_files"].as_u64())
             .unwrap_or(0),
         critical_issues_total: kpis["critical_issues_total"].as_u64().unwrap_or(0),
+        installed_apps_count: kpis["installed_apps"]
+            .as_u64()
+            .or_else(|| apps_json["summary"]["total_installed_apps"].as_u64())
+            .unwrap_or(0),
+        protected_pro_files: kpis["protected_pro_files"].as_u64().unwrap_or(0),
+        inaccessible_dirs: coverage["inaccessible_dirs"]
+            .as_u64()
+            .or_else(|| storage_json["summary"]["inaccessible_dirs_count"].as_u64())
+            .unwrap_or(0),
+        admin_elevated: is_process_elevated()
+            || coverage["admin_elevated"].as_bool().unwrap_or(false),
     };
 
     let drives = storage_json["drives"]
@@ -120,7 +221,7 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
         .as_array()
         .map(|arr| {
             arr.iter()
-                .take(10)
+                .take(16)
                 .map(|c| CategoryItem {
                     category: c["category"].as_str().unwrap_or("Other").to_string(),
                     bytes: c["bytes"].as_u64().unwrap_or(0),
@@ -131,11 +232,30 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
         })
         .unwrap_or_default();
 
+    let hierarchy = storage_json["hierarchy"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_tree_node).collect())
+        .unwrap_or_default();
+
+    let special_buckets = storage_json["special_buckets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|b| SpecialBucketItem {
+                    bucket: b["bucket"].as_str().unwrap_or("Other").to_string(),
+                    count: b["count"].as_u64().unwrap_or(0),
+                    bytes: b["bytes"].as_u64().unwrap_or(0),
+                    gb: b["gb"].as_f64().unwrap_or(0.0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let largest_dirs = storage_json["largest_dirs"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .take(20)
+                .take(100)
                 .map(|d| FolderItem {
                     path: d["path"].as_str().unwrap_or("").to_string(),
                     bytes: d["bytes"].as_u64().unwrap_or(0),
@@ -150,13 +270,26 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
         .as_array()
         .map(|arr| {
             arr.iter()
-                .take(25)
-                .map(|f| LargeFileItem {
-                    name: f["name"].as_str().unwrap_or("").to_string(),
-                    path: f["path"].as_str().unwrap_or("").to_string(),
-                    bytes: f["bytes"].as_u64().unwrap_or(0),
-                    mb: f["mb"].as_f64().unwrap_or(0.0),
-                    category: f["category"].as_str().unwrap_or("Other").to_string(),
+                .take(200)
+                .map(|f| {
+                    let bytes = f["bytes"].as_u64().unwrap_or(0);
+                    let mb = f["mb"]
+                        .as_f64()
+                        .unwrap_or_else(|| (bytes as f64) / 1_048_576.0);
+                    let gb = f["gb"]
+                        .as_f64()
+                        .unwrap_or_else(|| (bytes as f64) / 1_073_741_824.0);
+                    LargeFileItem {
+                        name: f["name"].as_str().unwrap_or("").to_string(),
+                        path: f["path"].as_str().unwrap_or("").to_string(),
+                        bytes,
+                        mb,
+                        gb,
+                        ext: f["ext"].as_str().unwrap_or("").to_string(),
+                        mtime: f["mtime"].as_str().unwrap_or("").to_string(),
+                        category: f["category"].as_str().unwrap_or("Other").to_string(),
+                        exists_verified: f["exists_verified"].as_bool().unwrap_or(true),
+                    }
                 })
                 .collect()
         })
@@ -193,6 +326,14 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
                                         name,
                                         path,
                                         is_recommended_keep,
+                                        mtime: f["mtime"]
+                                            .as_str()
+                                            .or_else(|| f["modified"].as_str())
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        age_days: f["age_days"].as_u64(),
+                                        width: f["width"].as_u64().map(|v| v as usize),
+                                        height: f["height"].as_u64().map(|v| v as usize),
                                     })
                                 })
                                 .collect::<Vec<_>>()
@@ -210,23 +351,316 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
                         files,
                     })
                 })
-                .take(30)
+                .take(250)
                 .collect()
         })
         .unwrap_or_default();
+
+    let duplicate_folders = dups_json["duplicate_folders"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let folders: Vec<String> = g["folders"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    if folders.len() < 2 {
+                        return None;
+                    }
+                    let total_bytes = g["total_bytes"].as_u64().unwrap_or(0);
+                    let recoverable_bytes = g["recoverable_bytes"].as_u64().unwrap_or(0);
+                    Some(DuplicateFolderItem {
+                        merkle_hash: g["merkle_hash"].as_str().unwrap_or("").to_string(),
+                        file_count: g["file_count"].as_u64().unwrap_or(0) as usize,
+                        total_bytes,
+                        total_mb: g["total_mb"]
+                            .as_f64()
+                            .unwrap_or_else(|| (total_bytes as f64) / 1_048_576.0),
+                        recoverable_bytes,
+                        recoverable_mb: g["recoverable_mb"]
+                            .as_f64()
+                            .unwrap_or_else(|| (recoverable_bytes as f64) / 1_048_576.0),
+                        folders,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let unnecessary = parse_unnecessary_files(&unnec_json);
+    let forgotten = parse_forgotten_files(&forgotten_json);
+    let applications = parse_applications(&apps_json);
+    let cleanup_plan = parse_cleanup_plan(&plan_json);
+    let audit_history = parse_audit_history(&audit_hist_json);
+    let classification_items = parse_classification(&class_json);
 
     AtlasSnapshot {
         summary,
         drives,
         categories,
+        hierarchy,
+        special_buckets,
         largest_dirs,
         largest_files,
         duplicate_groups,
+        duplicate_folders,
+        unnecessary,
+        forgotten,
+        applications,
+        cleanup_plan,
+        audit_history,
+        classification_items,
+        cleaners_cached,
         history,
         settings,
+        ui_prefs,
         ai_config,
         server_connected,
     }
+}
+
+fn parse_unnecessary_files(val: &Value) -> UnnecessaryFilesSummary {
+    let cats_obj = &val["categories"];
+    let specs: &[(&str, &str)] = &[
+        ("temp_files", "Temp Files"),
+        ("obsolete_installers", "Obsolete Installers"),
+        ("incomplete_downloads", "Incomplete Downloads"),
+        ("crash_dumps", "Crash Dumps"),
+        ("large_logs", "Large Logs"),
+        ("old_archives_downloads", "Old Download Archives"),
+    ];
+    let categories = specs
+        .iter()
+        .map(|(k, label)| {
+            let entry = &cats_obj[*k];
+            ClutterCategorySummary {
+                key: (*k).to_string(),
+                label: (*label).to_string(),
+                count: entry["count"].as_u64().unwrap_or(0),
+                bytes: entry["bytes"].as_u64().unwrap_or(0),
+                gb: entry["gb"].as_f64().unwrap_or(0.0),
+            }
+        })
+        .collect();
+    let empty_dirs_count = cats_obj["empty_dirs"]["count"].as_u64().unwrap_or(0);
+    UnnecessaryFilesSummary {
+        categories,
+        empty_dirs_count,
+    }
+}
+
+fn parse_forgotten_files(val: &Value) -> ForgottenFilesDataset {
+    let bucket_specs: &[(&str, &str)] = &[
+        ("active_under_30d", "< 30d"),
+        ("30d_to_90d", "30-90d"),
+        ("90d_to_180d", "90-180d"),
+        ("180d_to_1y", "180d-1y"),
+        ("1y_to_2y", "1-2y"),
+        ("2y_to_5y", "2-5y"),
+        ("over_5y", "5y+"),
+    ];
+    let ab = &val["age_buckets"];
+    let age_buckets = bucket_specs
+        .iter()
+        .map(|(k, label)| {
+            let entry = &ab[*k];
+            AgeBucketItem {
+                key: (*k).to_string(),
+                label: (*label).to_string(),
+                count: entry["count"].as_u64().unwrap_or(0),
+                bytes: entry["bytes"].as_u64().unwrap_or(0),
+                gb: entry["gb"].as_f64().unwrap_or(0.0),
+            }
+        })
+        .collect();
+    let large_forgotten_files = val["large_forgotten_files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    let classification = f["classification"]
+                        .as_str()
+                        .unwrap_or("Review Required")
+                        .to_string();
+                    let is_protected = classification.to_ascii_lowercase().contains("protected");
+                    let bytes = f["bytes"].as_u64().unwrap_or(0);
+                    ForgottenFileItem {
+                        name: f["name"].as_str().unwrap_or("").to_string(),
+                        path: f["path"].as_str().unwrap_or("").to_string(),
+                        bytes,
+                        mb: f["mb"]
+                            .as_f64()
+                            .unwrap_or_else(|| (bytes as f64) / 1_048_576.0),
+                        age_days: f["age_days"].as_u64().unwrap_or(0),
+                        ext: f["ext"].as_str().unwrap_or("").to_string(),
+                        mtime: f["mtime"].as_str().unwrap_or("").to_string(),
+                        classification,
+                        is_protected,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ForgottenFilesDataset {
+        age_buckets,
+        large_forgotten_files,
+    }
+}
+
+fn parse_applications(val: &Value) -> ApplicationsDataset {
+    let applications = val["applications"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|a| InstalledAppItem {
+                    name: a["name"].as_str().unwrap_or("").to_string(),
+                    version: a["version"].as_str().unwrap_or("unknown").to_string(),
+                    publisher: a["publisher"].as_str().unwrap_or("Unknown").to_string(),
+                    install_date: a["install_date"].as_str().map(str::to_string),
+                    install_location: a["install_location"].as_str().map(str::to_string),
+                    estimated_size_mb: a["estimated_size_mb"].as_f64(),
+                    registry_hive: a["registry_hive"].as_str().unwrap_or("").to_string(),
+                    registry_subkey: a["registry_subkey"].as_str().unwrap_or("").to_string(),
+                    has_uninstall_string: a["has_uninstall_string"].as_bool().unwrap_or(false),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let overlapping_software = val["overlapping_software"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|o| OverlappingSoftwareItem {
+                    category: o["category"].as_str().unwrap_or("").to_string(),
+                    count: o["count"].as_u64().unwrap_or(0) as usize,
+                    apps: o["apps"]
+                        .as_array()
+                        .map(|xs| {
+                            xs.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let summary = &val["summary"];
+    ApplicationsDataset {
+        total_installed_apps: summary["total_installed_apps"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(applications.len()),
+        startup_entries_count: summary["startup_entries_count"].as_u64().unwrap_or(0) as usize,
+        overlapping_categories_count: summary["overlapping_categories_count"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(overlapping_software.len()),
+        updates_available_count: summary["updates_available_count"].as_u64().unwrap_or(0) as usize,
+        applications,
+        overlapping_software,
+    }
+}
+
+fn parse_cleanup_plan(val: &Value) -> CleanupPlanDataset {
+    let totals = &val["totals"];
+    let actions = val["actions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|a| CleanupPlanActionItem {
+                    id: a["id"].as_str().unwrap_or("").to_string(),
+                    title: a["title"].as_str().unwrap_or("").to_string(),
+                    category: a["category"].as_str().unwrap_or("").to_string(),
+                    risk: a["risk"].as_str().unwrap_or("moderate").to_string(),
+                    risk_tier: a["risk_tier"]
+                        .as_str()
+                        .unwrap_or("Moderate-Risk")
+                        .to_string(),
+                    timeline: a["timeline"].as_str().unwrap_or("").to_string(),
+                    recoverable_gb: a["recoverable_gb"].as_f64().unwrap_or(0.0),
+                    confidence: a["confidence"].as_str().unwrap_or("Medium").to_string(),
+                    what_changes: a["what_changes"].as_str().unwrap_or("").to_string(),
+                    why_recommended: a["why_recommended"].as_str().unwrap_or("").to_string(),
+                    performance_benefit: a["performance_benefit"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                    risks: a["risks"].as_str().unwrap_or("").to_string(),
+                    reversibility: a["reversibility"].as_str().unwrap_or("").to_string(),
+                    evidence: a["evidence"].as_str().unwrap_or("").to_string(),
+                    item_count: a["item_count"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    CleanupPlanDataset {
+        total_recoverable_gb: totals["total_recoverable_gb"].as_f64().unwrap_or(0.0),
+        safe_gb: totals["safe_gb"]
+            .as_f64()
+            .or_else(|| totals["low_risk_gb"].as_f64())
+            .unwrap_or(0.0),
+        moderate_gb: totals["moderate_gb"]
+            .as_f64()
+            .or_else(|| totals["moderate_risk_gb"].as_f64())
+            .unwrap_or(0.0),
+        advanced_gb: totals["advanced_gb"]
+            .as_f64()
+            .or_else(|| totals["archive_gb"].as_f64())
+            .unwrap_or(0.0),
+        actions,
+    }
+}
+
+fn parse_audit_history(val: &Value) -> Vec<AuditHistoryEntry> {
+    val["snapshots"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|s| {
+                    let k = &s["kpis"];
+                    let hs = &s["health_scores"];
+                    AuditHistoryEntry {
+                        snapshot_id: s["snapshot_id"].as_str().unwrap_or("").to_string(),
+                        timestamp: s["timestamp"].as_str().unwrap_or("").to_string(),
+                        overall_score: hs["overall"].as_f64().unwrap_or(0.0),
+                        total_used_gb: k["total_used_gb"].as_f64().unwrap_or(0.0),
+                        total_free_gb: k["total_free_gb"].as_f64().unwrap_or(0.0),
+                        estimated_recoverable_gb: k["estimated_recoverable_gb"]
+                            .as_f64()
+                            .unwrap_or(0.0),
+                        files_inspected: k["files_inspected"].as_u64().unwrap_or(0),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_classification(val: &Value) -> Vec<ClassificationItem> {
+    val["items"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .take(100)
+                .map(|it| ClassificationItem {
+                    classification: it["classification"].as_str().unwrap_or("").to_string(),
+                    title: it["title"].as_str().unwrap_or("").to_string(),
+                    category: it["category"].as_str().unwrap_or("").to_string(),
+                    severity: it["severity"].as_str().unwrap_or("Low").to_string(),
+                    recoverable_gb: it["recoverable_gb"].as_f64().unwrap_or(0.0),
+                    recommendation: it["recommendation"].as_str().unwrap_or("").to_string(),
+                    evidence: it["evidence"].as_str().unwrap_or("").to_string(),
+                    timeline: it["timeline"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Removes already-recycled paths from an in-memory `AllCleanersReport` and updates totals.
@@ -257,9 +691,6 @@ pub fn prune_cleaners_report(report: &mut AllCleanersReport, recycled_paths: &[S
     report.total_cleanable_mb = grand_mb;
 }
 
-/// Maximum cleaner rows rendered per category before the user clicks "Show all" (UI-06).
-pub const CLEANER_INITIAL_LIMIT: usize = 15;
-
 /// Computes selectable cleaner paths strictly from currently rendered rows (respecting
 /// `CLEANER_INITIAL_LIMIT` for unexpanded categories) and excluding blocked/admin/info items (UI-06).
 pub fn select_visible_cleaner_paths(
@@ -280,12 +711,7 @@ pub fn select_visible_cleaner_paths(
             } else {
                 item.risk == "safe"
             };
-            if tier_ok
-                && item.blocked_reason.is_none()
-                && !item.info_only
-                && !item.requires_admin
-                && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
-            {
+            if tier_ok && !item.requires_admin && is_executable_cleaner_item(item) {
                 selected.insert(item.path.clone());
             }
         }
@@ -293,14 +719,96 @@ pub fn select_visible_cleaner_paths(
     selected
 }
 
+#[allow(dead_code)]
 pub fn run_cleaners_scan() -> Result<AllCleanersReport, String> {
-    scan_cleaners(None, &CleanerOptions::default())
+    run_cleaners_scan_with_age(None)
 }
 
+pub fn run_cleaners_scan_with_age(min_age_days: Option<u64>) -> Result<AllCleanersReport, String> {
+    let opts = CleanerOptions {
+        min_age_days,
+        scan_roots: Vec::new(),
+    };
+    scan_cleaners(None, &opts)
+}
+
+#[allow(dead_code)]
 pub fn run_full_storage_scan(data_dir: &Path) -> Result<String, String> {
-    run_storage_scan(data_dir, |_| {})?;
-    let _ = atlas_scanner::collectors::collect_classify_and_plan(data_dir, &|_| {});
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_full_storage_scan_cancellable(data_dir, &cancel, |_| {})
+}
+
+pub fn run_full_storage_scan_cancellable(
+    data_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    on_log: impl Fn(String),
+) -> Result<String, String> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Scan cancelled before start.".to_string());
+    }
+    on_log("Scanning local drives and indexing files...".to_string());
+    run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Scan cancelled after storage phase.".to_string());
+    }
+    on_log("Classifying findings and updating cleanup plan...".to_string());
+    let _ = collect_classify_and_plan(data_dir, &|line| on_log(line));
     Ok("Storage scan completed and datasets refreshed.".to_string())
+}
+
+/// Runs a targeted category rescan (`"all"`, `"system"`, `"storage"`, `"git"`, `"software"`).
+pub fn run_category_rescan(
+    data_dir: &Path,
+    category: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    on_log: impl Fn(String),
+) -> Result<String, String> {
+    let cat = category.trim().to_ascii_lowercase();
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Scan cancelled before start.".to_string());
+    }
+    match cat.as_str() {
+        "system" => {
+            on_log("Collecting system hardware & OS telemetry...".to_string());
+            collect_system_full(data_dir, &|line| on_log(line))?;
+        }
+        "storage" => {
+            on_log("Scanning local storage volumes...".to_string());
+            run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
+        }
+        "git" => {
+            on_log("Auditing Git repositories & dev caches...".to_string());
+            collect_git_and_dev(data_dir, &|line| on_log(line))?;
+        }
+        "software" => {
+            on_log("Auditing installed apps, startup entries & security...".to_string());
+            collect_software_and_security(data_dir, &|line| on_log(line))?;
+        }
+        _ => {
+            on_log("Step 1/4: Collecting system telemetry...".to_string());
+            let _ = collect_system_full(data_dir, &|line| on_log(line));
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("Audit cancelled during system phase.".to_string());
+            }
+            on_log("Step 2/4: Scanning local storage & duplicates...".to_string());
+            run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("Audit cancelled during storage phase.".to_string());
+            }
+            on_log("Step 3/4: Auditing installed software & startup...".to_string());
+            let _ = collect_software_and_security(data_dir, &|line| on_log(line));
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("Audit cancelled during software phase.".to_string());
+            }
+            on_log("Step 4/4: Auditing Git & developer caches...".to_string());
+            let _ = collect_git_and_dev(data_dir, &|line| on_log(line));
+        }
+    }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Audit cancelled before final classification.".to_string());
+    }
+    let _ = collect_classify_and_plan(data_dir, &|line| on_log(line));
+    Ok(format!("Audit ({cat}) completed and datasets refreshed."))
 }
 
 #[cfg(test)]
@@ -412,18 +920,13 @@ mod tests {
             }],
         };
 
-        // Unexpanded: only first 15 rows considered, and blocked item #0 is excluded -> 14 selected
         let collapsed = select_visible_cleaner_paths(&report, &HashSet::new(), true);
         assert_eq!(collapsed.len(), 14);
         assert!(!collapsed.contains(r"C:\Temp\f0.tmp"));
         assert!(!collapsed.contains(r"C:\Temp\f15.tmp"));
 
-        // Expanded: all 20 rows considered minus blocked item #0 -> 19 selected
-        let expanded = select_visible_cleaner_paths(
-            &report,
-            &HashSet::from(["Temp".to_string()]),
-            false,
-        );
+        let expanded =
+            select_visible_cleaner_paths(&report, &HashSet::from(["Temp".to_string()]), false);
         assert_eq!(expanded.len(), 19);
         assert!(expanded.contains(r"C:\Temp\f19.tmp"));
     }

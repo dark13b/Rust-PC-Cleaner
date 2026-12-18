@@ -63,6 +63,9 @@ pub const MAX_PROJECT_SCAN_DURATION: Duration = Duration::from_secs(5);
 pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Unambiguous build-artifact directory names (matched case-insensitively on Windows).
+/// Note: `.gradle` is intentionally NOT unconditional here because `%USERPROFILE%\.gradle`
+/// is the global Gradle cache home rather than a project build directory; `.gradle` is
+/// matched only when a sibling Gradle project file (`build.gradle*` / `settings.gradle*`) exists.
 const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -71,7 +74,6 @@ const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
     "build",
     ".venv",
     "__pycache__",
-    ".gradle",
     "intermediate",
     "deriveddatacache",
 ];
@@ -584,13 +586,14 @@ fn check_git_unpushed_commits(repo_root: &Path) -> Result<(), GuardBlockReason> 
     // Fail closed if `git rev-list --count HEAD` failed (e.g. corrupt refs, dubious ownership,
     // permission error) UNLESS we can affirmatively prove this is an empty unborn repository
     // with zero commits across all refs.
-    let all_out = run_git_output(repo_root, &["rev-list", "--all", "--count"]).ok_or_else(|| {
-        GuardBlockReason::new(
-            "git_status_unavailable",
-            "Could not verify local Git commit history (fail-closed)",
-            "تعذر التحقق من سجل التزامات Git المحلية (إيقاف آمن)",
-        )
-    })?;
+    let all_out =
+        run_git_output(repo_root, &["rev-list", "--all", "--count"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify local Git commit history (fail-closed)",
+                "تعذر التحقق من سجل التزامات Git المحلية (إيقاف آمن)",
+            )
+        })?;
     if !all_out.status.success() {
         return Err(GuardBlockReason::new(
             "git_status_unavailable",
@@ -639,6 +642,21 @@ fn is_unreal_project_root(dir: &Path) -> bool {
     false
 }
 
+/// Checks if `dir` is a Gradle project root (contains `build.gradle`, `build.gradle.kts`,
+/// `settings.gradle`, or `settings.gradle.kts`). Prevents `%USERPROFILE%\.gradle\caches`
+/// from being misclassified as a project build dir whose `project_root` is `%USERPROFILE%`.
+fn is_gradle_project_root(dir: &Path) -> bool {
+    const GRADLE_MARKERS: &[&str] = &[
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ];
+    GRADLE_MARKERS
+        .iter()
+        .any(|marker| dir.join(marker).is_file())
+}
+
 /// Returns true if `dir` is a recognized build-artifact directory given its parent project root.
 pub fn is_build_artifact_dir(dir: &Path) -> bool {
     let Some(name_os) = dir.file_name() else {
@@ -651,6 +669,9 @@ pub fn is_build_artifact_dir(dir: &Path) -> bool {
     let Some(parent) = dir.parent() else {
         return false;
     };
+    if name == ".gradle" && is_gradle_project_root(parent) {
+        return true;
+    }
     if UNITY_INTERMEDIATE_DIRS.contains(&name.as_str()) && is_unity_project_root(parent) {
         return true;
     }
@@ -1026,17 +1047,23 @@ pub fn validate_worktree_removal_with_data_dir(
     }
 
     // Protect detached-HEAD worktrees whose HEAD commit is not reachable from any branch/remote ref.
-    let sym = run_git_output(&matched_wt, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
-        GuardBlockReason::new(
-            "git_status_unavailable",
-            "Could not verify worktree HEAD state (fail-closed)",
-            "تعذر التحقق من حالة HEAD في شجرة العمل (إيقاف آمن)",
-        )
-    })?;
+    let sym =
+        run_git_output(&matched_wt, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify worktree HEAD state (fail-closed)",
+                "تعذر التحقق من حالة HEAD في شجرة العمل (إيقاف آمن)",
+            )
+        })?;
     if !sym.status.success() {
         let refs_out = run_git_output(
             &matched_wt,
-            &["for-each-ref", "--contains=HEAD", "refs/heads", "refs/remotes"],
+            &[
+                "for-each-ref",
+                "--contains=HEAD",
+                "refs/heads",
+                "refs/remotes",
+            ],
         )
         .ok_or_else(|| {
             GuardBlockReason::new(
@@ -1045,8 +1072,7 @@ pub fn validate_worktree_removal_with_data_dir(
                 "تعذر التحقق من وصول التزامات HEAD المنفصلة (إيقاف آمن)",
             )
         })?;
-        if !refs_out.status.success()
-            || String::from_utf8_lossy(&refs_out.stdout).trim().is_empty()
+        if !refs_out.status.success() || String::from_utf8_lossy(&refs_out.stdout).trim().is_empty()
         {
             return Err(GuardBlockReason::new(
                 "worktree_detached_unreferenced_commits",
@@ -1685,7 +1711,11 @@ mod tests {
         let tracked = repo.join("src").join("lib.rs");
         // Remove remotes and corrupt HEAD ref so `git rev-list --count HEAD` fails non-zero
         let _ = fs::remove_dir_all(repo.join(".git").join("refs").join("remotes"));
-        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/missing_branch\n").unwrap();
+        fs::write(
+            repo.join(".git").join("HEAD"),
+            "ref: refs/heads/missing_branch\n",
+        )
+        .unwrap();
 
         let err = check_git_unpushed_commits(&repo)
             .expect_err("Repo with local commits and broken/unborn HEAD must fail closed");
@@ -1740,6 +1770,52 @@ mod tests {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_home_gradle_cache_is_not_treated_as_project_build_artifact() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas_gradle_guard_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let fake_home = base.join("fake_home");
+        let global_gradle_caches = fake_home.join(".gradle").join("caches");
+        fs::create_dir_all(&global_gradle_caches).unwrap();
+        // Simulate a fresh file in fake_home (like Desktop / Documents / NTUSER.DAT)
+        fs::write(fake_home.join("fresh_doc.txt"), b"recent user activity").unwrap();
+        fs::write(global_gradle_caches.join("artifact.bin"), b"cached jar").unwrap();
+
+        assert!(
+            !is_build_artifact_dir(&fake_home.join(".gradle")),
+            "Global ~/.gradle without sibling Gradle project file must NOT be treated as a build artifact dir"
+        );
+        assert!(
+            find_build_artifact_context(&global_gradle_caches).is_none(),
+            "~/.gradle/caches must NOT resolve project_root = %USERPROFILE%"
+        );
+        assert!(
+            check_path_guard(&global_gradle_caches, &ProjectGuardConfig::default()).is_ok(),
+            "~/.gradle/caches must not be blocked by project_too_fresh on %USERPROFILE%"
+        );
+
+        // Contrast: a real Gradle project containing build.gradle.kts MUST still be guarded!
+        let real_proj = base.join("my_gradle_app");
+        let proj_gradle = real_proj.join(".gradle");
+        fs::create_dir_all(&proj_gradle).unwrap();
+        fs::write(real_proj.join("build.gradle.kts"), b"plugins { java }").unwrap();
+        assert!(
+            is_build_artifact_dir(&proj_gradle),
+            "Project .gradle with sibling build.gradle.kts MUST be treated as build artifact dir"
+        );
+        let ctx = find_build_artifact_context(&proj_gradle)
+            .expect("project .gradle must produce BuildArtifactContext");
+        assert_eq!(ctx.project_root, real_proj);
+        let err = check_path_guard(&proj_gradle, &ProjectGuardConfig::default())
+            .expect_err("fresh Gradle project .gradle must be blocked by project_too_fresh");
+        assert_eq!(err.code, "project_too_fresh");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

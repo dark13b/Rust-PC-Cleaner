@@ -1,6 +1,7 @@
 use crate::cleaners::{
-    age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
-    now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+    age_days_from_unix_secs, bytes_to_mb, decode_child_output, dir_stats_bounded,
+    metadata_age_and_last_used, now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
+    CleanerScanReport,
 };
 use crate::mft;
 use crate::platform::resolve_system32_exe;
@@ -287,7 +288,7 @@ pub fn scan_windows_cleaners_with_roots(
                             .to_string(),
                     ),
                     requires_admin: true,
-                    info_only: false,
+                    info_only: true,
                     reason: format!(
                         "Windows Update download cache ({} files, {:.2} MB); requires administrator approval",
                         file_count,
@@ -321,10 +322,10 @@ pub fn scan_windows_cleaners_with_roots(
             last_used: None,
             risk: "advanced".to_string(),
             preselected: false,
-            action_kind: "dism_cleanup".to_string(),
+            action_kind: "info".to_string(),
             command_preview: Some(DISM_COMMAND_PREVIEW.to_string()),
             requires_admin: true,
-            info_only: false,
+            info_only: true,
             reason: "Reclaims superseded Windows component updates via official DISM servicing (admin, explicit opt-in)".to_string(),
             blocked_reason: if elevated {
                 None
@@ -359,7 +360,7 @@ pub fn scan_windows_cleaners_with_roots(
                     action_kind: "info".to_string(),
                     command_preview: Some("Delete-DeliveryOptimizationCache -Force".to_string()),
                     requires_admin: true,
-                    info_only: false,
+                    info_only: true,
                     reason: format!(
                         "Windows Delivery Optimization peer cache ({} files)",
                         file_count
@@ -515,8 +516,8 @@ pub fn execute_dism_cleanup() -> Result<String, String> {
         Ok("DISM /Online /Cleanup-Image /StartComponentCleanup completed successfully".to_string())
     } else {
         let code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = decode_child_output(&output.stderr).trim().to_string();
+        let stdout = decode_child_output(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         Err(format!(
             "DISM exited with code {}: {}",
@@ -765,7 +766,9 @@ pub fn audit_driver_store_from_outputs(
             b.version_tuple
                 .cmp(&a.version_tuple)
                 .then_with(|| b.date_ymd.cmp(&a.date_ymd))
-                .then_with(|| oem_inf_number(&b.published_name).cmp(&oem_inf_number(&a.published_name)))
+                .then_with(|| {
+                    oem_inf_number(&b.published_name).cmp(&oem_inf_number(&a.published_name))
+                })
         });
 
         let newest_ver = group[0].driver_version.clone();
@@ -803,10 +806,10 @@ pub fn audit_driver_store_from_outputs(
                 },
                 risk: "advanced".to_string(),
                 preselected: false,
-                action_kind: "pnputil_delete_driver".to_string(),
+                action_kind: "info".to_string(),
                 command_preview: Some(cmd),
                 requires_admin: true,
-                info_only: false,
+                info_only: true,
                 reason: format!(
                     "Superseded inactive driver package '{}' (v{}; newer v{} installed; never deletes DriverStore files directly)",
                     pkg.original_name, pkg.driver_version, newest_ver
@@ -824,7 +827,11 @@ pub fn audit_driver_store_from_outputs(
     }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only)
+        .map(|i| i.size_bytes)
+        .sum();
 
     CleanerScanReport {
         cleaner: "driver_store".to_string(),
@@ -870,10 +877,13 @@ fn run_pnputil(args: &[&str]) -> Result<String, String> {
         .ok_or_else(|| "pnputil.exe timed out or failed to launch".to_string())?;
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("pnputil {:?} exited with {}: {}", args, code, stderr));
+        let stderr = decode_child_output(&out.stderr).trim().to_string();
+        return Err(format!(
+            "pnputil {:?} exited with {}: {}",
+            args, code, stderr
+        ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stdout = decode_child_output(&out.stdout);
     if stdout.trim().is_empty() {
         return Err(format!("pnputil {:?} returned empty output", args));
     }
@@ -966,8 +976,8 @@ pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
         ))
     } else {
         let code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = decode_child_output(&output.stderr).trim().to_string();
+        let stdout = decode_child_output(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         Err(format!(
             "pnputil exited with code {}: {}",

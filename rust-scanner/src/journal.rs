@@ -225,7 +225,8 @@ pub fn reserve_plan_execution(data_dir: &Path, plan_id: &str) -> std::io::Result
         ));
     }
     let reservations = data_dir.join("execution-reservations");
-    fs::create_dir_all(&reservations)?;
+    fs::create_dir_all(&reservations)
+        .map_err(|e| std::io::Error::other(format!("Reservation directory unavailable: {e}")))?;
     let name = blake3::hash(plan_id.as_bytes()).to_hex().to_string();
     let mut file = OpenOptions::new()
         .write(true)
@@ -233,6 +234,41 @@ pub fn reserve_plan_execution(data_dir: &Path, plan_id: &str) -> std::io::Result
         .open(reservations.join(name))?;
     file.write_all(plan_id.as_bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+
+/// Read-only check returning `true` if a durable execution reservation exists for `plan_id`.
+pub fn has_plan_reservation(data_dir: &Path, plan_id: &str) -> bool {
+    let trimmed = plan_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name = blake3::hash(trimmed.as_bytes()).to_hex().to_string();
+    data_dir.join("execution-reservations").join(name).is_file()
+}
+
+/// Read-only status query for a plan/operation execution.
+pub fn query_plan_operation_status(
+    data_dir: &Path,
+    plan_id: &str,
+) -> Option<crate::action::OperationRecord> {
+    crate::action::query_operation_status(data_dir, plan_id)
+}
+
+/// Looks up the recorded outcome payload for a repeated plan/operation request.
+pub fn lookup_plan_operation_result(data_dir: &Path, plan_id: &str) -> Option<serde_json::Value> {
+    crate::action::lookup_recorded_operation_result(data_dir, plan_id)
+}
+
+/// Pre-flight check ensuring `<data_dir>/journal.jsonl` can be created/opened for append before
+/// executing any irreversible operation (fail-closed audit guarantee).
+pub fn verify_audit_writable(data_dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = journal_path(data_dir);
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ipc_guard = CrossProcessJournalLock::acquire();
+    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -465,7 +501,7 @@ pub fn resolve_non_overwriting_path(original: &Path) -> Result<(PathBuf, String,
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Cannot determine file name for '{}'", original.display()))?;
 
-    if fs::symlink_metadata(original).is_err() {
+    if fs::symlink_metadata(crate::safety::to_win32_path(original)).is_err() {
         return Ok((original.to_path_buf(), file_name, false));
     }
 
@@ -485,7 +521,7 @@ pub fn resolve_non_overwriting_path(original: &Path) -> Result<(PathBuf, String,
             (None, k) => format!("{} (restored {})", stem, k),
         };
         let candidate_path = parent.join(&candidate_name);
-        if fs::symlink_metadata(&candidate_path).is_err() {
+        if fs::symlink_metadata(crate::safety::to_win32_path(&candidate_path)).is_err() {
             return Ok((candidate_path, candidate_name, true));
         }
     }
@@ -559,15 +595,7 @@ struct RecycleBinEntry {
 }
 
 fn long_path_for_stat(p: &str) -> PathBuf {
-    if p.len() >= 248 && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\") {
-        if let Some(unc) = p.strip_prefix(r"\\") {
-            PathBuf::from(format!(r"\\?\UNC\{}", unc))
-        } else {
-            PathBuf::from(format!(r"\\?\{}", p))
-        }
-    } else {
-        PathBuf::from(p)
-    }
+    crate::safety::to_win32_path(Path::new(p))
 }
 
 /// Enumerates all items currently in `FOLDERID_RecycleBinFolder` via Windows Shell API
@@ -908,7 +936,10 @@ fn move_recycle_item_to_path(
         perf_res
             .map_err(|e| format!("IFileOperation::PerformOperations (restore) failed: {}", e))?;
         if aborted {
-            return Err("Restore operation was aborted to prevent overwriting an existing destination".to_string());
+            return Err(
+                "Restore operation was aborted to prevent overwriting an existing destination"
+                    .to_string(),
+            );
         }
     }
 
@@ -1081,13 +1112,12 @@ pub fn restore_items(
             &rec.original_path,
             || {
                 if needs_dest_lock {
-                    crate::action::receipts::with_receipt_classified(
+                    crate::action::receipts::with_receipt_classified_outcome(
                         Some(data_dir),
                         "restore_dest",
                         &dest_str,
                         receipt_run,
                     )
-                    .map_err(crate::action::receipts::EffectError::CleanAbort)
                 } else {
                     receipt_run()
                 }

@@ -3,6 +3,8 @@ use atlas_scanner::paths::resolve_legacy_cli_data_dir;
 use std::env;
 
 fn main() {
+    let _ = atlas_scanner::platform::harden_windows_process();
+
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("Usage: atlas_action plan <section> <prompt>");

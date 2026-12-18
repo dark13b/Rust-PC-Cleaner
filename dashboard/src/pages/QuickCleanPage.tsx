@@ -1,9 +1,9 @@
 import React, { useRef, useState } from 'react';
 import {
   Archive, ArrowRight, CheckCircle2, ChevronDown, ChevronRight,
-  RefreshCw, RotateCcw, ShieldCheck, Sparkles,
+  RefreshCw, RotateCcw, ShieldCheck, Sparkles, Square,
 } from 'lucide-react';
-import { AllCleanersReport, CommonProps, fmtGB } from '../types';
+import { AllCleanersReport, CommonProps, fmtGB, isExecutableCleanerItem } from '../types';
 import { useI18n } from '../i18n';
 import { BentoCard, FreshnessBar } from '../components/UiPrimitives';
 import { DriveUsageCard } from '../components/DriveUsageCard';
@@ -16,7 +16,9 @@ export function QuickCleanPage({
   onInspectPath,
   onRequestRecycle,
   onTriggerRescan,
+  onCancelRescan,
   onRefreshBundle,
+  onFocusStoragePath,
   scanStatus,
   onToast,
 }: CommonProps) {
@@ -32,9 +34,10 @@ export function QuickCleanPage({
   const isScanning = !!scanStatus?.running;
   const latestScanLog = scanStatus?.log_tail?.[scanStatus.log_tail.length - 1];
 
-  const liveSafeBytes = cleanersReport?.reports.flatMap((report) => report.items).reduce(
-    (bytes, item) => item.risk === 'safe' && item.preselected && !item.blocked_reason && !item.info_only
-      && ['recycle_file', 'recycle_dir'].includes(item.action_kind) ? bytes + item.size_bytes : bytes,
+  const liveSafeBytes = cleanersReport?.reports.flatMap((report) => report.items || []).reduce(
+    (bytes, item) => item.risk === 'safe' && item.preselected && isExecutableCleanerItem(item)
+      ? bytes + item.size_bytes
+      : bytes,
     0,
   );
   const bundleSafeGb = Number(
@@ -140,8 +143,20 @@ export function QuickCleanPage({
               </span>
             </button>
             {isScanning && (
-              <div className="rounded-xl bg-white/15 px-3 py-1.5 text-[11px] font-mono text-blue-50 max-w-xs truncate" dir="ltr">
-                {latestScanLog || t('command.runningScanFallback', { category: scanStatus?.category || 'storage' })}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <div className="rounded-xl bg-white/15 px-3 py-1.5 text-[11px] font-mono text-blue-50 max-w-xs truncate" dir="ltr">
+                  {latestScanLog || t('command.runningScanFallback', { category: scanStatus?.category || 'storage' })}
+                </div>
+                {onCancelRescan && (
+                  <button
+                    type="button"
+                    onClick={onCancelRescan}
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/30 bg-white/15 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/25 cursor-pointer"
+                  >
+                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                    {t('app.cancelScan')}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -171,7 +186,13 @@ export function QuickCleanPage({
                 key={d.drive}
                 drive={d}
                 compact
-                onClick={() => onNavigate('storage')}
+                onClick={() => {
+                  if (onFocusStoragePath && d.drive) {
+                    onFocusStoragePath(String(d.drive));
+                  } else {
+                    onNavigate('storage');
+                  }
+                }}
               />
             ))}
           </div>

@@ -5,6 +5,21 @@ let cachedToken: string | null = null;
 let bootstrapPromise: Promise<string> | null = null;
 let sessionRefreshPromise: Promise<string> | null = null;
 
+export class AtlasAuthError extends Error {
+  readonly status = 401;
+  constructor(message = 'HTTP 401') {
+    super(message);
+    this.name = 'AtlasAuthError';
+  }
+}
+
+export function isAtlasAuthError(err: unknown): boolean {
+  return (
+    err instanceof AtlasAuthError ||
+    (err instanceof Error && (err.name === 'AtlasAuthError' || /\b401\b/.test(err.message)))
+  );
+}
+
 /**
  * Extracts and immediately scrubs `#atlas-bootstrap=<nonce>` (or `#<route>&atlas-bootstrap=<nonce>`)
  * from `window.location.hash` via `history.replaceState` so the single-use nonce never lingers
@@ -171,17 +186,31 @@ export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
       credentials: 'same-origin',
       headers: buildHeaders(tok),
     });
-    if (!tok && input.startsWith('/api/') && !input.startsWith('/api/auth/')) {
+    if (input.startsWith('/api/') && !input.startsWith('/api/auth/')) {
       return firstPromise.then(async (res) => {
         if (res && res.status === 401) {
-          const recovered = await refreshTokenFromSessionCookie();
+          if (cachedToken === tok || (!tok && cachedToken === null)) {
+            cachedToken = null;
+          }
+          const recovered =
+            cachedToken && cachedToken !== tok
+              ? cachedToken
+              : await refreshTokenFromSessionCookie();
           if (recovered) {
-            return fetch(input, {
+            const retryRes = await fetch(input, {
               ...init,
               credentials: 'same-origin',
               headers: buildHeaders(recovered),
             });
+            if (retryRes && retryRes.status === 401) {
+              if (cachedToken === recovered) {
+                cachedToken = null;
+              }
+              throw new AtlasAuthError('HTTP 401');
+            }
+            return retryRes;
           }
+          throw new AtlasAuthError('HTTP 401');
         }
         return res;
       });
@@ -332,6 +361,9 @@ export function invalidateDatasetCache(name?: string): void {
 export async function fetchOverview(signal?: AbortSignal): Promise<OverviewResponse | null> {
   try {
     const res = await apiFetch('/api/overview', { signal });
+    if (res.status === 401) {
+      throw new AtlasAuthError('HTTP 401');
+    }
     if (!res.ok) return null;
     const data = await res.json();
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
@@ -342,8 +374,22 @@ export async function fetchOverview(signal?: AbortSignal): Promise<OverviewRespo
       'cleanup_summary' in data;
     if (!hasOverviewKey) return null;
     return data as OverviewResponse;
-  } catch {
+  } catch (err) {
+    if (isAtlasAuthError(err)) throw err;
     return null;
+  }
+}
+
+export async function cancelActiveScan(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await apiFetch('/api/scan/cancel', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: (data && typeof data.error === 'string' && data.error) || `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error' };
   }
 }
 
@@ -361,6 +407,9 @@ export async function fetchDataset<T = any>(
     return datasetCache.get(url) as T;
   }
   const res = await apiFetch(url, { signal: options?.signal });
+  if (res.status === 401) {
+    throw new AtlasAuthError('HTTP 401');
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }

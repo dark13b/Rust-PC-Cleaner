@@ -189,7 +189,8 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
     let plan1_resp = app.clone().oneshot(plan1_req).await.unwrap();
     assert_eq!(plan1_resp.status(), StatusCode::OK);
     let plan1_json: Value =
-        serde_json::from_slice(&plan1_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&plan1_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let plan1_id = plan1_json["plan_id"].as_str().unwrap().to_string();
     let plan1_challenge = plan1_json["challenge_code"].as_str().unwrap().to_string();
     let plan1_item_id = plan1_json["items"][0]["id"].as_str().unwrap().to_string();
@@ -238,7 +239,8 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
     let plan2_resp = app.clone().oneshot(plan2_req).await.unwrap();
     assert_eq!(plan2_resp.status(), StatusCode::OK);
     let plan2_json: Value =
-        serde_json::from_slice(&plan2_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&plan2_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let plan2_id = plan2_json["plan_id"].as_str().unwrap().to_string();
     let plan2_challenge = plan2_json["challenge_code"].as_str().unwrap().to_string();
     let plan2_item_ids: Vec<String> = plan2_json["items"]

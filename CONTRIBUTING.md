@@ -72,7 +72,7 @@ cd ..
 .\rust-scanner\target\release\atlas.exe selftest
 ```
 
-- **Touching `rust-scanner/src/server.rs`:** Also run localhost security probes verifying `403` on foreign `Host`, foreign `Origin`, `Sec-Fetch-Site: cross-site`, and missing/invalid `X-Atlas-Token`, plus zero `Access-Control-Allow-Origin` headers.
+- **Touching `rust-scanner/src/server/`:** Also run localhost security probes verifying `403` on foreign `Host`, foreign `Origin`, `Sec-Fetch-Site: cross-site`, and missing/invalid `X-Atlas-Token`, plus zero `Access-Control-Allow-Origin` headers.
 - **Unavailable / untested coverage:** If any check cannot be executed in your environment (for example, elevated NTFS MFT/USN paths on a non-elevated shell, or Windows COM paths on a non-Windows host), explicitly list it under **Unavailable / Untested Coverage** in the PR description.
 
 ## Temp-Dir Test Hygiene & Non-Negotiable Safety Rules

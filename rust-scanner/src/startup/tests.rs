@@ -340,6 +340,10 @@ fn startup_folder_listing_and_journal_path_roundtrip() {
     )
     .unwrap_err();
     assert!(err_no_slash.contains("protected"));
+    assert!(
+        is_protected_startup_item(r"Microsoft\Windows\WindowsUpdate\Scheduled Start", ""),
+        "Unprefixed Microsoft\\Windows\\ task must be protected purely by normalized name"
+    );
     assert!(is_protected_startup_item(
         "MyCustomName",
         r"C:\Windows\System32\SecurityHealthSystray.exe"
@@ -369,6 +373,15 @@ fn leftover_scanner_never_flags_vendor_parent_folders_sys02() {
     .unwrap();
     fs::create_dir_all(appdata.join("VisualVM")).unwrap();
     fs::write(appdata.join("VisualVM").join("config.bin"), b"vvm").unwrap();
+    fs::create_dir_all(appdata.join("AcmeVendor").join("OtherProduct")).unwrap();
+    fs::write(
+        appdata
+            .join("AcmeVendor")
+            .join("OtherProduct")
+            .join("data.bin"),
+        b"keep",
+    )
+    .unwrap();
 
     let roots = vec![("%APPDATA%", appdata.clone())];
     let ctx = SafetyContext {
@@ -377,12 +390,24 @@ fn leftover_scanner_never_flags_vendor_parent_folders_sys02() {
         ..Default::default()
     };
 
-    // Uninstalling "Mozilla Thunderbird" must NEVER flag `%APPDATA%\Mozilla`!
+    // Uninstalling "Mozilla Thunderbird" must NEVER flag `%APPDATA%\Mozilla` (with or without publisher)!
     let moz = scan_leftover_dirs_in_roots("Mozilla Thunderbird", Some("Mozilla"), &roots, &ctx);
     assert!(
         !moz.iter().any(|r| r.path.ends_with(r"\Mozilla")),
         "Must never flag entire Mozilla vendor folder: {:?}",
         moz
+    );
+    let moz_no_pub = scan_leftover_dirs_in_roots("Mozilla Thunderbird", None, &roots, &ctx);
+    assert!(
+        !moz_no_pub.iter().any(|r| r.path.ends_with(r"\Mozilla")),
+        "Must never reverse-containment match vendor folder without publisher: {:?}",
+        moz_no_pub
+    );
+    let acme_no_pub = scan_leftover_dirs_in_roots("AcmeVendor Widget", None, &roots, &ctx);
+    assert!(
+        !acme_no_pub.iter().any(|r| r.path.ends_with(r"\AcmeVendor")),
+        "Must never reverse-containment match arbitrary vendor parent folder: {:?}",
+        acme_no_pub
     );
 
     // Uninstalling "JetBrains PyCharm 2024.1" must NEVER flag `%APPDATA%\JetBrains`!
@@ -435,7 +460,9 @@ fn parse_logon_scheduled_tasks_xml_is_locale_independent_sys16() {
 </Tasks>"#;
     let items = parse_logon_scheduled_tasks_xml(xml, &HashMap::new());
     assert_eq!(items.len(), 2);
-    assert!(items.iter().any(|i| i.name.contains("Defender") && i.protected && i.enabled));
+    assert!(items
+        .iter()
+        .any(|i| i.name.contains("Defender") && i.protected && i.enabled));
     assert!(items
         .iter()
         .any(|i| i.name == r"\Vendor\Helper" && !i.protected && !i.enabled));
@@ -452,20 +479,129 @@ fn quote_win32_arg_prevents_argument_smuggling_hr06() {
     );
 
     // Unquoted whitespace after closing quote MUST be quoted as a single argv token (no `/qn` smuggling)
-    assert_eq!(
-        quote_win32_arg(r#"PROP="x" /qn"#),
-        r#""PROP=\"x\" /qn""#
-    );
+    assert_eq!(quote_win32_arg(r#"PROP="x" /qn"#), r#""PROP=\"x\" /qn""#);
 
     // Unbalanced quotes MUST be escaped and wrapped
-    assert_eq!(
-        quote_win32_arg(r#"PROP="unclosed"#),
-        r#""PROP=\"unclosed""#
-    );
+    assert_eq!(quote_win32_arg(r#"PROP="unclosed"#), r#""PROP=\"unclosed""#);
 
     // Escaped quote before whitespace MUST NOT leave `/qn` unquoted
     assert_eq!(
         quote_win32_arg(r#"PROP="foo\" /qn"#),
         r#""PROP=\"foo\\\" /qn""#
+    );
+}
+
+#[test]
+fn scheduled_task_toggle_fails_closed_when_xml_missing_and_parses_localized_csv() {
+    use super::entries::validate_scheduled_task_toggle;
+
+    // Fail-closed when disabling and XML could not be queried
+    let missing_err = validate_scheduled_task_toggle(r"\Vendor\Updater", false, None).unwrap_err();
+    assert!(missing_err.contains("fail-closed"));
+
+    // Enabling does not block on missing XML
+    assert!(validate_scheduled_task_toggle(r"\Vendor\Updater", true, None).is_ok());
+
+    // Non-logon task blocked when disabling
+    let non_logon_xml = r#"<Task><Triggers><CalendarTrigger/></Triggers><Actions><Exec><Command>C:\Apps\u.exe</Command></Exec></Actions></Task>"#;
+    assert!(validate_scheduled_task_toggle(r"\Vendor\Daily", false, Some(non_logon_xml)).is_err());
+
+    // Valid third-party logon task allowed
+    let ok_xml = r#"<Task><Triggers><LogonTrigger/></Triggers><Actions><Exec><Command>C:\Apps\u.exe</Command></Exec></Actions></Task>"#;
+    assert!(validate_scheduled_task_toggle(r"\Vendor\Updater", false, Some(ok_xml)).is_ok());
+
+    // Non-English (German) schtasks /Query /FO CSV /V output parsed via positional columns
+    let german_csv = concat!(
+        "\"Hostname\",\"Aufgabenname\",\"Nächste Laufzeit\",\"Status\",\"Anmeldemodus\",\"Letzte Laufzeit\",\"Letztes Ergebnis\",\"Autor\",\"Auszuführende Aufgabe\",\"Starten in\",\"Kommentar\",\"Status der geplanten Aufgabe\",\"Leerlaufzeit\",\"Energieverwaltung\",\"Als Benutzer ausführen\",\"Aufgabe löschen\",\"Beenden\",\"Zeitplan\",\"Zeitplantyp\"\r\n",
+        "\"PC\",\"\\Vendor\\Helper\",\"N/A\",\"Bereit\",\"Interaktiv\",\"N/A\",\"0\",\"Vendor\",\"C:\\Apps\\helper.exe\",\"\",\"\",\"Aktiviert\",\"\",\"\",\"User\",\"\",\"\",\"\",\"Bei Anmeldung\"\r\n",
+        "\"PC\",\"\\Vendor\\OffHelper\",\"N/A\",\"Deaktiviert\",\"Interaktiv\",\"N/A\",\"0\",\"Vendor\",\"C:\\Apps\\off.exe\",\"\",\"\",\"Deaktiviert\",\"\",\"\",\"User\",\"\",\"\",\"\",\"Bei Anmeldung\"\r\n",
+    );
+    let items = parse_logon_scheduled_tasks_csv(german_csv, &HashMap::new());
+    assert_eq!(
+        items.len(),
+        2,
+        "Localized German CSV should parse 2 logon tasks: {:?}",
+        items
+    );
+    assert!(items
+        .iter()
+        .any(|e| e.name == r"\Vendor\Helper" && e.enabled));
+    assert!(items
+        .iter()
+        .any(|e| e.name == r"\Vendor\OffHelper" && !e.enabled));
+}
+
+#[test]
+fn configure_uninstall_command_preserves_msi_embedded_quotes() {
+    use super::uninstaller::configure_uninstall_command;
+
+    let cmd = configure_uninstall_command(
+        std::path::Path::new(r"C:\Windows\System32\msiexec.exe"),
+        &[
+            "/X{1234-5678}".to_string(),
+            r#"PROP="hello world""#.to_string(),
+        ],
+    );
+    let rendered: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(rendered, vec!["/X{1234-5678}", r#"PROP="hello world""#]);
+}
+
+#[test]
+fn scheduled_task_xml_unescapes_entities_guards_self_closing_and_checks_all_exec_actions() {
+    use super::entries::validate_scheduled_task_toggle;
+
+    // Multi-<Exec> task: 1st action is benign with self-closing <Arguments/>,
+    // 2nd action invokes protected Windows Defender binary with XML entity quotes.
+    let multi_exec_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Tasks>
+  <Task>
+    <RegistrationInfo><URI>\Vendor\ChainedHelper</URI></RegistrationInfo>
+    <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+    <Settings><Enabled>true</Enabled></Settings>
+    <Actions>
+      <Exec>
+        <Command>C:\Apps\A &amp; B\helper.exe</Command>
+        <Arguments/>
+      </Exec>
+      <Exec>
+        <Command>&quot;C:\Program Files\Windows Defender\MpCmdRun.exe&quot;</Command>
+        <Arguments>-Scan &amp; -SignatureUpdate</Arguments>
+      </Exec>
+    </Actions>
+  </Task>
+</Tasks>"#;
+
+    let items = parse_logon_scheduled_tasks_xml(multi_exec_xml, &HashMap::new());
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].command, r"C:\Apps\A & B\helper.exe",
+        "XML entities must be unescaped and self-closing <Arguments/> must not swallow subsequent XML"
+    );
+    assert!(
+        items[0].protected,
+        "Multi-<Exec> task whose second action runs a protected binary MUST be marked protected"
+    );
+
+    // Disabling must be blocked even though the first <Exec> is benign!
+    let err = validate_scheduled_task_toggle(r"\Vendor\ChainedHelper", false, Some(multi_exec_xml))
+        .expect_err(
+            "Multi-<Exec> task with protected second action MUST be blocked from disabling",
+        );
+    assert!(err.contains("protected"), "unexpected error: {err}");
+
+    // Benign multi-<Exec> task with XML entities & self-closing <Arguments/> is still allowed
+    let benign_multi_xml = r#"<Task>
+      <Triggers><LogonTrigger/></Triggers>
+      <Actions>
+        <Exec><Command>C:\Apps\Foo &amp; Bar\one.exe</Command><Arguments/></Exec>
+        <Exec><Command>&apos;C:\Apps\two.exe&apos;</Command><Arguments>--tag=&lt;ok&gt;</Arguments></Exec>
+      </Actions>
+    </Task>"#;
+    assert!(
+        validate_scheduled_task_toggle(r"\Vendor\BenignMulti", false, Some(benign_multi_xml))
+            .is_ok()
     );
 }

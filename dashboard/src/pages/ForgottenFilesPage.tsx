@@ -85,7 +85,20 @@ export function ForgottenFilesPage({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {(fg.large_forgotten_files || []).slice(0, 80).map((f: any) => (
-                <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
+                <tr
+                  key={f.path}
+                  tabIndex={0}
+                  aria-label={`${t('common.liveInspect')}: ${f.name}`}
+                  onClick={() => onInspectPath(f.path)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onInspectPath(f.path);
+                    }
+                  }}
+                  className="hover:bg-blue-50/40 focus-visible:bg-blue-50/50 cursor-pointer transition-colors"
+                >
                   <td className="py-2.5 pe-3 max-w-md">
                     <div className="font-medium text-slate-900 truncate" dir="ltr">{f.name}</div>
                     <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>

@@ -1,40 +1,51 @@
 use super::primitives::{
-    danger_button, pill_badge, primary_button, score_color, secondary_button, BadgeTone,
+    danger_button, finite_clamp_f32, finite_clamp_f64, pill_badge, primary_button, rtl_row,
+    score_color, secondary_button, subtle_button, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
-use crate::backend::RecyclePreview;
+use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::NavTab;
-use crate::theme::{format_bytes, format_gb, ThemePalette};
+use crate::theme::{format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
+
 pub fn render_sidebar(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let visible = NavTab::visible_tabs(app.advanced_mode);
+
     let mut nav_list = div()
+        .id("sidebar-nav-scroll")
         .flex()
         .flex_col()
+        .flex_1()
+        .overflow_y_scroll()
         .gap(px(4.0))
         .px(px(12.0))
         .py(px(12.0));
     let mut last_group: Option<&str> = None;
 
-    for tab in NavTab::ALL {
-        let group = tab.section_group();
-        if last_group != Some(group) {
-            if last_group.is_some() {
-                nav_list = nav_list.child(div().h(px(6.0)));
+    for &tab in visible {
+        if app.advanced_mode {
+            let group = tab.section_group_for(lang);
+            if last_group != Some(group) {
+                if last_group.is_some() {
+                    nav_list = nav_list.child(div().h(px(6.0)));
+                }
+                nav_list = nav_list.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child(group),
+                );
+                last_group = Some(group);
             }
-            nav_list = nav_list.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_muted)
-                    .child(group),
-            );
-            last_group = Some(group);
         }
 
         let active = app.active_tab == tab;
@@ -50,12 +61,14 @@ pub fn render_sidebar(
             p.bg_sidebar
         };
         let icon_color = if active { p.accent } else { p.text_muted };
+        let shortcut = tab.shortcut();
 
         nav_list = nav_list.child(
             div()
-                .id(SharedString::from(format!("nav-{:?}", tab)))
+                .id(SharedString::from(format!("nav-{tab:?}")))
                 .flex()
-                .flex_row()
+                .when(is_rtl, |d| d.flex_row_reverse())
+                .when(!is_rtl, |d| d.flex_row())
                 .items_center()
                 .justify_between()
                 .px(px(10.0))
@@ -77,9 +90,7 @@ pub fn render_sidebar(
                     this.set_tab(tab, cx);
                 }))
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
+                    rtl_row(is_rtl)
                         .items_center()
                         .gap(px(9.0))
                         .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
@@ -89,39 +100,88 @@ pub fn render_sidebar(
                         }))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(p.text_xs_px())
                                 .text_color(icon_color)
                                 .child(tab.icon_glyph()),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(p.text_sm_px())
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .child(tab.label()),
+                                .child(tab.label_for(lang, app.advanced_mode)),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(tab.shortcut()),
-                ),
+                .when(!shortcut.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_muted)
+                            .child(shortcut),
+                    )
+                }),
         );
     }
 
-    let c_used_pct = app
+    let c_drive = app
         .snapshot
         .drives
         .iter()
         .find(|d| d.root.to_uppercase().starts_with('C'))
-        .or_else(|| app.snapshot.drives.first())
-        .map(|d| d.used_pct)
+        .or_else(|| app.snapshot.drives.first());
+    let c_used_pct = c_drive
+        .map(|d| finite_clamp_f64(d.used_pct, 0.0, 100.0))
         .unwrap_or(0.0);
+    let c_root = c_drive
+        .map(|d| d.root.clone())
+        .unwrap_or_else(|| "C:\\".to_string());
     let score = app.snapshot.summary.overall_score;
+
+    let mode_toggle = div()
+        .mx(px(12.0))
+        .mb(px(8.0))
+        .p(px(3.0))
+        .rounded(px(12.0))
+        .bg(p.bg_surface_alt)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            rtl_row(is_rtl)
+                .gap(px(3.0))
+                .child(
+                    tab_pill(
+                        "mode-simple",
+                        t(lang, "app.modeSimple"),
+                        !app.advanced_mode,
+                        p,
+                    )
+                    .flex_1()
+                    .text_center()
+                    .on_click(cx.listener(|this, _, _, cx| this.set_advanced_mode(false, cx))),
+                )
+                .child(
+                    tab_pill(
+                        "mode-advanced",
+                        t(lang, "app.modeAdvanced"),
+                        app.advanced_mode,
+                        p,
+                    )
+                    .flex_1()
+                    .text_center()
+                    .on_click(cx.listener(|this, _, _, cx| this.set_advanced_mode(true, cx))),
+                ),
+        );
+
+    let bar_col = if c_used_pct >= 90.0 {
+        p.danger
+    } else if c_used_pct >= 75.0 {
+        p.warning
+    } else {
+        p.accent
+    };
 
     let companion_card = div()
         .mx(px(12.0))
@@ -133,17 +193,13 @@ pub fn render_sidebar(
         .border_color(p.border)
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(is_rtl)
                 .items_center()
                 .justify_between()
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
+                    rtl_row(is_rtl)
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -155,38 +211,56 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(p.text_xs_px())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child("ATLAS Companion"),
+                                .child(t(lang, "app.companionTitle")),
                         ),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(p.text_xs_px())
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.accent_text)
-                        .child(format!("{:.0}/100", score)),
+                        .child(format!("{score:.0}/100")),
                 ),
         )
         .child(
             div()
-                .flex()
-                .flex_row()
+                .w_full()
+                .h(px(6.0))
+                .rounded(px(999.0))
+                .bg(p.track_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(gpui::relative(finite_clamp_f32(
+                            c_used_pct as f32 / 100.0,
+                            0.02,
+                            1.0,
+                        )))
+                        .h_full()
+                        .rounded(px(999.0))
+                        .bg(bar_col),
+                ),
+        )
+        .child(
+            rtl_row(is_rtl)
                 .justify_between()
-                .text_xs()
+                .text_size(p.text_xs_px())
                 .text_color(p.text_muted)
-                .child(format!("Drive C: {:.0}%", c_used_pct))
+                .child(format!("{c_root} {c_used_pct:.0}%"))
                 .child(format!(
-                    "Safe: {}",
+                    "{}: {}",
+                    t(lang, "common.safe"),
                     format_gb(app.snapshot.summary.low_risk_recoverable_gb)
                 )),
         );
 
     let conn_label = if app.snapshot.server_connected {
-        "API Live"
+        t(lang, "app.apiLive")
     } else {
-        "Local · Dry-Run Guarded"
+        t(lang, "app.dryRunGuarded")
     };
     let conn_dot = if app.snapshot.server_connected {
         p.success
@@ -206,10 +280,10 @@ pub fn render_sidebar(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
+                    rtl_row(is_rtl)
                         .items_center()
                         .gap(px(10.0))
                         .px(px(20.0))
@@ -225,7 +299,7 @@ pub fn render_sidebar(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_base()
+                                .text_size(p.text_card_title_px())
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .text_color(p.brand_fg)
                                 .child("✦"),
@@ -236,52 +310,64 @@ pub fn render_sidebar(
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(p.text_card_title_px())
                                         .font_weight(FontWeight::EXTRA_BOLD)
                                         .text_color(p.text_primary)
-                                        .child("ATLAS"),
+                                        .child(t(lang, "app.brandTitle")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(p.text_xs_px())
                                         .text_color(p.text_muted)
-                                        .child("System Intelligence"),
+                                        .child(t(lang, "app.brandSub")),
                                 ),
                         ),
                 )
                 .child(nav_list),
         )
         .child(
-            div().flex().flex_col().child(companion_card).child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(conn_dot))
-                            .child(div().text_xs().text_color(p.text_muted).child("Local-only")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent_text)
-                            .child(conn_label),
-                    ),
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .child(mode_toggle)
+                .child(companion_card)
+                .child(
+                    rtl_row(is_rtl)
+                        .items_center()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(conn_dot))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .text_color(p.text_muted)
+                                        .child(t(lang, "app.localOnly")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_text)
+                                .child(conn_label),
+                        ),
+                ),
         );
 
-    if p.high_contrast {
+    if is_rtl {
+        if p.high_contrast {
+            sidebar.border_l_2()
+        } else {
+            sidebar.border_l_1()
+        }
+    } else if p.high_contrast {
         sidebar.border_r_2()
     } else {
         sidebar.border_r_1()
@@ -293,73 +379,130 @@ pub fn render_topbar(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
-    let contrast_label = if app.high_contrast {
-        "High Contrast: ON"
-    } else {
-        "Contrast (Ctrl+H)"
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let is_busy = app.busy_label.is_some();
+    let is_cancellable_scan = app.active_scan_cancellable;
+
+    let drive_label = match &app.focused_drive {
+        Some(drv) => t_fmt(lang, "app.driveFocus", &[("drive", drv.clone())]),
+        None => t(lang, "app.allDrives").to_string(),
     };
-    let status_pill = if app.snapshot.server_connected {
-        pill_badge("API Connected", BadgeTone::Blue, p)
+    let dark_label = if p.is_dark && !p.high_contrast {
+        format!("☀ {}", t(lang, "topbar.light"))
     } else {
-        pill_badge("Local · Dry-Run Guarded", BadgeTone::Blue, p)
+        format!("☾ {}", t(lang, "topbar.dark"))
+    };
+    let hc_label = if app.high_contrast {
+        t(lang, "topbar.highContrastOn")
+    } else {
+        t(lang, "topbar.highContrast")
+    };
+    let priv_label = if app.snapshot.summary.admin_elevated {
+        t(lang, "topbar.privilegeAdmin")
+    } else {
+        t(lang, "topbar.privilegeStandard")
+    };
+    let priv_tone = if app.snapshot.summary.admin_elevated {
+        BadgeTone::Green
+    } else {
+        BadgeTone::Neutral
     };
 
-    let bar = div()
-        .flex()
-        .flex_row()
+    let bar = rtl_row(is_rtl)
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .px(px(24.0))
-        .py(px(14.0))
+        .gap(px(10.0))
+        .px(px(20.0))
+        .py(px(10.0))
         .bg(p.bg_topbar)
         .border_color(p.border)
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(is_rtl)
+                .flex_wrap()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(10.0))
+                .min_w_0()
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .min_w_0()
                         .child(
                             div()
-                                .text_lg()
+                                .text_size(p.text_heading_px())
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
-                                .child(app.active_tab.label()),
+                                .child(app.active_tab.label_for(lang, app.advanced_mode)),
                         )
-                        .child(div().text_xs().text_color(p.text_muted).child(format!(
-                            "{} · {}",
-                            app.snapshot.summary.machine_name,
-                            app.config.data_dir.display()
-                        ))),
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_muted)
+                                .child(app.snapshot.summary.machine_name.clone()),
+                        ),
                 )
-                .child(status_pill),
+                .child(
+                    div()
+                        .id("topbar-drive-focus-pill")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_tab(NavTab::Storage, cx);
+                        }))
+                        .child(pill_badge(drive_label, BadgeTone::Blue, p)),
+                )
+                .child(pill_badge(priv_label, priv_tone, p)),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(is_rtl)
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(
-                    secondary_button("btn-hc", contrast_label, p)
+                    secondary_button("btn-palette", t(lang, "topbar.palette"), p).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.open_command_palette(window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    secondary_button("btn-dark-toggle", dark_label, p)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_dark_mode(cx))),
+                )
+                .child(
+                    secondary_button("btn-hc", hc_label, p)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_high_contrast(cx))),
                 )
                 .child(
-                    secondary_button("btn-reload", "Reload (Ctrl+R)", p)
-                        .on_click(cx.listener(|this, _, _, cx| this.reload_snapshot(cx))),
+                    secondary_button(
+                        "btn-lang-menu",
+                        format!("🌐 {}", lang.code().to_uppercase()),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lang_menu_open = !this.lang_menu_open;
+                        cx.notify();
+                    })),
                 )
+                .when(is_cancellable_scan, |el| {
+                    el.child(
+                        subtle_button(
+                            "btn-cancel-scan",
+                            t(lang, "topbar.cancelScan"),
+                            BadgeTone::Coral,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx))),
+                    )
+                })
                 .child(
                     primary_button(
                         "btn-scan",
-                        if app.busy_label.is_some() {
-                            "Scanning..."
+                        if is_busy {
+                            t(lang, "topbar.scanning")
                         } else {
-                            "Refresh Audit"
+                            t(lang, "topbar.refreshAudit")
                         },
                         p,
                     )
@@ -374,74 +517,162 @@ pub fn render_topbar(
     }
 }
 
+/// Floating 8-language selector popover anchored below the topbar language button,
+/// wrapped in a click-outside transparent backdrop so clicking anywhere dismisses it.
+pub fn render_language_popover(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<gpui::Stateful<Div>> {
+    if !app.lang_menu_open {
+        return None;
+    }
+    let is_rtl = app.lang.is_rtl();
+    let mut menu = div()
+        .id("lang-popover-card")
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w(px(210.0))
+        .p(px(8.0))
+        .rounded(px(14.0))
+        .bg(p.bg_surface)
+        .border_color(p.border_strong)
+        .shadow(p.modal_shadows());
+
+    for l in Lang::ALL {
+        let active = app.lang == l;
+        menu = menu.child(
+            div()
+                .id(SharedString::from(format!("lang-opt-{}", l.code())))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(if active { p.accent_soft } else { p.bg_surface })
+                .text_size(p.text_xs_px())
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    p.accent_text
+                } else {
+                    p.text_primary
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.bg_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.lang_menu_open = false;
+                    this.set_lang(l, cx);
+                }))
+                .child(format!(
+                    "{}{}",
+                    l.label(),
+                    if l.is_rtl() { " · RTL" } else { "" }
+                ))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(l.code().to_uppercase()),
+                ),
+        );
+    }
+
+    let styled = if p.high_contrast {
+        menu.border_2()
+    } else {
+        menu.border_1()
+    };
+    let anchor = div().absolute().top(px(62.0)).child(styled);
+    let positioned = if is_rtl {
+        anchor.left(px(140.0))
+    } else {
+        anchor.right(px(140.0))
+    };
+    Some(
+        div()
+            .id("lang-popover-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.lang_menu_open = false;
+                cx.notify();
+            }))
+            .child(positioned),
+    )
+}
+
+/// Live scan progress bar rendered inline beneath the topbar only while an operation is running.
+/// Standard notifications render as floating `ToastOverlay` in `app.rs`.
 pub fn render_status_banners(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let mut wrap = div().flex().flex_col();
+    let lang = app.lang;
 
     if let Some(busy) = &app.busy_label {
+        let log_tail = app.scan_live_log.clone();
         wrap = wrap.child(
-            div()
+            rtl_row(lang.is_rtl())
                 .mx(px(24.0))
-                .mt(px(12.0))
+                .mt(px(10.0))
                 .px(px(14.0))
                 .py(px(9.0))
                 .rounded(px(12.0))
                 .bg(p.accent_soft)
                 .border_1()
                 .border_color(p.border_strong)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.accent_text)
-                .child(busy.clone()),
-        );
-    }
-
-    if let Some(notice) = &app.notice {
-        let (bg, fg, border) = if notice.is_error {
-            (p.danger_soft, p.danger_text, p.danger_border)
-        } else {
-            (p.success_soft, p.success, p.success_border)
-        };
-        wrap = wrap.child(
-            div()
-                .mx(px(24.0))
-                .mt(px(10.0))
-                .flex()
-                .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(14.0))
-                .py(px(9.0))
-                .rounded(px(12.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
+                .gap(px(12.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(notice.message.clone()),
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_text)
+                                .child(busy.clone()),
+                        )
+                        .when_some(log_tail, |el, line| {
+                            el.child(
+                                div()
+                                    .text_size(p.text_xs_px())
+                                    .text_color(p.text_muted)
+                                    .child(line),
+                            )
+                        }),
                 )
-                .child(
-                    div()
-                        .id("dismiss-notice")
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(8.0))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        }))
-                        .child("Dismiss"),
-                ),
+                .when(app.active_scan_cancellable, |el| {
+                    el.child(
+                        subtle_button(
+                            "banner-cancel-scan",
+                            t(lang, "topbar.cancelScan"),
+                            BadgeTone::Coral,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx))),
+                    )
+                }),
         );
     }
 
@@ -449,12 +680,15 @@ pub fn render_status_banners(
 }
 
 /// Always-visible sticky bottom action bar rendered outside the scroll container
-/// whenever 1+ items are selected on Storage Explorer, Duplicates, or Cleaners.
+/// whenever 1+ items are selected on Storage, Duplicates, Cleaners, Files, or Forgotten.
 pub fn render_selection_action_bar(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Option<Div> {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+
     let (count, summary_line, tab) = match app.active_tab {
         NavTab::Storage => {
             let n = app.selected_storage_paths.len();
@@ -463,23 +697,37 @@ pub fn render_selection_action_bar(
             }
             (
                 n,
-                format!(
-                    "{} storage item(s) selected · Dry-run preview before Recycle Bin",
-                    n
+                t_fmt(
+                    lang,
+                    "selection.storageSummary",
+                    &[("count", n.to_string())],
                 ),
                 NavTab::Storage,
             )
         }
         NavTab::Duplicates => {
-            let (n, groups) = app.total_selected_duplicates();
+            let (exact_n, exact_groups) = app.total_selected_duplicates();
+            let perc_n: usize = app
+                .selected_perceptual_paths
+                .values()
+                .map(std::collections::HashSet::len)
+                .sum();
+            let perc_groups = app
+                .selected_perceptual_paths
+                .values()
+                .filter(|s| !s.is_empty())
+                .count();
+            let n = exact_n + perc_n;
+            let groups = exact_groups + perc_groups;
             if n == 0 {
                 return None;
             }
             (
                 n,
-                format!(
-                    "{} duplicate copy/copies selected across {} group(s) · Keep-at-least-1 enforced",
-                    n, groups
+                t_fmt(
+                    lang,
+                    "selection.duplicatesSummary",
+                    &[("count", n.to_string()), ("groups", groups.to_string())],
                 ),
                 NavTab::Duplicates,
             )
@@ -491,19 +739,55 @@ pub fn render_selection_action_bar(
             }
             (
                 n,
-                format!(
-                    "{} cleaner item(s) selected · Dry-run preview before Recycle Bin",
-                    n
+                t_fmt(
+                    lang,
+                    "selection.cleanersSummary",
+                    &[("count", n.to_string())],
                 ),
                 NavTab::Cleaners,
+            )
+        }
+        NavTab::Files => {
+            let n = app.selected_file_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                t_fmt(lang, "selection.filesSummary", &[("count", n.to_string())]),
+                NavTab::Files,
+            )
+        }
+        NavTab::Forgotten => {
+            let n = app.selected_forgotten_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                t_fmt(
+                    lang,
+                    "selection.forgottenSummary",
+                    &[("count", n.to_string())],
+                ),
+                NavTab::Forgotten,
+            )
+        }
+        NavTab::AppsStartup => {
+            let n = app.selected_leftover_paths.len();
+            if n == 0 {
+                return None;
+            }
+            (
+                n,
+                t_fmt(lang, "common.items", &[("count", n.to_string())]),
+                NavTab::AppsStartup,
             )
         }
         _ => return None,
     };
 
-    let bar = div()
-        .flex()
-        .flex_row()
+    let bar = rtl_row(is_rtl)
         .items_center()
         .justify_between()
         .gap(px(12.0))
@@ -512,45 +796,56 @@ pub fn render_selection_action_bar(
         .bg(p.bg_surface)
         .border_color(p.border_strong)
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(is_rtl)
                 .items_center()
                 .gap(px(10.0))
                 .min_w_0()
                 .child(pill_badge(
-                    format!("{} selected", count),
+                    t_fmt(lang, "common.selected", &[("count", count.to_string())]),
                     BadgeTone::Coral,
                     p,
                 ))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(p.text_xs_px())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child(summary_line),
                 ),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
+            rtl_row(is_rtl)
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    secondary_button("sticky-clear-selection", "Clear", p).on_click(cx.listener(
-                        move |this, _, _, cx| match tab {
+                    secondary_button("sticky-clear-selection", t(lang, "common.clear"), p)
+                        .on_click(cx.listener(move |this, _, _, cx| match tab {
                             NavTab::Storage => this.clear_storage_selection(cx),
                             NavTab::Duplicates => this.clear_duplicate_selections(cx),
                             NavTab::Cleaners => this.clear_cleaner_selection(cx),
+                            NavTab::Files => {
+                                this.selected_file_paths.clear();
+                                cx.notify();
+                            }
+                            NavTab::Forgotten => {
+                                this.selected_forgotten_paths.clear();
+                                cx.notify();
+                            }
+                            NavTab::AppsStartup => {
+                                this.selected_leftover_paths.clear();
+                                cx.notify();
+                            }
                             _ => {}
-                        },
-                    )),
+                        })),
                 )
                 .child(
                     danger_button(
                         "sticky-preview-recycle",
-                        format!("Preview Recycle ({})", count),
+                        t_fmt(
+                            lang,
+                            "common.previewRecycle",
+                            &[("count", count.to_string())],
+                        ),
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| match tab {
@@ -567,6 +862,21 @@ pub fn render_selection_action_bar(
                                 this.selected_cleaner_paths.iter().cloned().collect();
                             this.open_dry_run_preview(paths, "Cleaners Selection", cx);
                         }
+                        NavTab::Files => {
+                            let paths: Vec<String> =
+                                this.selected_file_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "File Intelligence", cx);
+                        }
+                        NavTab::Forgotten => {
+                            let paths: Vec<String> =
+                                this.selected_forgotten_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "Forgotten Files", cx);
+                        }
+                        NavTab::AppsStartup => {
+                            let paths: Vec<String> =
+                                this.selected_leftover_paths.iter().cloned().collect();
+                            this.open_dry_run_preview(paths, "App Leftovers", cx);
+                        }
                         _ => {}
                     })),
                 ),
@@ -577,203 +887,4 @@ pub fn render_selection_action_bar(
     } else {
         bar.border_t_1()
     })
-}
-
-pub fn render_dry_run_modal(
-    preview: RecyclePreview,
-    is_busy: bool,
-    p: ThemePalette,
-    cx: &mut Context<AtlasDesktopApp>,
-) -> gpui::Stateful<Div> {
-    let can_confirm = preview.allowed_count > 0 && !is_busy;
-    let remaining_allowed = preview
-        .allowed_count
-        .saturating_sub(preview.preview_paths.len());
-    let remaining_blocked = preview
-        .blocked_count
-        .saturating_sub(preview.blocked_reasons.len());
-
-    let modal_card = div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .w(px(620.0))
-        .max_h(px(680.0))
-        .p(px(24.0))
-        .rounded(px(20.0))
-        .bg(p.bg_surface)
-        .border_color(p.border)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(38.0))
-                        .h(px(38.0))
-                        .rounded(px(12.0))
-                        .bg(p.danger_soft)
-                        .border_1()
-                        .border_color(p.danger_border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.danger_text)
-                        .child("!"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text_primary)
-                                .child(format!("Dry-Run Safety Preview — {}", preview.source_label)),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "Eligible for Recycle Bin: {} item(s) ({}) · Blocked by safety rules: {}",
-                            preview.allowed_count,
-                            format_bytes(preview.total_bytes),
-                            preview.blocked_count
-                        ))),
-                ),
-        )
-        .child(
-            div()
-                .id("dry-run-preview-list")
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .max_h(px(280.0))
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(p.bg_surface_alt)
-                .border_1()
-                .border_color(p.border)
-                .children(preview.preview_paths.iter().map(|path| {
-                    div()
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .child(format!("• {}", path))
-                }))
-                .when(remaining_allowed > 0, |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "… and {} more eligible item(s)",
-                                remaining_allowed
-                            )),
-                    )
-                })
-                .children(preview.blocked_reasons.iter().map(|reason| {
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.danger_text)
-                        .child(format!("BLOCKED: {}", reason))
-                }))
-                .when(remaining_blocked > 0, |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger_text)
-                            .child(format!(
-                                "… and {} more blocked item(s)",
-                                remaining_blocked
-                            )),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .p(px(10.0))
-                .rounded(px(12.0))
-                .bg(p.accent_soft)
-                .border_1()
-                .border_color(p.border_strong)
-                .text_xs()
-                .text_color(p.accent_text)
-                .child("Files are moved to the Windows Recycle Bin (never permanently deleted) and logged in journal.jsonl for 1-click Undo."),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .pt(px(4.0))
-                .child(if is_busy {
-                    pill_badge("Operation in progress — wait to confirm", BadgeTone::Amber, p)
-                } else if preview.allowed_count == 0 {
-                    pill_badge(
-                        "All selected items blocked by safety rules",
-                        BadgeTone::Coral,
-                        p,
-                    )
-                } else {
-                    div()
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(10.0))
-                        .child(
-                            secondary_button("modal-cancel", "Cancel (Esc)", p).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.pending_preview = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .when(can_confirm, |el| {
-                            el.child(
-                                danger_button(
-                                    "modal-confirm",
-                                    format!(
-                                        "Move {} Item(s) to Recycle Bin",
-                                        preview.allowed_count
-                                    ),
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending_recycle(cx);
-                                })),
-                            )
-                        }),
-                ),
-        );
-
-    div()
-        .id("dry-run-modal-backdrop")
-        .occlude()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(p.modal_backdrop)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(if p.high_contrast {
-            modal_card.border_2()
-        } else {
-            modal_card.border_1()
-        })
 }

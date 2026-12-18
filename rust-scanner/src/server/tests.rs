@@ -569,7 +569,9 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
         "min_project_age_days": 21,
         "ignored_duplicate_groups": [],
         "font_scale": 125,
-        "reduced_motion": true
+        "reduced_motion": true,
+        "high_contrast": true,
+        "chart_palette": "okabe-ito"
     });
     let put_req = HttpRequest::builder()
         .method(Method::PUT)
@@ -585,6 +587,8 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
     let put_json: Value = serde_json::from_slice(&put_bytes).unwrap();
     assert_eq!(put_json["font_scale"], 125);
     assert_eq!(put_json["min_project_age_days"], 21);
+    assert_eq!(put_json["high_contrast"], true);
+    assert_eq!(put_json["chart_palette"], "okabe-ito");
 
     // POST /api/duplicates/ignore -> persists hash
     let ign_req = HttpRequest::builder()
@@ -614,6 +618,8 @@ async fn settings_and_duplicate_ignore_endpoints_require_token_and_persist() {
     let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
     let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
     assert_eq!(get_json["font_scale"], 125);
+    assert_eq!(get_json["high_contrast"], true);
+    assert_eq!(get_json["chart_palette"], "okabe-ito");
     assert_eq!(get_json["ignored_duplicate_groups"], json!(["abc12345"]));
 }
 
@@ -1048,9 +1054,7 @@ async fn path_endpoints_reject_unc_device_and_quoted_paths_and_cleaners_reject_s
         .header(header::HOST, "127.0.0.1:8742")
         .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({"exclusions": ["D:\\Keep"]}).to_string(),
-        ))
+        .body(Body::from(json!({"exclusions": ["D:\\Keep"]}).to_string()))
         .unwrap();
     assert_eq!(
         app.clone().oneshot(add_excl).await.unwrap().status(),
@@ -1153,5 +1157,425 @@ async fn open_folder_rejects_ntfs_directory_junction_hr02() {
     let _ = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
         .args(["/C", "rmdir", &junction_dir.to_string_lossy()])
         .status();
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[test]
+fn unauthenticated_index_token_selector_never_discloses_session_token() {
+    let (_app, state) = test_app();
+    let empty_headers = axum::http::HeaderMap::new();
+    assert_eq!(
+        middleware::select_index_meta_token(&empty_headers, &state),
+        "",
+        "Unauthenticated GET / must NEVER disclose session_token"
+    );
+
+    let mut wrong_cookie = axum::http::HeaderMap::new();
+    wrong_cookie.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_static("atlas_session=wrongtoken"),
+    );
+    assert_eq!(
+        middleware::select_index_meta_token(&wrong_cookie, &state),
+        ""
+    );
+
+    let mut valid_cookie = axum::http::HeaderMap::new();
+    valid_cookie.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("atlas_session={}", state.session_cookie))
+            .unwrap(),
+    );
+    assert_eq!(
+        middleware::select_index_meta_token(&valid_cookie, &state),
+        state.session_token.as_str()
+    );
+}
+
+#[tokio::test]
+async fn put_settings_fails_closed_on_corrupt_settings_json() {
+    let (app, state) = test_app();
+    fs::write(state.data_dir.join("settings.json"), b"{corrupt json").unwrap();
+
+    let req = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"exclusions": []}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["code"], "CORRUPT_SETTINGS");
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn scan_cancel_endpoint_requires_auth_sets_flag_and_status_exposes_last_error() {
+    let (app, state) = test_app();
+
+    // Unauthenticated -> 401
+    let unauth = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/scan/cancel")
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Simulate active scan -> POST /api/scan/cancel flips scan_cancel + marks cancelled
+    {
+        let mut st = state.scan_state.lock().unwrap();
+        st.running = true;
+        st.category = Some("storage".to_string());
+    }
+    let cancel_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/scan/cancel")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let cancel_resp = app.clone().oneshot(cancel_req).await.unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cancel_json: Value =
+        serde_json::from_slice(&cancel_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(cancel_json["cancelled"], true);
+    assert!(state.scan_cancel.load(Ordering::Acquire));
+
+    // Verify GET /api/rescan/status includes last_error field
+    {
+        let mut st = state.scan_state.lock().unwrap();
+        st.running = false;
+        st.last_exit_code = Some(130);
+        st.last_error = Some("Scan cancelled by user".to_string());
+    }
+    let status_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/rescan/status")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status_json["last_error"], "Scan cancelled by user");
+    assert_eq!(status_json["cancelled"], true);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn inspect_path_and_index_children_do_not_follow_junctions() {
+    let (app, state) = test_app();
+    let target_dir = state.data_dir.join("real_secret_dir");
+    let junction_dir = state.data_dir.join("junc_inspect");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.txt"), b"must-not-leak").unwrap();
+
+    let status = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction_dir.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+        ])
+        .status()
+        .expect("mklink /J");
+    assert!(status.success());
+
+    // 1. /api/inspect-path on junction must NOT traverse into target_dir
+    let insp_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/inspect-path")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"path": junction_dir.to_string_lossy().to_string()}).to_string(),
+        ))
+        .unwrap();
+    let insp_resp = app.clone().oneshot(insp_req).await.unwrap();
+    assert_eq!(insp_resp.status(), StatusCode::OK);
+    let insp_json: Value =
+        serde_json::from_slice(&insp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(insp_json["is_reparse_point"], true);
+    assert_eq!(insp_json["is_dir"], false);
+    assert_eq!(insp_json["children"].as_array().unwrap().len(), 0);
+
+    // 2. /api/index/children on junction must return 400 BAD_REQUEST
+    let encoded = junction_dir
+        .to_string_lossy()
+        .replace('\\', "%5C")
+        .replace(':', "%3A");
+    let idx_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/index/children?path={encoded}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let idx_resp = app.oneshot(idx_req).await.unwrap();
+    assert_eq!(idx_resp.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::process::Command::new(crate::platform::resolve_system32_exe("cmd.exe"))
+        .args(["/C", "rmdir", &junction_dir.to_string_lossy()])
+        .status();
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[test]
+fn cleaner_plan_eligibility_is_consistent_for_recycle_and_info_items() {
+    use crate::action::PlannedItem;
+    use routes_cleaners::is_cleaner_plan_item_actionable;
+
+    let make = |kind: &str, blocked: Option<&str>| PlannedItem {
+        id: "id".to_string(),
+        kind: kind.to_string(),
+        label: "lbl".to_string(),
+        target: r"C:\tmp\a".to_string(),
+        size_mb: 1.0,
+        reason: "r".to_string(),
+        risk: "safe".to_string(),
+        category: "cat".to_string(),
+        excluded_by_rule: false,
+        exists_live: true,
+        blocked_reason: blocked.map(str::to_string),
+        snapshot_size_bytes: None,
+        snapshot_mtime_secs: None,
+        duplicate_proof: None,
+    };
+
+    assert!(is_cleaner_plan_item_actionable(&make("recycle_file", None)));
+    assert!(is_cleaner_plan_item_actionable(&make("recycle_dir", None)));
+    assert!(!is_cleaner_plan_item_actionable(&make("info", None)));
+    assert!(!is_cleaner_plan_item_actionable(&make(
+        "package_cache_cmd",
+        None
+    )));
+    assert!(!is_cleaner_plan_item_actionable(&make(
+        "recycle_file",
+        Some("protected")
+    )));
+}
+
+#[tokio::test]
+async fn http_idempotent_replay_and_operations_status_endpoint() {
+    let (app, state) = test_app();
+
+    // Create a real temp file outside `state.data_dir` (ATLAS protects its own data_dir)
+    let work_dir = std::env::temp_dir().join(format!(
+        "atlas_idempotent_http_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&work_dir).unwrap();
+    let sample = work_dir.join("ephemeral_retry.tmp");
+    fs::write(&sample, b"retry me cleanly").unwrap();
+
+    // 1. Build recycle plan
+    let plan_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "paths": [sample.to_string_lossy()] }).to_string(),
+        ))
+        .unwrap();
+    let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let plan_json: Value =
+        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let plan_id = plan_json["plan_id"].as_str().expect("plan_id").to_string();
+    let item_id = plan_json["items"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
+
+    // 2. First execution via POST /api/recycle succeeds and records durable operation outcome
+    let exec_payload = json!({
+        "confirmed": true,
+        "plan_id": plan_id,
+        "item_ids": [item_id],
+    });
+    let first_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(exec_payload.to_string()))
+        .unwrap();
+    let first_resp = app.clone().oneshot(first_req).await.unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first_json: Value =
+        serde_json::from_slice(&first_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(first_json["succeeded"], 1, "{first_json}");
+    assert_eq!(first_json["replayed"], false, "{first_json}");
+
+    // 3. Retry the exact same POST /api/recycle with the same plan_id:
+    //    MUST replay recorded outcome with 200 OK + replayed=true instead of 404 PLAN_NOT_FOUND!
+    let retry_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(exec_payload.to_string()))
+        .unwrap();
+    let retry_resp = app.clone().oneshot(retry_req).await.unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_json: Value =
+        serde_json::from_slice(&retry_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(retry_json["replayed"], true, "{retry_json}");
+    assert_eq!(retry_json["operation_state"], "completed", "{retry_json}");
+    assert_eq!(retry_json["succeeded"], 1, "{retry_json}");
+    assert_eq!(retry_json["moved_count"], 1, "{retry_json}");
+
+    // 4. GET /api/operations/{id} requires auth (401 without token)
+    let unauth_op_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/operations/{plan_id}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .body(Body::empty())
+        .unwrap();
+    let unauth_op_resp = app.clone().oneshot(unauth_op_req).await.unwrap();
+    assert_eq!(unauth_op_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Authenticated GET /api/operations/{id} returns completed status + recorded result
+    let op_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/api/operations/{plan_id}"))
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let op_resp = app.clone().oneshot(op_req).await.unwrap();
+    assert_eq!(op_resp.status(), StatusCode::OK);
+    let op_json: Value =
+        serde_json::from_slice(&op_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(op_json["operation_id"], plan_id);
+    assert_eq!(op_json["state"], "completed");
+    assert_eq!(op_json["result"]["succeeded"], 1);
+
+    // 6. Unknown operation returns 404 OPERATION_NOT_FOUND
+    let missing_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/operations/does_not_exist_123")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let missing_resp = app.clone().oneshot(missing_req).await.unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 7. Section prompt execute replay also returns recorded outcome on retry
+    let recorded_sec_id = "plan_sec_replay_test";
+    let started = crate::action::receipts::record_operation_in_flight(
+        &state.data_dir,
+        recorded_sec_id,
+        "cleanup_plan",
+    )
+    .unwrap();
+    crate::action::receipts::record_operation_outcome(
+        &state.data_dir,
+        &started,
+        crate::action::receipts::OperationState::Completed,
+        Some(json!({"succeeded": 2, "failed": 0, "recycled_paths": []})),
+        None,
+    )
+    .unwrap();
+    let sec_retry_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/section-prompt/execute")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "plan_id": recorded_sec_id,
+                "item_ids": ["item-1"],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let sec_retry_resp = app.oneshot(sec_retry_req).await.unwrap();
+    assert_eq!(sec_retry_resp.status(), StatusCode::OK);
+    let sec_retry_json: Value = serde_json::from_slice(
+        &sec_retry_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(sec_retry_json["replayed"], true);
+    assert_eq!(sec_retry_json["succeeded"], 2);
+
+    // Clean up recycled file from Recycle Bin via journal restore so we leave no trash
+    if let Some(sid) = first_json["session_id"].as_str() {
+        let _ = crate::journal::restore_items(&state.data_dir, Some(sid), None);
+    }
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn notification_bootstrap_nonce_has_extended_ttl_and_is_single_use() {
+    let (app, state) = test_app();
+    let notif_nonce = state.issue_notification_bootstrap_nonce();
+    assert!(state.is_bootstrap_nonce_pending(&notif_nonce));
+
+    // Verify stored expiry exceeds the 120s interactive TTL (15 minutes = 900s)
+    {
+        let nonces = state.bootstrap_nonces.lock().unwrap();
+        let (issued, expires_at) = nonces.get(&notif_nonce).expect("nonce present");
+        assert!(
+            expires_at.saturating_duration_since(*issued) >= Duration::from_secs(15 * 60),
+            "Notification nonce TTL must be at least 15 minutes"
+        );
+    }
+
+    // Bootstrapping consumes the nonce once and rejects replay
+    let req1 = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": notif_nonce}).to_string()))
+        .unwrap();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(!state.is_bootstrap_nonce_pending(&notif_nonce));
+
+    let req2 = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/auth/bootstrap")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonce": notif_nonce}).to_string()))
+        .unwrap();
+    let resp2 = app.oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+
     let _ = fs::remove_dir_all(&state.data_dir);
 }

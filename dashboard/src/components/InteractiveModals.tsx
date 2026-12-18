@@ -25,6 +25,9 @@ export function useModalFocusTrap(
   containerRef: React.RefObject<HTMLElement | null>,
   onEscape?: () => void
 ) {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active) return;
     const previousFocus = document.activeElement as HTMLElement | null;
@@ -47,7 +50,7 @@ export function useModalFocusTrap(
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onEscape?.();
+        onEscapeRef.current?.();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -78,7 +81,7 @@ export function useModalFocusTrap(
         previousFocus.focus();
       }
     };
-  }, [active, containerRef, onEscape]);
+  }, [active, containerRef]);
 }
 
 export function InspectorDrawer({
@@ -354,8 +357,14 @@ export function RecycleConfirmModal({
           body: request,
           signal: abort.signal,
         });
-        const plan = parseCleanupPlan(await response.json());
-        if (!response.ok) throw new Error(t('prompt.execError'));
+        const raw = await response.json().catch(() => null);
+        if (!response.ok) {
+          const msg = raw && typeof raw === 'object' && typeof (raw as any).error === 'string'
+            ? (raw as any).error
+            : `${t('prompt.execError')} (HTTP ${response.status})`;
+          throw new Error(msg);
+        }
+        const plan = parseCleanupPlan(raw);
         if (!abort.signal.aborted) setPreview({ request, plan });
       } catch (error) {
         if (!abort.signal.aborted) setPreview({ request, error: error instanceof Error ? error.message : String(error) });
@@ -430,10 +439,10 @@ export function RecycleConfirmModal({
           {currentPreview?.plan?.items.map((item) => (
             <div key={item.id} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">
               {item.target}
-              {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || 'Unavailable'}</span>}
+              {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || t('modal.unavailable')}</span>}
             </div>
           ))}
-          {!currentPreview && <div role="status">Preparing cleanup preview…</div>}
+          {!currentPreview && <div role="status">{t('modal.preparingPreview')}</div>}
           {currentPreview?.error && <div role="alert" className="text-rose-700">{currentPreview.error}</div>}
         </div>
 

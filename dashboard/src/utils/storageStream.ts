@@ -1,4 +1,4 @@
-import { apiFetch } from '../api';
+import { apiFetch, isAtlasAuthError } from '../api';
 import { StorageDeltaEvent } from '../types';
 
 export type StreamConnectionState = 'connecting' | 'live' | 'unavailable' | 'reconnecting';
@@ -151,7 +151,11 @@ export function subscribeStorageStream(callbacks: StorageStreamCallbacks): () =>
       if (!closed) {
         scheduleReconnect();
       }
-    } catch {
+    } catch (err) {
+      if (isAtlasAuthError(err)) {
+        callbacks.onStateChange('unavailable');
+        return;
+      }
       if (!closed) {
         scheduleReconnect();
       }

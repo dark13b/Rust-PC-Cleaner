@@ -2,12 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles, RefreshCw, Trash2, ShieldCheck, Archive, RotateCcw,
   FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen, Download,
+  Copy, Check, Terminal, ChevronDown, ChevronRight,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import {
-  AllCleanersReport, AtlasBundle, CleanerItem, CleanupPlan, CompressPreview, fmtGB,
-  isEligibleRecycleItem, openLocalFolder, parseCleanupPlan,
+  AllCleanersReport, AtlasBundle, CleanerItem, CleanupPlan, CompressPreview,
+  ToastVariant, copyToClipboard, fmtGB, isEligibleRecycleItem,
+  isExecutableCleanerItem, isGuidedCliCleanerItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard, RiskBadge } from '../components/UiPrimitives';
 import {
@@ -22,14 +24,67 @@ import {
 interface CleanersPageProps {
   bundle: AtlasBundle;
   onRefreshBundle?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
 }
 
 type CleanerTab = 'cleaners' | 'compress' | 'organizer';
 
+interface CleanerExecLogEntry {
+  id?: string;
+  target: string;
+  ok: boolean;
+  message?: string;
+}
+
+interface CleanerExecSummary {
+  succeeded: number;
+  failed: number;
+  estimatedMb: number | null;
+  measuredMb: number | null;
+  logs: CleanerExecLogEntry[];
+}
+
 function fmtBytesMb(bytes: number): string {
   const mb = bytes / 1_048_576;
   return mb >= 1024 ? fmtGB(mb / 1024) : `${mb.toFixed(1)} MB`;
+}
+
+function normalizeExecResult(data: any): CleanerExecSummary {
+  const rawLogs: CleanerExecLogEntry[] = [];
+  if (Array.isArray(data?.logs)) {
+    for (const l of data.logs) {
+      rawLogs.push({
+        id: l.id,
+        target: String(l.target ?? l.path ?? l.id ?? ''),
+        ok: Boolean(l.ok),
+        message: l.message || l.error || undefined,
+      });
+    }
+  } else if (Array.isArray(data?.results)) {
+    for (const r of data.results) {
+      rawLogs.push({
+        target: String(r.path ?? r.target ?? ''),
+        ok: Boolean(r.ok),
+        message: r.error || r.message || undefined,
+      });
+    }
+  }
+
+  const succeeded = Number(data?.moved_count ?? data?.succeeded ?? rawLogs.filter((l) => l.ok).length ?? 0);
+  const failed = Number(data?.failed_count ?? data?.failed ?? rawLogs.filter((l) => !l.ok).length ?? 0);
+  const estimatedMb = typeof data?.freed_mb === 'number' && Number.isFinite(data.freed_mb) ? data.freed_mb : null;
+  const measuredMb =
+    typeof data?.measured_freed_mb === 'number' && Number.isFinite(data.measured_freed_mb)
+      ? data.measured_freed_mb
+      : null;
+
+  return {
+    succeeded,
+    failed,
+    estimatedMb,
+    measuredMb,
+    logs: rawLogs,
+  };
 }
 
 /* ==================== #23 DEDICATED CLEANERS PANEL ==================== */
@@ -42,7 +97,7 @@ export function CleanersPanel({
 }: {
   simpleMode?: boolean;
   onRefreshBundle?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
   onReportChange?: (report: AllCleanersReport | null) => void;
   previewTrigger?: number;
 }) {
@@ -53,12 +108,14 @@ export function CleanersPanel({
   const [minAgeDays, setMinAgeDays] = useState<number>(7);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
+  const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
 
   // Two-step server plan state
   const [planning, setPlanning] = useState(false);
   const [plan, setPlan] = useState<(CleanupPlan & { total_mb: number }) | null>(null);
   const [executing, setExecuting] = useState(false);
-  const [execResult, setExecResult] = useState<any>(null);
+  const [execResult, setExecResult] = useState<CleanerExecSummary | null>(null);
+  const [showExecLogs, setShowExecLogs] = useState(false);
   const executingRef = useRef(false);
   const scanAbortRef = useRef<AbortController | null>(null);
   const scanSeqRef = useRef(0);
@@ -83,7 +140,7 @@ export function CleanersPanel({
       const initial = new Set<string>();
       (data.reports || []).forEach((r) => {
         (r.items || []).forEach((it) => {
-          if (it.preselected && !it.info_only && !it.blocked_reason) {
+          if (it.preselected && isExecutableCleanerItem(it)) {
             initial.add(it.id);
           }
         });
@@ -91,7 +148,7 @@ export function CleanersPanel({
       setSelectedIds(initial);
     } catch (e: any) {
       if (controller.signal.aborted || seq !== scanSeqRef.current || e?.name === 'AbortError') return;
-      setError(e?.message || 'Failed to scan cleaners');
+      setError(e?.message || t('cleaners.scanFailed'));
     } finally {
       if (seq === scanSeqRef.current) {
         setLoading(false);
@@ -107,22 +164,30 @@ export function CleanersPanel({
   }, []);
 
   const allItems: CleanerItem[] = useMemo(
-    () => (report?.reports || []).flatMap((r) => r.items || []),
+    () => (report?.reports || []).flatMap((r) => [...(r.items || []), ...(r.info_items || [])]),
     [report]
+  );
+
+  const executableItems: CleanerItem[] = useMemo(
+    () => allItems.filter(isExecutableCleanerItem),
+    [allItems]
+  );
+
+  const totalExecutableBytes = useMemo(
+    () => executableItems.reduce((acc, it) => acc + (it.size_bytes || 0), 0),
+    [executableItems]
   );
 
   const precisionItems: PrecisionFilterItem[] = useMemo(
     () =>
-      allItems
-        .filter((it) => !it.info_only && !it.blocked_reason)
-        .map((it) => ({
-          id: it.id,
-          path: it.path,
-          name: it.label,
-          sizeBytes: it.size_bytes,
-          ageDays: it.age_days ?? null,
-        })),
-    [allItems]
+      executableItems.map((it) => ({
+        id: it.id,
+        path: it.path,
+        name: it.label,
+        sizeBytes: it.size_bytes,
+        ageDays: it.age_days ?? null,
+      })),
+    [executableItems]
   );
 
   const filteredItemIdSet = useMemo(() => {
@@ -131,8 +196,8 @@ export function CleanersPanel({
   }, [precisionItems, precisionFilter]);
 
   const selectedItems = useMemo(
-    () => allItems.filter((it) => selectedIds.has(it.id) && !it.info_only && !it.blocked_reason),
-    [allItems, selectedIds]
+    () => executableItems.filter((it) => selectedIds.has(it.id)),
+    [executableItems, selectedIds]
   );
 
   const hiddenSelectedItems = useMemo(
@@ -150,6 +215,7 @@ export function CleanersPanel({
     setPlanning(true);
     setError(null);
     setExecResult(null);
+    setShowExecLogs(false);
     try {
       // Build server-validated plan via /api/cleaners/plan
       const res = await apiFetch('/api/cleaners/plan', {
@@ -157,16 +223,22 @@ export function CleanersPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ min_age_days: minAgeDays, selected_candidate_ids: selectedItems.map((item) => item.id) }),
       });
-      const data = parseCleanupPlan(await res.json());
-      if (!res.ok) throw new Error('Failed to build cleaner plan.');
+      const raw = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = raw && typeof raw === 'object' && typeof (raw as any).error === 'string'
+          ? (raw as any).error
+          : `${t('cleaners.planFailed')} (HTTP ${res.status})`;
+        throw new Error(msg);
+      }
+      const data = parseCleanupPlan(raw);
       const wanted = new Set(selectedItems.map((item) => item.id));
       if (data.items.length !== wanted.size || data.items.some((item) => !wanted.has(item.id))) {
-        throw new Error('Cleaner selection changed since the scan. Refresh the scan and review the selection.');
+        throw new Error(t('cleaners.planStale'));
       }
       const totalMb = data.items.filter(isEligibleRecycleItem).reduce((sum, item) => sum + item.size_mb, 0);
       setPlan({ ...data, total_mb: totalMb });
     } catch (e: any) {
-      setError(e?.message || 'Could not generate dry-run plan');
+      setError(e?.message || t('cleaners.planFailed'));
     } finally {
       setPlanning(false);
     }
@@ -189,17 +261,25 @@ export function CleanersPanel({
           item_ids: approvedIds,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
-        throw new Error(data.error || 'Cleanup execution failed');
+        throw new Error(data.error || t('cleaners.execFailed'));
       }
-      setExecResult(data);
+      const summary = normalizeExecResult(data);
+      setExecResult(summary);
+      setShowExecLogs(summary.failed > 0);
       setPlan(null);
-      onToast?.(`Moved ${data.moved_count ?? data.succeeded ?? 0} cleaner item(s) to Recycle Bin`);
+      if (summary.succeeded === 0 && summary.failed > 0) {
+        onToast?.(t('cleaners.toastFailed', { failed: summary.failed }), 'error');
+      } else if (summary.failed > 0) {
+        onToast?.(t('cleaners.toastPartial', { succeeded: summary.succeeded, failed: summary.failed }), 'warning');
+      } else {
+        onToast?.(t('cleaners.toastMoved', { count: summary.succeeded }), 'success');
+      }
       onRefreshBundle?.();
       void scan();
     } catch (e: any) {
-      setError(e?.message || 'Cleanup execution failed');
+      setError(e?.message || t('cleaners.execFailed'));
     } finally {
       executingRef.current = false;
       setExecuting(false);
@@ -214,25 +294,38 @@ export function CleanersPanel({
     setSelectedIds(next);
   };
 
+  const handleCopyCommand = async (id: string, cmd: string) => {
+    const ok = await copyToClipboard(cmd);
+    if (ok) {
+      setCopiedCmdId(id);
+      onToast?.(t('cleaners.commandCopied'), 'success');
+      setTimeout(() => setCopiedCmdId((cur) => (cur === id ? null : cur)), 1800);
+    }
+  };
+
   useEffect(() => {
     if (previewTrigger > 0 && selectedItems.length > 0 && !planning) {
       void buildPlan();
     }
   }, [previewTrigger]);
 
+  const execBannerTone = execResult
+    ? execResult.succeeded === 0 && execResult.failed > 0
+      ? 'error'
+      : execResult.failed > 0
+      ? 'warning'
+      : 'success'
+    : 'success';
+
   return (
     <div className="space-y-4">
       <BentoCard
-        title={simpleMode ? t('quickClean.cleanersSimpleTitle') : 'Dedicated Cleaners & Safe Reclaim'}
-        subtitle={
-          simpleMode
-            ? t('quickClean.cleanersSimpleSub')
-            : 'Windows Update caches, package caches (npm/cargo/uv), creative backups (Revit/AutoCAD/Blender), and AI model caches — always via dry-run plan + Recycle Bin.'
-        }
+        title={simpleMode ? t('quickClean.cleanersSimpleTitle') : t('cleaners.title')}
+        subtitle={simpleMode ? t('quickClean.cleanersSimpleSub') : t('cleaners.subtitle')}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="cleaner-min-age" className="text-xs text-slate-600">
-              Min age (days):
+              {t('cleaners.minAgeLabel')}
             </label>
             <input
               id="cleaner-min-age"
@@ -251,7 +344,7 @@ export function CleanersPanel({
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-              Rescan Cleaners
+              {t('cleaners.rescanBtn')}
             </button>
           </div>
         }
@@ -264,22 +357,106 @@ export function CleanersPanel({
         )}
 
         {execResult && (
-          <div role="status" aria-live="polite" className="mb-3 rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-            <span>
-              Safely moved <strong>{execResult.moved_count ?? execResult.succeeded ?? 0}</strong> item(s) to Recycle Bin (recoverable from History &amp; Undo).
-            </span>
+          <div
+            role={execBannerTone === 'error' ? 'alert' : 'status'}
+            aria-live={execBannerTone === 'error' ? 'assertive' : 'polite'}
+            data-result-tone={execBannerTone}
+            className={`mb-3 rounded-xl border p-3 text-xs space-y-2 ${
+              execBannerTone === 'error'
+                ? 'border-rose-300 bg-rose-50 text-rose-900'
+                : execBannerTone === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-blue-200 bg-blue-50/70 text-blue-900'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                {execBannerTone === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle
+                    className={`h-4 w-4 shrink-0 mt-0.5 ${
+                      execBannerTone === 'error' ? 'text-rose-600' : 'text-amber-600'
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    {execBannerTone === 'error'
+                      ? t('cleaners.resultFailed', { failed: execResult.failed })
+                      : execBannerTone === 'warning'
+                      ? t('cleaners.resultPartial', {
+                          succeeded: execResult.succeeded,
+                          failed: execResult.failed,
+                        })
+                      : t('cleaners.resultSuccess', { succeeded: execResult.succeeded })}
+                  </div>
+                  {(execResult.estimatedMb !== null || execResult.measuredMb !== null) && (
+                    <div className="font-mono text-[11px] opacity-90" dir="ltr">
+                      {t('cleaners.resultMetrics', {
+                        estimated: execResult.estimatedMb ?? 0,
+                        measured: execResult.measuredMb ?? 0,
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {execResult.logs.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={showExecLogs}
+                  onClick={() => setShowExecLogs((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-current/20 bg-white/70 px-2.5 py-1 text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  {showExecLogs ? (
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" />
+                  )}
+                  {showExecLogs
+                    ? t('cleaners.hideDetails')
+                    : t('cleaners.showDetails', { count: execResult.logs.length })}
+                </button>
+              )}
+            </div>
+
+            {showExecLogs && execResult.logs.length > 0 && (
+              <ul className="max-h-48 overflow-y-auto space-y-1 border-t border-current/15 pt-2 text-[11px]">
+                {execResult.logs.map((entry, idx) => (
+                  <li
+                    key={`${entry.id || entry.target}-${idx}`}
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1.5 border border-slate-200/70"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-slate-800 break-all" dir="ltr">
+                        {entry.target}
+                      </div>
+                      {entry.message && (
+                        <div className={entry.ok ? 'text-slate-600' : 'text-rose-700 font-medium'}>
+                          {entry.message}
+                        </div>
+                      )}
+                    </div>
+                    <Badge tone={entry.ok ? 'blue' : 'coral'}>
+                      {entry.ok ? t('cleaners.statusCleaned') : t('cleaners.statusSkipped')}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
         {loading ? (
           <div role="status" className="py-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
             <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
-            Scanning reclaimable caches and backups...
+            {t('cleaners.scanning')}
           </div>
         ) : !report || (report.reports || []).length === 0 || allItems.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-500">
-            No reclaimable cleaner items found matching the current age filter.
+            {t('cleaners.empty')}
           </div>
         ) : (
           <div className="space-y-4">
@@ -287,10 +464,13 @@ export function CleanersPanel({
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-50 border border-slate-100 p-3 text-xs">
               <div className="flex flex-wrap items-center gap-3">
                 <span>
-                  Total reclaimable: <strong className="text-blue-700" dir="ltr">{fmtBytesMb(report.total_cleanable_bytes)}</strong> ({report.total_items} items)
+                  {t('cleaners.totalReclaimable')}{' '}
+                  <strong className="text-blue-700" dir="ltr">{fmtBytesMb(totalExecutableBytes)}</strong>{' '}
+                  ({t('cleaners.itemsCount', { count: executableItems.length })})
                 </span>
                 <span>
-                  Selected: <strong className="text-slate-900" dir="ltr">{selectedItems.length} ({fmtBytesMb(selectedBytes)})</strong>
+                  {t('cleaners.selectedLabel')}{' '}
+                  <strong className="text-slate-900" dir="ltr">{selectedItems.length} ({fmtBytesMb(selectedBytes)})</strong>
                 </span>
               </div>
               <button
@@ -300,42 +480,42 @@ export function CleanersPanel({
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                {planning ? 'Generating Dry-Run Plan...' : `Preview Dry-Run Plan (${selectedItems.length})`}
+                {planning ? t('cleaners.generatingPlan') : t('cleaners.previewPlanBtn', { count: selectedItems.length })}
               </button>
             </div>
 
             {/* #65 Precision Filter Bar for Cleaners */}
-            <PrecisionFilterBar
-              title="Precision Cleaner Filter"
-              items={precisionItems}
-              selectedIds={selectedIds}
-              filter={precisionFilter}
-              onChangeFilter={(nextFilter) => {
-                setPlan(null);
-                setPrecisionFilter(nextFilter);
-              }}
-              onSelectMatching={(ids) => {
-                setPlan(null);
-                const next = new Set(selectedIds);
-                ids.forEach((id) => next.add(id));
-                setSelectedIds(next);
-              }}
-              onDeselectMatching={(ids) => {
-                setPlan(null);
-                const next = new Set(selectedIds);
-                ids.forEach((id) => next.delete(id));
-                setSelectedIds(next);
-              }}
-            />
+            {precisionItems.length > 0 && (
+              <PrecisionFilterBar
+                title={t('cleaners.precisionTitle')}
+                items={precisionItems}
+                selectedIds={selectedIds}
+                filter={precisionFilter}
+                onChangeFilter={(nextFilter) => {
+                  setPlan(null);
+                  setPrecisionFilter(nextFilter);
+                }}
+                onSelectMatching={(ids) => {
+                  setPlan(null);
+                  const next = new Set(selectedIds);
+                  ids.forEach((id) => next.add(id));
+                  setSelectedIds(next);
+                }}
+                onDeselectMatching={(ids) => {
+                  setPlan(null);
+                  const next = new Set(selectedIds);
+                  ids.forEach((id) => next.delete(id));
+                  setSelectedIds(next);
+                }}
+              />
+            )}
 
             {hiddenSelectedItems.length > 0 && (
               <div
                 role="status"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
               >
-                <span>
-                  {hiddenSelectedItems.length} selected cleaner item(s) are currently hidden by your filter and would still be included in a cleanup plan.
-                </span>
+                <span>{t('cleaners.hiddenSelectedNotice', { count: hiddenSelectedItems.length })}</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -346,22 +526,24 @@ export function CleanersPanel({
                   }}
                   className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
                 >
-                  Deselect hidden ({hiddenSelectedItems.length})
+                  {t('cleaners.deselectHiddenBtn', { count: hiddenSelectedItems.length })}
                 </button>
               </div>
             )}
 
             {/* Two-step Server Plan Confirmation Card */}
             {plan && (
-              <div role="region" aria-label="Dry-run plan preview" className="rounded-2xl border-2 border-blue-300 bg-blue-50/50 p-4 space-y-3">
+              <div role="region" aria-label={t('cleaners.planRegionAria')} className="rounded-2xl border-2 border-blue-300 bg-blue-50/50 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-bold text-blue-900">
-                      Server-Validated Dry-Run Plan Ready ({plan.plan_id})
+                      {t('cleaners.planReadyTitle', { id: plan.plan_id })}
                     </div>
                     <div className="text-[11px] text-blue-800">
-                      {plan.items.filter(isEligibleRecycleItem).length} eligible item(s) · Estimated reclaim:{' '}
-                      <strong dir="ltr">{plan.total_mb >= 1024 ? fmtGB(plan.total_mb / 1024) : `${plan.total_mb.toFixed(1)} MB`}</strong> · Recycle Bin only (reversible)
+                      {t('cleaners.planReadySub', {
+                        count: plan.items.filter(isEligibleRecycleItem).length,
+                        size: plan.total_mb >= 1024 ? fmtGB(plan.total_mb / 1024) : `${plan.total_mb.toFixed(1)} MB`,
+                      })}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -370,7 +552,7 @@ export function CleanersPanel({
                       onClick={() => setPlan(null)}
                       className="min-h-[44px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
-                      Cancel
+                      {t('cleaners.cancelBtn')}
                     </button>
                     <button
                       type="button"
@@ -379,7 +561,7 @@ export function CleanersPanel({
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      {executing ? 'Moving to Recycle Bin...' : 'Confirm Move to Recycle Bin'}
+                      {executing ? t('cleaners.movingBtn') : t('cleaners.confirmMoveBtn')}
                     </button>
                   </div>
                 </div>
@@ -387,7 +569,9 @@ export function CleanersPanel({
                   {plan.items.map((item) => (
                     <li key={item.id} className="break-all">
                       <span className="font-mono" dir="ltr">{item.target}</span>
-                      {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || 'Unavailable'}</span>}
+                      {!isEligibleRecycleItem(item) && (
+                        <span className="text-rose-700"> · {item.blocked_reason || t('cleaners.unavailable')}</span>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -397,25 +581,104 @@ export function CleanersPanel({
             {/* Category Groups */}
             <div className="space-y-3">
               {report.reports.map((cat) => {
-                const visibleItems = (cat.items || []).filter(
-                  (it) => it.info_only || it.blocked_reason || filteredItemIdSet.has(it.id)
+                const catAllItems = [...(cat.items || []), ...(cat.info_items || [])];
+                const visibleItems = catAllItems.filter(
+                  (it) => !isExecutableCleanerItem(it) || filteredItemIdSet.has(it.id)
                 );
                 if (visibleItems.length === 0) return null;
+                const catExecutableItems = catAllItems.filter(isExecutableCleanerItem);
+                const catExecutableBytes = catExecutableItems.reduce((acc, it) => acc + (it.size_bytes || 0), 0);
                 return (
                   <div key={cat.cleaner} className="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-bold text-slate-900 capitalize">{cat.cleaner.replace(/_/g, ' ')}</span>
-                        <Badge tone="blue">{cat.item_count} items</Badge>
+                        <Badge tone="blue">{t('cleaners.itemsCount', { count: visibleItems.length })}</Badge>
                       </div>
                       <span className="font-mono text-xs font-bold text-blue-700" dir="ltr">
-                        {fmtBytesMb(cat.total_cleanable_bytes)}
+                        {fmtBytesMb(catExecutableBytes)}
                       </span>
                     </div>
                     <div className="space-y-1.5">
                       {visibleItems.map((it) => {
-                        const disabled = it.info_only || !!it.blocked_reason;
-                        const checked = selectedIds.has(it.id);
+                        const isExecutable = isExecutableCleanerItem(it);
+                        const isGuidedCli = isGuidedCliCleanerItem(it) || (!isExecutable && !!it.command_preview && !it.blocked_reason);
+
+                        if (isGuidedCli && it.command_preview) {
+                          const isCopied = copiedCmdId === it.id;
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border border-violet-200/80 bg-violet-50/40 px-3 py-2.5 text-xs"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                <Terminal className="mt-0.5 h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-semibold text-slate-900">{it.label}</span>
+                                    <Badge tone="violet">{t('cleaners.guidedCliBadge')}</Badge>
+                                    <RiskBadge risk={it.risk} />
+                                    {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
+                                    {it.path}
+                                  </div>
+                                  <div className="text-[11px] text-slate-600">{it.reason}</div>
+                                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                                    <code
+                                      className="rounded-lg bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-100 break-all"
+                                      dir="ltr"
+                                    >
+                                      {it.command_preview}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyCommand(it.id, it.command_preview!)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-violet-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-violet-800 hover:bg-violet-50 cursor-pointer shrink-0"
+                                    >
+                                      {isCopied ? (
+                                        <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
+                                      ) : (
+                                        <Copy className="h-3 w-3" aria-hidden="true" />
+                                      )}
+                                      {isCopied ? t('cleaners.commandCopied') : t('cleaners.copyCommand')}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="font-mono font-semibold text-slate-700 shrink-0" dir="ltr">
+                                {fmtBytesMb(it.size_bytes)}
+                              </span>
+                            </div>
+                          );
+                        }
+
+                        if (!isExecutable && !it.blocked_reason) {
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/40 px-3 py-2 text-xs opacity-80"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900">{it.label}</span>
+                                  <Badge tone="neutral">{t('cleaners.infoOnlyBadge')}</Badge>
+                                  {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
+                                  {it.path}
+                                </div>
+                                <div className="text-[11px] text-slate-600 mt-0.5">{it.reason}</div>
+                              </div>
+                              <span className="font-mono font-semibold text-slate-700 shrink-0" dir="ltr">
+                                {fmtBytesMb(it.size_bytes)}
+                              </span>
+                            </div>
+                          );
+                        }
+
+                        const disabled = !isExecutable;
+                        const checked = isExecutable && selectedIds.has(it.id);
                         return (
                           <label
                             key={it.id}
@@ -429,20 +692,22 @@ export function CleanersPanel({
                                 disabled={disabled}
                                 checked={checked}
                                 onChange={(e) => toggleItem(it.id, e.target.checked)}
-                                aria-label={`Select ${it.label}`}
+                                aria-label={t('cleaners.selectAria', { label: it.label })}
                                 className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
                               />
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="font-semibold text-slate-900">{it.label}</span>
                                   <RiskBadge risk={it.risk} />
-                                  {it.requires_admin && <Badge tone="amber">Admin</Badge>}
-                                  {it.blocked_reason && <Badge tone="coral">Blocked</Badge>}
+                                  {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                  {it.blocked_reason && <Badge tone="coral">{t('cleaners.blockedBadge')}</Badge>}
                                 </div>
                                 <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
                                   {it.path}
                                 </div>
-                                <div className="text-[11px] text-slate-600 mt-0.5">{it.reason}</div>
+                                <div className="text-[11px] text-slate-600 mt-0.5">
+                                  {it.blocked_reason ? `${it.reason} — ${it.blocked_reason}` : it.reason}
+                                </div>
                               </div>
                             </div>
                             <span className="font-mono font-semibold text-slate-800 shrink-0" dir="ltr">
@@ -464,7 +729,8 @@ export function CleanersPanel({
 }
 
 /* ==================== #24 NTFS LZX FOLDER COMPRESSION PANEL ==================== */
-export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) => void }) {
+export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, variant?: ToastVariant) => void }) {
+  const { t } = useI18n();
   const [folderPath, setFolderPath] = useState('');
   const [minAgeDays, setMinAgeDays] = useState(90);
   const [loading, setLoading] = useState(false);
@@ -535,7 +801,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         throw new Error(data.error || result?.message || 'Compression failed');
       }
       setExecResult({ savedMb: result.measured_saved_mb });
-      onToast?.('NTFS LZX compression completed (reversible via 1-click Undo)');
+      onToast?.(t('compress.toastCompressed'), 'success');
     } catch (e: any) {
       setPreviewData(null);
       setError(e?.message || 'Compression execution failed');
@@ -561,7 +827,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
       }
       resetPreview();
       setUndoResult(true);
-      onToast?.('Restored folder to uncompressed state (compact /U)');
+      onToast?.(t('compress.toastRestored'), 'success');
     } catch (e: any) {
       setError(e?.message || 'Undo failed');
     } finally {
@@ -572,25 +838,22 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
   const pv = previewData?.preview;
 
   return (
-    <BentoCard
-      title="NTFS LZX Folder Compression (Zero Data Loss)"
-      subtitle="Reclaim gigabytes on cold folders using Windows compact.exe /EXE:LZX with transparent 1-click Undo (compact /U). Skips system folders, cloud placeholders, and already-compressed media."
-    >
+    <BentoCard title={t('compress.title')} subtitle={t('compress.subtitle')}>
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row gap-2">
           <input
             type="text"
-            aria-label="Folder path to compress"
+            aria-label={t('compress.pathAria')}
             value={folderPath}
             disabled={busy}
             onChange={(e) => { resetPreview(); setFolderPath(e.target.value); }}
-            placeholder="Enter cold folder path (e.g. D:\Archives\2024)"
+            placeholder={t('compress.pathPlaceholder')}
             className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
           />
           <div className="flex items-center gap-2">
             <label htmlFor="compress-min-age" className="text-xs text-slate-600 shrink-0">
-              Min age (d):
+              {t('compress.minAgeLabel')}
             </label>
             <input
               id="compress-min-age"
@@ -610,7 +873,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
             >
               <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-              {loading ? 'Analyzing...' : 'Preview LZX Savings'}
+              {loading ? t('compress.analyzing') : t('compress.previewBtn')}
             </button>
           </div>
         </div>
@@ -630,29 +893,33 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                   {pv.canonical_path}
                 </div>
                 <div className="text-[11px] text-slate-600">
-                  Volume: {pv.volume_root} ({pv.filesystem}) · {pv.file_count.toLocaleString()} files
+                  {t('compress.volumeMeta', {
+                    volume: pv.volume_root,
+                    fs: pv.filesystem,
+                    files: pv.file_count.toLocaleString(),
+                  })}
                 </div>
               </div>
               <Badge tone={pv.eligible_by_age ? 'blue' : 'amber'}>
-                {pv.eligible_by_age ? 'Eligible cold folder' : 'Recently modified'}
+                {pv.eligible_by_age ? t('compress.eligibleBadge') : t('compress.recentBadge')}
               </Badge>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="rounded-xl bg-white border border-slate-200/80 p-3">
-                <div className="text-[10px] text-slate-500">Logical Size</div>
+                <div className="text-[10px] text-slate-500">{t('compress.logicalSize')}</div>
                 <div className="font-mono font-bold text-slate-900 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.logical_bytes)}
                 </div>
               </div>
               <div className="rounded-xl bg-white border border-slate-200/80 p-3">
-                <div className="text-[10px] text-slate-500">Allocated On-Disk</div>
+                <div className="text-[10px] text-slate-500">{t('compress.allocatedSize')}</div>
                 <div className="font-mono font-bold text-slate-900 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.allocated_bytes)}
                 </div>
               </div>
               <div className="rounded-xl bg-white border border-blue-200 p-3">
-                <div className="text-[10px] text-blue-700">Estimated LZX Savings</div>
+                <div className="text-[10px] text-blue-700">{t('compress.estimatedSavings')}</div>
                 <div className="font-mono font-bold text-blue-700 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.estimated_saved_bytes)}
                 </div>
@@ -671,7 +938,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                {executing ? 'Compressing...' : 'Execute LZX Compression'}
+                {executing ? t('compress.compressing') : t('compress.executeBtn')}
               </button>
               <button
                 type="button"
@@ -680,7 +947,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                {undoing ? 'Decompressing...' : '1-Click Undo (compact /U)'}
+                {undoing ? t('compress.decompressing') : t('compress.undoBtn')}
               </button>
             </div>
           </div>
@@ -690,10 +957,10 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
           <div role="status" aria-live="polite" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 space-y-1">
             <div className="font-semibold flex items-center gap-1.5">
               <CheckCircle2 className="h-4 w-4 text-blue-600" aria-hidden="true" />
-              Compression executed cleanly
+              {t('compress.execSuccessTitle')}
             </div>
             <div className="font-mono text-[11px]" dir="ltr">
-              Succeeded: 1 · Actual measured saved: {execResult.savedMb} MB
+              {t('compress.execSuccessMetrics', { succeeded: 1, saved: execResult.savedMb })}
             </div>
           </div>
         )}
@@ -701,7 +968,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         {undoResult && (
           <div role="status" aria-live="polite" className="rounded-xl border border-violet-200 bg-violet-50/70 p-3 text-xs text-violet-900 flex items-center gap-2">
             <RotateCcw className="h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
-            <span>Folder restored to uncompressed state cleanly.</span>
+            <span>{t('compress.undoSuccess')}</span>
           </div>
         )}
       </div>
@@ -710,7 +977,8 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
 }
 
 /* ==================== #62 SMART FOLDER ORGANIZER PANEL ==================== */
-export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string) => void }) {
+export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string, variant?: ToastVariant) => void }) {
+  const { t } = useI18n();
   const [targetDir, setTargetDir] = useState('');
   const [inspectedDir, setInspectedDir] = useState('');
   const [mode, setMode] = useState<OrganizerMode>('category');
@@ -746,8 +1014,6 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           sizeBytes: Number(c.size_bytes || 0),
           mtime: c.mtime,
         }));
-      // Inspect existing direct subfolders (bounded to 20) so collision renaming accounts for
-      // files already inside destination buckets (Documents/, Images/, YYYY/MM/, etc.).
       const subdirs = children.filter((c: any) => c.is_dir && c.path).slice(0, 20);
       const subExisting: string[] = [];
       await Promise.all(
@@ -806,20 +1072,20 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
     a.download = 'atlas_organizer_plan.ps1';
     a.click();
     URL.revokeObjectURL(url);
-    onToast?.(`Exported safe PowerShell dry-run script for ${plannedMoves.length} move(s)`);
+    onToast?.(t('organizer.exportToast', { count: plannedMoves.length }), 'success');
   };
 
   return (
     <BentoCard
-      title="Smart Folder Organizer (Dry-Run Preview & Script Export)"
-      subtitle="Preview category, date (YYYY/MM), or keyword sorting plans with collision-safe renaming. Dry-run preview and PowerShell script export only — no disk changes are executed automatically."
-      action={<Badge tone="amber">Dry-Run Preview Only</Badge>}
+      title={t('organizer.title')}
+      subtitle={t('organizer.subtitle')}
+      action={<Badge tone="amber">{t('organizer.badge')}</Badge>}
     >
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
           <input
             type="text"
-            aria-label="Target folder to organize"
+            aria-label={t('organizer.targetAria')}
             value={targetDir}
             onChange={(e) => {
               setTargetDir(e.target.value);
@@ -828,7 +1094,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
               setExistingDestPaths([]);
               setError(null);
             }}
-            placeholder="e.g. C:\Users\You\Downloads or C:\Users\You\Desktop"
+            placeholder={t('organizer.targetPlaceholder')}
             className="flex-1 min-w-[220px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
           />
@@ -839,18 +1105,18 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
             <FolderSync className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-            {loading ? 'Inspecting...' : 'Generate Dry-Run Plan'}
+            {loading ? t('organizer.inspecting') : t('organizer.generateBtn')}
           </button>
         </div>
 
         {/* Rule Mode Selector */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-slate-600">Sorting rule:</span>
+          <span className="font-semibold text-slate-600">{t('organizer.ruleLabel')}</span>
           {(
             [
-              { id: 'category', label: 'By Category (Documents/Images/Installers/Archives)' },
-              { id: 'date', label: 'By Date (YYYY/MM)' },
-              { id: 'keyword', label: 'By Project / Keyword' },
+              { id: 'category', label: t('organizer.ruleCategory') },
+              { id: 'date', label: t('organizer.ruleDate') },
+              { id: 'keyword', label: t('organizer.ruleKeyword') },
             ] as const
           ).map((r) => (
             <button
@@ -873,25 +1139,25 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           <div className="flex flex-wrap gap-2 text-xs">
             <input
               type="text"
-              aria-label="Keyword prefix to match"
+              aria-label={t('organizer.keywordPrefixAria')}
               value={keywordPrefix}
               onChange={(e) => setKeywordPrefix(e.target.value)}
-              placeholder="Filename keyword (e.g. invoice, client-a)"
+              placeholder={t('organizer.keywordPrefixPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono"
               dir="ltr"
             />
             <input
               type="text"
-              aria-label="Destination subfolder name"
+              aria-label={t('organizer.destFolderAria')}
               value={keywordFolder}
               onChange={(e) => setKeywordFolder(e.target.value)}
-              placeholder="Target subfolder"
+              placeholder={t('organizer.destFolderPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono"
               dir="ltr"
             />
             {!keywordFolderValid && (
               <span role="alert" className="w-full text-[11px] font-medium text-rose-700">
-                Subfolder must be a single folder name without path separators, colons, or &quot;..&quot;.
+                {t('organizer.invalidFolder')}
               </span>
             )}
           </div>
@@ -908,7 +1174,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-700">
-                Dry-run move preview: {plannedMoves.length} file(s) (zero overwrites)
+                {t('organizer.previewSummary', { count: plannedMoves.length })}
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -916,7 +1182,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
                   onClick={() => openLocalFolder(targetDir)}
                   className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /> Open Folder
+                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /> {t('organizer.openFolder')}
                 </button>
                 <button
                   type="button"
@@ -924,7 +1190,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
                   className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export PowerShell Script ({plannedMoves.length})
+                  {t('organizer.exportScriptBtn', { count: plannedMoves.length })}
                 </button>
               </div>
             </div>
@@ -933,9 +1199,9 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
               <table className="w-full text-start text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                    <th className="py-2 px-3">Source</th>
-                    <th className="py-2 px-3">Destination</th>
-                    <th className="py-2 px-3">Bucket</th>
+                    <th className="py-2 px-3">{t('organizer.colSource')}</th>
+                    <th className="py-2 px-3">{t('organizer.colDest')}</th>
+                    <th className="py-2 px-3">{t('organizer.colBucket')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -948,7 +1214,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
                         {m.destPath}
                         {m.collisionResolved && (
                           <span className="ms-1.5">
-                            <Badge tone="amber">Collision renamed</Badge>
+                            <Badge tone="amber">{t('organizer.collisionRenamed')}</Badge>
                           </span>
                         )}
                       </td>
@@ -969,16 +1235,17 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
 
 /* ==================== COMBINED PAGE ==================== */
 export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersPageProps) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<CleanerTab>('cleaners');
 
   return (
     <div className="space-y-4">
-      <div role="tablist" aria-label="Cleaners and compression tools" className="flex flex-wrap gap-2">
+      <div role="tablist" aria-label={t('cleaners.tablistAria')} className="flex flex-wrap gap-2">
         {(
           [
-            { id: 'cleaners', label: 'Dedicated Cleaners', icon: Sparkles },
-            { id: 'compress', label: 'NTFS LZX Compression', icon: Archive },
-            { id: 'organizer', label: 'Smart Folder Organizer', icon: FolderSync },
+            { id: 'cleaners', label: t('cleaners.tabCleaners'), icon: Sparkles },
+            { id: 'compress', label: t('cleaners.tabCompress'), icon: Archive },
+            { id: 'organizer', label: t('cleaners.tabOrganizer'), icon: FolderSync },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
           <button

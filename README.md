@@ -164,14 +164,14 @@ ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compil
                                 | Same-origin HTTP (127.0.0.1:8742)
                                 | X-Atlas-Token + strict Host/Origin
 +-------------------------------v-----------------------------------+
-|  rust-scanner/src/server.rs   Hardened localhost axum server      |
+|  rust-scanner/src/server/     Hardened localhost axum server      |
 |  32B CSPRNG token · zero CORS · 1 MiB limit · 15-min PlanStore    |
 +-------+-------------------------+-------------------------+-------+
         |                         |                         |
 +-------v--------+     +----------v----------+     +--------v-------+
-| safety.rs +    |     | scanner.rs + mft.rs |     | cleaners/ +    |
-| project_guard  |     | + index.rs + sync   |     | startup.rs +   |
-| + action.rs    |     | MFT/USN, BLAKE3,    |     | journal.rs +   |
+| safety.rs +    |     | scanner/ + mft.rs   |     | cleaners/ +    |
+| project_guard  |     | + index.rs + sync   |     | startup/ +     |
+| + action/      |     | MFT/USN, BLAKE3,    |     | journal.rs +   |
 | IFileOperation |     | Merkle folders, SSE |     | snapshots.rs   |
 +----------------+     +---------------------+     +----------------+
 ```
@@ -181,7 +181,7 @@ ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compil
 | Guarantee | Enforced Mechanism |
 | --- | --- |
 | **Hardened Localhost Server** | Binds exclusively to `127.0.0.1:<port>`. Rejects (`403`) any `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, rejects foreign `Origin` and `Sec-Fetch-Site: cross-site`, enforces a `1 MiB` request body limit, and ships with **zero CORS headers**. |
-| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, injects it into served `index.html` as `<meta name="atlas-token">`, and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
+| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, bootstraps the browser session via a one-time `#atlas-bootstrap=<nonce>` fragment exchanged at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie (leaving `<meta name="atlas-token">` empty on `GET /`), and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
 | **Fail-Closed Deletion Refusals** | Every destructive path calls `safety::check_deletable`: canonicalizes with `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives (`GetDriveTypeW != DRIVE_FIXED`), checks `SHQueryRecycleBinW` (blocks if Recycle Bin is disabled or item exceeds bin quota), dynamically blocks OS/drive/profile/known-folder/ATLAS roots, recursively scans directories (capped at 200k entries / 10s, fail-closed) to protect CAD/BIM/creative masters, protects AI-agent data (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.continue`, `.aider*`, `~/.ollama` config), blocks dirty/unpushed git trees and active projects, and enforces user exclusions from `settings.json`. |
 | **Two-Step Server-Side Plans** | Cleanup builds a server-side `Plan` (`plan_id`, 15-minute TTL). Execution accepts only `{plan_id, item_ids}` (no client-supplied paths/sizes), re-verifies existence, size, mtime, and `check_deletable` before acting, enforces keep-one-copy on duplicates server-side, and isolates per-item failures so one error never aborts a batch. |
 | **COM Recycle Bin + Undo** | Uses `IFileOperation` with `FOFX_RECYCLEONDELETE` and `IFileOperationProgressSink` (aborts if Windows would permanently delete). Records recycling results in `<data_dir>/journal.jsonl`. Restore enumerates `FOLDERID_RecycleBinFolder` and never overwrites existing files. |

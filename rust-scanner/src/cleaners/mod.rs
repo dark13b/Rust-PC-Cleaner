@@ -47,7 +47,7 @@ pub struct CleanerItem {
     pub risk: String,
     /// Only `"safe"` non-admin, non-info items may be preselected.
     pub preselected: bool,
-    /// `"recycle_file" | "recycle_dir" | "package_cache_cmd" | "dism_cleanup" | "compress_folder" | "info"`
+    /// `"recycle_file" | "recycle_dir" | "compress_folder" | "info"`
     pub action_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_preview: Option<String>,
@@ -87,6 +87,152 @@ pub struct AllCleanersReport {
 
 pub(crate) fn bytes_to_mb(bytes: u64) -> f64 {
     ((bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn decode_bytes_with_codepage(
+    bytes: &[u8],
+    codepage: u32,
+    strict: bool,
+) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            CodePage: u32,
+            dwFlags: u32,
+            lpMultiByteStr: *const u8,
+            cbMultiByte: i32,
+            lpWideCharStr: *mut u16,
+            cchWideChar: i32,
+        ) -> i32;
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    let flags = if strict { MB_ERR_INVALID_CHARS } else { 0 };
+    let in_len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+/// Decodes raw Windows child-process stdout/stderr bytes without corrupting UTF-16LE
+/// or active OEM/ANSI codepage text on localized Windows systems.
+pub(crate) fn decode_child_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return s.to_string();
+        }
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string();
+    }
+    // Check BOM-less UTF-16LE before `from_utf8` because UTF-16LE ASCII contains valid `\0` bytes.
+    // Require at least one interior odd-byte NUL (ignoring a single trailing NUL on an even-length
+    // C-string like `"abc\0"`) and far more odd NULs than even NULs so both ASCII-heavy and
+    // CJK/Arabic UTF-16LE lines ending in `\r\n` decode cleanly without false positives.
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        let (chunks, _) = bytes.as_chunks::<2>();
+        let mut odd_nulls = 0usize;
+        let mut interior_odd_nulls = 0usize;
+        let mut even_nulls = 0usize;
+        let last_idx = chunks.len().saturating_sub(1);
+        for (idx, c) in chunks.iter().enumerate() {
+            if c[0] == 0 {
+                even_nulls += 1;
+            }
+            if c[1] == 0 {
+                odd_nulls += 1;
+                if idx < last_idx {
+                    interior_odd_nulls += 1;
+                }
+            }
+        }
+        let single_ascii_le = chunks.len() == 1
+            && chunks[0][1] == 0
+            && matches!(chunks[0][0], 0x09 | 0x0A | 0x0D | 0x20..=0x7E);
+        if single_ascii_le || (interior_odd_nulls > 0 && odd_nulls > even_nulls.saturating_mul(2)) {
+            let units: Vec<u16> = chunks
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string();
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleOutputCP() -> u32;
+        }
+        const CP_OEMCP: u32 = 1;
+        const CP_UTF8: u32 = 65001;
+        let console_cp = unsafe { GetConsoleOutputCP() };
+        if console_cp != 0 && console_cp != CP_UTF8 {
+            if let Some(s) = decode_bytes_with_codepage(bytes, console_cp, true) {
+                return s;
+            }
+        }
+        if let Some(s) = decode_bytes_with_codepage(bytes, CP_OEMCP, true) {
+            return s;
+        }
+        let acp = crate::platform::decode_ansi_cp_acp(bytes);
+        if !acp.is_empty() {
+            return acp;
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 pub(crate) fn system_time_to_unix_secs(st: SystemTime) -> Option<u64> {
@@ -136,7 +282,8 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     let mut seen: usize = 0;
 
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
+        let cur_win = crate::safety::to_win32_path(&cur);
+        let Ok(rd) = fs::read_dir(&cur_win) else {
             continue;
         };
         for entry in rd.flatten() {
@@ -144,8 +291,8 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
             if seen > max_entries {
                 break;
             }
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
+            let p = cur.join(entry.file_name());
+            let Ok(meta) = fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
                 continue;
             };
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
@@ -167,7 +314,7 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     }
 
     let newest_mtime = newest_file_mtime.or_else(|| {
-        fs::symlink_metadata(dir)
+        fs::symlink_metadata(crate::safety::to_win32_path(dir))
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix_secs)
@@ -1533,7 +1680,7 @@ Treiberversion:             06/10/2024 31.0.15.5123
     #[test]
     fn sys03_rules_engine_rejects_dangerous_wildcards_known_folders_and_system_roots() {
         use crate::cleaners::rules_engine::{
-            builtin_rule_packs, validate_rule_pack, verify_rule_pack_str,
+            builtin_rule_packs, parse_rule_pack, validate_rule_pack, verify_rule_pack_str,
         };
 
         // All built-in rule packs must continue to pass strict validation.
@@ -1562,6 +1709,13 @@ Treiberversion:             06/10/2024 31.0.15.5123
             let toml = format!(
                 "[pack]\nname = \"BadPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"BAD-1\"\napp = \"Bad\"\nsubcategory = \"bad\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
                 bad_path.replace('\\', "\\\\")
+            );
+            let pack = parse_rule_pack(&toml).expect("valid TOML rule pack");
+            let errs = validate_rule_pack(&pack);
+            assert!(
+                !errs.is_empty(),
+                "Expected dangerous rule path '{}' to be rejected by validate_rule_pack",
+                bad_path
             );
             let rep = verify_rule_pack_str(&toml, None);
             assert!(
@@ -1618,10 +1772,7 @@ Treiberversion:             20.03.2024 31.0.15.5100
         let decoded = parse_url_local_target(
             "[InternetShortcut]\nURL=file:///C:/Users/Dev/R%26D%20%231/notes.txt\n",
         );
-        assert_eq!(
-            decoded.as_deref(),
-            Some(r"C:\Users\Dev\R&D #1\notes.txt")
-        );
+        assert_eq!(decoded.as_deref(), Some(r"C:\Users\Dev\R&D #1\notes.txt"));
 
         // Synthetic MS-SHLLINK with LinkInfoHeaderSize=0x24, Unicode offsets=0, valid ANSI offset
         let mut lnk = vec![0u8; 0x4C];
@@ -1636,7 +1787,7 @@ Treiberversion:             20.03.2024 31.0.15.5100
         li[0x04..0x08].copy_from_slice(&li_header_size.to_le_bytes());
         li[0x08..0x0C].copy_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
         li[0x10..0x14].copy_from_slice(&ansi_off.to_le_bytes()); // LocalBasePathOffset (ANSI)
-        // 0x1C and 0x20 remain 0 (absent Unicode offsets) -> must fall back to ANSI
+                                                                 // 0x1C and 0x20 remain 0 (absent Unicode offsets) -> must fall back to ANSI
         lnk.extend_from_slice(&li);
         lnk.extend_from_slice(ansi_target);
         assert_eq!(
@@ -1651,5 +1802,424 @@ Treiberversion:             20.03.2024 31.0.15.5100
         assert!(!rep.items.is_empty());
         assert!(rep.items.iter().all(|i| !i.preselected));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packages_contract_standalone_recycle_dir_vs_hardlinked_info_and_dedup() {
+        let root = make_temp_dir("pkg_contract");
+        let npm_dir = root.join("npm-cache");
+        let pip_dir = root.join("pip-cache");
+        let yarn_dir = root.join("yarn-cache");
+        let bun_dir = root.join("bun-cache");
+        let poetry_dir = root.join("poetry-cache");
+        let go_dir = root.join("go-cache");
+        let pnpm_dir1 = root.join("pnpm-store-1");
+        let pnpm_dir2 = root.join("pnpm-store-2");
+        let conda_dir1 = root.join("conda-pkgs-1");
+        let conda_dir2 = root.join("conda-pkgs-2");
+        let uv_dir = root.join("uv-cache");
+
+        for (dir, size) in [
+            (&npm_dir, 100usize),
+            (&pip_dir, 200),
+            (&yarn_dir, 300),
+            (&bun_dir, 400),
+            (&poetry_dir, 500),
+            (&go_dir, 600),
+            (&pnpm_dir1, 1000),
+            (&pnpm_dir2, 2000),
+            (&conda_dir1, 3000),
+            (&conda_dir2, 4000),
+            (&uv_dir, 5000),
+        ] {
+            write_with_age_days(&dir.join("cached.dat"), &vec![b'x'; size], 30);
+        }
+
+        // Duplicate / case-variant candidate dir for npm must deduplicate to a single row.
+        let npm_dup_case = PathBuf::from(npm_dir.to_string_lossy().to_uppercase());
+        let specs = vec![
+            PackageCacheSpec {
+                key: "npm",
+                display_name: "npm cache",
+                candidate_dirs: vec![npm_dir.clone(), npm_dup_case],
+                detect_bin: Some("npm"),
+                command_preview: Some("npm cache clean --force"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "pip",
+                display_name: "pip cache",
+                candidate_dirs: vec![pip_dir],
+                detect_bin: Some("pip"),
+                command_preview: Some("pip cache purge"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "yarn",
+                display_name: "Yarn cache",
+                candidate_dirs: vec![yarn_dir],
+                detect_bin: Some("yarn"),
+                command_preview: Some("yarn cache clean"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "bun",
+                display_name: "Bun install cache",
+                candidate_dirs: vec![bun_dir],
+                detect_bin: Some("bun"),
+                command_preview: Some("bun pm cache rm"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "poetry",
+                display_name: "Poetry cache",
+                candidate_dirs: vec![poetry_dir],
+                detect_bin: Some("poetry"),
+                command_preview: Some("poetry cache clear . --all --no-interaction"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "go",
+                display_name: "Go build/module cache",
+                candidate_dirs: vec![go_dir],
+                detect_bin: Some("go"),
+                command_preview: Some("go clean -cache"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "pnpm",
+                display_name: "pnpm store",
+                candidate_dirs: vec![pnpm_dir1, pnpm_dir2],
+                detect_bin: Some("pnpm"),
+                command_preview: Some("pnpm store prune"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "conda",
+                display_name: "Conda package cache",
+                candidate_dirs: vec![conda_dir1, conda_dir2],
+                detect_bin: Some("conda"),
+                command_preview: Some("conda clean --packages --tarballs --yes"),
+                risk: "safe",
+            },
+            PackageCacheSpec {
+                key: "uv",
+                display_name: "uv cache",
+                candidate_dirs: vec![uv_dir],
+                detect_bin: Some("uv"),
+                command_preview: Some("uv cache prune"),
+                risk: "safe",
+            },
+        ];
+
+        let rep = scan_package_caches_with_specs(&specs, 14);
+
+        // No package_cache_cmd items should ever be emitted.
+        assert!(
+            !rep.items
+                .iter()
+                .any(|i| i.action_kind == "package_cache_cmd"),
+            "package_cache_cmd must never be emitted: {:?}",
+            rep.items
+        );
+
+        // Standalone caches -> recycle_dir, info_only=false, preselected=true, command_preview kept
+        for key in ["npm", "pip", "yarn", "bun", "poetry", "go"] {
+            let matching: Vec<_> = rep.items.iter().filter(|i| i.subcategory == key).collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "Expected exactly 1 deduplicated item for '{}', got {}",
+                key,
+                matching.len()
+            );
+            let it = matching[0];
+            assert_eq!(it.action_kind, "recycle_dir");
+            assert!(!it.info_only);
+            assert!(it.preselected);
+            assert!(it.command_preview.is_some());
+        }
+
+        // Content-addressed / hardlinked stores -> single aggregated info row, info_only=true, preselected=false
+        for (key, expected_bytes) in [("pnpm", 3000u64), ("conda", 7000u64), ("uv", 5000u64)] {
+            let matching: Vec<_> = rep.items.iter().filter(|i| i.subcategory == key).collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "Expected 1 aggregated row for hardlinked store '{}', got {}",
+                key,
+                matching.len()
+            );
+            let it = matching[0];
+            assert_eq!(it.action_kind, "info");
+            assert!(it.info_only);
+            assert!(!it.preselected);
+            assert!(it.command_preview.is_some());
+            assert_eq!(it.size_bytes, expected_bytes);
+        }
+
+        // total_cleanable_bytes must sum ONLY non-info_only standalone caches (100+200+300+400+500+600 = 2100)
+        assert_eq!(rep.total_cleanable_bytes, 2100);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packages_bat_and_cmd_resolution_prefers_windows_shims_and_executes_bat() {
+        use crate::cleaners::packages::resolve_tool_in_paths;
+        use std::os::windows::process::CommandExt;
+
+        let root = make_temp_dir("pkg_bat_cmd");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Simulate Node.js on Windows: extensionless POSIX `npm` script + Windows `npm.cmd`
+        fs::write(bin_dir.join("npm"), b"#!/bin/sh\necho posix\n").unwrap();
+        fs::write(bin_dir.join("npm.cmd"), b"@echo off\r\necho npm-cmd-ok\r\n").unwrap();
+        // Simulate Conda `.bat` shim
+        fs::write(
+            bin_dir.join("conda.bat"),
+            b"@echo off\r\necho conda-bat-ok\r\n",
+        )
+        .unwrap();
+        // Simulate `.exe` taking priority over `.bat`
+        fs::write(bin_dir.join("mytool.exe"), b"MZ").unwrap();
+        fs::write(bin_dir.join("mytool.bat"), b"@echo off\r\n").unwrap();
+
+        let path_var = env::join_paths([&bin_dir]).unwrap();
+        assert_eq!(
+            resolve_tool_in_paths("npm", &path_var),
+            Some(bin_dir.join("npm.cmd"))
+        );
+        assert_eq!(
+            resolve_tool_in_paths("npm.cmd", &path_var),
+            Some(bin_dir.join("npm.cmd"))
+        );
+        let resolved_conda = resolve_tool_in_paths("conda", &path_var).expect("conda.bat resolved");
+        assert_eq!(resolved_conda, bin_dir.join("conda.bat"));
+        assert_eq!(
+            resolve_tool_in_paths("mytool", &path_var),
+            Some(bin_dir.join("mytool.exe"))
+        );
+        assert_eq!(resolve_tool_in_paths("nonexistent_xyz", &path_var), None);
+
+        // Verify launching the resolved `.bat` path directly succeeds on Windows.
+        let mut cmd = std::process::Command::new(&resolved_conda);
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().expect("resolved .bat shim should execute");
+        assert!(out.status.success());
+        assert!(decode_child_output(&out.stdout).contains("conda-bat-ok"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_driver_store_and_ai_models_exclude_info_only_from_total_cleanable_bytes() {
+        use crate::cleaners::windows::audit_driver_store_from_outputs;
+
+        let root = make_temp_dir("honest_totals");
+
+        // 1. Windows cleaners: WU cache + Delivery Optimization + DISM are info_only; only crash dump is cleanable
+        let wu = root.join("WU_Download");
+        let do_cache = root.join("DO_Cache");
+        let dumps = root.join("CrashDumps");
+        write_with_age_days(&wu.join("update.cab"), &[0u8; 4096], 20);
+        write_with_age_days(&do_cache.join("peer.bin"), &[0u8; 8192], 20);
+        write_with_age_days(&dumps.join("app.dmp"), &[0u8; 1024], 20);
+
+        let win_roots = WindowsCleanerRoots {
+            wu_download_cache: Some(wu),
+            delivery_optimization_caches: vec![do_cache],
+            crash_dump_dirs: vec![(dumps, false)],
+            include_dism: true,
+            ..Default::default()
+        };
+        let win_rep = scan_windows_cleaners_with_roots(&win_roots, 7);
+        for sub in [
+            "windows_update_cache",
+            "dism_component_cleanup",
+            "delivery_optimization",
+        ] {
+            let it = win_rep
+                .items
+                .iter()
+                .find(|i| i.subcategory == sub)
+                .unwrap_or_else(|| panic!("expected item for {}", sub));
+            assert_eq!(it.action_kind, "info", "{} must be info", sub);
+            assert!(it.info_only, "{} must be info_only", sub);
+            assert!(!it.preselected, "{} must not be preselected", sub);
+            assert!(it.requires_admin, "{} must require admin", sub);
+            assert!(
+                it.command_preview.is_some(),
+                "{} must keep command_preview",
+                sub
+            );
+        }
+        assert_eq!(
+            win_rep.total_cleanable_bytes, 1024,
+            "Only reversible crash dump bytes should count in total_cleanable_bytes"
+        );
+
+        // 2. DriverStore superseded driver -> info_only=true, action_kind="info", total_cleanable_bytes=0
+        let repo = root.join("FileRepository");
+        let drv_dir = repo.join("nv_dispig.inf_amd64_test");
+        write_with_age_days(&drv_dir.join("nv.sys"), &[0u8; 2048], 20);
+        let drivers = r#"
+Published Name:      oem10.inf
+Original Name:       nv_dispig.inf
+Provider Name:       NVIDIA
+Class Name:          Display
+Class GUID:          {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:      03/20/2026 32.0.15.7200
+
+Published Name:      oem9.inf
+Original Name:       nv_dispig.inf
+Provider Name:       NVIDIA
+Class Name:          Display
+Class GUID:          {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:      01/15/2025 31.0.15.5123
+"#;
+        let drv_rep =
+            audit_driver_store_from_outputs(drivers, "Driver Name: oem10.inf\n", Some(&repo));
+        assert_eq!(drv_rep.items.len(), 1);
+        assert_eq!(drv_rep.items[0].action_kind, "info");
+        assert!(drv_rep.items[0].info_only);
+        assert!(!drv_rep.items[0].preselected);
+        assert!(drv_rep.items[0].requires_admin);
+        assert_eq!(drv_rep.items[0].size_bytes, 2048);
+        assert_eq!(
+            drv_rep.total_cleanable_bytes, 0,
+            "info_only driver store rows must be excluded from total_cleanable_bytes"
+        );
+
+        // 3. AI models: Ollama blob (info_only=true) must be excluded from total_cleanable_bytes
+        let ollama = root.join("ollama");
+        let whisper = root.join("whisper");
+        write_with_age_days(&ollama.join("blobs").join("sha256-big"), &[0u8; 5000], 45);
+        write_with_age_days(&whisper.join("tiny.pt"), &[0u8; 1500], 45);
+        let ai_rep = scan_ai_models_with_roots(
+            &AiModelRoots {
+                ollama_models: Some(ollama),
+                whisper_cache: Some(whisper),
+                ..Default::default()
+            },
+            30,
+        );
+        assert_eq!(ai_rep.items.len(), 2);
+        assert_eq!(
+            ai_rep.total_cleanable_bytes, 1500,
+            "Ollama info_only blob must not inflate ai_models total_cleanable_bytes"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revit_yearly_masters_without_sibling_master_are_never_flagged() {
+        let root = make_temp_dir("revit_yearly_masters");
+
+        // 5 yearly master Revit models with NO sibling `Tower.rvt` -> NEVER backups!
+        for year in 2021..=2025u64 {
+            write_with_age_days(
+                &root.join(format!("Tower.{}.rvt", year)),
+                b"yearly master model",
+                (2030 - year) * 10,
+            );
+            write_with_age_days(
+                &root.join(format!("Door.{}.rfa", year)),
+                b"yearly master family",
+                (2030 - year) * 10,
+            );
+        }
+
+        // A directory named `Fake.rvt` does NOT count as a regular sibling master file.
+        fs::create_dir_all(root.join("Fake.rvt")).unwrap();
+        for i in 1..=5u64 {
+            write_with_age_days(&root.join(format!("Fake.{:04}.rvt", i)), b"orphan", 20 - i);
+        }
+
+        // Backups OF `Tower.2025.rvt` (`Tower.2025.0001.rvt`..`0005.rvt`) DO have sibling `Tower.2025.rvt`.
+        for i in 1..=5u64 {
+            write_with_age_days(
+                &root.join(format!("Tower.2025.{:04}.rvt", i)),
+                b"backup of yearly master",
+                10 - i,
+            );
+        }
+
+        let items = scan_pro_app_project_roots(std::slice::from_ref(&root), 0, 3);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "Only oldest 2 backups of Tower.2025.rvt should be flagged; got: {:?}",
+            names
+        );
+        assert!(names.contains(&"Tower.2025.0001.rvt"));
+        assert!(names.contains(&"Tower.2025.0002.rvt"));
+        for year in 2021..=2025 {
+            assert!(!names.contains(&format!("Tower.{}.rvt", year).as_str()));
+            assert!(!names.contains(&format!("Door.{}.rfa", year).as_str()));
+        }
+        assert!(!names.iter().any(|n| n.starts_with("Fake.")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_child_output_handles_utf8_bom_utf16_and_oem_codepages() {
+        // Plain UTF-8 & UTF-8 with BOM
+        assert_eq!(
+            decode_child_output("Veröffentlichter".as_bytes()),
+            "Veröffentlichter"
+        );
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("日本語テスト".as_bytes());
+        assert_eq!(decode_child_output(&utf8_bom), "日本語テスト");
+
+        // UTF-16LE with BOM
+        let sample = "Veröffentlichter Name: oem12.inf\r\n";
+        let mut utf16le_bom = vec![0xFF, 0xFE];
+        for u in sample.encode_utf16() {
+            utf16le_bom.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_child_output(&utf16le_bom), sample);
+
+        // UTF-16BE with BOM
+        let mut utf16be_bom = vec![0xFE, 0xFF];
+        for u in sample.encode_utf16() {
+            utf16be_bom.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_child_output(&utf16be_bom), sample);
+
+        // BOM-less UTF-16LE (common from piped Windows system tools, including CJK lines ending in \r\n)
+        let mut utf16le_raw = Vec::new();
+        for u in sample.encode_utf16() {
+            utf16le_raw.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_child_output(&utf16le_raw), sample);
+
+        let jp_sample = "アクセスが拒否されました。\r\n";
+        let mut jp_utf16le = Vec::new();
+        for u in jp_sample.encode_utf16() {
+            jp_utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_child_output(&jp_utf16le), jp_sample);
+
+        // Even-length ASCII string with a single trailing NUL must NOT be mangled as UTF-16LE
+        assert_eq!(decode_child_output(b"abc\0"), "abc\0");
+
+        // Explicit Windows OEM (CP850) and ANSI (CP1252) decoding
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                decode_bytes_with_codepage(b"Ver\x94ffentlichter", 850, true).as_deref(),
+                Some("Veröffentlichter")
+            );
+            assert_eq!(
+                decode_bytes_with_codepage(b"Ver\xF6ffentlichter", 1252, true).as_deref(),
+                Some("Veröffentlichter")
+            );
+        }
     }
 }

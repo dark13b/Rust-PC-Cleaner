@@ -124,7 +124,9 @@ pub(super) async fn api_apps_uninstall(
     if req.confirmed != Some(true) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Explicit user confirmation required to launch application uninstaller"})),
+            Json(
+                json!({"error": "Explicit user confirmation required to launch application uninstaller"}),
+            ),
         );
     }
     let data_dir = state.data_dir.clone();
@@ -281,9 +283,7 @@ fn open_in_windows_explorer(normalized: &str) -> Result<(), (StatusCode, String)
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -464,7 +464,9 @@ pub(super) async fn api_platform_context_menu_set(
     if req.confirmed != Some(true) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Explicit user confirmation required to modify Explorer context menu"})),
+            Json(
+                json!({"error": "Explicit user confirmation required to modify Explorer context menu"}),
+            ),
         );
     }
     let enabled = req.enabled;
@@ -506,15 +508,19 @@ pub(super) async fn api_platform_growth_check(
 ) -> Json<Value> {
     let data_dir = state.data_dir.clone();
     let base_url = format!("http://{}:{}", state.host, state.port);
+    let state_for_nonce = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         let settings = load_settings(&data_dir);
         let threshold = req
             .threshold_gb
             .unwrap_or(settings.tray_alert_threshold_gb as f64);
-        let report =
+        let mut report =
             crate::platform::tray::evaluate_growth_alert(&data_dir, threshold, &base_url);
         let mut toast_error: Option<String> = None;
         if req.notify && report.triggered {
+            let nonce = state_for_nonce.issue_notification_bootstrap_nonce();
+            report.dashboard_url =
+                crate::platform::tray::build_growth_dashboard_url(&base_url, Some(&nonce));
             if let Err(e) = crate::platform::tray::send_growth_toast(&report) {
                 toast_error = Some(e);
             }
@@ -693,9 +699,13 @@ pub(super) struct AdbCleanReq {
     confirm: bool,
 }
 
-pub(super) async fn api_adb_clean(Json(req): Json<AdbCleanReq>) -> (StatusCode, Json<Value>) {
+pub(super) async fn api_adb_clean(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AdbCleanReq>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::adb::clean_android_paths(&req.serial, &req.paths, req.confirm)
+        crate::adb::clean_android_paths_audited(&data_dir, &req.serial, &req.paths, req.confirm)
     })
     .await
     {

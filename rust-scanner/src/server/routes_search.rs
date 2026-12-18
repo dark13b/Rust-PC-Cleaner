@@ -192,6 +192,19 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
         current.live_revision = read.live.revision;
     }
 
+    let fallback = match current.fallback.as_ref() {
+        Some(fb) => Arc::clone(fb),
+        None => {
+            let fb = Arc::new(fallback_from_storage(
+                current.storage.as_deref(),
+                &current.volumes,
+                &read.live,
+            ));
+            current.fallback = Some(Arc::clone(&fb));
+            fb
+        }
+    };
+
     SearchSnapshot {
         generation: current.generation,
         revision: current.revision,
@@ -200,7 +213,7 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
             .iter()
             .map(|(root, volume)| (root.clone(), Arc::clone(volume)))
             .collect(),
-        fallback: Arc::clone(current.fallback.as_ref().expect("fallback is initialized")),
+        fallback,
         live: read.live,
     }
 }
