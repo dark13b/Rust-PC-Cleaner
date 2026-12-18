@@ -720,6 +720,25 @@ pub(crate) mod bin_fixture {
     }
 
     #[test]
+    fn unavailable_bin_blocks_the_candidate_before_any_effect() {
+        let root = std::env::temp_dir().join(crate::journal::new_item_id());
+        std::fs::create_dir(&root).expect("fresh temporary directory");
+        let file = root.join("sample.tmp");
+        std::fs::write(&file, b"unchanged").unwrap();
+        let ctx = super::SafetyContext::for_data_dir(Some(&root.join("settings")));
+        {
+            let _scope = capacity(0);
+            let reason = super::check_deletable_with_context(&file, &ctx)
+                .expect_err("unavailable bin must reject the file");
+            assert_eq!(reason.code, "recycle_bin_unavailable");
+            assert_eq!(std::fs::read(&file).unwrap(), b"unchanged");
+        }
+        assert_eq!(CAPACITY.get(), None);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn capacity_is_scoped_and_rejects_oversize_items() {
         assert_eq!(CAPACITY.get(), None);
         {
@@ -732,6 +751,19 @@ pub(crate) mod bin_fixture {
     }
 }
 
+fn require_bin_available(volume_root: &str, available: bool) -> Result<(), BlockReason> {
+    if !available {
+        return Err(BlockReason::new(
+            "recycle_bin_unavailable",
+            format!(
+                "Recycle Bin unavailable on volume '{}' (SHQueryRecycleBinW failed) — item would be permanently deleted",
+                volume_root
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks Windows Recycle Bin availability and capacity for `volume_root`.
 /// Fails closed if the Recycle Bin is disabled or `item_size_bytes` exceeds the bin's max capacity.
 pub fn check_recycle_bin_capacity(
@@ -740,7 +772,8 @@ pub fn check_recycle_bin_capacity(
 ) -> Result<(), BlockReason> {
     #[cfg(test)]
     if let Some(bytes) = bin_fixture::CAPACITY.get() {
-        return if bytes > 0 && item_size_bytes <= bytes {
+        require_bin_available(volume_root, bytes > 0)?;
+        return if item_size_bytes <= bytes {
             Ok(())
         } else {
             Err(BlockReason::new(
@@ -774,15 +807,7 @@ pub fn check_recycle_bin_capacity(
         i64NumItems: 0,
     };
     let hr = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut rb_info) };
-    if hr.is_err() {
-        return Err(BlockReason::new(
-            "recycle_bin_unavailable",
-            format!(
-                "Recycle Bin unavailable on volume '{}' (SHQueryRecycleBinW failed) — item would be permanently deleted",
-                volume_root
-            ),
-        ));
-    }
+    require_bin_available(volume_root, hr.is_ok())?;
 
     // 3. Check per-volume BitBucket registry settings (NukeOnDelete & MaxCapacity)
     if let Some(vol_guid) = get_volume_guid_name(volume_root) {
