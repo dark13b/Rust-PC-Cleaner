@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Shared scan options for all WS8 cleaners (WS12 #7: age filter everywhere).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -177,7 +177,10 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
 }
 
 /// Runs one or all cleaners depending on `category` (`None` or `"all"` runs all).
-pub fn scan_cleaners(category: Option<&str>, opts: &CleanerOptions) -> AllCleanersReport {
+pub fn scan_cleaners(
+    category: Option<&str>,
+    opts: &CleanerOptions,
+) -> Result<AllCleanersReport, String> {
     let cat = category.unwrap_or("all").trim().to_lowercase();
     let mut reports = Vec::new();
 
@@ -262,7 +265,7 @@ pub fn scan_cleaners(category: Option<&str>, opts: &CleanerOptions) -> AllCleane
         "rules" | "community_rules" => {
             reports.extend(rules_engine::scan_community_rules(opts));
         }
-        _ => {
+        "all" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
             reports.push(ai_models::scan_ai_models(opts));
             reports.push(ai_models::scan_ai_model_hygiene_report(opts));
@@ -300,18 +303,31 @@ pub fn scan_cleaners(category: Option<&str>, opts: &CleanerOptions) -> AllCleane
                 reports.push(perceptual::scan_perceptual_similar(opts));
             }
         }
+        _ => return Err(format!("Unknown cleaner category '{cat}'")),
     }
 
+    for report in &mut reports {
+        for item in &mut report.items {
+            let identity = serde_json::to_vec(&(
+                &item.cleaner,
+                &item.subcategory,
+                &item.action_kind,
+                &item.path,
+            ))
+            .expect("cleaner candidate identity is serializable");
+            item.id = format!("cleaner-{}", blake3::hash(&identity).to_hex());
+        }
+    }
     let total_cleanable_bytes: u64 = reports.iter().map(|r| r.total_cleanable_bytes).sum();
     let total_items: usize = reports.iter().map(|r| r.item_count).sum();
 
-    AllCleanersReport {
+    Ok(AllCleanersReport {
         generated_at: Utc::now().to_rfc3339(),
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
         total_items,
         reports,
-    }
+    })
 }
 
 /// Converts cleaner scan results into a server-side `StoredPlan` so every destructive
@@ -320,13 +336,10 @@ pub fn build_cleaner_plan(
     category: Option<&str>,
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
-) -> (StoredPlan, Value) {
-    let report = scan_cleaners(category, opts);
+) -> Result<(StoredPlan, Value), String> {
+    let report = scan_cleaners(category, opts)?;
     let plan_id = generate_plan_id();
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
     let mut planned_items: Vec<PlannedItem> = Vec::new();
     let mut excluded_by_rules_count = 0usize;
@@ -386,27 +399,28 @@ pub fn build_cleaner_plan(
         }
     }
 
-    let executable_count = planned_items
-        .iter()
-        .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
-        .count();
-    let blocked_count = planned_items
-        .iter()
-        .filter(|i| i.blocked_reason.is_some())
-        .count();
-
     let section_name = format!("cleaners:{}", category.unwrap_or("all"));
-    let stored = StoredPlan {
-        plan_id: plan_id.clone(),
-        section: section_name.clone(),
-        prompt: format!(
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        section_name.clone(),
+        format!(
             "category={} min_age_days={:?}",
             category.unwrap_or("all"),
             opts.min_age_days
         ),
-        created_at: Instant::now(),
-        items: planned_items.clone(),
-    };
+        planned_items,
+        &safety_ctx,
+    );
+    let executable_count = stored
+        .items
+        .iter()
+        .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+        .count();
+    let blocked_count = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_some())
+        .count();
 
     let body = json!({
         "plan_id": plan_id,
@@ -417,11 +431,11 @@ pub fn build_cleaner_plan(
         "excluded_by_rules_count": excluded_by_rules_count,
         "total_cleanable_bytes": report.total_cleanable_bytes,
         "total_cleanable_mb": report.total_cleanable_mb,
-        "items": planned_items,
+        "items": stored.items,
         "reports": report.reports,
     });
 
-    (stored, body)
+    Ok((stored, body))
 }
 
 #[cfg(test)]
@@ -474,6 +488,7 @@ mod tests {
 
     #[test]
     fn revit_backups_keep_newest_3_and_masters_stay_protected() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("revit");
         let master_rvt = root.join("tower.rvt");
         let master_rfa = root.join("door.rfa");
@@ -547,6 +562,7 @@ mod tests {
 
     #[test]
     fn autocad_backups_require_newer_sibling_dwg() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("autocad");
 
         // Case 1: sibling .dwg is NEWER -> .bak, .sv$, .dwl, .dwl2 are cleanable; .dwg is protected
@@ -591,6 +607,7 @@ mod tests {
 
     #[test]
     fn blender_backups_exempt_blend1_to_blend32_and_protect_master() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("blender");
         let master = root.join("scene.blend");
         let b1 = root.join("scene.blend1");

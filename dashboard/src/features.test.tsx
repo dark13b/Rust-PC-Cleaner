@@ -4,8 +4,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { I18nProvider } from './i18n';
 import App from './App';
+import { DuplicatesPage } from './pages/DuplicatesPage';
 import { DiskMapPage } from './pages/DiskMapPage';
 import { QuickCleanPage } from './pages/QuickCleanPage';
+import { RecycleConfirmModal } from './components/InteractiveModals';
 import { invalidateDatasetCache, useDataset } from './api';
 import { CleanersPanel, FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import { applySmartDuplicateRule, canToggleDuplicateFolder } from './utils/duplicateRules';
@@ -88,6 +90,49 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
 
     const prefFolder = applySmartDuplicateRule(groups, 'prefer_folder', { preferredFolder: 'D:\\Keep' });
     expect(prefFolder.keptByGroup.g1).toBe('D:\\Keep\\a.jpg');
+  });
+
+  it('#53 resolves ties consistently even if input order changes and skips a lone live copy', () => {
+    const files = [{ path: 'D:/b' }, { path: 'D:/a' }];
+    for (const ordered of [files, [...files].reverse()]) {
+      const groups = [{ hash_sha256: 'tie', files: ordered }];
+      const result = applySmartDuplicateRule(groups, 'keep_newest');
+      expect(result.keptByGroup.tie).toBe('D:/a');
+      expect(result.selectedPaths).toEqual({ 'D:/b': true });
+      expect(applySmartDuplicateRule(groups, 'keep_newest', {
+        liveExists: { 'D:/a': false },
+      }).totalSelected).toBe(0);
+    }
+  });
+
+  it('#53 protects the preset survivor when manually editing the selection', () => {
+    const onRecycle = vi.fn();
+    const group = {
+      hash_sha256: 'same', copies: 2, recoverable_mb: 1,
+      files: [
+        { name: 'old.jpg', path: 'D:/old.jpg', mtime: '2025-01-01', is_recommended_keep: true },
+        { name: 'new.jpg', path: 'D:/new.jpg', mtime: '2026-01-01' },
+      ],
+    };
+    const view = render(
+      <I18nProvider>
+        <DuplicatesPage
+          bundle={{ ...SAMPLE_BUNDLE, duplicates: { verified_groups: [group] } }}
+          favorites={[]} onToggleFavorite={vi.fn()} onNavigate={vi.fn()}
+          onInspectPath={vi.fn()} onRequestRecycle={onRecycle}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(view.getByRole('button', { name: 'Keep Newest' }));
+    fireEvent.click(view.getByText('old.jpg').closest('button')!);
+    const checkbox = view.getByRole('checkbox') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    expect(checkbox.getAttribute('aria-label')).toContain('D:/old.jpg');
+    fireEvent.click(checkbox);
+    expect(view.queryByRole('button', { name: /Clear Selection/i })).toBeNull();
+    fireEvent.click(checkbox);
+    fireEvent.click(view.getByRole('button', { name: /move 1 selected to recycle bin/i }));
+    expect(onRecycle).toHaveBeenCalledWith(['D:/old.jpg'], true);
   });
 
   it('#25 duplicate folder selection enforces keep-at-least-one invariant', () => {
@@ -240,7 +285,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
         new Response(
           JSON.stringify({
             plan_id: 'PLAN-CLEAN-1',
-            items: [{ id: 'ITEM-1', target: 'C:\\Users\\Me\\AppData\\Local\\npm-cache', size_mb: 50 }],
+            items: [{ id: 'PKG-1', kind: 'recycle_dir', label: 'npm cache', exists_live: true, excluded_by_rule: false, target: 'C:\\Users\\Me\\AppData\\Local\\npm-cache', size_mb: 50 }],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
@@ -258,34 +303,72 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     await waitFor(() => expect(view.getByText(/PLAN-CLEAN-1/)).toBeTruthy());
   });
 
-  it('#24 FolderCompressionPanel wires preview, execute, and undo endpoints', async () => {
+  it('reviews every recycle row and sends only the eligible reviewed IDs', async () => {
+    const rows = Array.from({ length: 101 }, (_, index) => ({
+      id: `REC-${index}`, kind: 'recycle_file', label: `fixture-${index}.tmp`,
+      target: `C:\\Temp\\fixture-${index}.tmp`, exists_live: true, excluded_by_rule: false,
+      size_mb: 1, blocked_reason: index === 50 ? 'Excluded by policy' : null,
+    }));
     const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ plan_id: 'plan_test', items: rows })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ moved_count: 100 })));
+    vi.stubGlobal('fetch', fetchMock);
+    const view = render(
+      <I18nProvider>
+        <RecycleConfirmModal paths={rows.map((row) => row.target)} groupHash="group-test"
+          onCancel={vi.fn()} onDone={vi.fn()} />
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(view.getByText(rows[100].target)).toBeTruthy());
+    expect(view.getByText(/Excluded by policy/)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).group_hash).toBe('group-test');
+    fireEvent.click(view.getByRole('button', { name: /move 100 item/i }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      confirmed: true, plan_id: 'plan_test',
+      item_ids: rows.filter((row) => !row.blocked_reason).map((row) => row.id),
+    });
+  });
+
+  it('#24 FolderCompressionPanel wires preview, execute, and undo endpoints', async () => {
+    const preview = (plan_id: string) => new Response(JSON.stringify({
+      plan_id,
+      item_id: 'CMP-1',
+      preview: {
+        path: 'D:\\Archives',
+        canonical_path: 'D:\\Archives',
+        volume_root: 'D:\\',
+        filesystem: 'NTFS',
+        min_age_days: 90,
+        file_count: 120,
+        logical_bytes: 2147483648,
+        allocated_bytes: 2147483648,
+        estimated_saved_bytes: 644245094,
+        estimated_saved_mb: 614.4,
+        command_preview: 'compact /C /S:"D:\\Archives" /I /EXE:LZX',
+        undo_command_preview: 'compact /U /S:"D:\\Archives" /I',
+        eligible_by_age: true,
+      },
+    }));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(preview('PLAN-EDIT'))
+      .mockResolvedValueOnce(preview('PLAN-REJECT'))
       .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            plan_id: 'PLAN-CMP-1',
-            item_id: 'CMP-1',
-            preview: {
-              path: 'D:\\Archives',
-              canonical_path: 'D:\\Archives',
-              volume_root: 'D:\\',
-              filesystem: 'NTFS',
-              min_age_days: 90,
-              file_count: 120,
-              logical_bytes: 2147483648,
-              allocated_bytes: 2147483648,
-              estimated_saved_bytes: 644245094,
-              estimated_saved_mb: 614.4,
-              command_preview: 'compact /C /S:"D:\\Archives" /I /EXE:LZX',
-              undo_command_preview: 'compact /U /S:"D:\\Archives" /I',
-              eligible_by_age: true,
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
+        new Response(JSON.stringify({ failed: 1, succeeded: 0, logs: [
+          { id: 'CMP-1', ok: false, message: 'Compression blocked by policy' },
+        ] }), { status: 200 })
+      )
+      .mockResolvedValueOnce(preview('PLAN-SUCCESS'))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ failed: 0, succeeded: 1, measured_freed_mb: 0, logs: [
+          { id: 'CMP-1', ok: true, measured_saved_mb: 610 },
+        ] }), {
+          status: 200,
+        })
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ ok: true, succeeded: 1, measured_saved_mb: 610 }), {
+        new Response(JSON.stringify({ ok: false, message: 'Undo blocked by policy' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
@@ -306,9 +389,23 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     fireEvent.change(view.getByLabelText('Folder path to compress'), { target: { value: 'D:\\Archives' } });
     fireEvent.click(view.getByRole('button', { name: /Preview LZX Savings/i }));
     await waitFor(() => expect(view.getByText(/compact \/C/)).toBeTruthy());
+    fireEvent.change(view.getByRole('spinbutton'), { target: { value: '91' } });
+    expect(view.queryByRole('button', { name: /Execute LZX Compression/i })).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: /Preview LZX Savings/i }));
+    await view.findByRole('button', { name: /Execute LZX Compression/i });
 
     fireEvent.click(view.getByRole('button', { name: /Execute LZX Compression/i }));
-    await waitFor(() => expect(view.getByText(/Compression executed cleanly/i)).toBeTruthy());
+    expect(await view.findByText('Compression blocked by policy')).toBeTruthy();
+    expect(view.queryByText(/Compression executed cleanly/i)).toBeNull();
+    expect(view.queryByRole('button', { name: /1-Click Undo/i })).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: /Preview LZX Savings/i }));
+    await view.findByRole('button', { name: /Execute LZX Compression/i });
+
+    fireEvent.click(view.getByRole('button', { name: /Execute LZX Compression/i }));
+    expect(await view.findByText(/Actual measured saved: 610 MB/i)).toBeTruthy();
+    fireEvent.click(view.getByRole('button', { name: /1-Click Undo/i }));
+    expect(await view.findByText('Undo blocked by policy')).toBeTruthy();
+    expect(view.queryByText(/restored to uncompressed state/i)).toBeNull();
 
     fireEvent.click(view.getByRole('button', { name: /1-Click Undo/i }));
     await waitFor(() => expect(view.getByText(/restored to uncompressed state/i)).toBeTruthy());

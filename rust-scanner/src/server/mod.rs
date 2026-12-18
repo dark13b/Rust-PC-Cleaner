@@ -5,6 +5,7 @@ mod routes_cleaners;
 mod routes_data;
 mod routes_search;
 mod routes_system;
+#[cfg(any(not(test), feature = "dashboard-tests"))]
 mod spa;
 mod telemetry;
 #[cfg(test)]
@@ -48,7 +49,13 @@ use routes_system::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+#[cfg(any(not(test), feature = "dashboard-tests"))]
 use spa::serve_embedded_spa;
+
+#[cfg(all(test, not(feature = "dashboard-tests")))]
+async fn serve_embedded_spa() -> axum::http::StatusCode {
+    axum::http::StatusCode::NOT_FOUND
+}
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -100,6 +107,7 @@ pub struct ScanState {
 }
 
 pub struct AppState {
+    ai_reviews: Mutex<std::collections::HashMap<String, crate::ai_advisor::PreviewConsent>>,
     pub host: String,
     pub port: u16,
     pub data_dir: PathBuf,
@@ -126,6 +134,7 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,
@@ -149,6 +158,7 @@ impl AppState {
             port,
             data_dir,
             session_token: generate_session_token(),
+            ai_reviews: Mutex::default(),
             scan_state: Mutex::new(ScanState::default()),
             plans: Mutex::new(PlanStore::default()),
             storage_delta_tx,

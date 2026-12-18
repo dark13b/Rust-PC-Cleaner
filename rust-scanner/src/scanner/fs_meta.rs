@@ -67,7 +67,7 @@ pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | 0x02000000, // FILE_FLAG_BACKUP_SEMANTICS opens directories.
             std::ptr::null_mut(),
         )
     };

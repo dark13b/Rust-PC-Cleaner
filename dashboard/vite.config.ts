@@ -9,6 +9,8 @@ export default defineConfig(async ({ mode }) => {
   }
   return {
     plugins,
+    // Some Windows sandboxes deny realpath on ancestor directories.
+    resolve: { preserveSymlinks: process.env.ATLAS_PRESERVE_SYMLINKS === '1' },
     build: {
       rollupOptions: {
         output: {
