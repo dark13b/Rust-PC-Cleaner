@@ -418,9 +418,59 @@ pub fn layout_squarified_treemap(
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreemapEnterAction {
+    DrillDir(String),
+    InspectFile(String),
+    None,
+}
+
+pub fn clamp_treemap_zoom(zoom_pct: u16) -> u16 {
+    match zoom_pct {
+        z if z >= 145 => 160,
+        z if z >= 115 => 130,
+        _ => 100,
+    }
+}
+
+pub fn step_treemap_zoom(current: u16, zoom_in: bool) -> u16 {
+    match (clamp_treemap_zoom(current), zoom_in) {
+        (100, true) => 130,
+        (130, true) => 160,
+        (160, true) => 160,
+        (160, false) => 130,
+        (130, false) => 100,
+        (100, false) => 100,
+        _ => 100,
+    }
+}
+
+pub fn treemap_layout_height(zoom_pct: u16) -> f32 {
+    let pct = clamp_treemap_zoom(zoom_pct) as f32;
+    (300.0 * (pct / 100.0)).round()
+}
+
+pub fn step_treemap_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = (current.min(len - 1)) as isize;
+    (cur + delta).rem_euclid(len as isize) as usize
+}
+
+pub fn resolve_treemap_enter_action(tile: &TreemapTile) -> TreemapEnterAction {
+    if tile.is_other || tile.path.trim().is_empty() {
+        TreemapEnterAction::None
+    } else if tile.is_dir {
+        TreemapEnterAction::DrillDir(tile.path.clone())
+    } else {
+        TreemapEnterAction::InspectFile(tile.path.clone())
+    }
+}
+
 /// Renders a responsive full-width squarified treemap with active `ThemePalette` colors,
-/// `<1%` tail aggregation (`Other (N)` in `#64748B`), hover tooltip overlay, and
-/// click-to-drill-down (folders) or live inspector (files).
+/// `<1%` tail aggregation (`Other (N)` in `#64748B`), hover/keyboard tooltip overlay, and
+/// click/Enter-to-drill-down (folders) or live inspector (files).
 pub(super) fn render_squarified_treemap(
     app: &AtlasDesktopApp,
     entries: &[TreemapEntry],
@@ -429,7 +479,7 @@ pub(super) fn render_squarified_treemap(
 ) -> Div {
     let lang = app.lang;
     let layout_w = 1000.0_f32;
-    let layout_h = 300.0_f32;
+    let layout_h = treemap_layout_height(app.treemap_zoom_pct);
 
     let tiles = aggregate_and_layout_treemap(entries, layout_w, layout_h, |count| {
         t_fmt(lang, "storage.otherBucket", &[("count", count.to_string())])
@@ -438,7 +488,7 @@ pub(super) fn render_squarified_treemap(
     let mut canvas = div()
         .relative()
         .w_full()
-        .h(px(300.0))
+        .h(px(layout_h))
         .rounded(px(14.0))
         .bg(p.bg_surface_alt)
         .overflow_hidden();
@@ -457,11 +507,14 @@ pub(super) fn render_squarified_treemap(
             );
     }
 
+    let kbd_selected = app.treemap_selected_idx.min(tiles.len().saturating_sub(1));
+
     for (idx, tile) in tiles.iter().enumerate() {
         if tile.w < 18.0 || tile.h < 16.0 {
             continue;
         }
         let is_hovered = app.treemap_hovered_idx == Some(idx);
+        let is_kbd_focused = idx == kbd_selected;
         let fill = if tile.is_other {
             p.treemap_other
         } else {
@@ -474,9 +527,11 @@ pub(super) fn render_squarified_treemap(
         let click_path = tile.path.clone();
         let click_is_dir = tile.is_dir;
 
-        let border_col = if is_hovered {
+        let border_col = if is_hovered || is_kbd_focused {
             if p.high_contrast {
                 p.accent
+            } else if is_kbd_focused && !is_hovered {
+                rgb(0x1e293b)
             } else {
                 rgb(0xffffff)
             }
@@ -493,7 +548,8 @@ pub(super) fn render_squarified_treemap(
             .h(relative(tile.h / layout_h))
             .rounded(px(7.0))
             .bg(fill)
-            .border_2()
+            .when(is_kbd_focused && !is_hovered, |el| el.border_4())
+            .when(!(is_kbd_focused && !is_hovered), |el| el.border_2())
             .border_color(border_col)
             .p(px(7.0))
             .overflow_hidden()
@@ -563,8 +619,8 @@ pub(super) fn render_squarified_treemap(
         canvas = canvas.child(tile_el);
     }
 
-    // Active / hover tooltip overlay matching Charts.tsx
-    if let Some(hovered_idx) = app.treemap_hovered_idx {
+    // Active / hover tooltip overlay matching Charts.tsx (shows hovered tile, else keyboard-selected)
+    if let Some(hovered_idx) = app.treemap_hovered_idx.or(Some(kbd_selected)) {
         if let Some(tile) = tiles.get(hovered_idx) {
             let size_str = if tile.gb >= 0.01 {
                 format_gb(tile.gb)
@@ -838,5 +894,57 @@ mod tests {
             aggregate_and_layout_treemap(&entries, 1000.0, 300.0, |n| format!("Other ({n})"));
         assert!(!tiles.is_empty());
         assert!(tiles.iter().all(|t| t.w.is_finite() && t.h.is_finite()));
+    }
+
+    #[test]
+    fn keyboard_navigation_zoom_and_enter_action_resolve_safely() {
+        // Index wrapping
+        assert_eq!(step_treemap_index(0, 4, -1), 3);
+        assert_eq!(step_treemap_index(3, 4, 1), 0);
+        assert_eq!(step_treemap_index(1, 4, 1), 2);
+        assert_eq!(step_treemap_index(5, 0, 1), 0);
+
+        // Zoom clamping & stepping
+        assert_eq!(clamp_treemap_zoom(80), 100);
+        assert_eq!(clamp_treemap_zoom(130), 130);
+        assert_eq!(clamp_treemap_zoom(250), 160);
+        assert_eq!(step_treemap_zoom(100, false), 100);
+        assert_eq!(step_treemap_zoom(100, true), 130);
+        assert_eq!(step_treemap_zoom(130, true), 160);
+        assert_eq!(step_treemap_zoom(160, true), 160);
+        assert_eq!(step_treemap_zoom(160, false), 130);
+        assert_eq!(treemap_layout_height(100), 300.0);
+        assert_eq!(treemap_layout_height(130), 390.0);
+        assert_eq!(treemap_layout_height(160), 480.0);
+
+        // Enter action resolution: dir -> DrillDir, file -> InspectFile, Other -> None
+        let make_tile = |path: &str, is_dir: bool, is_other: bool| TreemapTile {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            name: "n".into(),
+            path: path.into(),
+            bytes: 100,
+            gb: 1.0,
+            pct: 50.0,
+            files: 1,
+            is_dir,
+            has_children: is_dir,
+            is_other,
+            color_idx: 0,
+        };
+        assert_eq!(
+            resolve_treemap_enter_action(&make_tile(r"C:\Work", true, false)),
+            TreemapEnterAction::DrillDir(r"C:\Work".into())
+        );
+        assert_eq!(
+            resolve_treemap_enter_action(&make_tile(r"C:\Work\a.bin", false, false)),
+            TreemapEnterAction::InspectFile(r"C:\Work\a.bin".into())
+        );
+        assert_eq!(
+            resolve_treemap_enter_action(&make_tile("", false, true)),
+            TreemapEnterAction::None
+        );
     }
 }

@@ -1,7 +1,7 @@
 use super::overview::render_category_bars;
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, estimate_age_days, mono_text, pill_badge,
-    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
+    bento_card, card_header, chart_table_toggle, estimate_age_days, mono_path_text, mono_text,
+    pill_badge, render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
     short_folder_name, subtle_button, tab_pill, truncate_str, BadgeTone,
 };
 use super::treemap::{render_squarified_treemap, TreemapEntry};
@@ -113,7 +113,9 @@ fn build_breadcrumbs(trail: &[StorageTreeNode], drill_path: Option<&str>) -> Vec
 /// 1. In-memory `snapshot.hierarchy` children when available.
 /// 2. Live children listing (`app.storage_live_children`) for deep folders beyond depth 4.
 /// 3. Fallback to `snapshot.largest_dirs` filtered to the current drive/path.
-fn resolve_current_entries(app: &AtlasDesktopApp) -> (Vec<StorageTreeNode>, Vec<TreemapEntry>) {
+pub(crate) fn resolve_current_entries(
+    app: &AtlasDesktopApp,
+) -> (Vec<StorageTreeNode>, Vec<TreemapEntry>) {
     let hierarchy = &app.snapshot.hierarchy;
 
     let Some(raw_drill) = app.storage_drill_path.as_deref() else {
@@ -460,11 +462,13 @@ pub(super) fn render_storage(
             );
     }
 
-    // Treemap header actions: Chart | Table + Up One Level
+    // Treemap header actions: Chart | Table + Zoom controls + Open in Explorer + Up One Level
+    let zoom_pct = super::treemap::clamp_treemap_zoom(app.treemap_zoom_pct);
+    let current_explorer_path = app.storage_drill_path.clone();
     let treemap_actions = rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(chart_table_toggle(
             "st-tm-view",
             app.storage_view_table,
@@ -476,6 +480,52 @@ pub(super) fn render_storage(
             },
             cx,
         ))
+        .when(!app.storage_view_table, |el| {
+            el.child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        secondary_button("st-zoom-out", "−", p).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.zoom_treemap(false, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        secondary_button("st-zoom-reset", format!("{zoom_pct}%"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.reset_treemap_zoom(cx);
+                            }),
+                        ),
+                    )
+                    .child(secondary_button("st-zoom-in", "+", p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.zoom_treemap(true, cx);
+                        },
+                    )))
+                    .child(
+                        subtle_button(
+                            "st-drill-sel",
+                            t(lang, "storage.drillIn"),
+                            BadgeTone::Blue,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.activate_selected_treemap_tile(cx);
+                        })),
+                    ),
+            )
+        })
+        .when_some(current_explorer_path, |el, dir_path| {
+            el.child(
+                secondary_button("st-open-explorer", t(lang, "common.openExplorer"), p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_path_in_explorer(&dir_path, cx);
+                    }),
+                ),
+            )
+        })
         .child(if app.storage_drill_path.is_some() {
             div().child(
                 secondary_button("st-up-level", t(lang, "storage.upOneLevel"), p).on_click(
@@ -562,10 +612,9 @@ pub(super) fn render_storage(
                                     .child(pill_badge(format!("{pct:.1}%"), BadgeTone::Neutral, p)),
                             )
                             .child(
-                                mono_text(p)
+                                mono_path_text(truncate_str(&entry.path, 92), p)
                                     .text_color(p.text_muted)
-                                    .overflow_hidden()
-                                    .child(truncate_str(&entry.path, 92)),
+                                    .overflow_hidden(),
                             ),
                     )
                     .child(
@@ -704,10 +753,9 @@ pub(super) fn render_storage(
                                 }),
                         )
                         .child(
-                            mono_text(p)
+                            mono_path_text(truncate_str(&entry.path, 62), p)
                                 .text_color(p.text_muted)
-                                .overflow_hidden()
-                                .child(truncate_str(&entry.path, 62)),
+                                .overflow_hidden(),
                         ),
                 )
                 .child(

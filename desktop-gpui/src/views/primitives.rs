@@ -266,6 +266,23 @@ pub fn mono_text(p: ThemePalette) -> Div {
     div().font_family("Cascadia Code").text_size(p.text_xs_px())
 }
 
+/// Wraps a file path or command in Unicode LTR isolate markers (`U+2066` .. `U+2069`)
+/// so paths containing Arabic characters or trailing backslashes/punctuation render
+/// in exact logical order inside Arabic RTL rows. Idempotent if already wrapped.
+pub fn ltr_isolate(s: impl AsRef<str>) -> String {
+    let raw = s.as_ref();
+    if raw.starts_with('\u{2066}') && raw.ends_with('\u{2069}') {
+        raw.to_string()
+    } else {
+        format!("\u{2066}{raw}\u{2069}")
+    }
+}
+
+/// Monospace file-path display with Unicode LTR isolation for RTL safety.
+pub fn mono_path_text(path: impl AsRef<str>, p: ThemePalette) -> Div {
+    mono_text(p).child(ltr_isolate(path))
+}
+
 fn badge_colors(tone: BadgeTone, p: ThemePalette) -> (Rgba, Rgba, Rgba) {
     match tone {
         BadgeTone::Blue => (p.accent_soft, p.accent_text, p.border_strong),
@@ -1321,5 +1338,16 @@ mod tests {
         assert_eq!(finite_clamp_f64(150.0, 0.0, 100.0), 100.0);
         assert_eq!(finite_clamp_f32(f32::NAN, 0.02, 1.0), 0.02);
         assert_eq!(finite_clamp_f32(0.5, 0.02, 1.0), 0.5);
+    }
+
+    #[test]
+    fn ltr_isolate_wraps_arabic_paths_and_is_idempotent() {
+        let path = r"C:\Work\مشروع\app.rs";
+        let wrapped = ltr_isolate(path);
+        assert!(wrapped.starts_with('\u{2066}'));
+        assert!(wrapped.ends_with('\u{2069}'));
+        assert!(wrapped.contains(path));
+        // Idempotent when already wrapped
+        assert_eq!(ltr_isolate(&wrapped), wrapped);
     }
 }

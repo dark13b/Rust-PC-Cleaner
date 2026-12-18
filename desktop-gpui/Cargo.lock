@@ -417,6 +417,7 @@ version = "1.3.0"
 dependencies = [
  "atlas-scanner",
  "gpui",
+ "image",
  "serde",
  "serde_json",
 ]
