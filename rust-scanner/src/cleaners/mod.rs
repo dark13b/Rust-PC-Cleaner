@@ -1,7 +1,12 @@
 pub mod ai_models;
 pub mod compress;
+pub mod dev_env;
+pub mod hygiene;
 pub mod packages;
+pub mod perceptual;
 pub mod pro_apps;
+pub mod rules_engine;
+pub mod steam;
 pub mod windows;
 
 use crate::action::{generate_plan_id, PlannedItem, StoredPlan, PLAN_TTL};
@@ -13,7 +18,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Shared scan options for all WS8 cleaners (WS12 #7: age filter everywhere).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -172,16 +177,27 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
 }
 
 /// Runs one or all cleaners depending on `category` (`None` or `"all"` runs all).
-pub fn scan_cleaners(category: Option<&str>, opts: &CleanerOptions) -> AllCleanersReport {
+pub fn scan_cleaners(
+    category: Option<&str>,
+    opts: &CleanerOptions,
+) -> Result<AllCleanersReport, String> {
     let cat = category.unwrap_or("all").trim().to_lowercase();
     let mut reports = Vec::new();
 
     match cat.as_str() {
         "pro_apps" | "pro-apps" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_CREATIVE_3D_PACK,
+                opts,
+            ));
         }
         "ai_models" | "ai-models" => {
             reports.push(ai_models::scan_ai_models(opts));
+            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
+        }
+        "ai_hygiene" | "ai-hygiene" => {
+            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
         }
         "packages" => {
             reports.push(packages::scan_package_caches(opts));
@@ -189,28 +205,129 @@ pub fn scan_cleaners(category: Option<&str>, opts: &CleanerOptions) -> AllCleane
         "windows" => {
             reports.push(windows::scan_windows_cleaners(opts));
         }
+        "driver_store" | "driver-store" => {
+            reports.push(windows::scan_driver_store(opts));
+        }
         "compress" => {
             reports.push(compress::scan_cold_folders(opts));
         }
-        _ => {
+        "wsl_vhdx" | "wsl-vhdx" | "vhdx" => {
+            reports.push(dev_env::scan_wsl_docker_vhdx(opts));
+        }
+        "ide_sdk" | "ide-sdk" => {
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_IDE_SDK_PACK,
+                opts,
+            ));
+        }
+        "game_engines" | "game-engines" => {
+            reports.push(dev_env::scan_game_engine_caches(opts));
+        }
+        "creative_caches" | "creative-caches" => {
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_CREATIVE_3D_PACK,
+                opts,
+            ));
+        }
+        "electron" => {
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_ELECTRON_PACK,
+                opts,
+            ));
+        }
+        "python_venv" | "python-venv" => {
+            reports.push(dev_env::scan_python_cuda_and_comfyui(opts));
+        }
+        "gpu_shaders" | "gpu-shaders" => {
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_GPU_SHADERS_PACK,
+                opts,
+            ));
+        }
+        "steam" => {
+            reports.push(steam::scan_steam_cleaners(opts));
+        }
+        "gaming_launchers" | "gaming-launchers" => {
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
+                opts,
+            ));
+        }
+        "hygiene" => {
+            reports.push(hygiene::scan_hygiene(opts));
+        }
+        "zero_byte" | "zero-byte" => {
+            reports.push(hygiene::scan_zero_byte_files(opts));
+        }
+        "perceptual" => {
+            reports.push(perceptual::scan_perceptual_similar(opts));
+        }
+        "rules" | "community_rules" => {
+            reports.extend(rules_engine::scan_community_rules(opts));
+        }
+        "all" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
             reports.push(ai_models::scan_ai_models(opts));
+            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
             reports.push(packages::scan_package_caches(opts));
             reports.push(windows::scan_windows_cleaners(opts));
             reports.push(compress::scan_cold_folders(opts));
+            reports.push(dev_env::scan_wsl_docker_vhdx(opts));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_IDE_SDK_PACK,
+                opts,
+            ));
+            reports.push(dev_env::scan_game_engine_caches(opts));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_CREATIVE_3D_PACK,
+                opts,
+            ));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_ELECTRON_PACK,
+                opts,
+            ));
+            reports.push(dev_env::scan_python_cuda_and_comfyui(opts));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_GPU_SHADERS_PACK,
+                opts,
+            ));
+            reports.push(steam::scan_steam_cleaners(opts));
+            reports.push(rules_engine::scan_builtin_pack(
+                rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
+                opts,
+            ));
+            reports.extend(rules_engine::scan_community_rules(opts));
+            if !opts.scan_roots.is_empty() {
+                reports.push(hygiene::scan_hygiene(opts));
+                reports.push(hygiene::scan_zero_byte_files(opts));
+                reports.push(perceptual::scan_perceptual_similar(opts));
+            }
         }
+        _ => return Err(format!("Unknown cleaner category '{cat}'")),
     }
 
+    for report in &mut reports {
+        for item in &mut report.items {
+            let identity = serde_json::to_vec(&(
+                &item.cleaner,
+                &item.subcategory,
+                &item.action_kind,
+                &item.path,
+            ))
+            .expect("cleaner candidate identity is serializable");
+            item.id = format!("cleaner-{}", blake3::hash(&identity).to_hex());
+        }
+    }
     let total_cleanable_bytes: u64 = reports.iter().map(|r| r.total_cleanable_bytes).sum();
     let total_items: usize = reports.iter().map(|r| r.item_count).sum();
 
-    AllCleanersReport {
+    Ok(AllCleanersReport {
         generated_at: Utc::now().to_rfc3339(),
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
         total_items,
         reports,
-    }
+    })
 }
 
 /// Converts cleaner scan results into a server-side `StoredPlan` so every destructive
@@ -219,13 +336,10 @@ pub fn build_cleaner_plan(
     category: Option<&str>,
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
-) -> (StoredPlan, Value) {
-    let report = scan_cleaners(category, opts);
+) -> Result<(StoredPlan, Value), String> {
+    let report = scan_cleaners(category, opts)?;
     let plan_id = generate_plan_id();
-    let safety_ctx = SafetyContext {
-        settings_dir: data_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
     let mut planned_items: Vec<PlannedItem> = Vec::new();
     let mut excluded_by_rules_count = 0usize;
@@ -275,35 +389,38 @@ pub fn build_cleaner_plan(
                 excluded_by_rule,
                 exists_live: item.action_kind == "dism_cleanup"
                     || item.action_kind == "package_cache_cmd"
+                    || item.action_kind == "pnputil_delete_driver"
                     || Path::new(&item.path).exists(),
                 blocked_reason: blocked,
                 snapshot_size_bytes: snap_sz,
                 snapshot_mtime_secs: snap_mtime,
+                duplicate_proof: None,
             });
         }
     }
 
-    let executable_count = planned_items
-        .iter()
-        .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
-        .count();
-    let blocked_count = planned_items
-        .iter()
-        .filter(|i| i.blocked_reason.is_some())
-        .count();
-
     let section_name = format!("cleaners:{}", category.unwrap_or("all"));
-    let stored = StoredPlan {
-        plan_id: plan_id.clone(),
-        section: section_name.clone(),
-        prompt: format!(
+    let stored = StoredPlan::new(
+        plan_id.clone(),
+        section_name.clone(),
+        format!(
             "category={} min_age_days={:?}",
             category.unwrap_or("all"),
             opts.min_age_days
         ),
-        created_at: Instant::now(),
-        items: planned_items.clone(),
-    };
+        planned_items,
+        &safety_ctx,
+    );
+    let executable_count = stored
+        .items
+        .iter()
+        .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+        .count();
+    let blocked_count = stored
+        .items
+        .iter()
+        .filter(|i| i.blocked_reason.is_some())
+        .count();
 
     let body = json!({
         "plan_id": plan_id,
@@ -314,11 +431,11 @@ pub fn build_cleaner_plan(
         "excluded_by_rules_count": excluded_by_rules_count,
         "total_cleanable_bytes": report.total_cleanable_bytes,
         "total_cleanable_mb": report.total_cleanable_mb,
-        "items": planned_items,
+        "items": stored.items,
         "reports": report.reports,
     });
 
-    (stored, body)
+    Ok((stored, body))
 }
 
 #[cfg(test)]
@@ -371,6 +488,7 @@ mod tests {
 
     #[test]
     fn revit_backups_keep_newest_3_and_masters_stay_protected() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("revit");
         let master_rvt = root.join("tower.rvt");
         let master_rfa = root.join("door.rfa");
@@ -444,6 +562,7 @@ mod tests {
 
     #[test]
     fn autocad_backups_require_newer_sibling_dwg() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("autocad");
 
         // Case 1: sibling .dwg is NEWER -> .bak, .sv$, .dwl, .dwl2 are cleanable; .dwg is protected
@@ -488,6 +607,7 @@ mod tests {
 
     #[test]
     fn blender_backups_exempt_blend1_to_blend32_and_protect_master() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
         let root = make_temp_dir("blender");
         let master = root.join("scene.blend");
         let b1 = root.join("scene.blend1");
@@ -714,6 +834,698 @@ mod tests {
         assert!(prev.command_preview.contains("compact.exe /C /S:"));
         assert!(prev.command_preview.contains("/EXE:LZX"));
         assert!(prev.undo_command_preview.contains("compact.exe /U /S:"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wsl_docker_vhdx_detector_is_read_only_and_safety_blocks_vhdx() {
+        let root = make_temp_dir("vhdx_39");
+        let wsl_vhdx = root
+            .join("Packages")
+            .join("CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc")
+            .join("LocalState")
+            .join("ext4.vhdx");
+        let docker_vhdx = root
+            .join("Docker")
+            .join("wsl")
+            .join("disk")
+            .join("docker_data.vhdx");
+        write_with_age_days(&wsl_vhdx, &[0u8; 4096], 5);
+        write_with_age_days(&docker_vhdx, &[0u8; 8192], 5);
+
+        // Safety gate MUST strictly block .vhdx from deletion
+        assert_eq!(
+            check_deletable(&wsl_vhdx)
+                .expect_err(".vhdx must be blocked")
+                .code,
+            "protected_virtual_disk"
+        );
+        assert_eq!(
+            check_deletable(&docker_vhdx)
+                .expect_err("docker_data.vhdx must be blocked")
+                .code,
+            "protected_virtual_disk"
+        );
+
+        let rep = crate::cleaners::dev_env::scan_wsl_docker_vhdx_with_roots(&[
+            root.join("Packages"),
+            root.join("Docker"),
+        ]);
+        assert!(
+            rep.items.is_empty(),
+            "VHDX files must NEVER appear in cleanable items"
+        );
+        assert_eq!(rep.info_items.len(), 2);
+        for info in &rep.info_items {
+            assert!(info.info_only);
+            assert_eq!(info.action_kind, "info");
+            let cmd = info
+                .command_preview
+                .as_deref()
+                .expect("shrink guidance present");
+            assert!(cmd.contains("wsl --shutdown"));
+            assert!(cmd.contains("Optimize-VHD"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rules_engine_validates_builtin_packs_and_rejects_unsafe_rules() {
+        use crate::cleaners::rules_engine::{
+            builtin_rule_packs, parse_rule_pack, scan_rule_pack, validate_rule_pack,
+            verify_rule_pack_str, BUILTIN_ELECTRON_PACK, BUILTIN_GAMING_LAUNCHERS_PACK,
+            BUILTIN_GPU_SHADERS_PACK, BUILTIN_IDE_SDK_PACK,
+        };
+        use std::collections::HashMap;
+
+        // All 5 built-in declarative TOML packs must parse and validate cleanly
+        let packs = builtin_rule_packs();
+        assert_eq!(packs.len(), 5);
+        for p in &packs {
+            assert!(
+                validate_rule_pack(p).is_empty(),
+                "Built-in pack '{}' failed validation: {:?}",
+                p.name,
+                validate_rule_pack(p)
+            );
+        }
+
+        // Unsafe community TOML packs MUST be rejected by verify_rule_pack_str
+        let unsafe_toml = r#"
+[pack]
+name = "bad-pack"
+category = "bad"
+description = "unsafe"
+
+[[rule]]
+id = "BAD-1"
+app = "Evil"
+subcategory = "evil"
+paths = ["C:\\", "C:\\Windows\\System32", "%APPDATA%\\discord\\Cookies", "%USERPROFILE%"]
+globs = ["*.jks", "*.rvt"]
+risk = "safe"
+action = "recycle"
+"#;
+        let bad_rep = verify_rule_pack_str(unsafe_toml, None);
+        assert!(!bad_rep.ok);
+        assert!(bad_rep.errors.len() >= 5);
+
+        // Functional temp-dir verification for #40 (IDE/SDK), #44 (Electron), #47 (GPU), #64 (Launchers)
+        let root = make_temp_dir("rules_55");
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+        let home = root.join("Home");
+
+        // #40 IDE cache vs protected keystore
+        write_with_age_days(
+            &local
+                .join("JetBrains")
+                .join("RustRover2025")
+                .join("caches")
+                .join("index.dat"),
+            b"jb cache",
+            20,
+        );
+        write_with_age_days(
+            &home.join(".android").join("cache").join("debug.keystore"),
+            b"secret keystore",
+            20,
+        );
+        write_with_age_days(
+            &home.join(".android").join("cache").join("tmp.bin"),
+            b"android cache",
+            20,
+        );
+
+        // #44 Electron Discord Cache vs Cookies (auth must never be touched)
+        write_with_age_days(
+            &roaming.join("discord").join("Cache").join("f_0001"),
+            b"cached img",
+            10,
+        );
+        write_with_age_days(
+            &roaming.join("discord").join("Cookies").join("Cookies"),
+            b"auth token",
+            10,
+        );
+
+        // #47 GPU shader cache
+        write_with_age_days(
+            &local.join("NVIDIA").join("DXCache").join("shader.bin"),
+            b"shader",
+            10,
+        );
+
+        // #64 Epic launcher cache
+        write_with_age_days(
+            &local
+                .join("EpicGamesLauncher")
+                .join("Saved")
+                .join("webcache")
+                .join("entry.dat"),
+            b"epic cache",
+            10,
+        );
+
+        let mut env_map = HashMap::new();
+        env_map.insert("LOCALAPPDATA".into(), local.to_string_lossy().into());
+        env_map.insert("APPDATA".into(), roaming.to_string_lossy().into());
+        env_map.insert("USERPROFILE".into(), home.to_string_lossy().into());
+
+        let ide_rep = scan_rule_pack(
+            &parse_rule_pack(BUILTIN_IDE_SDK_PACK).unwrap(),
+            &CleanerOptions::default(),
+            Some(&env_map),
+        );
+        assert!(ide_rep.items.iter().any(|i| i.path.ends_with("index.dat")));
+        assert!(ide_rep.items.iter().any(|i| i.path.ends_with("tmp.bin")));
+        assert!(
+            !ide_rep.items.iter().any(|i| i.path.contains(".keystore")),
+            "Signing keystore must be excluded"
+        );
+
+        let elc_rep = scan_rule_pack(
+            &parse_rule_pack(BUILTIN_ELECTRON_PACK).unwrap(),
+            &CleanerOptions::default(),
+            Some(&env_map),
+        );
+        assert_eq!(elc_rep.items.len(), 1);
+        assert!(elc_rep.items[0].path.ends_with("f_0001"));
+
+        let gpu_rep = scan_rule_pack(
+            &parse_rule_pack(BUILTIN_GPU_SHADERS_PACK).unwrap(),
+            &CleanerOptions::default(),
+            Some(&env_map),
+        );
+        assert!(gpu_rep.items.iter().any(|i| i.path.ends_with("shader.bin")));
+        assert!(gpu_rep
+            .notes
+            .iter()
+            .any(|n| n.contains("rebuild compiled shaders")));
+
+        let game_rep = scan_rule_pack(
+            &parse_rule_pack(BUILTIN_GAMING_LAUNCHERS_PACK).unwrap(),
+            &CleanerOptions::default(),
+            Some(&env_map),
+        );
+        assert!(game_rep.items.iter().any(|i| i.path.ends_with("entry.dat")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_engine_caches_respect_dormancy_and_protect_source_assets() {
+        let root = make_temp_dir("game_eng_41");
+
+        // Dormant Unity project (30 days old) -> Library & Bee detected
+        let dormant_unity = root.join("OldUnityGame");
+        write_with_age_days(&dormant_unity.join("Assets").join("hero.cs"), b"code", 30);
+        write_with_age_days(
+            &dormant_unity
+                .join("ProjectSettings")
+                .join("ProjectVersion.txt"),
+            b"2022",
+            30,
+        );
+        write_with_age_days(
+            &dormant_unity.join("Library").join("cache.db"),
+            b"cache",
+            30,
+        );
+        write_with_age_days(&dormant_unity.join("Bee").join("dag.bin"), b"bee", 30);
+
+        // Active Godot project (1 day old) -> must NOT be flagged
+        let active_godot = root.join("ActiveGodotGame");
+        write_with_age_days(&active_godot.join("project.godot"), b"[application]", 1);
+        write_with_age_days(
+            &active_godot
+                .join(".godot")
+                .join("imported")
+                .join("sprite.ctex"),
+            b"tex",
+            30,
+        );
+
+        // Dormant Unreal project (25 days old) -> DerivedDataCache detected
+        let dormant_ue = root.join("OldUnrealGame");
+        write_with_age_days(&dormant_ue.join("Game.uproject"), b"{}", 25);
+        write_with_age_days(
+            &dormant_ue.join("DerivedDataCache").join("ddc.pak"),
+            b"ddc",
+            25,
+        );
+
+        let rep = crate::cleaners::dev_env::scan_game_engine_caches_with_roots(
+            std::slice::from_ref(&root),
+            &[],
+            14,
+        );
+        assert!(rep.items.iter().any(|i| i.subcategory == "unity_library"));
+        assert!(rep.items.iter().any(|i| i.subcategory == "unity_bee"));
+        assert!(rep.items.iter().any(|i| i.subcategory == "unreal_ddc"));
+        assert!(
+            !rep.items.iter().any(|i| i.path.contains("ActiveGodotGame")),
+            "Active project (< 14d) must not be flagged"
+        );
+        assert!(!rep
+            .items
+            .iter()
+            .any(|i| i.path.ends_with(".uproject") || i.path.contains("Assets")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bim_cad_expanded_rules_require_newer_primary_and_collab_age_30d() {
+        let root = make_temp_dir("bim_42");
+
+        // Primary newer than backup -> backup flagged
+        write_with_age_days(&root.join("villa.3dmbak"), b"old rhino", 10);
+        write_with_age_days(&root.join("villa.3dm"), b"new rhino", 1);
+
+        write_with_age_days(&root.join("house.skb"), b"old skp", 10);
+        write_with_age_days(&root.join("house.skp"), b"new skp", 1);
+
+        write_with_age_days(&root.join("tower.bpn"), b"old archicad", 10);
+        write_with_age_days(&root.join("tower.pln"), b"new archicad", 1);
+
+        // Orphan backup (no primary sibling) -> MUST NOT be flagged
+        write_with_age_days(&root.join("orphan.3dmbak"), b"orphan", 20);
+        write_with_age_days(&root.join("orphan.skb"), b"orphan", 20);
+
+        // Primary extensions (.3dm, .skp, .pln, .hip) strictly protected
+        for ext in ["villa.3dm", "house.skp", "tower.pln"] {
+            assert_eq!(
+                check_deletable(&root.join(ext))
+                    .expect_err("primary BIM model blocked")
+                    .code,
+                "protected_pro_asset"
+            );
+        }
+
+        let items = scan_pro_app_project_roots(std::slice::from_ref(&root), 0, 3);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(names.contains(&"villa.3dmbak"));
+        assert!(names.contains(&"house.skb"));
+        assert!(names.contains(&"tower.bpn"));
+        assert!(!names.contains(&"orphan.3dmbak"));
+        assert!(!names.contains(&"orphan.skb"));
+
+        // Revit CollaborationCache 30-day floor
+        let collab = root.join("CollaborationCache");
+        write_with_age_days(&collab.join("old_cache.dat"), b"old", 45);
+        write_with_age_days(&collab.join("recent_cache.dat"), b"recent", 10);
+        let collab_items = crate::cleaners::pro_apps::scan_revit_collaboration_caches(&[collab], 5);
+        assert_eq!(collab_items.len(), 1);
+        assert_eq!(collab_items[0].label, "old_cache.dat");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_model_hygiene_detects_blake3_duplicates_orphans_and_hf_incomplete() {
+        let root = make_temp_dir("ai_45");
+        let ollama = root.join("ollama");
+        let lm_studio = root.join("lmstudio");
+        let hf = root.join("hf");
+
+        // Identical weight duplicated across LM Studio and ComfyUI -> keep-at-least-one
+        let weight_bytes = b"GGUF_FAKE_WEIGHTS_CONTENT_1234567890";
+        write_with_age_days(&lm_studio.join("llama3.gguf"), weight_bytes, 5);
+        write_with_age_days(
+            &root.join("comfy").join("llama3_copy.gguf"),
+            weight_bytes,
+            5,
+        );
+
+        // Ollama manifest references sha256-aaaa, NOT sha256-bbbb (orphan)
+        let manifest_path = ollama
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("llama3")
+            .join("latest");
+        fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        fs::write(&manifest_path, r#"{"layers":[{"digest":"sha256:aaaa"}]}"#).unwrap();
+        write_with_age_days(&ollama.join("blobs").join("sha256-aaaa"), b"kept blob", 5);
+        write_with_age_days(&ollama.join("blobs").join("sha256-bbbb"), b"orphan blob", 5);
+
+        // HF .incomplete: 3-day-old flagged, 0-day fresh skipped
+        write_with_age_days(
+            &hf.join("models--org--repo")
+                .join("blobs")
+                .join("part1.incomplete"),
+            b"partial",
+            3,
+        );
+        fs::write(
+            hf.join("models--org--repo")
+                .join("blobs")
+                .join("fresh.incomplete"),
+            b"downloading",
+        )
+        .unwrap();
+
+        let roots = AiModelRoots {
+            ollama_models: Some(ollama),
+            huggingface_hub: Some(hf),
+            lm_studio_models: vec![lm_studio],
+            comfyui_models: Some(root.join("comfy")),
+            ..Default::default()
+        };
+
+        let items = crate::cleaners::ai_models::scan_ai_model_hygiene(&roots);
+        let dups: Vec<_> = items
+            .iter()
+            .filter(|i| i.subcategory == "duplicate_model_weight")
+            .collect();
+        assert_eq!(dups.len(), 1, "Keep-at-least-one must leave 1 primary copy");
+
+        let orphans: Vec<_> = items
+            .iter()
+            .filter(|i| i.subcategory == "ollama_orphaned_blob")
+            .collect();
+        assert_eq!(orphans.len(), 1);
+        assert!(orphans[0].path.ends_with("sha256-bbbb"));
+
+        let incs: Vec<_> = items
+            .iter()
+            .filter(|i| i.subcategory == "hf_incomplete_download")
+            .collect();
+        assert_eq!(incs.len(), 1);
+        assert!(incs[0].path.ends_with("part1.incomplete"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn python_cuda_venv_and_comfyui_multi_install_auditor() {
+        let root = make_temp_dir("py_46");
+        let proj = root.join("dormant_ai_proj");
+        write_with_age_days(&proj.join("train.py"), b"import torch", 30);
+        write_with_age_days(&proj.join(".venv").join("pyvenv.cfg"), b"home = C:\\Py", 30);
+        write_with_age_days(
+            &proj
+                .join(".venv")
+                .join("Lib")
+                .join("site-packages")
+                .join("torch")
+                .join("lib.dll"),
+            &[0u8; 2048],
+            30,
+        );
+
+        let comfy = root.join("ComfyUI-Installs");
+        write_with_age_days(&comfy.join("v0.2.0").join("app.exe"), b"old", 60);
+        write_with_age_days(&comfy.join("v0.3.0").join("app.exe"), b"new", 2);
+        write_with_age_days(
+            &comfy
+                .join("ComfyUI-Shared")
+                .join("models")
+                .join("sdxl.safetensors"),
+            b"weights",
+            90,
+        );
+
+        let rep = crate::cleaners::dev_env::scan_python_cuda_and_comfyui_with_roots(
+            std::slice::from_ref(&root),
+            &[comfy],
+            14,
+        );
+        assert!(rep
+            .items
+            .iter()
+            .any(|i| i.subcategory == "python_cuda_venv"));
+        let old_comfy: Vec<_> = rep
+            .items
+            .iter()
+            .filter(|i| i.subcategory == "comfyui_old_install")
+            .collect();
+        assert_eq!(old_comfy.len(), 1);
+        assert!(old_comfy[0].path.ends_with("v0.2.0"));
+        assert!(!rep.items.iter().any(|i| i.path.contains("ComfyUI-Shared")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steam_vdf_acf_parser_and_orphan_detection() {
+        use crate::cleaners::steam::{
+            parse_app_manifest_acf, parse_library_folders_vdf, scan_steam_libraries,
+        };
+
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"      "C:\\Program Files (x86)\\Steam"
+    }
+    "1"
+    {
+        "path"      "D:\\SteamLibrary"
+    }
+}
+"#;
+        let libs = parse_library_folders_vdf(vdf);
+        assert_eq!(libs.len(), 2);
+        assert_eq!(
+            parse_app_manifest_acf("\"appid\"\t\"730\"").as_deref(),
+            Some("730")
+        );
+
+        let root = make_temp_dir("steam_48");
+        let sa = root.join("steamapps");
+        fs::create_dir_all(&sa).unwrap();
+        fs::write(
+            sa.join("appmanifest_730.acf"),
+            "\"AppState\"\n{\n\"appid\" \"730\"\n}",
+        )
+        .unwrap();
+        // Installed 730 shader cache -> protected; uninstalled 999999 -> flagged
+        write_with_age_days(
+            &sa.join("shadercache").join("730").join("s.bin"),
+            b"keep",
+            5,
+        );
+        write_with_age_days(
+            &sa.join("shadercache").join("999999").join("o.bin"),
+            b"orphan",
+            5,
+        );
+        write_with_age_days(
+            &sa.join("workshop")
+                .join("content")
+                .join("888888")
+                .join("mod.pak"),
+            b"mod",
+            5,
+        );
+        write_with_age_days(
+            &sa.join("common")
+                .join("CS2")
+                .join("_CommonRedist")
+                .join("vcredist.exe"),
+            b"redist",
+            5,
+        );
+        // userdata/ must NEVER be touched
+        write_with_age_days(
+            &root.join("userdata").join("12345").join("save.dat"),
+            b"save",
+            5,
+        );
+
+        let rep = scan_steam_libraries(std::slice::from_ref(&root), 0);
+        assert_eq!(rep.items.len(), 3);
+        assert!(!rep.items.iter().any(|i| i.path.contains("\\730")));
+        assert!(!rep.items.iter().any(|i| i.path.contains("userdata")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn driver_store_pnputil_parser_locale_resilient_and_excludes_active() {
+        use crate::cleaners::windows::{
+            audit_driver_store_from_outputs, is_valid_oem_inf, parse_pnputil_enum_drivers,
+        };
+
+        assert!(is_valid_oem_inf("oem42.inf"));
+        assert!(!is_valid_oem_inf("oem42.inf && del *"));
+        assert!(!is_valid_oem_inf("ntoskrnl.exe"));
+
+        // Simulated non-English (German) pnputil /enum-drivers output
+        let drivers = r#"
+Veröffentlichter Name:      oem10.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             01/15/2025 32.0.15.6636
+
+Veröffentlichter Name:      oem11.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             03/20/2026 32.0.15.7200
+
+Veröffentlichter Name:      oem12.inf
+Ursprünglicher Name:        nv_dispig.inf
+Anbietername:               NVIDIA
+Klassenname:                Display
+Klassen-GUID:               {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:             06/10/2024 31.0.15.5123
+"#;
+        // Suppose oem10.inf is still bound to an active device -> MUST NOT be flagged!
+        let active_devices = "Driver Name: oem10.inf\nDriver Name: oem11.inf\n";
+
+        let parsed = parse_pnputil_enum_drivers(drivers);
+        assert_eq!(parsed.len(), 3);
+
+        let rep = audit_driver_store_from_outputs(drivers, active_devices, None);
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.items[0].path, "oem12.inf");
+        assert_eq!(rep.items[0].risk, "advanced");
+        assert!(!rep.items[0].preselected);
+        assert_eq!(
+            rep.items[0].command_preview.as_deref(),
+            Some("pnputil /delete-driver oem12.inf")
+        );
+    }
+
+    #[test]
+    fn perceptual_dhash_phash_grouping_and_keep_at_least_one() {
+        use crate::cleaners::perceptual::{
+            dhash_from_luma, find_perceptual_groups, hamming_distance, phash_from_luma,
+            scan_perceptual_similar_with_config, validate_perceptual_delete_selection,
+            PerceptualAlgo, PerceptualConfig,
+        };
+
+        let root = make_temp_dir("perc_50");
+        let write_gradient_pgm = |p: &Path, w: usize, h: usize, invert: bool| {
+            let mut buf = format!("P5\n{} {}\n255\n", w, h).into_bytes();
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((x * 255 / w.max(1)) as u8).saturating_add((y * 30 / h.max(1)) as u8);
+                    buf.push(if invert { 255 - v } else { v });
+                }
+            }
+            fs::write(p, buf).unwrap();
+        };
+
+        let img_hi = root.join("photo_hi.pgm");
+        let img_lo = root.join("photo_lo.pgm");
+        let img_diff = root.join("other.pgm");
+        write_gradient_pgm(&img_hi, 32, 32, false);
+        write_gradient_pgm(&img_lo, 16, 16, false);
+        write_gradient_pgm(&img_diff, 32, 32, true);
+
+        // Verify both dHash & pHash distinguish inverted gradient
+        let luma_a: Vec<u8> = (0..1024).map(|i| ((i % 32) * 8) as u8).collect();
+        let luma_b: Vec<u8> = luma_a.iter().map(|&v| 255 - v).collect();
+        assert!(
+            hamming_distance(
+                dhash_from_luma(32, 32, &luma_a),
+                dhash_from_luma(32, 32, &luma_b)
+            ) > 20
+        );
+        assert!(
+            hamming_distance(
+                phash_from_luma(32, 32, &luma_a),
+                phash_from_luma(32, 32, &luma_b)
+            ) > 10
+        );
+
+        let cfg = PerceptualConfig {
+            algorithm: PerceptualAlgo::DHash,
+            max_distance: 8,
+            include_videos: false,
+        };
+        let groups = find_perceptual_groups(std::slice::from_ref(&root), &cfg);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 2);
+
+        // Keep-at-least-one invariant blocks deleting all members
+        let all_paths: Vec<String> = groups[0].items.iter().map(|i| i.path.clone()).collect();
+        assert!(validate_perceptual_delete_selection(&groups, &all_paths).is_err());
+        assert!(validate_perceptual_delete_selection(&groups, &[all_paths[1].clone()]).is_ok());
+
+        let rep = scan_perceptual_similar_with_config(std::slice::from_ref(&root), &cfg);
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.info_items.len(), 1);
+        assert!(rep.info_items[0].path.ends_with("photo_hi.pgm"));
+        assert!(rep.items[0].path.ends_with("photo_lo.pgm"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hygiene_empty_folders_broken_shortcuts_and_zero_byte_sentinels() {
+        use crate::cleaners::hygiene::{scan_hygiene_with_roots, scan_zero_byte_files_with_roots};
+
+        let root = make_temp_dir("hyg_51_63");
+
+        // Empty folder (should flag) vs excluded .git / OneDrive empty folders (must NOT flag)
+        fs::create_dir_all(root.join("truly_empty").join("nested_empty")).unwrap();
+        fs::create_dir_all(root.join("subrepo").join(".git")).unwrap();
+        fs::create_dir_all(root.join("OneDrive")).unwrap();
+
+        // Broken local .url shortcut (should flag) vs valid local .url vs UNC network .url (must skip)
+        let valid_target = root.join("real.txt");
+        fs::write(&valid_target, b"hello").unwrap();
+        let missing_target = root.join("does_not_exist.txt");
+        fs::write(
+            root.join("broken.url"),
+            format!(
+                "[InternetShortcut]\nURL=file:///{}\n",
+                missing_target.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("valid.url"),
+            format!(
+                "[InternetShortcut]\nURL=file:///{}\n",
+                valid_target.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("network.url"),
+            "[InternetShortcut]\nURL=file:////server/share/file.txt\n",
+        )
+        .unwrap();
+
+        let hyg = scan_hygiene_with_roots(std::slice::from_ref(&root), 0);
+        let empty_dirs: Vec<_> = hyg
+            .items
+            .iter()
+            .filter(|i| i.subcategory == "empty_folder")
+            .collect();
+        assert_eq!(empty_dirs.len(), 1);
+        assert!(empty_dirs[0].path.ends_with("truly_empty"));
+
+        let broken_links: Vec<_> = hyg
+            .items
+            .iter()
+            .filter(|i| i.subcategory == "broken_shortcut")
+            .collect();
+        assert_eq!(broken_links.len(), 1);
+        assert_eq!(broken_links[0].label, "broken.url");
+
+        // #63 Zero-byte files: flag corrupted.tmp, exclude sentinels (.gitkeep, __init__.py, .nomedia, Cargo.lock)
+        fs::write(root.join("corrupted.tmp"), b"").unwrap();
+        fs::write(root.join(".gitkeep"), b"").unwrap();
+        fs::write(root.join("__init__.py"), b"").unwrap();
+        fs::write(root.join(".nomedia"), b"").unwrap();
+        fs::write(root.join("Cargo.lock"), b"").unwrap();
+
+        let zb = scan_zero_byte_files_with_roots(std::slice::from_ref(&root), 0);
+        assert_eq!(zb.items.len(), 1);
+        assert_eq!(zb.items[0].label, "corrupted.tmp");
 
         let _ = fs::remove_dir_all(&root);
     }

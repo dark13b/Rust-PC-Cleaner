@@ -1,14 +1,30 @@
 // @vitest-environment jsdom
-import React from 'react';
+import React, { useState } from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, cleanup, fireEvent } from '@testing-library/react';
+import { waitFor, render, cleanup, fireEvent } from '@testing-library/react';
 import axe from 'axe-core';
+
 import { I18nProvider } from './i18n';
 import { DEFAULT_ATLAS_SETTINGS, AtlasBundle } from './types';
-import { CleanupPlannerPage, SettingsPage } from './pages/PlanningAndMeta';
-import { DuplicateFinderPage, StorageExplorerPage } from './pages/OverviewAndStorage';
+import { CommandCenterPage } from './pages/CommandCenterPage';
+import { QuickCleanPage } from './pages/QuickCleanPage';
+import { DiskMapPage } from './pages/DiskMapPage';
+import { FileIntelligencePage } from './pages/FileIntelligencePage';
+import { DuplicatesPage } from './pages/DuplicatesPage';
+import { ForgottenFilesPage } from './pages/ForgottenFilesPage';
+import {
+  ProjectObservatoryPage, GitRepositoriesPage, WorktreeManagerPage, AiWorkspacesPage,
+} from './pages/ProjectsAndDev';
+import {
+  ApplicationsPage, HardwareHealthPage, SystemHealthPage, PerformancePage, SecurityPage,
+} from './pages/SystemAndSecurity';
+import {
+  CleanupPlannerPage, SkillsAndToolsPage, AuditHistoryPage, SettingsPage,
+} from './pages/PlanningAndMeta';
+import { HistoryAndUndoPage } from './pages/HistoryAndUndo';
+import { CleanersAndOrganizerPage } from './pages/CleanersAndOrganizer';
 import { SectionPromptBar } from './components/SectionPromptBar';
-import { RecycleConfirmModal } from './components/InteractiveModals';
+import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 
 // Polyfill ResizeObserver for Recharts ResponsiveContainer in jsdom
 class MockResizeObserver {
@@ -17,6 +33,12 @@ class MockResizeObserver {
   disconnect() {}
 }
 (globalThis as any).ResizeObserver = MockResizeObserver;
+
+// Avoid jsdom "Not implemented: HTMLCanvasElement.prototype.getContext" exceptions inside axe-core
+Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+  writable: true,
+  value: vi.fn().mockReturnValue(null),
+});
 
 Object.defineProperty(window, 'matchMedia', {
   writable: true,
@@ -65,6 +87,17 @@ const MOCK_BUNDLE: AtlasBundle = {
           { name: 'archive.zip', path: 'D:\\Keep\\archive.zip', is_recommended_keep: true, mtime: '2026-01-01T00:00:00Z' },
           { name: 'archive.zip', path: 'D:\\Dup\\archive.zip', is_recommended_keep: false, mtime: '2025-12-01T00:00:00Z' },
         ],
+      },
+    ],
+    duplicate_folders: [
+      {
+        merkle_hash: 'abcdef1234567890',
+        file_count: 4,
+        total_bytes: 10485760,
+        total_mb: 10,
+        recoverable_bytes: 10485760,
+        recoverable_mb: 10,
+        folders: ['D:\\Backups\\A', 'D:\\Backups\\B'],
       },
     ],
   },
@@ -144,8 +177,6 @@ const commonProps = {
 async function assertNoSeriousOrCriticalViolations(container: HTMLElement) {
   const results = await axe.run(container, {
     rules: {
-      // jsdom does not compute layout/color-contrast accurately without canvas;
-      // focus on all structural, ARIA, label, keyboard, landmark, and semantics rules.
       'color-contrast': { enabled: false },
     },
   });
@@ -161,10 +192,20 @@ async function assertNoSeriousOrCriticalViolations(container: HTMLElement) {
   expect(bad).toHaveLength(0);
 }
 
-describe('ATLAS Dashboard Accessibility (WS12 #6 — axe-core)', () => {
+describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', () => {
   beforeEach(() => {
     cleanup();
     localStorage.clear();
+    // Mock fetch for pages that query /api/* on mount (History, Cleaners, Startup, SSE)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ sessions: [], reports: [], entries: [], boot_duration: { available: false } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
   });
 
   it('CleanupPlannerPage has zero serious/critical axe violations and preselects only safe items', async () => {
@@ -178,45 +219,33 @@ describe('ATLAS Dashboard Accessibility (WS12 #6 — axe-core)', () => {
 
     const checkboxes = getAllByRole('checkbox') as HTMLInputElement[];
     expect(checkboxes.length).toBe(2);
-    expect(checkboxes[0].checked).toBe(true); // safe
-    expect(checkboxes[1].checked).toBe(false); // advanced
+    expect(checkboxes[0].checked).toBe(true);
+    expect(checkboxes[1].checked).toBe(false);
 
     await assertNoSeriousOrCriticalViolations(container);
   });
 
-  it('SettingsPage has zero serious/critical axe violations (EN & AR RTL)', async () => {
+  it('SettingsPage has zero serious/critical axe violations (AR RTL & High Contrast)', async () => {
     localStorage.setItem('atlas_lang', 'ar');
     const { container } = render(
       <I18nProvider>
         <main>
-          <SettingsPage {...commonProps} lang="ar" />
+          <SettingsPage {...commonProps} lang="ar" settings={{ ...commonProps.settings, high_contrast: true, chart_palette: 'okabe-ito' }} />
         </main>
       </I18nProvider>
     );
     await assertNoSeriousOrCriticalViolations(container);
   });
 
-  it('DuplicateFinderPage has zero serious/critical axe violations and supports sort/ignore/folder controls', async () => {
-    const { container } = render(
-      <I18nProvider>
-        <main>
-          <DuplicateFinderPage {...commonProps} />
-        </main>
-      </I18nProvider>
-    );
-    await assertNoSeriousOrCriticalViolations(container);
-  });
-
-  it('StorageExplorerPage supports accessible table fallback for treemap and charts with zero violations', async () => {
+  it('DiskMapPage supports accessible table fallback with zero violations', async () => {
     const { container, getAllByRole } = render(
       <I18nProvider>
         <main>
-          <StorageExplorerPage {...commonProps} />
+          <DiskMapPage {...commonProps} />
         </main>
       </I18nProvider>
     );
 
-    // Switch treemap and category chart to accessible table view
     const tableButtons = getAllByRole('button', { name: /Table view/i });
     tableButtons.forEach((btn) => fireEvent.click(btn));
     expect(container.querySelectorAll('table').length).toBeGreaterThanOrEqual(2);
@@ -224,11 +253,45 @@ describe('ATLAS Dashboard Accessibility (WS12 #6 — axe-core)', () => {
     await assertNoSeriousOrCriticalViolations(container);
   });
 
-  it('SectionPromptBar (Smart Filter) and RecycleConfirmModal have zero serious/critical axe violations', async () => {
+  it.each([
+    ['CommandCenterPage', () => <CommandCenterPage {...commonProps} />],
+    ['QuickCleanPage', () => <QuickCleanPage {...commonProps} />],
+    ['FileIntelligencePage', () => <FileIntelligencePage {...commonProps} />],
+    ['DuplicatesPage', () => <DuplicatesPage {...commonProps} />],
+    ['ForgottenFilesPage', () => <ForgottenFilesPage {...commonProps} />],
+    ['ProjectObservatoryPage', () => <ProjectObservatoryPage {...commonProps} />],
+    ['GitRepositoriesPage', () => <GitRepositoriesPage {...commonProps} />],
+    ['WorktreeManagerPage', () => <WorktreeManagerPage {...commonProps} />],
+    ['AiWorkspacesPage', () => <AiWorkspacesPage {...commonProps} />],
+    ['ApplicationsPage', () => <ApplicationsPage {...commonProps} />],
+    ['HardwareHealthPage', () => <HardwareHealthPage {...commonProps} />],
+    ['SystemHealthPage', () => <SystemHealthPage {...commonProps} />],
+    ['PerformancePage', () => <PerformancePage {...commonProps} />],
+    ['SecurityPage', () => <SecurityPage {...commonProps} />],
+    ['SkillsAndToolsPage', () => <SkillsAndToolsPage {...commonProps} />],
+    ['AuditHistoryPage', () => <AuditHistoryPage {...commonProps} />],
+    ['HistoryAndUndoPage', () => <HistoryAndUndoPage onRestored={vi.fn()} onToast={vi.fn()} />],
+    ['CleanersAndOrganizerPage', () => <CleanersAndOrganizerPage bundle={MOCK_BUNDLE} onToast={vi.fn()} />],
+  ])('%s has zero serious/critical axe violations', async (_name, renderPage) => {
+    const { container } = render(
+      <I18nProvider>
+        <main>{renderPage()}</main>
+      </I18nProvider>
+    );
+    await assertNoSeriousOrCriticalViolations(container);
+  });
+
+  it('SectionPromptBar, InspectorDrawer, and RecycleConfirmModal have zero serious/critical axe violations', async () => {
     const { container } = render(
       <I18nProvider>
         <main>
           <SectionPromptBar section="cleanup" onExecuted={vi.fn()} onToast={vi.fn()} />
+          <InspectorDrawer
+            path="C:\\Temp\\sample.tmp"
+            onClose={vi.fn()}
+            onInspectPath={vi.fn()}
+            onRequestRecycle={vi.fn()}
+          />
           <RecycleConfirmModal
             paths={['C:\\Temp\\sample.tmp']}
             onCancel={vi.fn()}
@@ -238,5 +301,56 @@ describe('ATLAS Dashboard Accessibility (WS12 #6 — axe-core)', () => {
       </I18nProvider>
     );
     await assertNoSeriousOrCriticalViolations(container);
+  });
+
+  it('RecycleConfirmModal traps Tab focus, closes on Escape, and restores focus to trigger (#37)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      plan_id: 'plan_demo', items: [{ id: 'REC-1', kind: 'recycle_file', label: 'sample.tmp',
+        target: 'C:\\Temp\\sample.tmp', size_mb: 1, exists_live: true, excluded_by_rule: false }],
+    }))));
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <I18nProvider>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Recycle Modal
+          </button>
+          <RecycleConfirmModal
+            paths={open ? ['C:\\Temp\\sample.tmp'] : null}
+            onCancel={() => setOpen(false)}
+            onDone={vi.fn()}
+          />
+        </I18nProvider>
+      );
+    }
+
+    const { getByRole, queryByRole } = render(<Harness />);
+    const trigger = getByRole('button', { name: 'Open Recycle Modal' });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const dialog = getByRole('dialog');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Tab wraps within modal buttons
+    const buttons = await waitFor(() => {
+      const enabled = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+      expect(enabled.length).toBe(2);
+      return enabled;
+    });
+    expect(buttons.length).toBeGreaterThanOrEqual(2);
+    buttons[buttons.length - 1].focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(buttons[0]);
+
+    // Shift+Tab wraps backwards
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
+    // Escape closes modal and restores focus to trigger
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 });

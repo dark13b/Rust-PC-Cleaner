@@ -1,0 +1,897 @@
+use super::{round_dp, run_cmd_quiet};
+use crate::paths::{atomic_write_json, ensure_data_dirs};
+use crate::platform::registry::{RegKey, HKEY_CURRENT_USER};
+use crate::scanner::{fmt_gb, fmt_mb, get_fixed_drives};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+pub(super) fn filter_safe_merged_branches(
+    raw_merged_out: &str,
+    current_branch: &str,
+) -> Vec<String> {
+    raw_merged_out
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('*')
+                || trimmed.starts_with('+')
+                || trimmed.starts_with('(')
+            {
+                return None;
+            }
+            let lower = trimmed.to_lowercase();
+            if matches!(lower.as_str(), "main" | "master" | "head") || trimmed == current_branch {
+                return None;
+            }
+            Some(trimmed.to_string())
+        })
+        .collect()
+}
+
+pub(super) fn detect_docker_and_wsl_vhdx(local_app_data: &Path) -> (Vec<Value>, Vec<Value>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut docker_vhdx: Vec<Value> = Vec::new();
+    let mut wsl_vhdx: Vec<Value> = Vec::new();
+
+    let mut push_disk = |target: &mut Vec<Value>, label: String, path: PathBuf| {
+        if !path.is_file() {
+            return;
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            return;
+        }
+        let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        target.push(json!({
+            "name": label,
+            "path": path.to_string_lossy().to_string(),
+            "size_bytes": sz,
+            "size_mb": fmt_mb(sz),
+            "size_gb": fmt_gb(sz),
+        }));
+    };
+
+    // Known Docker Desktop WSL2 virtual disk locations
+    let docker_candidates = [
+        (
+            "Docker Desktop (docker_data.vhdx)",
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("disk")
+                .join("docker_data.vhdx"),
+        ),
+        (
+            "Docker Desktop Data (ext4.vhdx)",
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("data")
+                .join("ext4.vhdx"),
+        ),
+        (
+            "Docker Desktop Main (ext4.vhdx)",
+            local_app_data
+                .join("Docker")
+                .join("wsl")
+                .join("main")
+                .join("ext4.vhdx"),
+        ),
+    ];
+    for (label, p) in docker_candidates {
+        push_disk(&mut docker_vhdx, label.to_string(), p);
+    }
+
+    // WSL2 distros under %LOCALAPPDATA%\Packages\*\LocalState\ext4.vhdx
+    let packages_dir = local_app_data.join("Packages");
+    if let Ok(rd) = fs::read_dir(&packages_dir) {
+        for entry in rd.flatten() {
+            let candidate = entry.path().join("LocalState").join("ext4.vhdx");
+            if candidate.is_file() {
+                let pkg_name = entry.file_name().to_string_lossy().to_string();
+                let short = pkg_name.split('_').next().unwrap_or(&pkg_name).to_string();
+                push_disk(&mut wsl_vhdx, format!("WSL2 ({})", short), candidate);
+            }
+        }
+    }
+
+    // Newer WSL2 distros under %LOCALAPPDATA%\wsl\*\ext4.vhdx
+    let wsl_root = local_app_data.join("wsl");
+    if let Ok(rd) = fs::read_dir(&wsl_root) {
+        for entry in rd.flatten() {
+            let candidate = entry.path().join("ext4.vhdx");
+            if candidate.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                push_disk(&mut wsl_vhdx, format!("WSL2 ({})", name), candidate);
+            }
+        }
+    }
+
+    // Registered WSL2 distros via HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss
+    if let Ok(lxss) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+    {
+        for sub_name in lxss.enum_keys().flatten() {
+            if let Ok(dkey) = lxss.open_subkey(&sub_name) {
+                let distro_name: String = dkey
+                    .get_value("DistributionName")
+                    .unwrap_or_else(|_| sub_name.clone());
+                let base_path: String = dkey.get_value("BasePath").unwrap_or_default();
+                let clean_base = base_path.trim_start_matches(r"\\?\");
+                if !clean_base.is_empty() {
+                    let candidate = PathBuf::from(clean_base).join("ext4.vhdx");
+                    if candidate.is_file() {
+                        if distro_name.to_lowercase().contains("docker") {
+                            push_disk(
+                                &mut docker_vhdx,
+                                format!("Docker WSL ({})", distro_name),
+                                candidate,
+                            );
+                        } else {
+                            push_disk(&mut wsl_vhdx, format!("WSL2 ({})", distro_name), candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    docker_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+    wsl_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+    (docker_vhdx, wsl_vhdx)
+}
+
+fn dir_size_bytes_capped(path: &Path, max_files: usize) -> u64 {
+    let mut total = 0u64;
+    let mut count = 0usize;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if count >= max_files {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if count >= max_files {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata() {
+                    total += m.len();
+                    count += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn run_git_in(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = crate::project_guard::run_git_output(repo, args)?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn discover_git_repos() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let skip_dirs: HashSet<&str> = [
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "node_modules",
+        "target",
+        ".cargo",
+        ".nuget",
+        "appdata",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(profile) = env::var("USERPROFILE") {
+        roots.push(PathBuf::from(profile));
+    }
+    for (root, _, _, _) in get_fixed_drives() {
+        if !root.eq_ignore_ascii_case("C:\\") {
+            roots.push(PathBuf::from(root));
+        }
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().map(|r| (r, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || found.len() >= 150 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_lowercase();
+            if lower == ".git" {
+                if ft.is_dir() {
+                    found.push(dir.clone());
+                }
+                continue;
+            }
+            if ft.is_dir() && !skip_dirs.contains(lower.as_str()) && !lower.starts_with('.') {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    found
+}
+
+/// Native Rust Git repositories, worktrees, AI workspaces, and dev package cache collector.
+/// Gracefully skips git commands if `git.exe` is not installed.
+pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<(), String> {
+    let _ = ensure_data_dirs(data_dir);
+    let now = Utc::now().to_rfc3339();
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let git_available = run_cmd_quiet("git", &["--version"]).is_some();
+    let mut repos: Vec<Value> = Vec::new();
+    let mut all_worktrees: Vec<Value> = Vec::new();
+    let mut remote_map: HashMap<String, Vec<String>> = HashMap::new();
+
+    if git_available {
+        on_log("[RUST] Discovering Git repositories & worktrees...".to_string());
+        let repo_paths = discover_git_repos();
+        for rpath in repo_paths {
+            let rstr = rpath.to_string_lossy().to_string();
+            let name = rpath
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| rstr.clone());
+            let total_mb = fmt_mb(dir_size_bytes_capped(&rpath, 8000));
+            let git_dir_mb = fmt_mb(dir_size_bytes_capped(&rpath.join(".git"), 4000));
+
+            let branch = run_git_in(&rpath, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap_or_else(|| "HEAD".to_string());
+            let detached = branch == "HEAD";
+
+            let mut remotes: serde_json::Map<String, Value> = serde_json::Map::new();
+            let mut primary_remote: Option<String> = None;
+            if let Some(rem_out) = run_git_in(&rpath, &["remote", "-v"]) {
+                for ln in rem_out.lines() {
+                    let parts: Vec<&str> = ln.split_whitespace().collect();
+                    if parts.len() >= 2 && !remotes.contains_key(parts[0]) {
+                        if primary_remote.is_none() {
+                            primary_remote = Some(parts[1].to_string());
+                        }
+                        remotes.insert(parts[0].to_string(), json!(parts[1]));
+                    }
+                }
+            }
+            if let Some(ref prem) = primary_remote {
+                let key = prem.to_lowercase().trim_end_matches(".git").to_string();
+                remote_map.entry(key).or_default().push(rstr.clone());
+            }
+
+            let mut uncommitted = 0u64;
+            let mut untracked = 0u64;
+            if let Some(st_out) = run_git_in(&rpath, &["status", "--porcelain"]) {
+                for ln in st_out.lines() {
+                    if ln.starts_with("??") {
+                        untracked += 1;
+                    } else if !ln.trim().is_empty() {
+                        uncommitted += 1;
+                    }
+                }
+            }
+
+            let (last_commit_iso, days_since_commit) =
+                match run_git_in(&rpath, &["log", "-1", "--format=%ct"])
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(ts) => {
+                        let iso = DateTime::<Utc>::from_timestamp(ts as i64, 0)
+                            .map(|d| d.to_rfc3339())
+                            .unwrap_or_default();
+                        let days = now_ts.saturating_sub(ts) / 86400;
+                        (Some(iso), Some(days))
+                    }
+                    None => (None, None),
+                };
+            let last_commit_msg =
+                run_git_in(&rpath, &["log", "-1", "--format=%s"]).unwrap_or_default();
+
+            let stash_count = run_git_in(&rpath, &["stash", "list"])
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+
+            let local_branches: Vec<String> =
+                run_git_in(&rpath, &["branch", "--format=%(refname:short)"])
+                    .map(|s| {
+                        s.lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+            let merged_branches: Vec<String> = run_git_in(&rpath, &["branch", "--merged"])
+                .map(|s| filter_safe_merged_branches(&s, &branch))
+                .unwrap_or_default();
+            let is_clean_working_tree = uncommitted == 0 && untracked == 0;
+            let safe_prunable_merged_branches: Vec<String> = if is_clean_working_tree {
+                merged_branches.clone()
+            } else {
+                Vec::new()
+            };
+            let merged_set: HashSet<&str> = merged_branches.iter().map(|s| s.as_str()).collect();
+
+            // Worktrees
+            let mut repo_wts: Vec<Value> = Vec::new();
+            if let Some(wt_out) = run_git_in(&rpath, &["worktree", "list", "--porcelain"]) {
+                for (idx, blk) in wt_out.split("\n\n").enumerate() {
+                    let mut wt_path = String::new();
+                    let mut head = String::new();
+                    let mut wt_branch = String::new();
+                    let mut wt_detached = false;
+                    let mut locked = false;
+                    let mut prunable = false;
+
+                    for ln in blk.lines() {
+                        if let Some(rest) = ln.strip_prefix("worktree ") {
+                            wt_path = rest.trim().to_string();
+                        } else if let Some(rest) = ln.strip_prefix("HEAD ") {
+                            head = rest.trim().chars().take(10).collect();
+                        } else if let Some(rest) = ln.strip_prefix("branch ") {
+                            wt_branch = rest.trim().replace("refs/heads/", "");
+                        } else if ln.trim() == "detached" {
+                            wt_detached = true;
+                        } else if ln.starts_with("locked") {
+                            locked = true;
+                        } else if ln.starts_with("prunable") {
+                            prunable = true;
+                        }
+                    }
+                    if wt_path.is_empty() {
+                        continue;
+                    }
+                    let is_primary = idx == 0;
+                    let exists = Path::new(&wt_path).exists();
+                    let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) =
+                        (total_mb, uncommitted, untracked);
+                    let mut status = "Active";
+                    let mut rec = "Retain (Primary worktree)";
+                    let mut is_merged = false;
+
+                    if !is_primary {
+                        wt_dirty = 0;
+                        wt_untracked = 0;
+                        if !exists || prunable {
+                            wt_size_mb = 0.0;
+                            status = "Missing / Orphaned";
+                            rec = "Candidate for metadata prune (requires approval)";
+                        } else {
+                            let wp = Path::new(&wt_path);
+                            wt_size_mb = fmt_mb(dir_size_bytes_capped(wp, 5000));
+                            if let Some(wst) = run_git_in(wp, &["status", "--porcelain"]) {
+                                for sl in wst.lines() {
+                                    if sl.starts_with("??") {
+                                        wt_untracked += 1;
+                                    } else if !sl.trim().is_empty() {
+                                        wt_dirty += 1;
+                                    }
+                                }
+                            }
+                            is_merged =
+                                !wt_branch.is_empty() && merged_set.contains(wt_branch.as_str());
+                            if wt_dirty > 0 || wt_untracked > 0 {
+                                status = "Dirty (Uncommitted Work)";
+                                rec = "PROTECT â€” Contains uncommitted/untracked changes; inspect before touching";
+                            } else if locked {
+                                status = "Locked";
+                                rec = "Investigate â€” Worktree is explicitly locked";
+                            } else if is_merged {
+                                status = "Completed (Merged)";
+                                rec = "Safe removal candidate (branch already merged, clean working tree) â€” requires approval";
+                            } else {
+                                status = "Active";
+                                rec = "Retain â€” Active secondary worktree";
+                            }
+                        }
+                    }
+
+                    repo_wts.push(json!({
+                        "repo_name": name,
+                        "repo_root": rstr,
+                        "path": wt_path,
+                        "head": head,
+                        "branch": wt_branch,
+                        "detached": wt_detached,
+                        "locked": locked,
+                        "prunable": prunable,
+                        "is_primary": is_primary,
+                        "exists": exists,
+                        "size_mb": wt_size_mb,
+                        "dirty_changes": wt_dirty,
+                        "untracked_files": wt_untracked,
+                        "is_merged": is_merged,
+                        "status": status,
+                        "recommendation": rec,
+                    }));
+                }
+            }
+
+            let activity = if uncommitted > 0 || untracked > 0 {
+                "Active (Uncommitted/Unpushed Work)"
+            } else if days_since_commit.map(|d| d <= 30).unwrap_or(false) {
+                "Active"
+            } else if days_since_commit.map(|d| d <= 180).unwrap_or(false) {
+                "Moderate"
+            } else if days_since_commit.map(|d| d > 180).unwrap_or(false) {
+                "Inactive / Archive Candidate"
+            } else {
+                "Empty / Unknown"
+            };
+
+            let wt_cnt = repo_wts.len();
+            all_worktrees.extend(repo_wts);
+
+            repos.push(json!({
+                "name": name,
+                "path": rstr,
+                "total_mb": total_mb,
+                "git_dir_mb": git_dir_mb,
+                "remotes": remotes,
+                "primary_remote": primary_remote,
+                "current_branch": branch,
+                "detached_head": detached,
+                "last_commit_date": last_commit_iso,
+                "last_commit_message": last_commit_msg,
+                "days_since_commit": days_since_commit,
+                "uncommitted_changes": uncommitted,
+                "untracked_files": untracked,
+                "unpushed_commits": 0,
+                "local_branches_count": local_branches.len(),
+                "local_branches": local_branches.into_iter().take(30).collect::<Vec<_>>(),
+                "merged_branches_count": merged_branches.len(),
+                "merged_branches": merged_branches.into_iter().take(20).collect::<Vec<_>>(),
+                "is_clean_working_tree": is_clean_working_tree,
+                "safe_prunable_merged_branches_count": safe_prunable_merged_branches.len(),
+                "safe_prunable_merged_branches": safe_prunable_merged_branches
+                    .into_iter()
+                    .take(20)
+                    .collect::<Vec<_>>(),
+                "stale_branches_count": 0,
+                "stale_branches": [],
+                "gone_upstream_count": 0,
+                "stash_count": stash_count,
+                "tag_count": 0,
+                "submodules_count": 0,
+                "has_lfs": false,
+                "worktrees_count": wt_cnt,
+                "activity_status": activity,
+            }));
+        }
+    } else {
+        on_log(
+            "[RUST] git.exe not found in PATH â€” skipping Git repository inspection gracefully."
+                .to_string(),
+        );
+    }
+
+    repos.sort_by(|a, b| {
+        b["total_mb"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["total_mb"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let duplicate_clones: Vec<Value> = remote_map
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .map(|(remote, paths)| json!({"remote": remote, "count": paths.len(), "paths": paths}))
+        .collect();
+
+    let total_repo_gb = round_dp(
+        repos
+            .iter()
+            .map(|r| r["total_mb"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+            / 1024.0,
+        3,
+    );
+    let dirty_repos = repos
+        .iter()
+        .filter(|r| {
+            r["uncommitted_changes"].as_u64().unwrap_or(0) > 0
+                || r["untracked_files"].as_u64().unwrap_or(0) > 0
+        })
+        .count();
+    let total_merged: u64 = repos
+        .iter()
+        .map(|r| r["merged_branches_count"].as_u64().unwrap_or(0))
+        .sum();
+    let total_safe_prunable_merged: u64 = repos
+        .iter()
+        .map(|r| {
+            r["safe_prunable_merged_branches_count"]
+                .as_u64()
+                .unwrap_or(0)
+        })
+        .sum();
+    let total_stashes: u64 = repos
+        .iter()
+        .map(|r| r["stash_count"].as_u64().unwrap_or(0))
+        .sum();
+    let inactive_repos = repos
+        .iter()
+        .filter(|r| {
+            r["activity_status"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Inactive")
+        })
+        .count();
+
+    let git_out = json!({
+        "generated_at": now,
+        "summary": {
+            "total_repositories": repos.len(),
+            "total_storage_gb": total_repo_gb,
+            "dirty_repositories": dirty_repos,
+            "unpushed_repositories": 0,
+            "total_stale_branches": 0,
+            "total_merged_branches": total_merged,
+            "total_safe_prunable_merged_branches": total_safe_prunable_merged,
+            "total_gone_upstream_branches": 0,
+            "total_stashes": total_stashes,
+            "duplicate_clones_count": duplicate_clones.len(),
+            "inactive_repos_count": inactive_repos,
+        },
+        "repositories": repos,
+        "duplicate_clones": duplicate_clones,
+    });
+    atomic_write_json(&data_dir.join("git_repos.json"), &git_out)
+        .map_err(|e| format!("Failed to write git_repos.json: {}", e))?;
+
+    let secondary_wts: Vec<&Value> = all_worktrees
+        .iter()
+        .filter(|w| !w["is_primary"].as_bool().unwrap_or(true))
+        .collect();
+    let inactive_wts = secondary_wts
+        .iter()
+        .filter(|w| {
+            matches!(
+                w["status"].as_str().unwrap_or(""),
+                "Inactive / Abandoned" | "Completed (Merged)" | "Missing / Orphaned"
+            )
+        })
+        .count();
+    let dirty_sec_wts = secondary_wts
+        .iter()
+        .filter(|w| {
+            w["dirty_changes"].as_u64().unwrap_or(0) > 0
+                || w["untracked_files"].as_u64().unwrap_or(0) > 0
+        })
+        .count();
+    let sec_mb = round_dp(
+        secondary_wts
+            .iter()
+            .map(|w| w["size_mb"].as_f64().unwrap_or(0.0))
+            .sum(),
+        2,
+    );
+
+    let wt_out = json!({
+        "generated_at": now,
+        "summary": {
+            "total_worktrees": all_worktrees.len(),
+            "secondary_worktrees": secondary_wts.len(),
+            "inactive_or_completed_worktrees": inactive_wts,
+            "dirty_secondary_worktrees": dirty_sec_wts,
+            "secondary_storage_mb": sec_mb,
+        },
+        "worktrees": all_worktrees,
+    });
+    atomic_write_json(&data_dir.join("worktrees.json"), &wt_out)
+        .map_err(|e| format!("Failed to write worktrees.json: {}", e))?;
+
+    // AI workspaces
+    let home = PathBuf::from(env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string()));
+    let ai_targets = [
+        (
+            "Antigravity Scratch Projects",
+            home.join(".gemini").join("antigravity").join("scratch"),
+            "Scratch / Prototypes",
+        ),
+        (
+            "Antigravity Brain & Artifacts",
+            home.join(".gemini").join("antigravity").join("brain"),
+            "AI Sessions & Artifacts",
+        ),
+        (
+            "Gemini Config & Skills",
+            home.join(".gemini"),
+            "Gemini / Antigravity Root",
+        ),
+        (
+            "Shared Agent Skills",
+            home.join(".agents"),
+            "AI Agent Skills",
+        ),
+        ("Claude Code Home", home.join(".claude"), "Claude Code"),
+        ("Codex Home", home.join(".codex"), "OpenAI Codex"),
+        ("Cursor Config", home.join(".cursor"), "Cursor IDE"),
+        (
+            "VS Code Extensions & Config",
+            home.join(".vscode"),
+            "VS Code",
+        ),
+        (
+            "VS Code AppData Cache",
+            home.join("AppData").join("Roaming").join("Code"),
+            "VS Code AppData",
+        ),
+        (
+            "Cursor AppData",
+            home.join("AppData").join("Roaming").join("Cursor"),
+            "Cursor AppData",
+        ),
+        (
+            "Antigravity AppData",
+            home.join("AppData").join("Roaming").join("Antigravity"),
+            "Antigravity AppData",
+        ),
+    ];
+    let mut workspaces: Vec<Value> = Vec::new();
+    let mut total_ai_bytes = 0u64;
+    for (label, path, kind) in ai_targets {
+        if !path.exists() {
+            continue;
+        }
+        let sz = dir_size_bytes_capped(&path, 20000);
+        let items_count = fs::read_dir(&path).map(|rd| rd.count()).unwrap_or(0);
+        if kind != "Gemini / Antigravity Root" {
+            total_ai_bytes += sz;
+        }
+        workspaces.push(json!({
+            "name": label,
+            "kind": kind,
+            "path": path.to_string_lossy().to_string(),
+            "size_bytes": sz,
+            "size_mb": fmt_mb(sz),
+            "size_gb": fmt_gb(sz),
+            "items_count": items_count,
+        }));
+    }
+
+    let mut scratch_projects: Vec<Value> = Vec::new();
+    let scratch_root = home.join(".gemini").join("antigravity").join("scratch");
+    if let Ok(rd) = fs::read_dir(&scratch_root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let sz = dir_size_bytes_capped(&p, 10000);
+                let mt = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(now_ts);
+                let age_d = now_ts.saturating_sub(mt) / 86400;
+                let iso = DateTime::<Utc>::from_timestamp(mt as i64, 0)
+                    .map(|d| d.to_rfc3339())
+                    .unwrap_or_default();
+                let st = if age_d <= 14 {
+                    "Active"
+                } else if age_d <= 60 {
+                    "Review Required"
+                } else {
+                    "Abandoned Candidate"
+                };
+                scratch_projects.push(json!({
+                    "name": entry.file_name().to_string_lossy().to_string(),
+                    "path": p.to_string_lossy().to_string(),
+                    "size_mb": fmt_mb(sz),
+                    "age_days": age_d,
+                    "last_modified": iso,
+                    "is_git_repo": p.join(".git").exists(),
+                    "status": st,
+                }));
+            }
+        }
+    }
+    scratch_projects.sort_by(|a, b| {
+        b["size_mb"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["size_mb"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let ai_out = json!({
+        "generated_at": now,
+        "workspaces": workspaces,
+        "scratch_projects": scratch_projects,
+        "total_ai_workspace_gb": fmt_gb(total_ai_bytes),
+    });
+    atomic_write_json(&data_dir.join("ai_workspaces.json"), &ai_out)
+        .map_err(|e| format!("Failed to write ai_workspaces.json: {}", e))?;
+
+    // Dev package & AI model caches
+    let cache_specs = [
+        (
+            "npm cache",
+            home.join("AppData").join("Local").join("npm-cache"),
+            "Reproducible",
+        ),
+        (
+            "pnpm store",
+            home.join("AppData")
+                .join("Local")
+                .join("pnpm")
+                .join("store"),
+            "Reproducible",
+        ),
+        (
+            "Yarn cache",
+            home.join("AppData")
+                .join("Local")
+                .join("Yarn")
+                .join("Cache"),
+            "Reproducible",
+        ),
+        (
+            "pip cache",
+            home.join("AppData").join("Local").join("pip").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "uv cache",
+            home.join("AppData").join("Local").join("uv").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "Bun cache",
+            home.join(".bun").join("install").join("cache"),
+            "Reproducible",
+        ),
+        (
+            "Cargo registry cache",
+            home.join(".cargo").join("registry"),
+            "Reproducible",
+        ),
+        (
+            "NuGet packages cache",
+            home.join(".nuget").join("packages"),
+            "Reproducible",
+        ),
+        (
+            "Gradle cache",
+            home.join(".gradle").join("caches"),
+            "Reproducible",
+        ),
+        (
+            "HuggingFace Hub cache",
+            home.join(".cache").join("huggingface"),
+            "Reproducible (Large AI Models)",
+        ),
+        (
+            "Ollama models",
+            home.join(".ollama").join("models"),
+            "Reproducible (Large AI Models)",
+        ),
+        (
+            "PyTorch cache",
+            home.join(".cache").join("torch"),
+            "Reproducible",
+        ),
+        (
+            "Playwright browsers",
+            home.join("AppData").join("Local").join("ms-playwright"),
+            "Reproducible",
+        ),
+    ];
+    let mut caches: Vec<Value> = Vec::new();
+    let mut total_cache_bytes = 0u64;
+    for (name, path, repro) in cache_specs {
+        if path.exists() {
+            let sz = dir_size_bytes_capped(&path, 25000);
+            total_cache_bytes += sz;
+            caches.push(json!({
+                "name": name,
+                "path": path.to_string_lossy().to_string(),
+                "size_bytes": sz,
+                "size_mb": fmt_mb(sz),
+                "size_gb": fmt_gb(sz),
+                "reproducibility": repro,
+            }));
+        }
+    }
+    caches.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+
+    let local_app_data = env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Local"));
+    let (docker_vhdx, wsl_vhdx) = detect_docker_and_wsl_vhdx(&local_app_data);
+    let docker_vhdx_bytes: u64 = docker_vhdx
+        .iter()
+        .filter_map(|v| v["size_bytes"].as_u64())
+        .sum();
+    let wsl_vhdx_bytes: u64 = wsl_vhdx
+        .iter()
+        .filter_map(|v| v["size_bytes"].as_u64())
+        .sum();
+    let mut all_vhdx: Vec<Value> = Vec::with_capacity(docker_vhdx.len() + wsl_vhdx.len());
+    all_vhdx.extend(docker_vhdx.iter().cloned());
+    all_vhdx.extend(wsl_vhdx.iter().cloned());
+    all_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
+
+    let docker_cli_present = run_cmd_quiet("docker", &["--version"]).is_some();
+    let wsl_cli_present = run_cmd_quiet("wsl", &["--version"]).is_some();
+
+    let dev_out = json!({
+        "generated_at": now,
+        "package_and_model_caches": caches,
+        "total_reproducible_caches_gb": fmt_gb(total_cache_bytes),
+        "docker": {
+            "available": docker_cli_present || !docker_vhdx.is_empty(),
+            "running": false,
+            "summary": [],
+            "vhdx_files": docker_vhdx,
+            "total_vhdx_gb": fmt_gb(docker_vhdx_bytes),
+            "note": "Read-only VHDX disk size inspection (Docker/WSL2 virtual disks)",
+        },
+        "wsl": {
+            "available": wsl_cli_present || !wsl_vhdx.is_empty(),
+            "distros": wsl_vhdx,
+            "total_vhdx_gb": fmt_gb(wsl_vhdx_bytes),
+        },
+        "virtual_disks": {
+            "total_count": all_vhdx.len(),
+            "total_gb": fmt_gb(docker_vhdx_bytes + wsl_vhdx_bytes),
+            "disks": all_vhdx,
+        },
+    });
+    atomic_write_json(&data_dir.join("dev_dependencies.json"), &dev_out)
+        .map_err(|e| format!("Failed to write dev_dependencies.json: {}", e))?;
+
+    on_log(format!(
+        "[RUST] Git & Dev audit complete: {} repos, {} secondary worktrees, {:.2} GB dev caches.",
+        repos.len(),
+        secondary_wts.len(),
+        fmt_gb(total_cache_bytes)
+    ));
+    Ok(())
+}

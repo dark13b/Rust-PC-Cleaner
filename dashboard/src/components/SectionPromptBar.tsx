@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { m, AnimatePresence } from 'framer-motion';
 import {
   Filter, Play, ShieldCheck, Trash2,
   AlertTriangle, CheckCircle2, X, Loader2, Terminal, ShieldAlert,
@@ -8,7 +8,6 @@ import { apiFetch } from '../api';
 import { Lang, PageId, fmtGB, normalizeRiskTier } from '../types';
 import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge, RiskBadge } from './UiPrimitives';
-import { fireConfettiBurst, playSpellSound } from './DesignSpells';
 
 function fmtMbOrGb(mb: number): string {
   return mb >= 1024 ? fmtGB(mb / 1024) : `${Number(mb.toFixed(2))} MB`;
@@ -46,7 +45,6 @@ export function SectionPromptBar({
   const runPlan = async (customPrompt?: string) => {
     const q = (customPrompt ?? prompt).trim() || (presets[0] || 'Inspect section live');
     if (customPrompt) setPrompt(customPrompt);
-    playSpellSound('pop');
     setPlanning(true);
     setExecResult(null);
     try {
@@ -121,7 +119,6 @@ export function SectionPromptBar({
       const data = await r.json();
       setExecResult(data);
       if (data.succeeded > 0) {
-        fireConfettiBurst();
         onToast(t('prompt.executedToast', { count: data.succeeded, mb: data.freed_mb ?? 0 }));
         onExecuted();
       }
@@ -196,7 +193,7 @@ export function SectionPromptBar({
       {/* Live Dry-Run Plan Preview & Safe Execution Panel */}
       <AnimatePresence>
         {plan && (
-          <motion.div
+          <m.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
@@ -318,7 +315,7 @@ export function SectionPromptBar({
 
               {(plan.items || []).length > 0 && (
                 <div className="max-h-64 overflow-y-auto space-y-1.5 pe-1">
-                  {plan.items.slice(0, 50).map((it: any) => {
+                  {plan.items.map((it: any) => {
                     const isInfo = it.kind === 'info';
                     const blocked = !!it.blocked_reason;
                     const checked = !!selectedIds[it.id];
@@ -397,7 +394,7 @@ export function SectionPromptBar({
                 </div>
               )}
             </div>
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </section>

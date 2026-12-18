@@ -1,0 +1,621 @@
+use super::EXIT_USAGE;
+use std::path::PathBuf;
+
+// ============================================================================
+// CLI Command Parsing
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CliCommand {
+    Scan {
+        category: String,
+        simple: bool,
+    },
+    Plan {
+        section: String,
+        filter: String,
+        min_age_days: Option<u64>,
+    },
+    Clean {
+        plan_id: String,
+        item_ids: Vec<String>,
+        apply: bool,
+        dry_run_explicit: bool,
+    },
+    CleanersScan {
+        category: Option<String>,
+        min_age_days: Option<u64>,
+    },
+    CleanersPlan {
+        category: Option<String>,
+        min_age_days: Option<u64>,
+    },
+    Completions {
+        shell: String,
+    },
+    History {
+        limit: Option<usize>,
+    },
+    Restore {
+        last: bool,
+        session_id: Option<String>,
+    },
+    Status,
+    Selftest,
+    Mcp,
+    RulesVerify {
+        file: PathBuf,
+    },
+    Help,
+    Version,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedCli {
+    pub command: CliCommand,
+    pub json: bool,
+    pub portable: bool,
+    pub data_dir_override: Option<PathBuf>,
+}
+
+/// Returns `true` if `args` (excluding `argv[0]`) starts with a CLI subcommand or CLI help/version flag.
+/// Server-mode flags (`--port`, `--no-browser`, `--portable`, `--bench`) return `false`.
+pub fn is_cli_invocation(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--portable" | "--json" => {
+                i += 1;
+            }
+            "--data-dir" => {
+                i += 2;
+            }
+            "scan" | "plan" | "clean" | "cleaners" | "completions" | "history" | "restore"
+            | "status" | "selftest" | "mcp" | "rules" | "help" | "-h" | "--help" | "-V"
+            | "--version" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, String, bool)> {
+    let json_flag = args.iter().any(|a| a == "--json");
+    let mut portable = false;
+    let mut data_dir_override: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                i += 1;
+            }
+            "--portable" => {
+                portable = true;
+                i += 1;
+            }
+            "--data-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        "Flag --data-dir requires a path value".to_string(),
+                        json_flag,
+                    ));
+                };
+                data_dir_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                rest.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(subcmd) = rest.first().map(String::as_str) else {
+        return Ok(ParsedCli {
+            command: CliCommand::Help,
+            json: json_flag,
+            portable,
+            data_dir_override,
+        });
+    };
+
+    let sub_args = &rest[1..];
+    let command = match subcmd {
+        "help" | "-h" | "--help" => CliCommand::Help,
+        "-V" | "--version" => CliCommand::Version,
+        "status" => {
+            if !sub_args.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!("Unexpected argument '{}' for `atlas status`", sub_args[0]),
+                    json_flag,
+                ));
+            }
+            CliCommand::Status
+        }
+        "selftest" => {
+            if !sub_args.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!("Unexpected argument '{}' for `atlas selftest`", sub_args[0]),
+                    json_flag,
+                ));
+            }
+            CliCommand::Selftest
+        }
+        "mcp" => {
+            if !sub_args.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!("Unexpected argument '{}' for `atlas mcp`", sub_args[0]),
+                    json_flag,
+                ));
+            }
+            CliCommand::Mcp
+        }
+        "scan" => {
+            let mut category = "storage".to_string();
+            let mut simple = false;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--simple" => {
+                        simple = true;
+                        j += 1;
+                    }
+                    "--category" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --category requires a value (storage|system|git|software|classify|all)".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        category = val.to_lowercase();
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas scan`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if !matches!(
+                category.as_str(),
+                "storage" | "system" | "git" | "software" | "classify" | "all"
+            ) {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unknown scan category '{}'. Expected: storage, system, git, software, classify, all",
+                        category
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Scan { category, simple }
+        }
+        "plan" => {
+            let mut min_age_days: Option<u64> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--min-age" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --min-age requires a non-negative integer number of days"
+                                    .to_string(),
+                                json_flag,
+                            ));
+                        };
+                        let days = val.parse::<u64>().map_err(|_| {
+                            (
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                format!("Invalid --min-age value '{}'", val),
+                                json_flag,
+                            )
+                        })?;
+                        min_age_days = Some(days);
+                        j += 2;
+                    }
+                    other => {
+                        positional.push(other.to_string());
+                        j += 1;
+                    }
+                }
+            }
+            if positional.len() < 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas plan <section> \"<filter>\" [--min-age <days>] [--json]"
+                        .to_string(),
+                    json_flag,
+                ));
+            }
+            let section = positional[0].trim().to_lowercase();
+            let filter = positional[1..].join(" ");
+            if section.is_empty() || filter.trim().is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Both <section> and \"<filter>\" must be non-empty".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::Plan {
+                section,
+                filter,
+                min_age_days,
+            }
+        }
+        "cleaners" => {
+            let Some(action) = sub_args.first().map(|s| s.to_lowercase()) else {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]".to_string(),
+                    json_flag,
+                ));
+            };
+            let mut category: Option<String> = None;
+            let mut min_age_days: Option<u64> = None;
+            let mut j = 1usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--category" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --category requires a cleaner category name".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        category = Some(val.trim().to_lowercase());
+                        j += 2;
+                    }
+                    "--min-age" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --min-age requires a non-negative integer number of days"
+                                    .to_string(),
+                                json_flag,
+                            ));
+                        };
+                        let days = val.parse::<u64>().map_err(|_| {
+                            (
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                format!("Invalid --min-age value '{}'", val),
+                                json_flag,
+                            )
+                        })?;
+                        min_age_days = Some(days);
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas cleaners`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            match action.as_str() {
+                "scan" => CliCommand::CleanersScan {
+                    category,
+                    min_age_days,
+                },
+                "plan" => CliCommand::CleanersPlan {
+                    category,
+                    min_age_days,
+                },
+                other => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!(
+                            "Unknown cleaners subcommand '{}'. Expected: scan, plan",
+                            other
+                        ),
+                        json_flag,
+                    ));
+                }
+            }
+        }
+        "completions" => {
+            if sub_args.len() != 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas completions <powershell|bash|zsh|fish>".to_string(),
+                    json_flag,
+                ));
+            }
+            let shell = sub_args[0].trim().to_lowercase();
+            if !matches!(shell.as_str(), "powershell" | "bash" | "zsh" | "fish") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported shell '{}'. Expected: powershell, bash, zsh, fish",
+                        shell
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Completions { shell }
+        }
+        "clean" => {
+            let mut plan_id: Option<String> = None;
+            let mut item_ids: Vec<String> = Vec::new();
+            let mut apply = false;
+            let mut dry_run_explicit = false;
+
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--plan" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --plan requires a plan ID".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        plan_id = Some(val.trim().to_string());
+                        j += 2;
+                    }
+                    "--items" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --items requires one or more comma-separated item IDs"
+                                    .to_string(),
+                                json_flag,
+                            ));
+                        };
+                        for part in val.split(',') {
+                            let id = part.trim();
+                            if !id.is_empty() {
+                                item_ids.push(id.to_string());
+                            }
+                        }
+                        j += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run_explicit = true;
+                        j += 1;
+                    }
+                    "--apply" => {
+                        apply = true;
+                        j += 1;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas clean`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+
+            if dry_run_explicit && apply {
+                return Err((
+                    EXIT_USAGE,
+                    "CONFLICTING_FLAGS",
+                    "Cannot pass both --dry-run and --apply together".to_string(),
+                    json_flag,
+                ));
+            }
+            let Some(plan_id) = plan_id.filter(|s| !s.is_empty()) else {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas clean --plan <id> --items <ids> [--dry-run | --apply] [--json]"
+                        .to_string(),
+                    json_flag,
+                ));
+            };
+            if item_ids.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Flag --items must specify at least one item ID".to_string(),
+                    json_flag,
+                ));
+            }
+
+            CliCommand::Clean {
+                plan_id,
+                item_ids,
+                apply,
+                dry_run_explicit,
+            }
+        }
+        "history" => {
+            let mut limit: Option<usize> = None;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--limit" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --limit requires a positive integer".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        let parsed = val.parse::<usize>().map_err(|_| {
+                            (
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                format!("Invalid --limit value '{}'", val),
+                                json_flag,
+                            )
+                        })?;
+                        limit = Some(parsed);
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas history`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            CliCommand::History { limit }
+        }
+        "restore" => {
+            let mut last = false;
+            let mut session_id: Option<String> = None;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--last" => {
+                        last = true;
+                        j += 1;
+                    }
+                    "--session" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --session requires a session ID".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        session_id = Some(val.trim().to_string());
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas restore`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if last && session_id.is_some() {
+                return Err((
+                    EXIT_USAGE,
+                    "CONFLICTING_FLAGS",
+                    "Specify either --last or --session <id>, not both".to_string(),
+                    json_flag,
+                ));
+            }
+            if !last && session_id.as_deref().unwrap_or("").is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas restore (--last | --session <id>) [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::Restore { last, session_id }
+        }
+        "rules" => {
+            let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+            if sub != "verify" || sub_args.len() < 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::RulesVerify {
+                file: PathBuf::from(&sub_args[1]),
+            }
+        }
+        other => {
+            return Err((
+                EXIT_USAGE,
+                "UNKNOWN_COMMAND",
+                format!(
+                    "Unknown subcommand '{}'. Run `atlas --help` for usage.",
+                    other
+                ),
+                json_flag,
+            ));
+        }
+    };
+
+    Ok(ParsedCli {
+        command,
+        json: json_flag,
+        portable,
+        data_dir_override,
+    })
+}
+
+pub fn usage_text() -> String {
+    format!(
+        "ATLAS v{} — Local-first Windows PC Auditor & Safe Cleaner\n\
+\n\
+SERVER MODE (default when no subcommand is given):\n\
+  atlas [--port <PORT>] [--no-browser] [--portable]\n\
+  atlas --bench <DRIVE>\n\
+\n\
+CLI SUBCOMMANDS:\n\
+  atlas scan [--category <storage|system|git|software|classify|all>] [--json]\n\
+  atlas plan <section> \"<filter>\" [--min-age <days>] [--json]\n\
+  atlas clean --plan <id> --items <id1,id2> [--dry-run | --apply] [--json]\n\
+      (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
+  atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
+  atlas completions <powershell|bash|zsh|fish>\n\
+  atlas history [--limit <N>] [--json]\n\
+  atlas restore (--last | --session <id>) [--json]\n\
+  atlas status [--json]\n\
+  atlas selftest [--json]\n\
+  atlas mcp\n\
+      (Read-only JSON-RPC 2.0 MCP server over stdio; never deletes files)\n\
+\n\
+GLOBAL FLAGS:\n\
+  --json             Emit structured JSON envelope {{ok, data, error}}\n\
+  --portable         Use <exe_dir>/atlas-data\n\
+  --data-dir <PATH>  Override ATLAS data directory\n\
+\n\
+EXIT CODES:\n\
+  0  Success\n\
+  1  Runtime / execution error\n\
+  2  Invalid arguments / usage error\n\
+  3  Not found or expired (plan, session, dataset)\n\
+  4  Blocked by safety policy or forged item ID\n\
+  5  Partial execution failure",
+        env!("CARGO_PKG_VERSION")
+    )
+}

@@ -1,11 +1,85 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X, FolderOpen, Copy, Check, Trash2, AlertTriangle, CheckCircle2,
   Folder, File, ArrowUp, RefreshCw, ShieldAlert,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
+import { CleanupPlan, copyToClipboard, fmtGB, fmtTime, isEligibleRecycleItem, openLocalFolder, parseCleanupPlan } from '../types';
 import { useI18n } from '../i18n';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+/**
+ * Traps Tab/Shift+Tab keyboard focus inside an open modal/drawer, closes on Escape,
+ * and restores focus to the triggering element on close (#37).
+ */
+export function useModalFocusTrap(
+  active: boolean,
+  containerRef: React.RefObject<HTMLElement | null>,
+  onEscape?: () => void
+) {
+  useEffect(() => {
+    if (!active) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const container = containerRef.current;
+
+    const focusables = () =>
+      container
+        ? Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+            (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true'
+          )
+        : [];
+
+    // Move focus into the dialog on open
+    const initial = focusables();
+    if (initial.length > 0) {
+      initial[0].focus();
+    } else if (container) {
+      container.focus();
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onEscape?.();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const list = focusables();
+      if (list.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !container?.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (document.activeElement === last || !container?.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocus && typeof previousFocus.focus === 'function' && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, [active, containerRef, onEscape]);
+}
 
 export function InspectorDrawer({
   path,
@@ -22,6 +96,7 @@ export function InspectorDrawer({
   const [info, setInfo] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const load = async (target: string) => {
     setLoading(true);
@@ -43,14 +118,7 @@ export function InspectorDrawer({
     if (path) load(path);
   }, [path]);
 
-  useEffect(() => {
-    if (!path) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [path, onClose]);
+  useModalFocusTrap(!!path, dialogRef, onClose);
 
   if (!path) return null;
 
@@ -63,6 +131,8 @@ export function InspectorDrawer({
       aria-labelledby="inspector-drawer-title"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="w-full max-w-lg bg-white h-full shadow-2xl border-s border-slate-200 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -228,48 +298,65 @@ export function InspectorDrawer({
 export function RecycleConfirmModal({
   paths,
   groupHash,
+  duplicateOnly,
   onCancel,
   onDone,
 }: {
   paths: string[] | null;
   groupHash?: string | null;
+  duplicateOnly?: boolean;
   onCancel: () => void;
   onDone: (result: any) => void;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
+  const [preview, setPreview] = useState<{ request: string; plan?: CleanupPlan; error?: string } | null>(null);
+  const executing = useRef(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const request = paths?.length ? JSON.stringify({ paths, group_hash: groupHash, duplicate_only: duplicateOnly }) : '';
+  const currentPreview = preview?.request === request ? preview : null;
+  const eligibleItems = currentPreview?.plan?.items.filter(isEligibleRecycleItem) ?? [];
 
   useEffect(() => {
-    if (!paths || paths.length === 0) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [paths, busy, onCancel]);
+    setResult(null);
+    setPreview(null);
+    if (!request) return;
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch('/api/recycle/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: request,
+          signal: abort.signal,
+        });
+        const plan = parseCleanupPlan(await response.json());
+        if (!response.ok) throw new Error(t('prompt.execError'));
+        if (!abort.signal.aborted) setPreview({ request, plan });
+      } catch (error) {
+        if (!abort.signal.aborted) setPreview({ request, error: error instanceof Error ? error.message : String(error) });
+      }
+    })();
+    return () => abort.abort();
+  }, [request, t]);
+
+  useModalFocusTrap(!!paths && paths.length > 0, dialogRef, () => {
+    if (!busy) onCancel();
+  });
 
   if (!paths || paths.length === 0) return null;
 
   const execute = async () => {
+    if (!currentPreview?.plan || !eligibleItems.length || executing.current) return;
+    executing.current = true;
     setBusy(true);
     try {
-      let body: Record<string, any>;
-      if (groupHash) {
-        body = { confirmed: true, group_hash: groupHash, paths };
-      } else {
-        const planResp = await apiFetch('/api/recycle/plan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paths }),
-        });
-        const planData = await planResp.json();
-        if (!planResp.ok || !planData.plan_id) {
-          throw new Error(planData.error || t('prompt.execError'));
-        }
-        const itemIds = (planData.items || []).map((it: any) => it.id);
-        body = { confirmed: true, plan_id: planData.plan_id, item_ids: itemIds };
-      }
+      const body = {
+        confirmed: true,
+        plan_id: currentPreview.plan.plan_id,
+        item_ids: eligibleItems.map((item) => item.id),
+      };
 
       const r = await apiFetch('/api/recycle', {
         method: 'POST',
@@ -278,10 +365,11 @@ export function RecycleConfirmModal({
       });
       const data = await r.json();
       setResult(data);
-      onDone(data);
+      if (r.ok && !data.error) onDone(data);
     } catch (e: any) {
       setResult({ error: e.message || t('prompt.execError') });
     } finally {
+      executing.current = false;
       setBusy(false);
     }
   };
@@ -304,7 +392,7 @@ export function RecycleConfirmModal({
       aria-modal="true"
       aria-labelledby="recycle-modal-title"
     >
-      <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+      <div ref={dialogRef} tabIndex={-1} className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
         <div className="flex items-start gap-3">
           <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600 shrink-0">
             <ShieldAlert className="h-5 w-5" aria-hidden="true" />
@@ -316,9 +404,14 @@ export function RecycleConfirmModal({
         </div>
 
         <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-1">
-          {paths.map((p) => (
-            <div key={p} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">• {p}</div>
+          {currentPreview?.plan?.items.map((item) => (
+            <div key={item.id} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">
+              {item.target}
+              {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || 'Unavailable'}</span>}
+            </div>
           ))}
+          {!currentPreview && <div role="status">Preparing cleanup preview…</div>}
+          {currentPreview?.error && <div role="alert" className="text-rose-700">{currentPreview.error}</div>}
         </div>
 
         {result && (
@@ -365,12 +458,12 @@ export function RecycleConfirmModal({
           {!result && (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || eligibleItems.length === 0}
               onClick={execute}
               className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}
-              {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: paths.length })}
+              {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: eligibleItems.length })}
             </button>
           )}
         </div>

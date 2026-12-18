@@ -1,0 +1,276 @@
+use super::routes_actions::{resolve_approval_from_store, ExecutePlanRequest};
+use super::AppState;
+use crate::action::{execute_approved_selection, PlanRoute};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[derive(Deserialize)]
+pub(super) struct CleanersScanQuery {
+    category: Option<String>,
+    min_age_days: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CleanersPlanRequest {
+    category: Option<String>,
+    min_age_days: Option<u64>,
+    #[serde(default)]
+    scan_roots: Vec<String>,
+    selected_candidate_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CompressPreviewRequest {
+    path: String,
+    min_age_days: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CompressUndoRequest {
+    confirmed: Option<bool>,
+    path: String,
+}
+
+pub(super) async fn api_cleaners_scan(
+    Query(query): Query<CleanersScanQuery>,
+) -> (StatusCode, Json<Value>) {
+    let opts = crate::cleaners::CleanerOptions {
+        min_age_days: query.min_age_days,
+        scan_roots: Vec::new(),
+    };
+    let cat = query.category;
+    let report =
+        tokio::task::spawn_blocking(move || crate::cleaners::scan_cleaners(cat.as_deref(), &opts))
+            .await;
+    match report {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Cleaners scan failed"})),
+        ),
+    }
+}
+
+pub(super) async fn api_cleaners_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CleanersPlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    let opts = crate::cleaners::CleanerOptions {
+        min_age_days: req.min_age_days,
+        scan_roots: req
+            .scan_roots
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    };
+    let cat = req.category;
+    let selected = req.selected_candidate_ids;
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (mut stored, mut body) =
+            crate::cleaners::build_cleaner_plan(cat.as_deref(), &opts, Some(&data_dir))?;
+        if let Some(selected) = selected {
+            let ids: std::collections::HashSet<_> = selected.iter().collect();
+            if ids.is_empty() || ids.len() != selected.len() {
+                return Err("Send a nonempty selection of unique cleaner candidate IDs".to_string());
+            }
+            stored.items.retain(|item| ids.contains(&item.id));
+            let returned: std::collections::HashSet<_> =
+                stored.items.iter().map(|item| &item.id).collect();
+            if returned != ids || returned.len() != stored.items.len() {
+                return Err(
+                    "Cleaner selection changed since the scan; scan again before reviewing"
+                        .to_string(),
+                );
+            }
+            let actionable = stored
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind.as_str(), "recycle_file" | "recycle_dir")
+                        && item.exists_live
+                        && item.blocked_reason.is_none()
+                        && !item.excluded_by_rule
+                })
+                .count();
+            body = json!({
+                "plan_id": stored.plan_id,
+                "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
+                "executable_count": actionable,
+                "blocked_protected_count": stored.items.len() - actionable,
+                "items": stored.items,
+            });
+        }
+        Ok::<_, String>((stored, body))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((stored, body))) => {
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+            (StatusCode::OK, Json(body))
+        }
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to build cleaner plan"})),
+        ),
+    }
+}
+
+pub(super) async fn api_cleaners_compress_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressPreviewRequest>,
+) -> (StatusCode, Json<Value>) {
+    let min_age = req
+        .min_age_days
+        .unwrap_or(crate::cleaners::compress::DEFAULT_COMPRESS_MIN_AGE_DAYS);
+    let path_str = req.path.trim().to_string();
+    if path_str.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing folder path"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cleaners::compress::preview_compress(Path::new(&path_str), min_age, Some(&data_dir))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(preview)) => {
+            let plan_id = crate::action::generate_plan_id();
+            let item = crate::action::PlannedItem {
+                id: "CMP-1".to_string(),
+                kind: "compress_folder".to_string(),
+                label: Path::new(&preview.canonical_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| preview.canonical_path.clone()),
+                target: preview.canonical_path.clone(),
+                size_mb: preview.estimated_saved_mb,
+                reason: format!(
+                    "NTFS LZX compression via `{}` (reversible, zero data loss)",
+                    preview.command_preview
+                ),
+                risk: "safe".to_string(),
+                category: "compress:ntfs_lzx".to_string(),
+                excluded_by_rule: false,
+                exists_live: true,
+                blocked_reason: None,
+                snapshot_size_bytes: None,
+                snapshot_mtime_secs: None,
+                duplicate_proof: None,
+            };
+            let stored = crate::action::StoredPlan::new(
+                plan_id.clone(),
+                "cleaners:compress".to_string(),
+                format!("compress {}", preview.canonical_path),
+                vec![item.clone()],
+                &crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir)),
+            );
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stored);
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "plan_id": plan_id,
+                    "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
+                    "item_id": item.id,
+                    "preview": preview,
+                })),
+            )
+        }
+        Ok(Err(reason)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": reason.message,
+                "block_code": reason.code,
+            })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Compression preview failed"})),
+        ),
+    }
+}
+
+pub(super) async fn api_cleaners_compress_execute(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExecutePlanRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+    let approval =
+        match resolve_approval_from_store(&state, &req.plan_id, &req.item_ids, PlanRoute::Compress)
+        {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let res = tokio::task::spawn_blocking(move || execute_approved_selection(approval))
+        .await
+        .unwrap_or_else(|_| json!({"error": "Compression execution failed"}));
+
+    (StatusCode::OK, Json(res))
+}
+
+pub(super) async fn api_cleaners_compress_undo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressUndoRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.confirmed != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Explicit user confirmation required"})),
+        );
+    }
+    let path_str = req.path.trim().to_string();
+    if path_str.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing folder path"})),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cleaners::compress::undo_compress(Path::new(&path_str), Some(&data_dir))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(out)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": true}))),
+        ),
+        Ok(Err(reason)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": reason.message,
+                "block_code": reason.code,
+            })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Decompression failed"})),
+        ),
+    }
+}

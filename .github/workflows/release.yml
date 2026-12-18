@@ -13,19 +13,38 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-and-publish:
+    needs: verify
     name: Build, Checksum & Publish Windows x64 Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify that the selected release tag points to the tested commit
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.-]+)?$') { throw 'Invalid release tag' }
+          git fetch --no-tags origin "refs/tags/$($env:RELEASE_TAG)"
+          if ($LASTEXITCODE) { throw 'Release tag unavailable' }
+          $tagCommit = git rev-parse --verify 'FETCH_HEAD^{commit}'
+          if ($LASTEXITCODE -or $tagCommit -ne $env:GITHUB_SHA) { throw 'Tag differs from reviewed commit' }
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
@@ -34,11 +53,16 @@ jobs:
         shell: pwsh
         run: |
           npm ci
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
           npm run build
-          npm run test:a11y
+          if ($LASTEXITCODE) { throw 'Dashboard build failed' }
+          npm test
+          if ($LASTEXITCODE) { throw 'Dashboard tests failed' }
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -49,8 +73,10 @@ jobs:
         working-directory: rust-scanner
         shell: pwsh
         run: |
-          cargo test
-          cargo build --release --bin atlas
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'Scanner tests failed' }
+          cargo build --locked --release --bin atlas
+          if ($LASTEXITCODE) { throw 'Release build failed' }
 
       - name: Stage release binary
         shell: pwsh
@@ -58,13 +84,62 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item rust-scanner/target/release/atlas.exe dist/atlas-windows-x64.exe
 
-      - name: Optional Authenticode code signing
-        if: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+      - name: Check SignPath configuration
+        id: signpath-config
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $enabled = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID))
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload unsigned binary for SignPath
+        id: upload-unsigned
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-unsigned-windows-x64
+          path: dist/atlas-windows-x64.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign binary via SignPath Foundation (OSS Authenticode)
+        if: steps.signpath-config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'atlas' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Install and verify SignPath-signed binary
+        if: steps.signpath-config.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path dist-signed -Filter '*.exe' -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "No signed .exe found in dist-signed" }
+          Copy-Item -Force $signed.FullName dist/atlas-windows-x64.exe
+          $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') {
+            throw "SignPath Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+          }
+
+      - name: Optional Authenticode code signing (PFX fallback)
+        if: steps.signpath-config.outputs.enabled != 'true'
         shell: pwsh
         env:
           CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64) -or [string]::IsNullOrWhiteSpace($env:CERT_PASS)) {
+            Write-Host "Skipping local PFX Authenticode signing (signing secrets not configured)."
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "atlas-signing.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_B64))
           try {
@@ -78,17 +153,91 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
             & $signtool verify /pa /v dist/atlas-windows-x64.exe
             if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+            $sig = Get-AuthenticodeSignature dist/atlas-windows-x64.exe
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
           }
 
       - name: Generate SHA256SUMS.txt
+        id: checksum
         shell: pwsh
         run: |
           $hash = (Get-FileHash -Path dist/atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
           $line = "$hash  atlas-windows-x64.exe`n"
           [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $line, (New-Object System.Text.UTF8Encoding($false)))
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Content dist/SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/atlas-windows-x64.exe
+
+      - name: Prepare WinGet & Scoop manifests for release
+        id: packaging
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_SHA256: ${{ steps.checksum.outputs.sha256 }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $shaLower = $env:RELEASE_SHA256.ToLower()
+          $shaUpper = $env:RELEASE_SHA256.ToUpper()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/atlas-windows-x64.exe"
+
+          # Generate updated Scoop manifest
+          $scoopOutDir = "dist/packaging/scoop"
+          New-Item -ItemType Directory -Force -Path $scoopOutDir | Out-Null
+          $scoop = Get-Content packaging/scoop/atlas.json -Raw | ConvertFrom-Json
+          $scoop.version = $version
+          $scoop.architecture.'64bit'.url = $url
+          $scoop.architecture.'64bit'.hash = $shaLower
+          $scoop | ConvertTo-Json -Depth 10 | Set-Content -Path "$scoopOutDir/atlas.json" -Encoding utf8
+
+          # Generate updated WinGet manifests from latest template in repo
+          $templateDir = Get-ChildItem packaging/winget/manifests/d/dark13b/ATLAS -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $wingetOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS/$version"
+          New-Item -ItemType Directory -Force -Path $wingetOutDir | Out-Null
+          foreach ($file in Get-ChildItem $templateDir -Filter '*.yaml') {
+            $content = Get-Content $file.FullName -Raw
+            $content = $content -replace 'PackageVersion:\s*\S+', "PackageVersion: $version"
+            $content = $content -replace 'InstallerUrl:\s*\S+', "InstallerUrl: $url"
+            $content = $content -replace 'InstallerSha256:\s*[0-9a-fA-F]{64}', "InstallerSha256: $shaUpper"
+            $content = $content -replace 'ReleaseNotesUrl:\s*\S+', "ReleaseNotesUrl: https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$($env:RELEASE_TAG)"
+            $content = $content -replace '# Created for ATLAS \(Rust-PC-Cleaner\) v\S+', "# Created for ATLAS (Rust-PC-Cleaner) $($env:RELEASE_TAG)"
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $wingetOutDir).Path $file.Name), $content, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
+          $saved = Get-Content "$scoopOutDir/atlas.json" -Raw | ConvertFrom-Json
+          if ($saved.architecture.'64bit'.hash -cne $shaLower -or $saved.architecture.'64bit'.url -cne $url) { throw 'Invalid Scoop artifact' }
+          $installers = @(Get-ChildItem -LiteralPath $wingetOutDir -Filter '*.installer.yaml')
+          if ($installers.Count -ne 1) { throw 'Expected one installer manifest' }
+          $manifest = Get-Content -LiteralPath $installers[0].FullName -Raw
+          if (!$manifest.Contains($shaUpper) -or !$manifest.Contains($url)) { throw 'Invalid WinGet artifact' }
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $wingetOutDir
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed with exit code $LASTEXITCODE" }
+          }
+
+          $wingetEnabled = -not [string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)
+          $scoopEnabled = (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_REPO))
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "winget_enabled=$($wingetEnabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "scoop_enabled=$($scoopEnabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload prepared WinGet & Scoop manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-manifests-${{ steps.packaging.outputs.version }}
+          path: dist/packaging
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -98,3 +247,43 @@ jobs:
           files: |
             dist/atlas-windows-x64.exe
             dist/SHA256SUMS.txt
+
+      - name: Publish updated manifest to winget-pkgs
+        if: steps.packaging.outputs.winget_enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: dark13b.ATLAS
+          version: ${{ steps.packaging.outputs.version }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Push updated manifest to Scoop bucket
+        if: steps.packaging.outputs.scoop_enabled == 'true'
+        shell: pwsh
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+          RELEASE_VERSION: ${{ steps.packaging.outputs.version }}
+        run: |
+          $bucketDir = Join-Path $env:RUNNER_TEMP "scoop-bucket"
+          try {
+            git clone "https://x-access-token:$($env:SCOOP_BUCKET_TOKEN)@github.com/$($env:SCOOP_BUCKET_REPO).git" $bucketDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
+            New-Item -ItemType Directory -Force -Path (Join-Path $bucketDir "bucket") | Out-Null
+            Copy-Item -Force dist/packaging/scoop/atlas.json (Join-Path $bucketDir "bucket/atlas.json")
+            Push-Location $bucketDir
+            try {
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add bucket/atlas.json
+              if ((git status --porcelain).Length -gt 0) {
+                git commit -m "atlas: update to $($env:RELEASE_VERSION)"
+                if ($LASTEXITCODE -ne 0) { throw "git commit failed with exit code $LASTEXITCODE" }
+                git push
+                if ($LASTEXITCODE -ne 0) { throw "git push failed with exit code $LASTEXITCODE" }
+              }
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $bucketDir
+          }

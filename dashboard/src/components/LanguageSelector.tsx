@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, m } from 'framer-motion';
 import { Check, ChevronDown, Globe } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type Lang, useI18n } from '../i18n';
-import { playSpellSound } from './DesignSpells';
 
 export function LanguageSelector({
   variant = 'compact',
@@ -32,7 +31,6 @@ export function LanguageSelector({
   }, [open]);
 
   const handleSelect = (code: Lang) => {
-    playSpellSound('click');
     setLang(code);
     setOpen(false);
   };
@@ -46,7 +44,6 @@ export function LanguageSelector({
         aria-label={t('app.selectLanguage')}
         title={t('app.switchLanguage')}
         onClick={() => {
-          playSpellSound('click');
           setOpen((v) => !v);
         }}
         className={`inline-flex items-center justify-between gap-1.5 rounded-xl border border-[#E5E2DC] bg-white text-xs font-semibold text-slate-700 hover:border-blue-300 hover:bg-slate-50 transition cursor-pointer ${
@@ -65,7 +62,7 @@ export function LanguageSelector({
 
       <AnimatePresence>
         {open && (
-          <motion.ul
+          <m.ul
             role="listbox"
             aria-label={t('app.selectLanguage')}
             initial={{ opacity: 0, y: -6, scale: 0.96 }}
@@ -104,7 +101,7 @@ export function LanguageSelector({
                 </li>
               );
             })}
-          </motion.ul>
+          </m.ul>
         )}
       </AnimatePresence>
     </div>

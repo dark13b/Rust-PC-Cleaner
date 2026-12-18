@@ -4,12 +4,41 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
+  arithmetic:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check TiB arithmetic and confirm the unchecked control fails
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+          python3 verification/size_check.py
+
+  policy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-scanner
+      - run: python verification/agent_evals.py --selftest
+      - run: python verification/check_recovery.py
+      - name: Focused tests without a dashboard build
+        working-directory: rust-scanner
+        run: cargo test --locked --lib --no-default-features -- mcp_guides_match_discovery mcp_compact_duplicates approval_tests bin_fixture
+      - name: Detect seeded regressions in a disposable checkout
+        run: python verification/seeded_mutations.py
+
   dashboard:
     name: Dashboard Build
     runs-on: windows-latest
@@ -23,7 +52,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
@@ -33,8 +62,8 @@ jobs:
       - name: Type-check and build
         run: npm run build
 
-      - name: Accessibility audit (axe-core)
-        run: npm run test:a11y
+      - name: All Vitest suites and locale parity
+        run: npm test
 
       - name: Upload dashboard dist for Rust embed
         uses: actions/upload-artifact@v4
@@ -62,14 +91,60 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-scanner
 
-      - name: Cargo check
-        run: cargo check --all-targets
+      - name: Cargo fmt check
+        run: cargo fmt --all -- --check
 
-      - name: Cargo test
-        run: cargo test --verbose
+      - name: Cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Cargo check
+        run: cargo check --locked --all-targets
+
+      - name: Check NTFS hard links and run Windows tests in a fresh working directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ("atlas-native-" + [guid]::NewGuid().ToString('N'))
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($scratch))
+          if ($drive.DriveFormat -ne 'NTFS') { throw 'ATLAS native tests require NTFS' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $probe = Join-Path $scratch 'probe.txt'
+          [IO.File]::WriteAllText($probe, 'atlas')
+          New-Item -ItemType HardLink -Path (Join-Path $scratch 'link.txt') -Target $probe | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          cargo test --locked --verbose
+      - run: cargo test --locked --example search_bench
+
+  native:
+    name: GPUI desktop
+    runs-on: windows-latest
+    needs: [dashboard]
+    defaults:
+      run:
+        working-directory: desktop-gpui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-gpui
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets

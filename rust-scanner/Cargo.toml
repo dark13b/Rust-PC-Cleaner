@@ -12,6 +12,10 @@ name = "atlas"
 path = "src/bin/atlas.rs"
 
 [[bin]]
+name = "atlas-gui"
+path = "src/bin/atlas_gui.rs"
+
+[[bin]]
 name = "atlas-scanner"
 path = "src/main.rs"
 
@@ -19,43 +23,49 @@ path = "src/main.rs"
 name = "atlas_action"
 path = "src/bin/atlas_action.rs"
 
+[features]
+default = ["dashboard-tests"]
+# Disabling this only affects the library test harness. Shipped binaries still embed the SPA.
+dashboard-tests = []
+
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 blake3 = "1.5"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 dashmap = "6.1"
 futures-core = "0.3"
 getrandom = "0.2"
-lz4_flex = "0.11"
-mime_guess = "2"
-open = "5"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rayon = "1.10"
-rust-embed = "8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-subtle = "2"
-sysinfo = "0.33"
+subtle = { version = "2", default-features = false }
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk", "network", "multithread"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-windows = { version = "0.58", features = [
+windows = { version = "0.57", features = [
     "implement",
     "Win32_Foundation",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
-windows-core = "0.58"
-windows-sys = { version = "0.59", features = [
+windows-core = "0.57"
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.55"
 
 [dev-dependencies]
 http-body-util = "0.1"
@@ -65,3 +75,4 @@ tower = { version = "0.5", features = ["util"] }
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = true

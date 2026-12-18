@@ -1,13 +1,13 @@
 # ATLAS (Rust-PC-Cleaner)
 
-> Local-first Windows PC auditor and safe cleaner with embedded dashboard, JSON CLI, and read-only stdio MCP server.
+> Local-first Windows PC auditor and safe cleaner with embedded dashboard, JSON CLI, and inspection and planning MCP server.
 
 ## Core Safety Rules
 
-- Recycle Bin only: ATLAS never permanently deletes user files. If Windows cannot recycle an item, ATLAS aborts and reports the reason.
+- Ordinary cleanup uses the Recycle Bin. Exceptional opt-in permanent or device operations are outside the agent workflow. If Windows cannot recycle an item, ATLAS aborts and reports the reason.
 - Two-step confirmation: cleanup always requires generating a 15-minute plan (`plan_id`), then explicit human confirmation of specific `item_id`s.
 - Dry-run default: `atlas clean --plan <id> --items <ids>` is dry-run by default; `--apply` is required to move items to the Recycle Bin.
-- Read-only MCP: `atlas mcp` exposes only 5 read-only tools (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`) and has NO execute/delete/restore tool.
+- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 - Protected data: Windows/system roots, drive roots, profile roots, CAD/BIM/creative masters (`.rvt`, `.dwg`, `.ifc`, `.blend`, `.psd`, etc.), dirty git worktrees, and AI-agent folders (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.continue`) are blocked.
 
 ## Recommended Agent Flow (Dry-Run -> Human Confirm)

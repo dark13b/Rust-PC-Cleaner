@@ -1,0 +1,679 @@
+use super::commands::filter_plan_items_by_min_age;
+use super::*;
+use crate::action::{PlannedItem, StoredPlan};
+use crate::paths::{atomic_write_json, ensure_data_dirs};
+use serde_json::json;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|v| v.to_string()).collect()
+}
+
+#[test]
+fn json_envelope_shape_ok_and_error() {
+    let ok = CliEnvelope::ok(json!({"count": 3}));
+    let ok_val = serde_json::to_value(&ok).expect("serialize ok");
+    assert_eq!(ok_val["ok"], json!(true));
+    assert_eq!(ok_val["data"], json!({"count": 3}));
+    assert!(ok_val.get("error").is_some());
+    assert!(ok_val["error"].is_null());
+
+    let err = CliEnvelope::err("PLAN_NOT_FOUND", "Plan expired");
+    let err_val = serde_json::to_value(&err).expect("serialize err");
+    assert_eq!(err_val["ok"], json!(false));
+    assert!(err_val.get("data").is_some());
+    assert!(err_val["data"].is_null());
+    assert_eq!(err_val["error"]["code"], json!("PLAN_NOT_FOUND"));
+    assert_eq!(err_val["error"]["message"], json!("Plan expired"));
+}
+
+#[test]
+fn cli_subcommand_parsing_all_commands() {
+    assert!(!is_cli_invocation(&s(&[])));
+    assert!(!is_cli_invocation(&s(&["--no-browser", "--port", "8742"])));
+    assert!(!is_cli_invocation(&s(&["--bench", "C:\\"])));
+    assert!(is_cli_invocation(&s(&["scan", "--json"])));
+    assert!(is_cli_invocation(&s(&["--json", "status"])));
+    assert!(is_cli_invocation(&s(&["mcp"])));
+
+    let scan = parse_cli_args(&s(&["scan", "--json"])).expect("parse scan");
+    assert_eq!(
+        scan.command,
+        CliCommand::Scan {
+            category: "storage".to_string(),
+            simple: false,
+        }
+    );
+    assert!(scan.json);
+
+    let plan = parse_cli_args(&s(&["plan", "duplicates", "older than 30 days", "--json"]))
+        .expect("parse plan");
+    assert_eq!(
+        plan.command,
+        CliCommand::Plan {
+            section: "duplicates".to_string(),
+            filter: "older than 30 days".to_string(),
+            min_age_days: None,
+        }
+    );
+    assert!(plan.json);
+
+    let plan_age = parse_cli_args(&s(&["plan", "storage", "large files", "--min-age", "45"]))
+        .expect("parse plan --min-age");
+    assert_eq!(
+        plan_age.command,
+        CliCommand::Plan {
+            section: "storage".to_string(),
+            filter: "large files".to_string(),
+            min_age_days: Some(45),
+        }
+    );
+
+    let cleaners_scan = parse_cli_args(&s(&[
+        "cleaners",
+        "scan",
+        "--category",
+        "packages",
+        "--min-age",
+        "14",
+        "--json",
+    ]))
+    .expect("parse cleaners scan");
+    assert_eq!(
+        cleaners_scan.command,
+        CliCommand::CleanersScan {
+            category: Some("packages".to_string()),
+            min_age_days: Some(14),
+        }
+    );
+    assert!(cleaners_scan.json);
+
+    let cleaners_plan = parse_cli_args(&s(&["cleaners", "plan", "--category", "pro_apps"]))
+        .expect("parse cleaners plan");
+    assert_eq!(
+        cleaners_plan.command,
+        CliCommand::CleanersPlan {
+            category: Some("pro_apps".to_string()),
+            min_age_days: None,
+        }
+    );
+
+    let comp = parse_cli_args(&s(&["completions", "powershell"])).expect("parse completions");
+    assert_eq!(
+        comp.command,
+        CliCommand::Completions {
+            shell: "powershell".to_string()
+        }
+    );
+
+    let clean_dry = parse_cli_args(&s(&[
+        "clean",
+        "--plan",
+        "plan_abcdef12",
+        "--items",
+        "id1,id2",
+    ]))
+    .expect("parse clean dry-run default");
+    assert_eq!(
+        clean_dry.command,
+        CliCommand::Clean {
+            plan_id: "plan_abcdef12".to_string(),
+            item_ids: s(&["id1", "id2"]),
+            apply: false,
+            dry_run_explicit: false,
+        }
+    );
+
+    let clean_apply = parse_cli_args(&s(&[
+        "clean",
+        "--plan",
+        "plan_abcdef12",
+        "--items",
+        "id1",
+        "--apply",
+        "--json",
+    ]))
+    .expect("parse clean apply");
+    assert_eq!(
+        clean_apply.command,
+        CliCommand::Clean {
+            plan_id: "plan_abcdef12".to_string(),
+            item_ids: s(&["id1"]),
+            apply: true,
+            dry_run_explicit: false,
+        }
+    );
+
+    // Conflicting --dry-run and --apply must fail with EXIT_USAGE
+    let conflict = parse_cli_args(&s(&[
+        "clean",
+        "--plan",
+        "plan_abcdef12",
+        "--items",
+        "id1",
+        "--dry-run",
+        "--apply",
+    ]));
+    assert!(matches!(
+        conflict,
+        Err((EXIT_USAGE, "CONFLICTING_FLAGS", _, _))
+    ));
+
+    let hist = parse_cli_args(&s(&["history", "--limit", "10", "--json"])).expect("history");
+    assert_eq!(hist.command, CliCommand::History { limit: Some(10) });
+
+    let restore_last = parse_cli_args(&s(&["restore", "--last"])).expect("restore last");
+    assert_eq!(
+        restore_last.command,
+        CliCommand::Restore {
+            last: true,
+            session_id: None
+        }
+    );
+
+    let restore_ses =
+        parse_cli_args(&s(&["restore", "--session", "ses_123"])).expect("restore session");
+    assert_eq!(
+        restore_ses.command,
+        CliCommand::Restore {
+            last: false,
+            session_id: Some("ses_123".to_string())
+        }
+    );
+
+    let status = parse_cli_args(&s(&["status", "--json"])).expect("status");
+    assert_eq!(status.command, CliCommand::Status);
+    assert!(status.json);
+
+    let selftest = parse_cli_args(&s(&["selftest"])).expect("selftest");
+    assert_eq!(selftest.command, CliCommand::Selftest);
+}
+
+#[test]
+fn dry_run_default_never_deletes_without_apply() {
+    let base = make_temp_dir("atlas_cli_dryrun");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).expect("dirs");
+
+    let victim = base.join("temp_artifact.tmp");
+    fs::write(&victim, b"do not delete during dry run").expect("write victim");
+
+    let stored = StoredPlan::new(
+        "plan_11223344aabb".to_string(),
+        "storage".to_string(),
+        "test".to_string(),
+        vec![PlannedItem {
+            id: "item_dry_1".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "temp_artifact.tmp".to_string(),
+            target: victim.to_string_lossy().to_string(),
+            size_mb: 0.01,
+            reason: "unit test".to_string(),
+            risk: "safe".to_string(),
+            category: "temp".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: Some(26),
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        }],
+        &crate::safety::SafetyContext::for_data_dir(Some(&data_dir)),
+    );
+    save_persisted_plan(&data_dir, &stored).expect("save plan");
+
+    // Run without --apply (default dry-run)
+    let outcome = execute_cli_command(
+        &CliCommand::Clean {
+            plan_id: "plan_11223344aabb".to_string(),
+            item_ids: s(&["item_dry_1"]),
+            apply: false,
+            dry_run_explicit: false,
+        },
+        &data_dir,
+        true,
+    );
+    assert_eq!(outcome.exit_code, EXIT_OK);
+    assert!(outcome.envelope.ok);
+    assert_eq!(outcome.envelope.data["dry_run"], json!(true));
+    assert_eq!(outcome.envelope.data["applied"], json!(false));
+    assert_eq!(outcome.envelope.data["would_execute_count"], json!(1));
+    assert!(victim.exists(), "Dry-run must NEVER delete files");
+
+    // Forged item ID must be blocked
+    let forged = execute_cli_command(
+        &CliCommand::Clean {
+            plan_id: "plan_11223344aabb".to_string(),
+            item_ids: s(&["forged_id"]),
+            apply: false,
+            dry_run_explicit: false,
+        },
+        &data_dir,
+        true,
+    );
+    assert_eq!(forged.exit_code, EXIT_BLOCKED);
+    assert!(!forged.envelope.ok);
+    assert_eq!(
+        forged.envelope.error.as_ref().map(|e| e.code.as_str()),
+        Some("FORGED_ITEM_ID")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
+    let base = make_temp_dir("atlas_cli_mcp");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).expect("dirs");
+
+    // Initialize
+    let init = handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        &data_dir,
+    )
+    .expect("init reply");
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        json!(MCP_PROTOCOL_VERSION)
+    );
+
+    // tools/list must return the inspection and planning tools
+    let list = handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        &data_dir,
+    )
+    .expect("list reply");
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 7);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "scan_summary",
+            "top_folders",
+            "duplicates",
+            "plan_cleanup",
+            "history",
+            "cleaners_scan",
+            "what_grew"
+        ]
+    );
+    for t in tools {
+        let inspection = t["name"] != "plan_cleanup";
+        assert_eq!(t["annotations"]["readOnlyHint"], json!(inspection));
+        assert_eq!(t["annotations"]["idempotentHint"], json!(inspection));
+        assert_eq!(t["annotations"]["destructiveHint"], json!(false));
+    }
+
+    // Reject mutating / unknown tools
+    for forbidden in [
+        "clean",
+        "execute",
+        "delete",
+        "recycle",
+        "restore",
+        "apply_plan",
+    ] {
+        let resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": forbidden, "arguments": {}}
+            }),
+            &data_dir,
+        )
+        .expect("error reply");
+        assert!(
+            resp.get("error").is_some(),
+            "MCP must reject mutating/unknown tool '{}'",
+            forbidden
+        );
+        assert_eq!(resp["error"]["code"], json!(-32601));
+    }
+
+    // Call read-only plan_cleanup and verify it persists a plan_id without deleting anything
+    let plan_call = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "plan_cleanup",
+                "arguments": {
+                    "section": "duplicates",
+                    "filter": "older than 30 days"
+                }
+            }
+        }),
+        &data_dir,
+    )
+    .expect("plan_cleanup reply");
+    assert!(plan_call.get("error").is_none());
+    let plan_id = plan_call["result"]["structuredContent"]["plan_id"]
+        .as_str()
+        .expect("plan_id string");
+    assert!(is_valid_plan_id(plan_id));
+    assert!(load_persisted_plan(&data_dir, plan_id).is_ok());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn selftest_passes_cleanly() {
+    let (passed, report) = run_selftest();
+    assert!(passed, "selftest failed: {}", report);
+    assert_eq!(report["all_passed"], json!(true));
+    assert!(report["total_checks"].as_u64().unwrap_or(0) >= 7);
+}
+
+#[test]
+fn completions_smoke_test_all_four_shells() {
+    let data_dir = make_temp_dir("atlas_completions_smoke");
+    for shell in ["powershell", "bash", "zsh", "fish"] {
+        let outcome = execute_cli_command(
+            &CliCommand::Completions {
+                shell: shell.to_string(),
+            },
+            &data_dir,
+            false,
+        );
+        assert_eq!(outcome.exit_code, EXIT_OK, "shell {} failed", shell);
+        assert!(
+            !outcome.human_text.trim().is_empty(),
+            "shell {} produced empty output",
+            shell
+        );
+        assert!(
+            outcome.human_text.contains("cleaners")
+                && outcome.human_text.contains("completions")
+                && outcome.human_text.contains("min-age"),
+            "shell {} missing expected subcommands/flags",
+            shell
+        );
+    }
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
+    let base = make_temp_dir("atlas_plan_min_age");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+
+    let fresh = base.join("fresh.log");
+    let old = base.join("old.log");
+    fs::write(&fresh, b"fresh").unwrap();
+    fs::write(&old, b"old").unwrap();
+
+    // Set `old.log` mtime to 60 days ago
+    let sixty_days_ago = SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(sixty_days_ago)
+        .unwrap();
+
+    let mut items = vec![
+        PlannedItem {
+            id: "F1".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "fresh.log".to_string(),
+            target: fresh.to_string_lossy().to_string(),
+            size_mb: 0.1,
+            reason: "test".to_string(),
+            risk: "safe".to_string(),
+            category: "temp".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: Some(5),
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+        PlannedItem {
+            id: "O1".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "old.log".to_string(),
+            target: old.to_string_lossy().to_string(),
+            size_mb: 0.1,
+            reason: "test".to_string(),
+            risk: "safe".to_string(),
+            category: "temp".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: Some(3),
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+    ];
+
+    filter_plan_items_by_min_age(&mut items, 30);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "O1");
+
+    // `atlas cleaners plan` must produce a dry-run persisted plan
+    let cplan = execute_cli_command(
+        &CliCommand::CleanersPlan {
+            category: Some("pro_apps".to_string()),
+            min_age_days: Some(30),
+        },
+        &data_dir,
+        true,
+    );
+    assert_eq!(cplan.exit_code, EXIT_OK);
+    assert_eq!(cplan.envelope.data["dry_run"], json!(true));
+    assert!(cplan.envelope.data["plan_id"].as_str().is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_resources_and_cleaners_what_grew_tools_are_readonly() {
+    let base = make_temp_dir("atlas_mcp_resources");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+    atomic_write_json(&data_dir.join("summary.json"), &json!({"score": 95})).unwrap();
+    atomic_write_json(&data_dir.join("storage.json"), &json!({"drives": []})).unwrap();
+
+    // resources/list
+    let rlist = handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"}),
+        &data_dir,
+    )
+    .expect("resources/list");
+    let uris: Vec<&str> = rlist["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        vec!["atlas://summary", "atlas://storage", "atlas://history"]
+    );
+
+    // resources/read for all 3 URIs
+    for uri in ["atlas://summary", "atlas://storage", "atlas://history"] {
+        let rread = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }),
+            &data_dir,
+        )
+        .expect("resources/read");
+        assert!(rread.get("error").is_none(), "error reading {}", uri);
+        let contents = rread["result"]["contents"].as_array().unwrap();
+        assert_eq!(contents[0]["uri"], json!(uri));
+        assert_eq!(contents[0]["mimeType"], json!("application/json"));
+    }
+
+    // Unknown resource URI -> JSON-RPC error
+    let bad_uri = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": { "uri": "atlas://secret" }
+        }),
+        &data_dir,
+    )
+    .expect("bad uri error");
+    assert!(bad_uri.get("error").is_some());
+
+    // tools/call what_grew
+    let wg = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "what_grew", "arguments": { "baseline": "last_scan" } }
+        }),
+        &data_dir,
+    )
+    .expect("what_grew");
+    assert!(wg.get("error").is_none());
+    assert_eq!(
+        wg["result"]["structuredContent"]["baseline"],
+        json!("last_scan")
+    );
+
+    // tools/call cleaners_scan
+    let cs = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "cleaners_scan", "arguments": { "category": "pro_apps", "min_age_days": 30 } }
+        }),
+        &data_dir,
+    )
+    .expect("cleaners_scan");
+    assert!(cs.get("error").is_none());
+    assert!(cs["result"]["structuredContent"]["reports"].is_array());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_scan_simple_flag_and_status_advanced_mode() {
+    let s = |arr: &[&str]| arr.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+    let parsed = parse_cli_args(&s(&["scan", "--simple", "--json"])).expect("parse scan --simple");
+    assert!(parsed.json);
+    assert_eq!(
+        parsed.command,
+        CliCommand::Scan {
+            category: "storage".to_string(),
+            simple: true,
+        }
+    );
+
+    let base = env::temp_dir().join(format!("atlas_cli_status_adv_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Default advanced_mode is false
+    let out_default = execute_cli_command(&CliCommand::Status, &base, true);
+    assert_eq!(out_default.exit_code, EXIT_OK);
+    assert_eq!(out_default.envelope.data["advanced_mode"], json!(false));
+
+    // Persisting advanced_mode = true is reflected in `atlas status --json`
+    let mut settings = crate::settings::load_settings(&base);
+    settings.advanced_mode = true;
+    crate::settings::save_settings(&base, &settings).unwrap();
+    let out_adv = execute_cli_command(&CliCommand::Status, &base, true);
+    assert_eq!(out_adv.exit_code, EXIT_OK);
+    assert_eq!(out_adv.envelope.data["advanced_mode"], json!(true));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_guides_match_discovery() {
+    let tools = mcp_tools_schema();
+    let resources = mcp_resources_schema();
+    let names = |rows: &serde_json::Value, field: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("`{}`", t[field].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let expected = format!(
+        "ATLAS exposes {}. Resources include {}.",
+        names(&tools, "name"),
+        names(&resources, "uri")
+    );
+    for guide in [
+        include_str!("../../../README.md"),
+        include_str!("../../../llms.txt"),
+        include_str!("../../../docs/AGENTS.md"),
+        include_str!("../../../docs/skills/atlas/SKILL.md"),
+    ] {
+        assert!(
+            guide.contains(&expected),
+            "Update the MCP contract to {expected}"
+        );
+    }
+}
+
+#[test]
+fn mcp_compact_duplicates_keep_totals_and_reduce_bytes() {
+    let dir = make_temp_dir("atlas-compact");
+    let groups: Vec<_> = (0..25)
+        .map(|i| {
+            let files: Vec<_> = (0..5)
+                .map(|j| json!({"path":format!("fixture/{i}/folder-{j}/project-artifact.ext")}))
+                .collect();
+            json!({"copies":5,"recoverable_bytes":100+i,"files":files})
+        })
+        .collect();
+    atomic_write_json(
+        &dir.join("duplicates.json"),
+        &json!({"verified_groups":groups}),
+    )
+    .unwrap();
+    let call = |args| {
+        handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"duplicates","arguments":args}}),
+            &dir,
+        )
+        .unwrap()
+    };
+    let full = call(json!({}));
+    let small = call(json!({"compact":true}));
+    assert!(small.to_string().len() * 2 < full.to_string().len());
+    let result = &small["result"]["structuredContent"];
+    assert_eq!(result["returned_count"], 25);
+    assert_eq!(result["verified_groups"][24]["recoverable_bytes"], 124);
+    assert_eq!(
+        full["result"]["structuredContent"]["verified_groups"],
+        json!(groups)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

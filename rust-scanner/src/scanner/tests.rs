@@ -1,0 +1,290 @@
+use super::fs_meta::to_wide;
+use super::*;
+
+fn sample_summary() -> ScanSummary {
+    ScanSummary {
+        generated_at: "2026-01-01T00:00:00Z".to_string(),
+        data_dir: r"C:\ATLAS\data".to_string(),
+        drives_scanned: 2,
+        total_files: 125_430,
+        total_dirs: 14_210,
+        total_size_bytes: 536_870_912_000,
+        total_size_gb: 500.0,
+        total_capacity_gb: 1000.0,
+        total_used_gb: 600.0,
+        total_free_gb: 400.0,
+        duplicate_groups_count: 18,
+        duplicate_redundant_files: 42,
+        duplicate_reclaimable_bytes: 4_831_838_208,
+        duplicate_reclaimable_gb: 4.5,
+        protected_pro_assets_count: 312,
+        protected_pro_assets_gb: 28.75,
+        recycle_bin_excluded_files: 9,
+        inaccessible_folders: 3,
+        inaccessible_notice: format_inaccessible_notice(3),
+        elapsed_seconds: 6.4,
+    }
+}
+
+#[test]
+fn scan_summary_serializes_to_valid_json_roundtrip() {
+    let summary = sample_summary();
+    let json_str = summary.to_json_string().expect("serialize summary");
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("must be valid JSON");
+    assert_eq!(parsed["drives_scanned"], 2);
+    assert_eq!(parsed["total_files"], 125_430);
+    assert_eq!(parsed["duplicate_redundant_files"], 42);
+    assert_eq!(parsed["duplicate_reclaimable_gb"], 4.5);
+    assert_eq!(parsed["protected_pro_assets_count"], 312);
+    assert_eq!(parsed["elapsed_seconds"], 6.4);
+
+    let back: ScanSummary = serde_json::from_str(&json_str).expect("deserialize summary");
+    assert_eq!(back, summary);
+}
+
+#[test]
+fn scan_summary_formats_human_readable_table() {
+    let table = sample_summary().format_summary_table();
+    assert!(table.contains("ATLAS Storage Scan Summary"));
+    assert!(table.contains("Drives Scanned"));
+    assert!(table.contains("125430 files"));
+    assert!(table.contains("500.000 GB"));
+    assert!(table.contains("42 files in 18 groups"));
+    assert!(table.contains("4.500 GB"));
+    assert!(table.contains("312 files (28.750 GB)"));
+    assert!(table.contains("6.4 s"));
+}
+
+#[test]
+fn simulated_link_identity_counts_volumes_and_independent_copies() {
+    let root = std::env::temp_dir().join(crate::journal::new_item_id());
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("package")).unwrap();
+    for name in ["store", "package/link", "copy", "other_volume"] {
+        fs::write(root.join(name), b"data").unwrap();
+    }
+    let (groups, skipped, total) =
+        super::duplicates::scan_with_identity(&root, 1, |path| {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "store" | "link" => Some((1, 7, 2)),
+                "other_volume" => Some((2, 7, 2)),
+                "copy" => Some((1, 9, 1)),
+                _ => unreachable!(),
+            }
+        });
+    assert_eq!((skipped, total), (1, 12));
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].len(), 3);
+    assert!(groups[0].contains(&root.join("copy")));
+    assert!(groups[0].contains(&root.join("other_volume")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hardlinked_files_are_deduplicated_and_not_reported_as_duplicates() {
+    let root = std::env::temp_dir().join(format!("atlas_hardlink_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let payload = vec![0xABu8; 4096];
+    let orig = root.join("orig.bin");
+    let link1 = root.join("link1.bin");
+    let link2 = root.join("link2.bin");
+    fs::write(&orig, &payload).unwrap();
+    fs::hard_link(&orig, &link1).unwrap();
+    fs::hard_link(&orig, &link2).unwrap();
+
+    // Hardlinks alone: 0 duplicate groups, 2 hardlinks deduplicated, bytes counted only once
+    let (dups, hl_dedup, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+    assert!(
+        dups.is_empty(),
+        "Hardlinked files must NOT be reported as duplicates: {:?}",
+        dups
+    );
+    assert_eq!(hl_dedup, 2);
+    assert_eq!(unique_bytes, 4096);
+
+    // Now add an independent copy with identical bytes -> must be reported as 1 duplicate group of 2 files
+    let independent_copy = root.join("copy.bin");
+    fs::write(&independent_copy, &payload).unwrap();
+    let (dups2, hl_dedup2, unique_bytes2) = scan_dir_hardlinks_and_duplicates(&root, 1);
+    assert_eq!(dups2.len(), 1);
+    assert_eq!(dups2[0].len(), 2);
+    assert_eq!(hl_dedup2, 2);
+    assert_eq!(unique_bytes2, 8192);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn winsxs_pnpm_style_hardlink_tree_totals_are_deduplicated() {
+    let root = std::env::temp_dir().join(format!("atlas_winsxs_hl_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let store = root.join("pnpm-store").join("v3");
+    let pkg_a = root.join("app_a").join("node_modules").join("lodash");
+    let pkg_b = root.join("app_b").join("node_modules").join("lodash");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&pkg_a).unwrap();
+    fs::create_dir_all(&pkg_b).unwrap();
+
+    let payload = vec![0x5Au8; 8192];
+    let canonical = store.join("index.js");
+    fs::write(&canonical, &payload).unwrap();
+    fs::hard_link(&canonical, pkg_a.join("index.js")).unwrap();
+    fs::hard_link(&canonical, pkg_b.join("index.js")).unwrap();
+
+    let (dups, hl_dedup, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+    assert!(dups.is_empty());
+    assert_eq!(hl_dedup, 2);
+    assert_eq!(unique_bytes, 8192);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicate_and_similar_folders_merkle_detection() {
+    let root = std::env::temp_dir().join(format!("atlas_merkle_dir_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+
+    let dir_a = root.join("project_a");
+    let dir_b = root.join("project_b_exact_copy");
+    let dir_c = root.join("project_c_similar");
+    let dir_d = root.join("project_d_different");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+    fs::create_dir_all(&dir_d).unwrap();
+
+    // Exact duplicates: dir_a and dir_b share all 4 files identically
+    for i in 0..4 {
+        let content = format!("shared-payload-file-{}", i);
+        fs::write(dir_a.join(format!("f{}.txt", i)), &content).unwrap();
+        fs::write(dir_b.join(format!("f{}.txt", i)), &content).unwrap();
+    }
+
+    // Similar folder: dir_c shares 3 of 4 files with dir_a (Jaccard = 3 / 5 = 0.60, or 3 of 4 = 0.75 with 3 files)
+    for i in 0..3 {
+        let content = format!("shared-payload-file-{}", i);
+        fs::write(dir_c.join(format!("f{}.txt", i)), &content).unwrap();
+    }
+    // dir_c has 3/4 = 0.75 Jaccard overlap with dir_a & dir_b
+
+    // Completely different folder
+    fs::write(dir_d.join("unique.txt"), "completely-unrelated").unwrap();
+
+    let report = find_duplicate_and_similar_folders(&root, 0.70, 2);
+    assert_eq!(
+        report.duplicate_folders.len(),
+        1,
+        "expected exactly 1 identical duplicate folder group: {:?}",
+        report.duplicate_folders
+    );
+    assert_eq!(report.duplicate_folders[0].folders.len(), 2);
+    assert_eq!(report.duplicate_folders[0].file_count, 4);
+
+    assert!(
+        !report.similar_folders.is_empty(),
+        "expected similar folder pairs >= 70% overlap"
+    );
+    assert!(report
+        .similar_folders
+        .iter()
+        .any(|p| p.similarity >= 0.70 && p.shared_files == 3));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cloud_placeholder_files_are_never_opened() {
+    let root = std::env::temp_dir().join(format!("atlas_cloud_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let placeholder = root.join("onedrive_stub.bin");
+    fs::write(&placeholder, b"stub-bytes").unwrap();
+
+    // 1. Assert RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS never invoke the file-open callback
+    let mut open_calls = 0usize;
+    for flag in [
+        FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_OFFLINE,
+    ] {
+        let opened = inspect_file_for_scan(&placeholder, flag, |_| {
+            open_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!opened, "placeholder with flag {:#x} must be skipped", flag);
+    }
+    assert_eq!(
+        open_calls, 0,
+        "cloud placeholder files must NEVER be opened"
+    );
+
+    // Normal file IS opened
+    let opened_normal = inspect_file_for_scan(&placeholder, 0x20, |_| {
+        open_calls += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert!(opened_normal);
+    assert_eq!(open_calls, 1);
+
+    // 2. Real Win32 FILE_ATTRIBUTE_OFFLINE on temp file is skipped by directory scanner
+    let wide = to_wide(placeholder.as_os_str());
+    let set_ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+            wide.as_ptr(),
+            FILE_ATTRIBUTE_OFFLINE,
+        )
+    };
+    assert_ne!(set_ok, 0, "SetFileAttributesW(OFFLINE) should succeed");
+
+    let normal_file = root.join("local.bin");
+    fs::write(&normal_file, vec![1u8; 1024]).unwrap();
+
+    let (_dups, _hl, unique_bytes) = scan_dir_hardlinks_and_duplicates(&root, 1);
+    assert_eq!(
+        unique_bytes, 1024,
+        "offline cloud placeholder must be excluded from scan totals"
+    );
+
+    let _ =
+        unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 0x20) };
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inaccessible_folders_notice_is_explicit() {
+    assert_eq!(format_inaccessible_notice(0), None);
+    assert_eq!(
+        format_inaccessible_notice(7),
+        Some("7 folders inaccessible (other user profiles)".to_string())
+    );
+    let table = sample_summary().format_summary_table();
+    assert!(table.contains("3 folders inaccessible (other user profiles)"));
+}
+
+#[test]
+fn benchmark_drive_runs_on_temp_dir_without_requiring_elevation() {
+    let root = std::env::temp_dir().join(format!("atlas_bench_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..5 {
+        fs::write(root.join(format!("file_{}.txt", i)), b"hello").unwrap();
+    }
+
+    let report = benchmark_drive(&root.to_string_lossy());
+    assert_eq!(report.rayon.status, "ok");
+    assert_eq!(report.rayon.files, 5);
+    assert_eq!(report.mft.status, "skipped (MFT requires a drive root)");
+    assert_eq!(report.mft.files, 0);
+    assert!(report.rayon.files_per_sec > 0.0);
+    let formatted = report.format_report();
+    assert!(formatted.contains("ATLAS Scanner Benchmark"));
+    assert!(formatted.contains("[rayon]"));
+    assert!(formatted.contains("[mft]"));
+
+    let _ = fs::remove_dir_all(&root);
+}

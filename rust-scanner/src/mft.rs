@@ -14,15 +14,16 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetCompressedFileSizeW, GetVolumeInformationW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    INVALID_FILE_SIZE, OPEN_EXISTING,
+    CreateFileW, FileIdType, GetCompressedFileSizeW, GetFileInformationByHandle,
+    GetVolumeInformationW, OpenFileById, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+    FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
-    USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, USN_RECORD_V2,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_FILE_DELETE,
+    USN_REASON_RENAME_OLD_NAME,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -31,6 +32,8 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 pub const FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// NTFS root directory MFT record number is always 5.
 pub const NTFS_ROOT_FRN: u64 = 5;
+/// NTFS reserves records 0-15 for its own metadata.
+pub(crate) const FIRST_USER_FRN: u64 = 16;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
@@ -50,6 +53,7 @@ pub enum MftError {
     NotNtfs(String),
     JournalNotActive,
     JournalChanged,
+    JournalMalformed,
     DeltasTooLarge(usize),
     InvalidDrive(String),
     Io(String),
@@ -65,6 +69,7 @@ impl std::fmt::Display for MftError {
             MftError::NotNtfs(fs) => write!(f, "filesystem is not NTFS (found {})", fs),
             MftError::JournalNotActive => write!(f, "USN journal is not active on volume"),
             MftError::JournalChanged => write!(f, "USN journal ID changed or cursor out of range"),
+            MftError::JournalMalformed => write!(f, "malformed or unsupported USN journal data"),
             MftError::DeltasTooLarge(n) => {
                 write!(f, "USN delta count ({}) exceeded fallback threshold", n)
             }
@@ -120,6 +125,7 @@ pub struct MftEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsnDelta {
     pub frn: u64,
+    pub file_id: u64,
     pub parent_frn: u64,
     pub name: String,
     pub reason: u32,
@@ -306,6 +312,13 @@ fn query_usn_journal_handle(handle: HANDLE) -> Result<UsnJournalInfo, MftError> 
             err
         )));
     }
+    if (bytes_returned as usize) < std::mem::size_of::<USN_JOURNAL_DATA_V0>()
+        || data.FirstUsn < 0
+        || data.LowestValidUsn < 0
+        || data.NextUsn < data.FirstUsn.max(data.LowestValidUsn)
+    {
+        return Err(MftError::JournalMalformed);
+    }
     Ok(UsnJournalInfo {
         journal_id: data.UsnJournalID,
         first_usn: data.FirstUsn,
@@ -328,56 +341,56 @@ pub fn query_usn_journal(drive: &str) -> Result<UsnJournalInfo, MftError> {
 /// Parses a sequence of `USN_RECORD_V2` structs from a raw IOCTL output buffer.
 /// `start_offset` is typically 8 (to skip the leading 8-byte next-FRN or next-USN cursor).
 pub fn parse_usn_records_v2(buf: &[u8], start_offset: usize) -> Vec<UsnDelta> {
-    let mut out = Vec::new();
-    let mut offset = start_offset;
-    let min_v2_size = std::mem::size_of::<USN_RECORD_V2>();
+    parse_usn_batch(buf, start_offset).unwrap_or_default()
+}
 
-    while offset + 4 <= buf.len() {
-        let record_len = u32::from_le_bytes([
-            buf[offset],
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-        ]) as usize;
-        if record_len == 0 || offset + record_len > buf.len() {
-            break;
+fn parse_usn_batch(buf: &[u8], start_offset: usize) -> Result<Vec<UsnDelta>, MftError> {
+    const NAME_OFFSET: usize = 60;
+    let invalid = || MftError::JournalMalformed;
+    let mut remaining = buf.get(start_offset..).ok_or_else(invalid)?;
+    let mut records = Vec::new();
+    while !remaining.is_empty() {
+        let len =
+            u32::from_le_bytes(remaining.first_chunk().copied().ok_or_else(invalid)?) as usize;
+        if len < NAME_OFFSET || !len.is_multiple_of(8) {
+            return Err(invalid());
         }
-        if record_len >= min_v2_size {
-            // Read USN_RECORD_V2 unaligned safely
-            let rec: USN_RECORD_V2 = unsafe {
-                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<USN_RECORD_V2>())
-            };
-            if rec.MajorVersion == 2 {
-                let name_off = rec.FileNameOffset as usize;
-                let name_len = rec.FileNameLength as usize;
-                if name_off + name_len <= record_len && name_len.is_multiple_of(2) {
-                    let name_bytes = &buf[offset + name_off..offset + name_off + name_len];
-                    let utf16: Vec<u16> = name_bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect();
-                    let name = String::from_utf16_lossy(&utf16);
-                    let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    let is_deleted =
-                        (rec.Reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) != 0;
-                    out.push(UsnDelta {
-                        frn: rec.FileReferenceNumber & FRN_MASK,
-                        parent_frn: rec.ParentFileReferenceNumber & FRN_MASK,
-                        name,
-                        reason: rec.Reason,
-                        attributes: rec.FileAttributes,
-                        usn: rec.Usn,
-                        is_dir,
-                        is_deleted,
-                    });
-                }
-            }
+        let (record, rest) = remaining.split_at_checked(len).ok_or_else(invalid)?;
+        let read_u16 = |offset| u16::from_le_bytes(record[offset..][..2].try_into().unwrap());
+        let read_u32 = |offset| u32::from_le_bytes(record[offset..][..4].try_into().unwrap());
+        let read_u64 = |offset| u64::from_le_bytes(record[offset..][..8].try_into().unwrap());
+        let name_start = read_u16(58) as usize;
+        let name_len = read_u16(56) as usize;
+        if read_u16(4) != 2 || name_start < NAME_OFFSET || !name_len.is_multiple_of(2) {
+            return Err(invalid());
         }
-        offset += record_len;
+        let name_bytes = record
+            .get(name_start..name_start + name_len)
+            .ok_or_else(invalid)?;
+        let name_units: Vec<_> = name_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| u16::from_le_bytes(*bytes))
+            .collect();
+        let name = String::from_utf16(&name_units).map_err(|_| invalid())?;
+        let reason = read_u32(40);
+        let attributes = read_u32(52);
+        let file_id = read_u64(8);
+        records.push(UsnDelta {
+            frn: file_id & FRN_MASK,
+            file_id,
+            parent_frn: read_u64(16) & FRN_MASK,
+            name,
+            reason,
+            attributes,
+            usn: read_u64(24) as i64,
+            is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            is_deleted: reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0,
+        });
+        remaining = rest;
     }
-    out
+    Ok(records)
 }
 
 /// Reconstructs full Windows paths for every MFT record from parent FRN links.
@@ -478,6 +491,73 @@ pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)>
     Some((alloc_sz, mtime, ctime))
 }
 
+/// Reads current metadata from the specific NTFS file ID. A later path
+/// replacement cannot attach its size or timestamps to an earlier record.
+pub(crate) struct JournalMetadata(OwnedHandle);
+
+impl JournalMetadata {
+    pub(crate) fn open(drive: &str) -> Result<Self, MftError> {
+        open_volume_handle(normalize_drive_letter(drive)?).map(Self)
+    }
+
+    pub(crate) fn read(&self, delta: &UsnDelta) -> Option<(u64, u64, u64)> {
+        let id = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                FileId: delta.file_id as i64,
+            },
+        };
+        let handle = unsafe {
+            OpenFileById(
+                self.0 .0,
+                &id,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
+            || is_cloud_placeholder(info.dwFileAttributes)
+            || is_reparse_point(info.dwFileAttributes)
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != delta.is_dir
+        {
+            return None;
+        }
+        let logical_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let mut size = if delta.is_dir { 0 } else { logical_size };
+        if !delta.is_dir && info.dwFileAttributes & (0x800 | 0x200) != 0 {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileCompressionInfo, GetFileInformationByHandleEx, FILE_COMPRESSION_INFO,
+            };
+            let mut compression = FILE_COMPRESSION_INFO::default();
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileCompressionInfo,
+                    (&mut compression as *mut FILE_COMPRESSION_INFO).cast(),
+                    std::mem::size_of::<FILE_COMPRESSION_INFO>() as u32,
+                )
+            } == 0
+            {
+                return None;
+            }
+            size = (compression.CompressedFileSize as u64).min(logical_size);
+        }
+        let unix = |time: windows_sys::Win32::Foundation::FILETIME| {
+            let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+            ticks.saturating_sub(116_444_736_000_000_000) / 10_000_000
+        };
+        Some((size, unix(info.ftLastWriteTime), unix(info.ftCreationTime)))
+    }
+}
+
 /// Enumerates the NTFS Master File Table via `FSCTL_ENUM_USN_DATA` and builds the full file tree.
 /// Requires elevation and a local NTFS volume; returns `MftError::NotElevated` or `MftError::NotNtfs`
 /// otherwise so callers can seamlessly fall back to the rayon directory walker.
@@ -530,14 +610,22 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
             )));
         }
         let n = bytes_returned as usize;
-        if n <= 8 {
+        if n < 8 {
+            return Err(MftError::JournalMalformed);
+        }
+        if n == 8 {
             break;
         }
         let next_frn = u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
-        let parsed = parse_usn_records_v2(&buf[..n], 8);
+        let parsed = parse_usn_batch(&buf[..n], 8)?;
         for rec in parsed {
+            if rec.frn < FIRST_USER_FRN
+                || (rec.parent_frn < FIRST_USER_FRN && rec.parent_frn != NTFS_ROOT_FRN)
+            {
+                continue;
+            }
             if is_reparse_point(rec.attributes) {
                 reparse_skipped += 1;
                 continue;
@@ -554,6 +642,9 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
                 is_dir: rec.is_dir,
             });
         }
+        if next_frn <= enum_data.StartFileReferenceNumber {
+            return Err(MftError::Io("MFT enumeration cursor stalled".into()));
+        }
         enum_data.StartFileReferenceNumber = next_frn;
     }
 
@@ -566,11 +657,9 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
             let path = paths_map.get(&rec.frn)?.clone();
             let plower = path.to_lowercase();
             let in_recycle_bin = is_recycle_bin_path(&plower);
-            let (allocated_size, mtime, ctime) = if rec.is_dir {
-                (0, 0, 0)
-            } else {
-                resolve_file_metadata(Path::new(&path), rec.attributes).unwrap_or((0, 0, 0))
-            };
+            let (size, mtime, ctime) =
+                resolve_file_metadata(Path::new(&path), rec.attributes).unwrap_or((0, 0, 0));
+            let allocated_size = if rec.is_dir { 0 } else { size };
             Some(MftEntry {
                 frn: rec.frn,
                 parent_frn: rec.parent_frn,
@@ -612,25 +701,19 @@ pub fn read_usn_deltas(
     let handle = open_volume_handle(volume.drive_letter)?;
     let current = query_usn_journal_handle(handle.0)?;
 
-    if current.journal_id != journal_id || start_usn < current.lowest_valid_usn {
+    if current.journal_id != journal_id
+        || start_usn < current.first_usn.max(current.lowest_valid_usn)
+        || start_usn > current.next_usn
+    {
         return Err(MftError::JournalChanged);
     }
-    if start_usn >= current.next_usn {
-        return Ok((Vec::new(), current.next_usn));
+    if start_usn == current.next_usn {
+        return Ok((Vec::new(), start_usn));
     }
-
-    let reason_mask = USN_REASON_FILE_CREATE
-        | USN_REASON_FILE_DELETE
-        | USN_REASON_DATA_OVERWRITE
-        | USN_REASON_DATA_EXTEND
-        | USN_REASON_DATA_TRUNCATION
-        | USN_REASON_RENAME_OLD_NAME
-        | USN_REASON_RENAME_NEW_NAME
-        | USN_REASON_CLOSE;
 
     let mut read_data = READ_USN_JOURNAL_DATA_V0 {
         StartUsn: start_usn,
-        ReasonMask: reason_mask,
+        ReasonMask: u32::MAX,
         ReturnOnlyOnClose: 0,
         Timeout: 0,
         BytesToWaitFor: 0,
@@ -675,15 +758,20 @@ pub fn read_usn_deltas(
             )));
         }
         let n = bytes_returned as usize;
-        if n <= 8 {
-            break;
+        if n < 8 {
+            return Err(MftError::JournalMalformed);
         }
         let next_usn = i64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
-        let parsed = parse_usn_records_v2(&buf[..n], 8);
-        if parsed.is_empty() && next_usn <= cursor_usn {
-            break;
+        let parsed = parse_usn_batch(&buf[..n], 8)?;
+        if next_usn <= cursor_usn
+            || parsed
+                .iter()
+                .any(|record| record.usn < cursor_usn || record.usn >= next_usn)
+            || parsed.windows(2).any(|pair| pair[0].usn >= pair[1].usn)
+        {
+            return Err(MftError::JournalMalformed);
         }
         cursor_usn = next_usn;
         all_deltas.extend(parsed);
@@ -696,6 +784,9 @@ pub fn read_usn_deltas(
         read_data.StartUsn = next_usn;
     }
 
+    if cursor_usn < current.next_usn {
+        return Err(MftError::JournalMalformed);
+    }
     Ok((all_deltas, cursor_usn))
 }
 
@@ -710,6 +801,7 @@ pub fn unix_now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Ioctl::USN_REASON_FILE_CREATE;
 
     fn build_synthetic_usn_v2_record(
         frn: u64,
@@ -781,6 +873,25 @@ mod tests {
         assert_eq!(records[1].name, "old_dir");
         assert!(records[1].is_dir);
         assert!(records[1].is_deleted);
+    }
+
+    #[test]
+    fn journal_batch_rejects_truncated_and_unsupported_records() {
+        let valid = build_synthetic_usn_v2_record(
+            32,
+            NTFS_ROOT_FRN,
+            1024,
+            USN_REASON_FILE_CREATE,
+            0,
+            "test",
+        );
+        let mut batch = vec![0; 8];
+        batch.extend_from_slice(&valid);
+        batch.extend_from_slice(&valid[..20]);
+        assert_eq!(parse_usn_batch(&batch, 8), Err(MftError::JournalMalformed));
+        batch.truncate(8 + valid.len());
+        batch[12] = 3;
+        assert_eq!(parse_usn_batch(&batch, 8), Err(MftError::JournalMalformed));
     }
 
     #[test]

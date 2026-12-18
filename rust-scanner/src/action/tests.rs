@@ -1,0 +1,799 @@
+use super::plan_types::capture_live_snapshot;
+use super::*;
+use crate::paths::atomic_write_json;
+use serde_json::json;
+use std::env;
+use std::fs;
+
+#[test]
+fn blocks_protected_windows_system_paths() {
+    let protected = [
+        r"C:\Windows\System32\ntdll.dll",
+        r"c:\windows\explorer.exe",
+        r"C:\WINDOWS",
+        r"C:\Program Files\Common Files\app.dll",
+        r"C:\Program Files (x86)\Legacy\tool.exe",
+        r"C:\ProgramData\Microsoft\Windows Defender\scan.dat",
+        r"C:\Recovery\WindowsRE\winre.wim",
+        r"C:\System Volume Information\tracking.log",
+        "C:/Windows/System32/cmd.exe",
+        r"\\?\C:\Program Files\App\bin.exe",
+    ];
+    for path in protected {
+        assert_eq!(
+            is_protected_path(path),
+            Some("Protected Windows System Path"),
+            "Expected system path to be blocked: {}",
+            path
+        );
+    }
+}
+
+#[test]
+fn allows_safe_user_paths_with_similar_prefixes() {
+    let safe = [
+        r"C:\WindowsBackup\old.zip",
+        r"C:\ProgramDataArchive\notes.txt",
+        r"D:\Downloads\installer.exe",
+        r"C:\Users\Demo\Downloads\video.mp4",
+    ];
+    for path in safe {
+        assert_eq!(
+            is_protected_path(path),
+            None,
+            "Expected non-system path to be allowed: {}",
+            path
+        );
+    }
+}
+
+#[test]
+fn blocks_protected_engineering_and_creative_extensions_case_insensitively() {
+    let extensions = [
+        ".dwg",
+        ".rvt",
+        ".ifc",
+        ".edb",
+        ".blend",
+        ".uproject",
+        ".psd",
+        ".ai",
+        ".skp",
+        ".prproj",
+        ".aep",
+        ".drp",
+    ];
+    for ext in extensions {
+        let lower = format!(r"D:\Projects\asset{}", ext);
+        let upper = format!(r"D:\Projects\ASSET{}", ext.to_uppercase());
+        let mixed = format!(r"D:\Projects\Asset.{}", ext[1..].to_uppercase());
+        assert_eq!(
+            is_protected_path(&lower),
+            Some("Protected Engineering/Creative Source Asset")
+        );
+        assert_eq!(
+            is_protected_path(&upper),
+            Some("Protected Engineering/Creative Source Asset")
+        );
+        assert_eq!(
+            is_protected_path(&mixed),
+            Some("Protected Engineering/Creative Source Asset")
+        );
+    }
+}
+
+#[test]
+fn parses_english_and_arabic_prompts_and_thresholds() {
+    assert_eq!(
+        extract_mb_threshold("delete duplicates over 100mb"),
+        Some(100.0)
+    );
+    assert_eq!(
+        extract_mb_threshold("clean files larger than 250 MB"),
+        Some(250.0)
+    );
+    assert_eq!(extract_mb_threshold("remove videos > 1.5gb"), Some(1536.0));
+    assert_eq!(
+        extract_mb_threshold("prune caches above 2 GB,"),
+        Some(2048.0)
+    );
+    assert_eq!(extract_mb_threshold("list all duplicates"), None);
+
+    assert_eq!(
+        extract_mb_threshold("احذف الملفات المكررة أكبر من 50 ميجا"),
+        Some(50.0)
+    );
+    assert_eq!(
+        extract_mb_threshold("نظف الملفات أكثر من 2 جيجا"),
+        Some(2048.0)
+    );
+    assert_eq!(extract_mb_threshold("حذف 500 ميغا"), Some(500.0));
+    assert_eq!(extract_mb_threshold("تنظيف 1.5 غيغا"), Some(1536.0));
+    assert_eq!(extract_mb_threshold("امسح الملفات فوق 75ميجا"), Some(75.0));
+
+    assert!(prompt_wants_mutation("Delete large duplicates"));
+    assert!(prompt_wants_mutation("Clean temp folder"));
+    assert!(prompt_wants_mutation("Recycle old installers"));
+    assert!(prompt_wants_mutation("Prune inactive worktrees"));
+    assert!(prompt_wants_mutation("احذف الملفات المكررة"));
+    assert!(prompt_wants_mutation("نظف الملفات المؤقتة"));
+    assert!(prompt_wants_mutation("امسح الكاش"));
+    assert!(prompt_wants_mutation("ازل النسخ الزائدة"));
+
+    assert!(!prompt_wants_mutation("show largest files"));
+    assert!(!prompt_wants_mutation("عرض الملفات الكبيرة"));
+}
+
+#[test]
+fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
+    assert_eq!(is_protected_path(""), Some("Empty Path"));
+    assert_eq!(is_protected_path("   \t\n  "), Some("Empty Path"));
+    assert_eq!(
+        is_protected_path(r"C:\Users\Demo\..\..\Windows\System32\cmd.exe"),
+        Some("Protected Windows System Path")
+    );
+    assert_eq!(
+        is_protected_path("C:/Temp/../Program Files/app.exe"),
+        Some("Protected Windows System Path")
+    );
+    assert_eq!(
+        is_protected_path(r"..\..\secret.txt"),
+        Some("Path Traversal Blocked")
+    );
+    assert_eq!(
+        is_protected_path(r"D:\Workspace\..\other.zip"),
+        Some("Path Traversal Blocked")
+    );
+
+    let isolated = env::temp_dir().join(crate::journal::new_item_id());
+    let nonexistent = isolated.join("missing_file.tmp");
+    let protected = isolated.join("drawing.DWG");
+    assert!(!isolated.exists());
+    let mut plan_items = vec![
+        PlannedItem {
+            id: "TEST-NONEXIST".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "missing_file.tmp".to_string(),
+            target: nonexistent.to_string_lossy().into_owned(),
+            size_mb: 12.5,
+            reason: "Test non-existent target".to_string(),
+            risk: "safe".to_string(),
+            category: "Test".to_string(),
+            excluded_by_rule: false,
+            exists_live: false,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+        PlannedItem {
+            id: "TEST-PROTECTED".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "drawing.dwg".to_string(),
+            target: protected.to_string_lossy().into_owned(),
+            size_mb: 5.0,
+            reason: "Test protected extension".to_string(),
+            risk: "advanced".to_string(),
+            category: "Test".to_string(),
+            excluded_by_rule: false,
+            exists_live: false,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+        PlannedItem {
+            id: "TEST-EMPTY".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "empty".to_string(),
+            target: "".to_string(),
+            size_mb: 1.0,
+            reason: "Test empty target".to_string(),
+            risk: "moderate".to_string(),
+            category: "Test".to_string(),
+            excluded_by_rule: false,
+            exists_live: false,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+    ];
+
+    // A missing preview entry is rejected before per-path validation.
+    let rejected = execute_plan_items(plan_items.clone());
+    let blocked = rejected["logs"].as_array().expect("preview rejection logs");
+    assert_eq!(blocked.len(), 3);
+    for row in blocked {
+        assert_eq!(row["ok"], false);
+        assert_eq!(
+            row["message"],
+            "Item was excluded or missing in the reviewed preview"
+        );
+    }
+
+    // Simulate targets that were present when reviewed, then disappeared.
+    // No fixture path exists on disk. Keep the original path-specific assertions.
+    for item in &mut plan_items {
+        item.exists_live = true;
+    }
+    let res = execute_plan_items(plan_items);
+    assert_eq!(res["succeeded"].as_u64(), Some(0));
+    assert_eq!(res["failed"].as_u64(), Some(3));
+    let logs = res["logs"].as_array().expect("logs array");
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[0]["ok"].as_bool(), Some(false));
+    assert!(logs[0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not found"));
+    assert_eq!(logs[1]["ok"].as_bool(), Some(false));
+    assert!(logs[1]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Blocked"));
+    assert_eq!(logs[2]["ok"].as_bool(), Some(false));
+    assert!(logs[2]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Empty Path"));
+}
+
+#[test]
+fn projects_plan_interpolates_dynamic_protected_file_count() {
+    let dir = env::temp_dir().join(format!("atlas_action_pro_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    atomic_write_json(
+        &dir.join("projects.json"),
+        &json!({
+            "summary": { "total_protected_files": 42 },
+            "project_caches": []
+        }),
+    )
+    .unwrap();
+
+    let plan = build_section_plan(&dir, "projects", "clean project caches");
+    let summary = plan["summary"].as_str().unwrap_or("");
+    assert!(summary.contains("All 42 engineering/creative source assets"));
+    assert!(!summary.contains("10,126"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_kb_mb_gb_tb_and_arabic_size_units_with_overflow_guard() {
+    assert_eq!(extract_mb_threshold("delete files > 512 KB"), Some(0.5));
+    assert_eq!(extract_mb_threshold("clean logs over 512kb"), Some(0.5));
+    assert_eq!(extract_mb_threshold("remove files > 0.5 GB"), Some(512.0));
+    assert_eq!(
+        extract_mb_threshold("find archives > 1.5 TB"),
+        Some(1.5 * 1024.0 * 1024.0)
+    );
+    assert_eq!(
+        extract_size_threshold_bytes("clean > 512 KB"),
+        Some(512 * 1024)
+    );
+    assert_eq!(
+        extract_size_threshold_bytes("clean > 0.5 GB"),
+        Some(512 * 1024 * 1024)
+    );
+    assert_eq!(
+        extract_size_threshold_bytes("clean > 1.5 TB"),
+        Some(1_649_267_441_664)
+    );
+
+    // Arabic KB / MB / GB / TB units
+    assert_eq!(
+        extract_mb_threshold("احذف الملفات أكبر من 512 كيلوبايت"),
+        Some(0.5)
+    );
+    assert_eq!(extract_mb_threshold("نظف أكثر من 1024 كيلو"), Some(1.0));
+    assert_eq!(
+        extract_mb_threshold("احذف أكبر من 250 ميجابايت"),
+        Some(250.0)
+    );
+    assert_eq!(
+        extract_mb_threshold("نظف ملفات فوق 2 جيجابايت"),
+        Some(2048.0)
+    );
+    assert_eq!(
+        extract_mb_threshold("امسح أكبر من 1.5 تيرابايت"),
+        Some(1.5 * 1024.0 * 1024.0)
+    );
+    assert_eq!(extract_mb_threshold("حذف 1تيرا"), Some(1024.0 * 1024.0));
+
+    // Overflow / invalid guards
+    assert_eq!(extract_mb_threshold("delete > 999999999999 TB"), None);
+    assert_eq!(extract_mb_threshold("delete > 1e308 GB"), None);
+    assert_eq!(
+        extract_size_threshold_bytes("delete > 999999999999 TB"),
+        None
+    );
+}
+
+#[test]
+fn recognizes_multilingual_action_and_target_synonyms() {
+    // Mutation synonyms across 8 languages
+    let mutation_prompts = [
+        "Clean old cache files",                       // English
+        "احذف الملفات المكررة",                        // Arabic
+        "Alte Duplikate löschen und Cache bereinigen", // German
+        "Eliminar duplicados y limpiar caché",         // Spanish
+        "清理重复文件和临时缓存",                      // Chinese
+        "Yinelenen dosyaları sil ve önbellek temizle", // Turkish
+        "重複ファイルを削除してキャッシュをクリーン",  // Japanese
+        "중복 파일 삭제 및 임시 캐시 정리",            // Korean
+    ];
+    for p in mutation_prompts {
+        assert!(
+            prompt_wants_mutation(p),
+            "Expected mutation intent for prompt: {}",
+            p
+        );
+    }
+
+    // Category synonyms
+    assert!(prompt_mentions_duplicates("Duplikate löschen"));
+    assert!(prompt_mentions_duplicates("Eliminar duplicados"));
+    assert!(prompt_mentions_duplicates("清理重复文件"));
+    assert!(prompt_mentions_duplicates("Yinelenen dosyaları sil"));
+    assert!(prompt_mentions_duplicates("重複ファイルを削除"));
+    assert!(prompt_mentions_duplicates("중복 파일 삭제"));
+
+    assert!(prompt_mentions_cache("Zwischenspeicher leeren"));
+    assert!(prompt_mentions_cache("Limpiar caché"));
+    assert!(prompt_mentions_cache("清空缓存"));
+    assert!(prompt_mentions_cache("Önbellek temizle"));
+    assert!(prompt_mentions_cache("キャッシュ削除"));
+    assert!(prompt_mentions_cache("캐시 정리"));
+
+    assert!(prompt_mentions_temp("Temporäre Dateien entfernen"));
+    assert!(prompt_mentions_temp("Borrar archivos temporales"));
+    assert!(prompt_mentions_temp("清理临时文件"));
+    assert!(prompt_mentions_temp("Geçici dosyaları sil"));
+    assert!(prompt_mentions_temp("一時ファイルを削除"));
+    assert!(prompt_mentions_temp("임시 파일 제거"));
+
+    assert!(prompt_mentions_worktrees("Arbeitsbaum entfernen"));
+    assert!(prompt_mentions_worktrees("清理工作树"));
+    assert!(prompt_mentions_worktrees("ワークツリーを整理"));
+    assert!(prompt_mentions_worktrees("워크트리 정리"));
+
+    assert!(prompt_mentions_branches("Gemergte Zweige löschen"));
+    assert!(prompt_mentions_branches("Eliminar ramas fusionadas"));
+    assert!(prompt_mentions_branches("清理已合并分支"));
+    assert!(prompt_mentions_branches("فروع مدمجة"));
+    assert!(prompt_mentions_branches("マージ済みブランチを削除"));
+    assert!(prompt_mentions_branches("병합된 브랜치 삭제"));
+}
+
+#[test]
+fn parses_age_thresholds_and_extension_filters_while_blocking_protected_assets() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+    assert_eq!(extract_age_days_threshold("delete logs > 90d"), Some(90));
+    assert_eq!(extract_age_days_threshold("clean archives > 1y"), Some(365));
+    assert_eq!(
+        extract_age_days_threshold("remove files older than 30 days"),
+        Some(30)
+    );
+    assert_eq!(
+        extract_age_days_threshold("احذف الملفات أقدم من 90 يوم"),
+        Some(90)
+    );
+    assert_eq!(
+        extract_age_days_threshold("archive files older than 6 months"),
+        Some(180)
+    );
+
+    assert_eq!(
+        extract_extension_filters("clean *.log and *.tmp files > 50 MB"),
+        vec![".log".to_string(), ".tmp".to_string()]
+    );
+    assert_eq!(
+        extract_extension_filters("delete *.ZIP, *.dwg, *.psd, *.blend > 0.5 GB"),
+        vec![
+            ".zip".to_string(),
+            ".dwg".to_string(),
+            ".psd".to_string(),
+            ".blend".to_string()
+        ]
+    );
+
+    // End-to-end plan verification: even when prompt explicitly matches *.dwg, *.psd, *.blend,
+    // protected extensions MUST remain strictly blocked!
+    let dir = env::temp_dir().join(format!("atlas_ext_filter_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // ATLAS protects its own data root. Keep test candidates outside that scope.
+    let data_dir = dir.join("state");
+    fs::create_dir(&data_dir).unwrap();
+    let log_file = dir.join("old.log");
+    let dwg_file = dir.join("blueprint.dwg");
+    let psd_file = dir.join("poster.psd");
+    let blend_file = dir.join("scene.blend");
+    fs::write(&log_file, "log data").unwrap();
+    fs::write(&dwg_file, "cad data").unwrap();
+    fs::write(&psd_file, "psd data").unwrap();
+    fs::write(&blend_file, "blend data").unwrap();
+
+    atomic_write_json(
+        &data_dir.join("forgotten_files.json"),
+        &json!({
+            "large_forgotten_files": [
+                {
+                    "path": log_file.to_string_lossy(),
+                    "name": "old.log",
+                    "mb": 120.0,
+                    "age_days": 120
+                },
+                {
+                    "path": dwg_file.to_string_lossy(),
+                    "name": "blueprint.dwg",
+                    "mb": 200.0,
+                    "age_days": 400
+                },
+                {
+                    "path": psd_file.to_string_lossy(),
+                    "name": "poster.psd",
+                    "mb": 150.0,
+                    "age_days": 200
+                },
+                {
+                    "path": blend_file.to_string_lossy(),
+                    "name": "scene.blend",
+                    "mb": 180.0,
+                    "age_days": 250
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let plan = build_section_plan(
+        &data_dir,
+        "forgotten",
+        "delete *.log *.dwg *.psd *.blend older than 90 days > 100 MB",
+    );
+    assert_eq!(plan["executable_count"].as_u64(), Some(1), "{plan}");
+    assert_eq!(plan["blocked_protected_count"].as_u64(), Some(3));
+    let items = plan["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 4);
+    for item in items {
+        let label = item["label"].as_str().unwrap_or("");
+        if label == "old.log" {
+            assert!(item["blocked_reason"].is_null());
+        } else {
+            assert_eq!(
+                item["blocked_reason"].as_str(),
+                Some("Protected Engineering/Creative Source Asset"),
+                "Protected asset {} MUST be blocked even when explicitly matched",
+                label
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_safe_merged_branch_deletion_rules() {
+    let repo = r"D:\Projects\my-repo";
+    assert!(validate_safe_branch_delete(repo, "feat/old-merged").is_ok());
+    assert!(validate_safe_branch_delete(repo, "fix/issue-42").is_ok());
+
+    // Primary branches strictly blocked
+    assert!(validate_safe_branch_delete(repo, "main").is_err());
+    assert!(validate_safe_branch_delete(repo, "MAIN").is_err());
+    assert!(validate_safe_branch_delete(repo, "master").is_err());
+    assert!(validate_safe_branch_delete(repo, "HEAD").is_err());
+
+    // Flag injection (including -D / --force) strictly blocked
+    assert!(validate_safe_branch_delete(repo, "-D").is_err());
+    assert!(validate_safe_branch_delete(repo, "--force").is_err());
+    assert!(validate_safe_branch_delete(repo, "-D feat/test").is_err());
+
+    // Invalid ref characters & protected repo paths blocked
+    assert!(validate_safe_branch_delete(repo, "feat..bad").is_err());
+    assert!(validate_safe_branch_delete(repo, "").is_err());
+    assert!(validate_safe_branch_delete(r"C:\Windows\System32", "feat/x").is_err());
+
+    // Execution rejects main/master/-D without invoking force delete
+    let res = execute_plan_items(vec![
+        PlannedItem {
+            id: "BR-MAIN".to_string(),
+            kind: "git_branch_delete".to_string(),
+            label: "repo (main)".to_string(),
+            target: format!("{}||main", repo),
+            size_mb: 0.0,
+            reason: "test".to_string(),
+            risk: "moderate".to_string(),
+            category: "Git Branches".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+        PlannedItem {
+            id: "BR-FORCE".to_string(),
+            kind: "git_branch_delete".to_string(),
+            label: "repo (-D)".to_string(),
+            target: format!("{}||-D", repo),
+            size_mb: 0.0,
+            reason: "test".to_string(),
+            risk: "moderate".to_string(),
+            category: "Git Branches".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+    ]);
+    assert_eq!(res["succeeded"].as_u64(), Some(0));
+    assert_eq!(res["failed"].as_u64(), Some(2));
+}
+
+#[test]
+fn run_cache_clean_on_non_allowlisted_dir_is_blocked() {
+    let dir = env::temp_dir().join(format!(
+        "atlas_non_allowlisted_cache_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.tmp");
+    fs::write(&victim, b"do not touch").unwrap();
+
+    let res = execute_plan_items(vec![PlannedItem {
+        id: "CAC-BAD".to_string(),
+        kind: "run_cache_clean".to_string(),
+        label: "Arbitrary folder".to_string(),
+        target: dir.to_string_lossy().to_string(),
+        size_mb: 0.01,
+        reason: "forged".to_string(),
+        risk: "safe".to_string(),
+        category: "Temp & Caches".to_string(),
+        excluded_by_rule: false,
+        exists_live: true,
+        blocked_reason: None,
+        snapshot_size_bytes: None,
+        snapshot_mtime_secs: None,
+        duplicate_proof: None,
+    }]);
+
+    assert_eq!(res["succeeded"].as_u64(), Some(0));
+    assert_eq!(res["failed"].as_u64(), Some(1));
+    assert!(
+        victim.exists(),
+        "Non-allowlisted cache dir must not be touched"
+    );
+    let logs = res["logs"].as_array().unwrap();
+    assert!(logs[0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("allowlist"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_group_validation_blocks_deleting_last_copy() {
+    let dir = env::temp_dir().join(format!("atlas_dup_keep_one_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let copy1 = dir.join("copy1.tmp");
+    let copy2 = dir.join("copy2.tmp");
+    fs::write(&copy1, b"identical bytes").unwrap();
+    fs::write(&copy2, b"identical bytes").unwrap();
+
+    let digest = blake3::hash(b"identical bytes").to_hex();
+    let group_id = &digest.as_str()[..16];
+    atomic_write_json(
+        &dir.join("duplicates.json"),
+        &json!({
+            "verified_groups": [{
+                "hash_sha256": group_id,
+                "files": [
+                    { "name": "copy1.tmp", "path": copy1.to_string_lossy() },
+                    { "name": "copy2.tmp", "path": copy2.to_string_lossy() }
+                ]
+            }]
+        }),
+    )
+    .unwrap();
+
+    let report = super::plan_types::load_json(&dir, "duplicates.json");
+    let preview = |paths: &[String]| {
+        let (mut plan, _) = build_recycle_plan_for_paths(paths);
+        for item in &mut plan.items {
+            item.blocked_reason = None;
+        }
+        super::duplicate_proof::attach_proofs(&mut plan.items, &report, Some(group_id), true);
+        plan
+    };
+    let all = preview(&[
+        copy1.to_string_lossy().to_string(),
+        copy2.to_string_lossy().to_string(),
+    ]);
+    assert!(all.items.iter().all(|item| item
+        .blocked_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("last remaining copy"))));
+
+    let one = preview(&[copy2.to_string_lossy().to_string()]);
+    assert!(
+        one.items[0].duplicate_proof.is_some(),
+        "{:?}",
+        one.items[0].blocked_reason
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toctou_size_change_blocks_execution() {
+    let dir = env::temp_dir().join(format!("atlas_toctou_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let f = dir.join("changing.tmp");
+    fs::write(&f, b"initial").unwrap();
+    let (stored, _) = build_recycle_plan_for_paths(&[f.to_string_lossy().to_string()]);
+    assert_eq!(stored.items.len(), 1);
+
+    // Mutate file after plan was created
+    fs::write(&f, b"initial plus extra bytes").unwrap();
+
+    let res = execute_plan_items(stored.items);
+    assert_eq!(res["succeeded"].as_u64(), Some(0));
+    assert_eq!(res["failed"].as_u64(), Some(1));
+    assert!(f.exists(), "Modified file must not be deleted");
+    assert!(res["logs"][0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("changed"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_item_failure_does_not_abort_remaining_items_in_batch() {
+    let dir = env::temp_dir().join(format!("atlas_batch_iso_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let good_file = dir.join("deletable.tmp");
+    fs::write(&good_file, b"safe to recycle").unwrap();
+    let (snap_sz, snap_mtime) = capture_live_snapshot(&good_file.to_string_lossy());
+
+    let items = vec![
+        // First item is guaranteed to fail (protected .rvt extension)
+        PlannedItem {
+            id: "ITEM-FAIL".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "model.rvt".to_string(),
+            target: dir.join("model.rvt").to_string_lossy().to_string(),
+            size_mb: 1.0,
+            reason: "fail first".to_string(),
+            risk: "advanced".to_string(),
+            category: "Test".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: None,
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        },
+        // Second item is a valid temp file that should still be recycled via COM IFileOperation
+        PlannedItem {
+            id: "ITEM-OK".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "deletable.tmp".to_string(),
+            target: good_file.to_string_lossy().to_string(),
+            size_mb: 0.01,
+            reason: "ok second".to_string(),
+            risk: "safe".to_string(),
+            category: "Test".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            snapshot_size_bytes: snap_sz,
+            snapshot_mtime_secs: snap_mtime,
+            duplicate_proof: None,
+        },
+    ];
+
+    let data_dir = dir.join("data");
+    let res = super::executor::execute_plan_items_with_journal(items, Some(&data_dir), None, None);
+    assert_eq!(res["failed"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["succeeded"].as_u64(), Some(1), "{res}");
+    let receipts = data_dir.join("operation-receipts");
+    assert_eq!(fs::read_dir(receipts.join("archive")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(receipts.join("active")).unwrap().count(), 0);
+    assert!(
+        !good_file.exists(),
+        "Second item must be recycled even though first item failed"
+    );
+    assert!(
+        res["measured_freed_bytes"].is_u64(),
+        "Response must include truthful measured_freed_bytes"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+    assert_eq!(
+        classify_path_risk(r"C:\Users\Dev\AppData\Local\Temp\a.tmp"),
+        "safe"
+    );
+    assert_eq!(
+        classify_path_risk(r"C:\Users\Dev\Downloads\setup.exe"),
+        "advanced"
+    );
+    assert_eq!(
+        classify_path_risk(r"C:\Users\Dev\.ollama\models\llama.gguf"),
+        "advanced"
+    );
+    assert_eq!(
+        classify_path_risk(r"D:\Workspace\Project\Intermediate\cache.bin"),
+        "moderate"
+    );
+
+    let data_dir = env::temp_dir().join(format!(
+        "atlas_action_exclusions_data_{}",
+        std::process::id()
+    ));
+    let work_dir = env::temp_dir().join(format!(
+        "atlas_action_exclusions_work_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let keep_file = work_dir.join("keep_me.bak");
+    let tmp_file = work_dir.join("clean_me.tmp");
+    fs::write(&keep_file, b"keep").unwrap();
+    fs::write(&tmp_file, b"clean").unwrap();
+
+    let settings = crate::settings::AtlasSettings {
+        exclusions: vec!["*.bak".to_string()],
+        ..Default::default()
+    };
+    crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+    let storage_json = json!({
+        "largest_files": [
+            { "name": "keep_me.bak", "path": keep_file.to_string_lossy(), "mb": 10.0 },
+            { "name": "clean_me.tmp", "path": tmp_file.to_string_lossy(), "mb": 5.0 },
+        ]
+    });
+    crate::paths::atomic_write_json(&data_dir.join("storage.json"), &storage_json).unwrap();
+
+    let (_stored, resp) = build_section_plan_with_store(&data_dir, "storage", "clean");
+    assert_eq!(resp["excluded_by_rules_count"].as_u64(), Some(1));
+    let items = resp["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let bak_item = items.iter().find(|i| i["label"] == "keep_me.bak").unwrap();
+    assert_eq!(bak_item["excluded_by_rule"], true);
+    assert!(bak_item["blocked_reason"]
+        .as_str()
+        .unwrap()
+        .contains("Excluded by user rule"));
+    let tmp_item = items.iter().find(|i| i["label"] == "clean_me.tmp").unwrap();
+    assert_eq!(tmp_item["risk"], "safe");
+    assert!(tmp_item["blocked_reason"].is_null());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&work_dir);
+}

@@ -1,6 +1,7 @@
 import { apiFetch } from './api';
+import type { Lang } from './i18n';
 
-export type { Lang } from './i18n';
+export type { Lang };
 
 export type PageId =
   | 'command'
@@ -18,6 +19,7 @@ export type PageId =
   | 'performance'
   | 'security'
   | 'cleanup'
+  | 'cleaners'
   | 'tools'
   | 'history'
   | 'undo'
@@ -58,12 +60,17 @@ export interface SnapshotDiffResponse {
   note: string | null;
 }
 
+export type ChartPaletteId = 'default' | 'okabe-ito' | 'viridis' | 'cividis';
+
 export interface AtlasSettings {
   exclusions: string[];
   min_project_age_days: number;
   ignored_duplicate_groups: string[];
   font_scale: number;
   reduced_motion: boolean;
+  high_contrast?: boolean;
+  chart_palette?: ChartPaletteId;
+  advanced_mode?: boolean;
 }
 
 export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
@@ -72,7 +79,132 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   ignored_duplicate_groups: [],
   font_scale: 100,
   reduced_motion: false,
+  high_contrast: false,
+  chart_palette: 'default',
+  advanced_mode: false,
 };
+
+export interface CleanupPlanItem {
+  id: string;
+  kind: string;
+  label: string;
+  target: string;
+  size_mb: number;
+  exists_live: boolean;
+  excluded_by_rule: boolean;
+  blocked_reason?: string | null;
+}
+
+export interface CleanupPlan {
+  plan_id: string;
+  items: CleanupPlanItem[];
+}
+
+export function parseCleanupPlan(value: unknown): CleanupPlan {
+  if (typeof value !== 'object' || value === null) throw new Error('Invalid cleanup preview.');
+  const plan = value as Record<string, unknown>;
+  if (typeof plan.error === 'string') throw new Error(plan.error);
+  if (typeof plan.plan_id !== 'string' || !plan.plan_id || !Array.isArray(plan.items)) {
+    throw new Error('Invalid cleanup preview.');
+  }
+  const seen = new Set<string>();
+  for (const item of plan.items) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)
+      || typeof item.kind !== 'string' || typeof item.label !== 'string'
+      || typeof item.target !== 'string' || !Number.isFinite(item.size_mb)
+      || typeof item.exists_live !== 'boolean' || typeof item.excluded_by_rule !== 'boolean'
+      || (item.blocked_reason != null && typeof item.blocked_reason !== 'string')) {
+      throw new Error('Invalid cleanup preview item.');
+    }
+    seen.add(item.id);
+  }
+  return { plan_id: plan.plan_id, items: plan.items as CleanupPlanItem[] };
+}
+
+export function isEligibleRecycleItem(item: CleanupPlanItem): boolean {
+  return ['recycle_file', 'recycle_dir', 'recycle_duplicate'].includes(item.kind)
+    && item.exists_live && !item.excluded_by_rule && !item.blocked_reason;
+}
+
+export interface CleanerItem {
+  id: string;
+  cleaner: string;
+  subcategory: string;
+  label: string;
+  path: string;
+  size_bytes: number;
+  size_mb: number;
+  age_days?: number | null;
+  last_used?: string | null;
+  risk: string;
+  preselected: boolean;
+  action_kind: string;
+  command_preview?: string | null;
+  requires_admin: boolean;
+  info_only: boolean;
+  reason: string;
+  blocked_reason?: string | null;
+  model_name?: string | null;
+  is_dir: boolean;
+}
+
+export interface CleanerScanReport {
+  cleaner: string;
+  min_age_days: number;
+  scanned_roots: string[];
+  total_cleanable_bytes: number;
+  total_cleanable_mb: number;
+  item_count: number;
+  info_items: CleanerItem[];
+  items: CleanerItem[];
+  notes: string[];
+}
+
+export interface AllCleanersReport {
+  generated_at: string;
+  total_cleanable_bytes: number;
+  total_cleanable_mb: number;
+  total_items: number;
+  reports: CleanerScanReport[];
+}
+
+export interface CompressPreview {
+  path: string;
+  canonical_path: string;
+  volume_root: string;
+  filesystem: string;
+  min_age_days: number;
+  age_days?: number | null;
+  last_used?: string | null;
+  file_count: number;
+  logical_bytes: number;
+  allocated_bytes: number;
+  estimated_saved_bytes: number;
+  estimated_saved_mb: number;
+  command_preview: string;
+  undo_command_preview: string;
+  eligible_by_age: boolean;
+}
+
+export interface DuplicateFolderGroup {
+  merkle_hash: string;
+  file_count: number;
+  total_bytes: number;
+  total_mb: number;
+  recoverable_bytes: number;
+  recoverable_mb: number;
+  folders: string[];
+}
+
+export interface StorageDeltaEvent {
+  path?: string;
+  folder_path?: string;
+  delta_bytes?: number;
+  new_size_bytes?: number;
+  file_delta?: number;
+  reason?: string;
+  timestamp?: string;
+}
 
 export function normalizeRiskTier(raw?: string | null): RiskTier {
   const s = (raw || '').toLowerCase();
@@ -166,6 +298,27 @@ export interface AtlasBundle {
   cleanup_plan: any;
   tools_registry: any;
   audit_history: any;
+}
+
+export type DatasetName = keyof AtlasBundle;
+
+export interface CommonProps {
+  bundle: AtlasBundle;
+  favorites: string[];
+  onToggleFavorite: (p: string) => void;
+  onNavigate: (p: PageId) => void;
+  onInspectPath: (p: string) => void;
+  onRequestRecycle: (paths: string[], duplicateOnly?: boolean) => void;
+  lang?: Lang;
+  onSetLang?: (l: Lang) => void;
+  onTriggerRescan?: (cat: string) => void;
+  onRefreshBundle?: () => void;
+  scanStatus?: any;
+  settings?: AtlasSettings;
+  onSaveSettings?: (next: AtlasSettings) => Promise<void>;
+  onIgnoreDuplicate?: (hash: string) => Promise<void>;
+  onUnignoreDuplicate?: (hash: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 export function fmtTime(iso?: string | null): string {

@@ -34,15 +34,16 @@
 //!      for `repo`.
 //!    - Executes `git worktree remove` strictly WITHOUT `--force`.
 
-use crate::paths::{resolve_data_dir_path, safe_read_json};
+use crate::paths::resolve_data_dir_path;
 use crate::safety::{
     canonicalize_with_winapi, check_path_syntactic, normalize_path_lower, BlockReason,
 };
 use std::fs;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -57,6 +58,9 @@ pub const MAX_PROJECT_SCAN_ENTRIES: usize = 50_000;
 
 /// Fail-closed timeout when scanning a project's source tree for newest mtime.
 pub const MAX_PROJECT_SCAN_DURATION: Duration = Duration::from_secs(5);
+
+/// Bounded timeout for spawned `git` subprocesses to prevent hangs on huge repos or prompts.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Unambiguous build-artifact directory names (matched case-insensitively on Windows).
 const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
@@ -103,19 +107,7 @@ impl ProjectGuardConfig {
         let dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| resolve_data_dir_path(false));
-        let settings_path = dir.join("settings.json");
-        let days = safe_read_json(&settings_path)
-            .and_then(|doc| {
-                doc.get("build_artifact_min_age_days")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| doc.get("min_project_age_days").and_then(|v| v.as_u64()))
-                    .or_else(|| {
-                        doc.get("project_guard")
-                            .and_then(|pg| pg.get("min_project_age_days"))
-                            .and_then(|v| v.as_u64())
-                    })
-            })
-            .unwrap_or(DEFAULT_MIN_PROJECT_AGE_DAYS);
+        let days = crate::settings::load_settings(&dir).min_project_age_days;
         Self {
             min_project_age_days: days,
         }
@@ -233,14 +225,87 @@ fn find_nearest_git_root_hint(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
+const COMMAND_LIMIT: u64 = 4 * 1024 * 1024;
+fn bounded_command_output(reader: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(COMMAND_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= COMMAND_LIMIT).then_some(bytes)
+}
+
+#[test]
+fn command_output_rejects_overflow_instead_of_truncating() {
+    assert_eq!(bounded_command_output(&b"ok"[..]).unwrap(), b"ok");
+    assert!(bounded_command_output(std::io::repeat(1)).is_none());
+}
+
+/// Runs a prepared `Command` with a strict timeout, draining stdout/stderr concurrently
+/// to avoid pipe-buffer deadlocks. If the process exceeds `timeout`, it is killed and
+/// `None` is returned (fail-closed).
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    // Untrusted or large worktrees must not grow either captured stream
+    // without bound. An overflow or read failure invalidates the whole result.
+    let stdout_pipe = child.stdout.take()?;
+    let stderr_pipe = child.stderr.take()?;
+    let stdout_thread = std::thread::spawn(move || bounded_command_output(stdout_pipe));
+    let stderr_thread = std::thread::spawn(move || bounded_command_output(stderr_pipe));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    while !stdout_thread.is_finished() || !stderr_thread.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stdout = stdout_thread.join().ok()??;
+    let stderr = stderr_thread.join().ok()??;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(repo_dir)
         .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .creation_flags(CREATE_NO_WINDOW);
+    run_command_with_timeout(&mut cmd, GIT_COMMAND_TIMEOUT)
 }
 
 /// Resolves the canonical git work-tree root for `probe_dir` via `git rev-parse --show-toplevel`.
@@ -806,19 +871,17 @@ pub fn remove_worktree_safely(repo: &str, wt_path: &str) -> Result<(), GuardBloc
     let validated_str = validated_wt.to_string_lossy().to_string();
 
     // Strictly NO `--force` / `-f` flag!
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo.trim())
-        .args(["worktree", "remove", "--", &validated_str])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            GuardBlockReason::new(
-                "git_worktree_remove_failed",
-                format!("Failed to execute `git worktree remove`: {}", e),
-                format!("فشل تنفيذ `git worktree remove`: {}", e),
-            )
-        })?;
+    let out = run_git_output(
+        Path::new(repo.trim()),
+        &["worktree", "remove", "--", &validated_str],
+    )
+    .ok_or_else(|| {
+        GuardBlockReason::new(
+            "git_worktree_remove_failed",
+            "Failed or timed out executing `git worktree remove`",
+            "فشل أو انتهت مهلة تنفيذ `git worktree remove`",
+        )
+    })?;
 
     if out.status.success() {
         Ok(())
@@ -838,8 +901,10 @@ mod tests {
     use crate::safety::{check_deletable, check_deletable_with_context, SafetyContext};
     use std::env;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static PUSHED_REPO_TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -852,6 +917,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let dst_path = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_path);
+            } else {
+                fs::copy(entry.path(), &dst_path).unwrap();
+            }
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -873,27 +952,48 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Initializes a temporary git repo with a bare remote so upstream tracking works,
-    /// commits an initial file, and pushes it to `origin`.
+    /// Initializes ONE shared template repo with a relative bare remote (`../origin.git`)
+    /// so every test can clone it via fast filesystem copy instead of spawning 8 git processes.
+    fn shared_pushed_repo_template() -> &'static PathBuf {
+        PUSHED_REPO_TEMPLATE.get_or_init(|| {
+            let base = env::temp_dir().join(format!("atlas_ws4_template_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let bare = base.join("origin.git");
+            let repo = base.join("repo");
+            fs::create_dir_all(&bare).unwrap();
+            fs::create_dir_all(&repo).unwrap();
+
+            git(&bare, &["init", "--bare"]);
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["remote", "add", "origin", "../origin.git"]);
+
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::write(repo.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.email=test@atlas.local",
+                    "-c",
+                    "user.name=ATLAS Test",
+                    "commit",
+                    "-m",
+                    "initial commit",
+                ],
+            );
+            git(&repo, &["push", "-u", "origin", "main"]);
+            base
+        })
+    }
+
+    /// Clones the shared template pushed repo into an isolated per-test temp directory.
     fn init_pushed_repo(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let tpl = shared_pushed_repo_template();
         let base = make_temp_dir(tag);
+        copy_dir_recursive(tpl, &base);
         let bare = base.join("origin.git");
         let repo = base.join("repo");
-        fs::create_dir_all(&bare).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-
-        git(&bare, &["init", "--bare"]);
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.email", "test@atlas.local"]);
-        git(&repo, &["config", "user.name", "ATLAS Test"]);
-        git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
-
-        fs::create_dir_all(repo.join("src")).unwrap();
-        fs::write(repo.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "initial commit"]);
-        git(&repo, &["push", "-u", "origin", "main"]);
-
         (base, bare, repo)
     }
 
@@ -951,8 +1051,18 @@ mod tests {
         let (base, _bare, repo) = init_pushed_repo("unpushed_commits");
         let tracked = repo.join("src").join("lib.rs");
         fs::write(&tracked, "pub fn hi() { let _ = 1; }\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "local unpushed commit"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=test@atlas.local",
+                "-c",
+                "user.name=ATLAS Test",
+                "commit",
+                "-am",
+                "local unpushed commit",
+            ],
+        );
 
         let err = check_deletable(&tracked).expect_err("Unpushed commits must block recycling");
         assert_eq!(err.code, "git_unpushed_commits");
@@ -962,24 +1072,20 @@ mod tests {
         git(&repo, &["push"]);
         assert!(check_deletable(&tracked).is_ok());
 
-        let _ = fs::remove_dir_all(&base);
+        // Case 2: local-only repo with commits and NO upstream remote (strip remote/tracking config)
+        let _ = fs::remove_dir_all(repo.join(".git").join("refs").join("remotes"));
+        fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n",
+        )
+        .unwrap();
 
-        // Case 2: local-only repo with commits and NO upstream remote
-        let local_repo = make_temp_dir("no_upstream");
-        git(&local_repo, &["init", "-b", "main"]);
-        git(&local_repo, &["config", "user.email", "test@atlas.local"]);
-        git(&local_repo, &["config", "user.name", "ATLAS Test"]);
-        let f = local_repo.join("app.rs");
-        fs::write(&f, "fn main() {}\n").unwrap();
-        git(&local_repo, &["add", "."]);
-        git(&local_repo, &["commit", "-m", "local only"]);
-
-        let err2 = check_deletable(&f)
+        let err2 = check_deletable(&tracked)
             .expect_err("Repo with commits and no upstream must block recycling");
         assert_eq!(err2.code, "git_unpushed_commits");
         assert_has_en_and_ar(&err2.message);
 
-        let _ = fs::remove_dir_all(&local_repo);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1008,17 +1114,9 @@ mod tests {
     #[test]
     fn blocks_fresh_project_build_artifacts_and_allows_stale_projects() {
         // Test 1: Git repo with gitignored `target` and `node_modules`
-        let repo = make_temp_dir("build_artifact_git");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.email", "test@atlas.local"]);
-        git(&repo, &["config", "user.name", "ATLAS Test"]);
-
+        let (base, _bare, repo) = init_pushed_repo("build_artifact_git");
+        let src_file = repo.join("src").join("lib.rs");
         fs::write(repo.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
-        let src_file = repo.join("src").join("main.rs");
-        fs::write(&src_file, "fn main() {}\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "init"]);
 
         let target_dir = repo.join("target");
         let nm_dir = repo.join("node_modules");
@@ -1038,7 +1136,7 @@ mod tests {
         assert_eq!(err_nm.code, "project_too_fresh");
         assert_has_en_and_ar(&err_nm.message);
 
-        // Age all source files (.gitignore and src/main.rs) to 20 days ago (> 14 days)
+        // Age all source files (.gitignore and src/lib.rs) to 20 days ago (> 14 days)
         set_mtime_days_ago(&repo.join(".gitignore"), 20);
         set_mtime_days_ago(&src_file, 20);
 
@@ -1061,7 +1159,7 @@ mod tests {
             .expect_err("20-day project must be blocked when threshold is 30 days");
         assert_eq!(err_30.code, "project_too_fresh");
 
-        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1216,7 +1314,8 @@ mod tests {
         );
 
         // .git directory itself is strictly protected
-        git(&proj, &["init", "-b", "main"]);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::write(proj.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let err_git_dir =
             check_deletable(&proj.join(".git")).expect_err(".git directory must always be blocked");
         assert_eq!(err_git_dir.code, "git_metadata_protected");
@@ -1249,6 +1348,7 @@ mod tests {
                 excluded_by_rule: false,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
+                duplicate_proof: None,
             },
             PlannedItem {
                 id: "WT-UNLISTED".to_string(),
@@ -1264,12 +1364,64 @@ mod tests {
                 excluded_by_rule: false,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
+                duplicate_proof: None,
             },
         ]);
 
         assert_eq!(res["succeeded"].as_u64(), Some(0));
         assert_eq!(res["failed"].as_u64(), Some(2));
         assert!(bogus.exists(), "Unlisted dir must never be touched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_timeout_kills_hanging_process_and_fails_closed() {
+        // Re-enter only this test in a child. No network or shell is required.
+        const CHILD: &str = "ATLAS_TEST_TIMEOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "project_guard::tests::command_timeout_kills_hanging_process_and_fails_closed",
+        ])
+        .env(CHILD, "1")
+        .creation_flags(CREATE_NO_WINDOW);
+        let start = Instant::now();
+        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(150));
+        assert!(
+            out.is_none(),
+            "Timed-out subprocess must return None (fail-closed)"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(150),
+            "child failed to start"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "Timed-out subprocess must be killed promptly"
+        );
+    }
+
+    #[test]
+    fn non_zero_git_exit_fails_closed_for_corrupted_git_dir() {
+        // A directory with a broken `.git` file causes git commands to exit non-zero.
+        // Guard must fail-closed (`git_status_unavailable`) and refuse deletion.
+        let base = make_temp_dir("corrupt_git_fail_closed");
+        fs::write(base.join(".git"), "gitdir: /nonexistent/broken/path\n").unwrap();
+        let target = base.join("important.txt");
+        fs::write(&target, "data").unwrap();
+
+        let status = run_git_output(&base, &["status", "--porcelain"]).expect("git must start");
+        assert!(!status.status.success());
+        // Check Git directly so a missing shell Recycle Bin cannot mask this assertion.
+        let err = check_path_for_safety(&target, Some(&base), Some(14))
+            .expect_err("Broken .git must fail closed");
+        assert_eq!(err.code, "git_status_unavailable");
+        assert_has_en_and_ar(&err.message);
 
         let _ = fs::remove_dir_all(&base);
     }

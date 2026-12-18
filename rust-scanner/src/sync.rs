@@ -349,6 +349,48 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                 }
             }
 
+            if let Some(dup_folders) = dups
+                .get("duplicate_folders")
+                .and_then(|v| v.as_array())
+                .cloned()
+            {
+                let mut new_df = Vec::with_capacity(dup_folders.len());
+                let mut df_changed = false;
+                for mut fg in dup_folders {
+                    let Some(folders) = fg.get("folders").and_then(|v| v.as_array()).cloned()
+                    else {
+                        new_df.push(fg);
+                        continue;
+                    };
+                    let orig_len = folders.len();
+                    let kept_folders: Vec<Value> = folders
+                        .into_iter()
+                        .filter(|f| {
+                            let fp = f.as_str().unwrap_or("");
+                            fp.is_empty() || !is_recycled(fp, &recycled_set)
+                        })
+                        .collect();
+                    if kept_folders.len() != orig_len {
+                        df_changed = true;
+                        if kept_folders.len() < 2 {
+                            pruned_groups += 1;
+                            continue;
+                        }
+                        let total_bytes =
+                            fg.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let rec_bytes = total_bytes.saturating_mul((kept_folders.len() - 1) as u64);
+                        fg["recoverable_bytes"] = json!(rec_bytes);
+                        fg["recoverable_mb"] = json!(round_dp((rec_bytes as f64) / 1_048_576.0, 2));
+                        fg["folders"] = Value::Array(kept_folders);
+                    }
+                    new_df.push(fg);
+                }
+                if df_changed {
+                    dups["duplicate_folders"] = Value::Array(new_df);
+                    dups_changed = true;
+                }
+            }
+
             if dups_changed {
                 let vgroups = dups
                     .get("verified_groups")
@@ -377,6 +419,21 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     .and_then(|v| v.as_array())
                     .map(|a| a.len());
 
+                let df_summary = dups
+                    .get("duplicate_folders")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        let rec: u64 = arr
+                            .iter()
+                            .map(|g| {
+                                g.get("recoverable_bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            })
+                            .sum();
+                        (arr.len(), rec)
+                    });
+
                 if !dups.get("summary").map(|v| v.is_object()).unwrap_or(false) {
                     dups["summary"] = json!({});
                 }
@@ -399,6 +456,17 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     );
                     if let Some(nl) = near_len {
                         d_sum.insert("near_duplicate_groups_count".to_string(), json!(nl));
+                    }
+                    if let Some((df_len, df_rec)) = df_summary {
+                        d_sum.insert("duplicate_folder_groups_count".to_string(), json!(df_len));
+                        d_sum.insert(
+                            "duplicate_folders_recoverable_bytes".to_string(),
+                            json!(df_rec),
+                        );
+                        d_sum.insert(
+                            "duplicate_folders_recoverable_gb".to_string(),
+                            json!(round_dp((df_rec as f64) / 1_073_741_824.0, 3)),
+                        );
                     }
                 }
                 new_dup_summary = dups.get("summary").cloned();
