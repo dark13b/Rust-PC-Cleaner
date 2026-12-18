@@ -29,6 +29,7 @@ pub struct ThumbnailCache {
     order: VecDeque<String>,
     pub inflight: HashSet<String>,
     pub failed: HashSet<String>,
+    pub pending: VecDeque<String>,
 }
 
 impl ThumbnailCache {
@@ -55,6 +56,31 @@ impl ThumbnailCache {
             && !self.failed.contains(key)
             && !self.inflight.contains(key)
             && self.inflight.len() < THUMBNAIL_MAX_INFLIGHT
+    }
+
+    pub fn enqueue(&mut self, key: String) -> bool {
+        if self.map.contains_key(&key)
+            || self.failed.contains(&key)
+            || self.inflight.contains(&key)
+            || self.pending.len() >= THUMBNAIL_MAX_CACHE
+            || self.pending.iter().any(|p| p == &key)
+        {
+            return false;
+        }
+        self.pending.push_back(key);
+        true
+    }
+
+    pub fn pop_pending(&mut self) -> Option<String> {
+        while let Some(next) = self.pending.pop_front() {
+            if !self.map.contains_key(&next)
+                && !self.failed.contains(&next)
+                && !self.inflight.contains(&next)
+            {
+                return Some(next);
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -190,5 +216,32 @@ mod tests {
         assert!(cache.get("k31").is_none());
         assert!(cache.get("k32").is_some());
         assert!(cache.get("k159").is_some());
+    }
+
+    #[test]
+    fn pending_queue_dedupes_caps_and_drains_fifo_after_inflight_limit() {
+        let mut cache = ThumbnailCache::default();
+        for i in 0..THUMBNAIL_MAX_INFLIGHT {
+            let k = format!("img_{i}.png");
+            assert!(cache.should_request(&k));
+            cache.inflight.insert(k);
+        }
+        // Once inflight is full, extra paths queue in FIFO order without duplicates.
+        assert!(!cache.should_request("img_4.png"));
+        assert!(cache.enqueue("img_4.png".to_string()));
+        assert!(!cache.enqueue("img_4.png".to_string()));
+        assert!(!cache.enqueue("img_0.png".to_string()));
+        assert!(cache.enqueue("img_5.png".to_string()));
+
+        // Cap pending queue at THUMBNAIL_MAX_CACHE.
+        for i in 6..(THUMBNAIL_MAX_CACHE + 20) {
+            cache.enqueue(format!("img_{i}.png"));
+        }
+        assert_eq!(cache.pending.len(), THUMBNAIL_MAX_CACHE);
+
+        // Drain skips failed/inflight entries and returns fresh keys in FIFO order.
+        cache.failed.insert("img_4.png".to_string());
+        assert_eq!(cache.pop_pending().as_deref(), Some("img_5.png"));
+        assert_eq!(cache.pop_pending().as_deref(), Some("img_6.png"));
     }
 }

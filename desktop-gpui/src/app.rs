@@ -1078,33 +1078,46 @@ impl AtlasDesktopApp {
 
     pub fn request_thumbnails(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         for path in paths {
-            if !self.thumbnail_cache.should_request(&path) {
-                continue;
+            if self.thumbnail_cache.should_request(&path) {
+                self.spawn_thumbnail_load(path, cx);
+            } else {
+                self.thumbnail_cache.enqueue(path);
             }
-            self.thumbnail_cache.inflight.insert(path.clone());
-            let key = path.clone();
-            cx.spawn(async move |this, cx| {
-                let loaded = cx
-                    .background_executor()
-                    .spawn(async move {
-                        catch_unwind(AssertUnwindSafe(|| load_thumbnail_render_image(&path)))
-                            .ok()
-                            .flatten()
-                    })
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    app.thumbnail_cache.inflight.remove(&key);
-                    match loaded {
-                        Some(img) => app.thumbnail_cache.insert(key, img),
-                        None => {
-                            app.thumbnail_cache.failed.insert(key);
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
         }
+    }
+
+    fn spawn_thumbnail_load(&mut self, path: String, cx: &mut Context<Self>) {
+        self.thumbnail_cache.inflight.insert(path.clone());
+        let key = path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| load_thumbnail_render_image(&path)))
+                        .ok()
+                        .flatten()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.thumbnail_cache.inflight.remove(&key);
+                match loaded {
+                    Some(img) => app.thumbnail_cache.insert(key, img),
+                    None => {
+                        app.thumbnail_cache.failed.insert(key);
+                    }
+                }
+                while app.thumbnail_cache.inflight.len()
+                    < crate::backend::thumbnails::THUMBNAIL_MAX_INFLIGHT
+                {
+                    let Some(next) = app.thumbnail_cache.pop_pending() else {
+                        break;
+                    };
+                    app.spawn_thumbnail_load(next, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- Confirmation Gates (#143) ---

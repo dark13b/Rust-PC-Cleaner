@@ -14,6 +14,8 @@ import {
 import { ShortcutCheatSheetModal } from './components/ShortcutCheatSheetModal';
 import { RecycleConfirmModal, WhyProtectedModal } from './components/InteractiveModals';
 import { SettingsPage } from './pages/PlanningAndMeta';
+import { UndoAndSettingsPage } from './pages/UndoAndSettingsPage';
+import { UninstallLeftoversModal } from './components/StartupAndUninstallPanel';
 import App from './App';
 
 class MockResizeObserver {
@@ -496,7 +498,13 @@ describe('Phase 1 UX, Safety & Policy Tests (#155, #152, #170, #141)', () => {
     expect(liveRegion).toBeTruthy();
 
     // #155: Navigate to Cleanup Planner and verify j/k/Space row navigation
-    const cleanupNav = await findByRole('button', { name: /Cleanup Planner/i });
+    const cleanupNav = await waitFor(() => {
+      const btn = Array.from(container.querySelectorAll('aside button, nav button')).find((b) =>
+        /Cleanup Planner/i.test(b.textContent || '')
+      ) as HTMLButtonElement | undefined;
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
     fireEvent.click(cleanupNav);
 
     const rows = await waitFor(() => {
@@ -517,5 +525,146 @@ describe('Phase 1 UX, Safety & Policy Tests (#155, #152, #170, #141)', () => {
     const initialChecked = firstCheckbox.checked;
     fireEvent.keyDown(window, { key: ' ', code: 'Space' });
     expect(firstCheckbox.checked).toBe(!initialChecked);
+  });
+
+  it('#170: validatePortablePolicyBeforeImport rejects forbidden keys nested inside arrays', () => {
+    const res = validatePortablePolicyBeforeImport({
+      schema: 'atlas-portable-policy/v1',
+      policy_version: 1,
+      exclusions: [],
+      saved_cleanup_profiles: [{ name: 'unsafe', ai_api_key: 'sk-secret' }],
+    });
+    expect(res).toEqual({
+      ok: false,
+      code: 'FORBIDDEN_POLICY_FIELD',
+      field: 'ai_api_key',
+    });
+  });
+
+  it('#170: UndoAndSettingsPage (Simple Mode) forwards onSettingsImported after policy import', async () => {
+    const importedSettings = { ...DEFAULT_ATLAS_SETTINGS, min_project_age_days: 45 };
+    const onSettingsImported = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/settings/policy-import') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ ok: true, settings: importedSettings, ignored_fields: [] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ entries: [], sessions: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      })
+    );
+
+    const { container } = render(
+      <I18nProvider>
+        <UndoAndSettingsPage
+          initialTab="settings"
+          bundle={MOCK_BUNDLE}
+          favorites={[]}
+          onToggleFavorite={() => {}}
+          onNavigate={() => {}}
+          onInspectPath={() => {}}
+          onRequestRecycle={() => {}}
+          lang="en"
+          onSetLang={() => {}}
+          onTriggerRescan={() => {}}
+          scanStatus={null}
+          settings={DEFAULT_ATLAS_SETTINGS}
+          onSaveSettings={async () => {}}
+          onSettingsImported={onSettingsImported}
+          onUnignoreDuplicate={async () => {}}
+          onRestored={() => {}}
+          onToast={() => {}}
+        />
+      </I18nProvider>
+    );
+
+    const fileInput = container.querySelector('input[type="file"][accept*="json"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+    const policyPayload = JSON.stringify({
+      schema: 'atlas-portable-policy/v1',
+      policy_version: 1,
+      min_project_age_days: 45,
+    });
+    const policyFile = new File([policyPayload], 'atlas-policy.json', { type: 'application/json' });
+    Object.defineProperty(policyFile, 'text', {
+      value: () => Promise.resolve(policyPayload),
+    });
+    fireEvent.change(fileInput, { target: { files: [policyFile] } });
+
+    await waitFor(() => {
+      expect(onSettingsImported).toHaveBeenCalledWith(importedSettings);
+    });
+  });
+
+  it('#152: Escape inside WhyProtectedModal does not close UninstallLeftoversModal', async () => {
+    const onClose = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/apps/leftovers/scan') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                app_name: 'DemoApp',
+                files: [
+                  {
+                    path: 'C:\\Windows\\System32\\DemoProtected',
+                    root_label: 'System',
+                    is_dir: true,
+                    size_bytes: 1024,
+                    file_count: 1,
+                    deletable: false,
+                    block_reason: 'Protected Windows system path',
+                    risk: 'protected',
+                  },
+                ],
+                registry_keys: [],
+                total_deletable_bytes: 0,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ blocked: true, blocked_reason: 'Protected Windows system path' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      })
+    );
+
+    const { findByRole, queryAllByRole } = render(
+      <I18nProvider>
+        <UninstallLeftoversModal
+          target={{ mode: 'leftovers', name: 'DemoApp' }}
+          onClose={onClose}
+        />
+      </I18nProvider>
+    );
+
+    const whyBtn = await findByRole('button', { name: /Explain why .* is protected/i });
+    fireEvent.click(whyBtn);
+    await waitFor(() => {
+      expect(queryAllByRole('dialog').length).toBeGreaterThanOrEqual(2);
+    });
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(queryAllByRole('dialog').length).toBe(1);
+    });
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

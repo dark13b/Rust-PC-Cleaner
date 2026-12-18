@@ -125,11 +125,18 @@ export interface PortablePolicyBundle {
 }
 
 function findForbiddenPolicyKey(value: unknown, depth = 0): string | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 4) return null;
+  if (!value || typeof value !== 'object' || depth > 4) return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenPolicyKey(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
   const obj = value as Record<string, unknown>;
   for (const [key, nested] of Object.entries(obj)) {
     if (FORBIDDEN_POLICY_KEYS.has(key)) return key;
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    if (nested && typeof nested === 'object') {
       const hit = findForbiddenPolicyKey(nested, depth + 1);
       if (hit) return hit;
     }

@@ -5,30 +5,14 @@
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": [
-                "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-windows-x64.exe",
-                "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-desktop-windows-x64.exe"
-            ],
-            "hash": [
-                "a9b5ecbae98df55eb5507902ed16373f29a3e7ce4c476481fe0eb935f0b438f7",
-                "0000000000000000000000000000000000000000000000000000000000000000"
-            ]
+            "url": "https://github.com/dark13b/Rust-PC-Cleaner/releases/download/v1.3.0/atlas-windows-x64.exe",
+            "hash": "a9b5ecbae98df55eb5507902ed16373f29a3e7ce4c476481fe0eb935f0b438f7"
         }
     },
     "bin": [
         [
             "atlas-windows-x64.exe",
             "atlas"
-        ],
-        [
-            "atlas-desktop-windows-x64.exe",
-            "atlas-desktop"
-        ]
-    ],
-    "shortcuts": [
-        [
-            "atlas-desktop-windows-x64.exe",
-            "ATLAS Storage Guardian"
         ]
     ],
     "checkver": "github",

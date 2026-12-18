@@ -824,8 +824,16 @@ pub fn build_local_search_index(
 
     for idx_path in VolumeIndex::list_index_files(data_dir) {
         if let Ok(vol) = VolumeIndex::load_from_file(&idx_path) {
-            if let Some(d) = vol.drive_root.chars().next() {
-                indexed_drives.insert(d.to_ascii_uppercase().to_string());
+            let Some(d) = vol
+                .drive_root
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase().to_string())
+            else {
+                continue;
+            };
+            if !indexed_drives.insert(d) {
+                continue;
             }
             for (_, entry) in vol.entries.iter() {
                 if entry.in_recycle_bin {
@@ -1064,5 +1072,71 @@ mod tests {
             elapsed.as_millis() < 20,
             "10k-row SearchIndex query exceeded 20ms: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn build_local_search_index_skips_older_checkpoint_for_same_drive() {
+        use atlas_scanner::index::{IndexedEntry, VolumeEntries, VolumeIndex};
+        use atlas_scanner::search::SearchQuery;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let data_dir = std::env::temp_dir().join(format!("atlas_idx_dedupe_{nanos}"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let make_vol = |frn: u64, name: &str, serial: u32, ts: u64| {
+            let entries: VolumeEntries = [(
+                frn,
+                IndexedEntry {
+                    frn,
+                    parent_frn: 5,
+                    name: name.to_string(),
+                    path: format!(r"C:\Work\{name}"),
+                    is_dir: false,
+                    attributes: 0x20,
+                    allocated_size: 4096,
+                    mtime: ts,
+                    ctime: ts,
+                    in_recycle_bin: false,
+                },
+            )]
+            .into_iter()
+            .collect();
+            VolumeIndex {
+                version: 2,
+                volume_serial: serial,
+                journal_id: 1,
+                last_usn: frn as i64,
+                drive_root: r"C:\".to_string(),
+                updated_at_unix: ts,
+                entries,
+            }
+        };
+
+        let older_path = make_vol(1, "stale_entry.txt", 100, 1000)
+            .save(&data_dir)
+            .unwrap();
+        // Ensure strictly older filesystem mtime for older checkpoint.
+        let older_time = SystemTime::now() - Duration::from_secs(120);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(&older_path)
+            .unwrap();
+        f.set_modified(older_time).unwrap();
+        drop(f);
+        let _newer_path = make_vol(2, "fresh_entry.txt", 101, 2000)
+            .save(&data_dir)
+            .unwrap();
+
+        let idx = build_local_search_index(&data_dir, &AtlasSnapshot::empty());
+        let stale = idx.search(&SearchQuery::parse("stale_entry", "").unwrap(), 0, 10);
+        let fresh = idx.search(&SearchQuery::parse("fresh_entry", "").unwrap(), 0, 10);
+        assert_eq!(stale.items.len(), 0);
+        assert_eq!(fresh.items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

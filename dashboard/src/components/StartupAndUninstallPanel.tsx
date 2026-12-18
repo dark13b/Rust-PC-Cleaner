@@ -398,7 +398,8 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const launchingRef = useRef(false);
   const recyclingRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap(!!target, dialogRef, onClose);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
+  useModalFocusTrap(!!target && !explainTarget, dialogRef, onClose);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
     failed: number;
@@ -409,7 +410,6 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const [removingKey, setRemovingKey] = useState<string | null>(null);
   const [removedKeys, setRemovedKeys] = useState<Record<string, string>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
 
   const runLeftoverScan = useCallback(async (appName: string, publisher?: string) => {
     setScanning(true);

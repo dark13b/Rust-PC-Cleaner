@@ -685,7 +685,45 @@ fn validate_walk_root(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_relative_files(root: &Path, skip_cloud: bool) -> CollectedTree {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudMode {
+    Skip,
+    FailUnreadable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryWalkAction {
+    Descend,
+    HashFile,
+    SkipReparse,
+    RecordCloudUnreadable,
+}
+
+fn classify_walk_entry(
+    attrs: u32,
+    is_dir: bool,
+    is_file: bool,
+    cloud_mode: CloudMode,
+) -> EntryWalkAction {
+    if !is_dir && should_skip_cloud_placeholder(attrs) {
+        return match cloud_mode {
+            CloudMode::Skip => EntryWalkAction::SkipReparse,
+            CloudMode::FailUnreadable => EntryWalkAction::RecordCloudUnreadable,
+        };
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return EntryWalkAction::SkipReparse;
+    }
+    if is_dir {
+        EntryWalkAction::Descend
+    } else if is_file {
+        EntryWalkAction::HashFile
+    } else {
+        EntryWalkAction::SkipReparse
+    }
+}
+
+fn collect_relative_files(root: &Path, cloud_mode: CloudMode) -> CollectedTree {
     let mut files = HashMap::new();
     let mut skipped_reparse_points = 0usize;
     let mut unreadable_entries = Vec::new();
@@ -741,18 +779,19 @@ fn collect_relative_files(root: &Path, skip_cloud: bool) -> CollectedTree {
                 }
             };
             let attrs = meta.file_attributes();
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                skipped_reparse_points += 1;
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push((child_path, rel, depth + 1));
-            } else if meta.is_file() {
-                if skip_cloud && should_skip_cloud_placeholder(attrs) {
-                    skipped_reparse_points += 1;
-                    continue;
+            match classify_walk_entry(attrs, meta.is_dir(), meta.is_file(), cloud_mode) {
+                EntryWalkAction::RecordCloudUnreadable => {
+                    unreadable_entries.push(format!("{rel} (unhydrated cloud placeholder)"));
                 }
-                files.insert(rel, (child_path, meta.len()));
+                EntryWalkAction::SkipReparse => {
+                    skipped_reparse_points += 1;
+                }
+                EntryWalkAction::Descend => {
+                    stack.push((child_path, rel, depth + 1));
+                }
+                EntryWalkAction::HashFile => {
+                    files.insert(rel, (child_path, meta.len()));
+                }
             }
         }
     }
@@ -769,8 +808,8 @@ pub fn verify_backup_trees(src: &Path, dst: &Path) -> Result<BackupVerifyReport,
     validate_walk_root(src, "Source directory")?;
     validate_walk_root(dst, "Destination directory")?;
 
-    let src_tree = collect_relative_files(src, false);
-    let dst_tree = collect_relative_files(dst, false);
+    let src_tree = collect_relative_files(src, CloudMode::FailUnreadable);
+    let dst_tree = collect_relative_files(dst, CloudMode::FailUnreadable);
 
     let mut missing_in_dst = Vec::new();
     let mut extra_in_dst = Vec::new();
@@ -883,8 +922,8 @@ pub fn diff_directories(dir_a: &Path, dir_b: &Path) -> Result<DirectoryDiffRepor
     validate_walk_root(dir_a, "Directory A")?;
     validate_walk_root(dir_b, "Directory B")?;
 
-    let tree_a = collect_relative_files(dir_a, true);
-    let tree_b = collect_relative_files(dir_b, true);
+    let tree_a = collect_relative_files(dir_a, CloudMode::Skip);
+    let tree_b = collect_relative_files(dir_b, CloudMode::Skip);
 
     let mut unreadable_entries = tree_a.unreadable_entries;
     unreadable_entries.extend(tree_b.unreadable_entries);
@@ -975,4 +1014,46 @@ pub fn diff_directories(dir_a: &Path, dir_b: &Path) -> Result<DirectoryDiffRepor
         skipped_reparse_points: tree_a.skipped_reparse_points + tree_b.skipped_reparse_points,
         unreadable_entries,
     })
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use crate::scanner::fs_meta::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+    #[test]
+    fn cloud_placeholder_fails_closed_for_verify_backup_and_skips_for_diff() {
+        let onedrive_file = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        assert_eq!(
+            classify_walk_entry(onedrive_file, false, true, CloudMode::FailUnreadable),
+            EntryWalkAction::RecordCloudUnreadable
+        );
+        assert_eq!(
+            classify_walk_entry(
+                FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                false,
+                true,
+                CloudMode::FailUnreadable
+            ),
+            EntryWalkAction::RecordCloudUnreadable
+        );
+        assert_eq!(
+            classify_walk_entry(onedrive_file, false, true, CloudMode::Skip),
+            EntryWalkAction::SkipReparse
+        );
+        // True directory junctions/symlinks stay skipped in both modes.
+        assert_eq!(
+            classify_walk_entry(
+                FILE_ATTRIBUTE_REPARSE_POINT,
+                true,
+                false,
+                CloudMode::FailUnreadable
+            ),
+            EntryWalkAction::SkipReparse
+        );
+        assert_eq!(
+            classify_walk_entry(0x20, false, true, CloudMode::FailUnreadable),
+            EntryWalkAction::HashFile
+        );
+    }
 }

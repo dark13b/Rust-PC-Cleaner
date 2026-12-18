@@ -232,6 +232,8 @@ jobs:
           $scoop.version = $version
           $scoop.architecture.'64bit'.url = @($url, $desktopUrl)
           $scoop.architecture.'64bit'.hash = @($shaLower, $desktopShaLower)
+          $scoop | Add-Member -Force -NotePropertyName bin -NotePropertyValue @(@('atlas-windows-x64.exe', 'atlas'), @('atlas-desktop-windows-x64.exe', 'atlas-desktop'))
+          $scoop | Add-Member -Force -NotePropertyName shortcuts -NotePropertyValue (,@(@('atlas-desktop-windows-x64.exe', 'ATLAS Storage Guardian')))
           $scoop | ConvertTo-Json -Depth 10 | Set-Content -Path "$scoopOutDir/atlas.json" -Encoding utf8
 
           # Helper to stamp and validate a single WinGet package directory
@@ -272,7 +274,10 @@ jobs:
           $saved = Get-Content "$scoopOutDir/atlas.json" -Raw | ConvertFrom-Json
           $savedUrls = @($saved.architecture.'64bit'.url)
           $savedHashes = @($saved.architecture.'64bit'.hash)
-          if ($savedUrls.Count -ne 2 -or $savedHashes.Count -ne 2) { throw 'Expected 2 Scoop URLs and hashes' }
+          $savedBins = @($saved.bin)
+          $savedShortcuts = @($saved.shortcuts)
+          if ($savedUrls.Count -ne 2 -or $savedHashes.Count -ne 2 -or $savedBins.Count -ne 2 -or $savedShortcuts.Count -ne 1) { throw 'Expected 2 Scoop URLs/hashes/bins and 1 shortcut' }
+          if ($savedShortcuts[0] -isnot [array] -or $savedShortcuts[0].Count -ne 2) { throw 'Expected Scoop shortcuts[0] to be a 2-element array' }
           if ($savedHashes[0] -cne $shaLower -or $savedUrls[0] -cne $url -or $savedHashes[1] -cne $desktopShaLower -or $savedUrls[1] -cne $desktopUrl) { throw 'Invalid Scoop artifact' }
 
           $wingetEnabled = -not [string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)
@@ -304,6 +309,15 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: dark13b.ATLAS
+          version: ${{ steps.packaging.outputs.version }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Publish updated Desktop manifest to winget-pkgs
+        if: steps.packaging.outputs.winget_enabled == 'true'
+        continue-on-error: true
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: dark13b.ATLAS.Desktop
           version: ${{ steps.packaging.outputs.version }}
           token: ${{ secrets.WINGET_TOKEN }}
 
