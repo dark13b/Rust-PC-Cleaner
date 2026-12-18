@@ -274,7 +274,7 @@ fn dry_run_default_never_deletes_without_apply() {
 }
 
 #[test]
-fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
+fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
     let base = make_temp_dir("atlas_cli_mcp");
     let data_dir = base.join("data");
     ensure_data_dirs(&data_dir).expect("dirs");
@@ -290,7 +290,7 @@ fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
         json!(MCP_PROTOCOL_VERSION)
     );
 
-    // tools/list must return EXACTLY the 7 read-only tools
+    // tools/list must return the inspection and planning tools
     let list = handle_mcp_request(
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         &data_dir,
@@ -315,7 +315,9 @@ fn mcp_tools_list_exact_five_readonly_and_rejects_mutating() {
         ]
     );
     for t in tools {
-        assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
+        let inspection = t["name"] != "plan_cleanup";
+        assert_eq!(t["annotations"]["readOnlyHint"], json!(inspection));
+        assert_eq!(t["annotations"]["idempotentHint"], json!(inspection));
         assert_eq!(t["annotations"]["destructiveHint"], json!(false));
     }
 
@@ -604,4 +606,25 @@ fn cli_scan_simple_flag_and_status_advanced_mode() {
     assert_eq!(out_adv.envelope.data["advanced_mode"], json!(true));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_guides_match_discovery() {
+    let tools = mcp_tools_schema();
+    let resources = mcp_resources_schema();
+    let names = |rows: &serde_json::Value, field: &str| {
+        rows.as_array().unwrap().iter()
+            .map(|t| format!("`{}`", t[field].as_str().unwrap()))
+            .collect::<Vec<_>>().join(", ")
+    };
+    let expected = format!("ATLAS exposes {}. Resources include {}.",
+        names(&tools,"name"), names(&resources,"uri"));
+    for guide in [
+        include_str!("../../../README.md"),
+        include_str!("../../../llms.txt"),
+        include_str!("../../../docs/AGENTS.md"),
+        include_str!("../../../docs/skills/atlas/SKILL.md"),
+    ] {
+        assert!(guide.contains(&expected), "Update the MCP contract to {expected}");
+    }
 }

@@ -70,7 +70,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "plan_cleanup",
-            "description": "Build a read-only dry-run cleanup plan (persisted for 15 minutes). Never deletes files; returns a plan_id that the human must confirm via the ATLAS dashboard or `atlas clean --plan <id> --items <ids> --apply`.",
+            "description": "Write a dry-run plan to local ATLAS state for 15 minutes. Never deletes files; returns a plan_id that the human must confirm via the ATLAS dashboard or `atlas clean --plan <id> --items <ids> --apply`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,7 +86,12 @@ pub fn mcp_tools_schema() -> Value {
                 "required": ["section", "filter"],
                 "additionalProperties": false
             },
-            "annotations": ro_annotations
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
         },
         {
             "name": "history",

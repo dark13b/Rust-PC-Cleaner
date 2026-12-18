@@ -746,12 +746,12 @@ fn explorer_path_normalization_handles_spaces_slashes_and_verbatim_prefixes() {
     use super::routes_system::{build_explorer_select_raw_arg, normalize_explorer_path};
 
     assert_eq!(
-        normalize_explorer_path(r"\\?\C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"),
-        r"C:\Users\PREDATOR HELIOS NEO\Desktop\test.txt"
+        normalize_explorer_path(r"\\?\C:\Users\Sample User\Desktop\test.txt"),
+        r"C:\Users\Sample User\Desktop\test.txt"
     );
     assert_eq!(
-        normalize_explorer_path("E:/Random IDEA/Rust-PC-Cleaner/dist/"),
-        r"E:\Random IDEA\Rust-PC-Cleaner\dist"
+        normalize_explorer_path("D:/Example Projects/Demo App/dist/"),
+        r"D:\Example Projects\Demo App\dist"
     );
     assert_eq!(normalize_explorer_path(r"C:\"), r"C:\");
     assert_eq!(

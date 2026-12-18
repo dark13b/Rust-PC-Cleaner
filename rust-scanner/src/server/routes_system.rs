@@ -260,7 +260,7 @@ fn open_in_windows_explorer(normalized: &str, is_file: bool) -> Result<(), Strin
     if is_file {
         // Primary path: native Win32 Shell API `SHOpenFolderAndSelectItems`
         // Handles spaces, commas, parentheses, and Arabic/Unicode with zero CLI-quoting bugs.
-        let shell_ok = (|| -> Result<(), String> {
+        let shell_ok = {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
             use windows::core::PCWSTR;
@@ -292,7 +292,7 @@ fn open_in_windows_explorer(normalized: &str, is_file: bool) -> Result<(), Strin
                 }
                 res
             }
-        })();
+        };
 
         if shell_ok.is_ok() {
             return Ok(());

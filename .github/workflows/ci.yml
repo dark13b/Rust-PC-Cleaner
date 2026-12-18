@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
@@ -33,11 +33,8 @@ jobs:
       - name: Type-check and build
         run: npm run build
 
-      - name: Accessibility audit (axe-core)
-        run: npm run test:a11y
-
-      - name: Locale key-parity check
-        run: npm run test:i18n
+      - name: All Vitest suites and locale parity
+        run: npm test
 
       - name: Upload dashboard dist for Rust embed
         uses: actions/upload-artifact@v4
@@ -66,6 +63,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: '1.99.1'
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
@@ -77,10 +75,35 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Cargo check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
       - name: Cargo test
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
+      - run: cargo test --locked --example search_bench
+
+  native:
+    name: GPUI desktop
+    runs-on: windows-latest
+    needs: [dashboard]
+    defaults:
+      run:
+        working-directory: desktop-gpui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-gpui
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets

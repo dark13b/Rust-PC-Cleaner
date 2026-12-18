@@ -591,8 +591,8 @@ pub(super) async fn api_data(
                     .partial_cmp(&extract_item_size_mb(b))
                     .unwrap_or(std::cmp::Ordering::Equal)
             }),
-            "name" | "name_asc" => items.sort_by(|a, b| extract_item_name(a).cmp(&extract_item_name(b))),
-            "name_desc" => items.sort_by(|a, b| extract_item_name(b).cmp(&extract_item_name(a))),
+            "name" | "name_asc" => items.sort_by_key(extract_item_name),
+            "name_desc" => items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry))),
             "age" | "age_desc" => items.sort_by(|a, b| {
                 b.get("age_days")
                     .and_then(|x| x.as_u64())
