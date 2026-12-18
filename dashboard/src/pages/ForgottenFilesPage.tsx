@@ -87,6 +87,7 @@ export function ForgottenFilesPage({
               {(fg.large_forgotten_files || []).slice(0, 80).map((f: any) => (
                 <tr
                   key={f.path}
+                  data-atlas-row=""
                   tabIndex={0}
                   aria-label={`${t('common.liveInspect')}: ${f.name}`}
                   onClick={() => onInspectPath(f.path)}

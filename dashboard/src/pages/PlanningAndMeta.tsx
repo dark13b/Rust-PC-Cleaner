@@ -1,12 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HorizontalBarChart } from '../components/Charts';
-import { Download, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw, Sparkles, Bell, FolderSearch, Sun, Moon, Monitor } from 'lucide-react';
+import { Download, Upload, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw, Sparkles, Bell, FolderSearch, Sun, Moon, Monitor, AlertTriangle } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
   AtlasSettings, ChartPaletteId, CommonProps, DEFAULT_ATLAS_SETTINGS, RiskTier, ThemeMode,
   exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
+  sanitizePortablePolicyForExport, validatePortablePolicyBeforeImport,
 } from '../types';
-import { useI18n } from '../i18n';
+import { isValidLang, useI18n } from '../i18n';
 import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
 import { exportAuditReport } from '../utils/exportReport';
 import { LanguageSelector } from '../components/LanguageSelector';
@@ -296,7 +297,9 @@ export function CleanupPlannerPage({ bundle, settings, onRequestRecycle, onNavig
           return (
             <div
               key={a.id}
-              className={`bento-card p-4 transition ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
+              data-atlas-row=""
+              tabIndex={0}
+              className={`bento-card p-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -461,10 +464,12 @@ export function SettingsPage({
   onToggleFavorite,
   settings = DEFAULT_ATLAS_SETTINGS,
   onSaveSettings,
+  onSettingsImported,
+  onSetLang,
   onUnignoreDuplicate,
   onToast,
 }: CommonProps) {
-  const { t } = useI18n();
+  const { setLang, t } = useI18n();
   const [newRule, setNewRule] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmClearRule, setConfirmClearRule] = useState<string | null>(null);
@@ -477,6 +482,11 @@ export function SettingsPage({
   const [growthCheckBusy, setGrowthCheckBusy] = useState(false);
   const [growthCheckNote, setGrowthCheckNote] = useState<string | null>(null);
   const [runtimeDataDir, setRuntimeDataDir] = useState<string | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policySuccess, setPolicySuccess] = useState<string | null>(null);
+  const [pendingPolicyImport, setPendingPolicyImport] = useState<Record<string, unknown> | null>(null);
+  const policyFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setDraftFontScale(settings.font_scale);
@@ -613,6 +623,102 @@ export function SettingsPage({
       },
       nextExclusions.length === 0 ? { confirm_clear_exclusions: true } : undefined
     );
+  };
+
+  const handleExportPolicy = async () => {
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicySuccess(null);
+    try {
+      const res = await apiFetch('/api/settings/policy-export');
+      const raw = await res.json().catch(() => null);
+      if (!res.ok || !raw || typeof raw !== 'object') {
+        throw new Error((raw && typeof (raw as any).error === 'string' && (raw as any).error) || `HTTP ${res.status}`);
+      }
+      const safeBundle = sanitizePortablePolicyForExport(raw);
+      exportJSON(safeBundle, 'atlas-policy.json');
+      setPolicySuccess(t('settings.policyExportOk'));
+      onToast?.(t('settings.policyExportOk'), 'success');
+    } catch (e: any) {
+      const msg = e?.message || t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const submitPolicyImport = async (policy: Record<string, unknown>, confirmClearExclusions = false) => {
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicySuccess(null);
+    try {
+      const res = await apiFetch('/api/settings/policy-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          policy,
+          merge_exclusions: false,
+          confirm_clear_exclusions: confirmClearExclusions,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        if (data.code === 'EXCLUSIONS_CLEAR_CONFIRM_REQUIRED' && !confirmClearExclusions) {
+          setPendingPolicyImport(policy);
+          return;
+        }
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setPendingPolicyImport(null);
+      const saved = (data.settings && typeof data.settings === 'object' ? data.settings : null) as AtlasSettings | null;
+      if (saved) {
+        if (isValidLang(saved.language)) {
+          setLang(saved.language);
+        }
+        onSettingsImported?.(saved);
+      }
+      setPolicySuccess(t('settings.policyImportOk'));
+      onToast?.(t('settings.policyImportOk'), 'success');
+    } catch (e: any) {
+      const msg = e?.message || t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handlePolicyFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPolicyError(null);
+    setPolicySuccess(null);
+    setPendingPolicyImport(null);
+    let parsed: unknown;
+    try {
+      const text = await file.text();
+      parsed = JSON.parse(text);
+    } catch {
+      const msg = t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+      return;
+    }
+    const validation = validatePortablePolicyBeforeImport(parsed);
+    if (!validation.ok) {
+      const msg =
+        validation.code === 'FORBIDDEN_POLICY_FIELD'
+          ? t('settings.policyForbiddenField', { field: validation.field || 'secret' })
+          : validation.code === 'UNSUPPORTED_POLICY_SCHEMA'
+          ? t('settings.policyUnsupportedSchema')
+          : t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+      return;
+    }
+    await submitPolicyImport(validation.policy, false);
   };
 
   return (
@@ -1076,7 +1182,7 @@ export function SettingsPage({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <BentoCard title={t('settings.langTitle')} subtitle={t('settings.langSub')} className="overflow-visible">
-          <LanguageSelector variant="full" />
+          <LanguageSelector variant="full" onSelectLang={onSetLang} />
         </BentoCard>
 
         <BentoCard title={t('settings.exportTitle')} subtitle={t('settings.exportSub')}>
@@ -1112,6 +1218,71 @@ export function SettingsPage({
           </div>
         </BentoCard>
       </div>
+
+      <BentoCard title={t('settings.policyExportTitle')} subtitle={t('settings.policyExportSub')}>
+        <div className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={policyBusy}
+              onClick={handleExportPolicy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.policyExportBtn')}
+            </button>
+            <input
+              ref={policyFileInputRef}
+              type="file"
+              accept="application/json,.json"
+              aria-label={t('settings.policyImportBtn')}
+              onChange={handlePolicyFileChange}
+              className="sr-only"
+            />
+            <button
+              type="button"
+              disabled={policyBusy}
+              onClick={() => policyFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.policyImportBtn')}
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500">{t('settings.policySecurityNote')}</p>
+          {pendingPolicyImport && (
+            <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>{t('settings.policyClearConfirmPrompt')}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={policyBusy}
+                  onClick={() => submitPolicyImport(pendingPolicyImport, true)}
+                  className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                >
+                  {t('settings.policyClearConfirmBtn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingPolicyImport(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          )}
+          {policyError && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{policyError}</span>
+            </div>
+          )}
+          {policySuccess && (
+            <div role="status" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-blue-900">
+              {policySuccess}
+            </div>
+          )}
+        </div>
+      </BentoCard>
 
       <BentoCard title={t('settings.favoritesTitle')} subtitle={t('settings.favoritesSub', { count: favorites.length })}>
         {favorites.length === 0 ? (

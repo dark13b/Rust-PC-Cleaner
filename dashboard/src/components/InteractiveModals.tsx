@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X, FolderOpen, Copy, Check, Trash2, AlertTriangle, CheckCircle2,
-  Folder, File, ArrowUp, RefreshCw, ShieldAlert,
+  Folder, File, ArrowUp, RefreshCw, ShieldAlert, ShieldCheck,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { CleanupPlan, copyToClipboard, fmtGB, fmtTime, isEligibleRecycleItem, openLocalFolder, parseCleanupPlan } from '../types';
-import { useI18n } from '../i18n';
+import {
+  CleanupPlan, SafetyExplainResponse, copyToClipboard, fmtGB, fmtTime,
+  isEligibleRecycleItem, openLocalFolder, parseCleanupPlan,
+} from '../types';
+import { type TranslationKey, useI18n } from '../i18n';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -321,23 +324,281 @@ export function InspectorDrawer({
   );
 }
 
+export interface WhyProtectedTarget {
+  path: string;
+  block_code?: string | null;
+  blocked_reason?: string | null;
+  offending_path?: string | null;
+  remediation_hint?: string | null;
+}
+
+const KNOWN_BLOCK_CODES = new Set<string>([
+  'git_metadata_protected',
+  'git_dirty_worktree',
+  'git_untracked_source',
+  'git_status_failed',
+  'project_too_recent',
+  'protected_descendant',
+  'protected_pro_extension',
+  'revit_master_protected',
+  'virtual_disk_protected',
+  'keystore_protected',
+  'ai_agent_protected',
+  'user_excluded',
+  'embedded_reparse_point',
+  'reparse_point',
+  'protected_system_path',
+  'known_folder_root',
+  'drive_root',
+  'atlas_data_dir',
+  'non_fixed_drive',
+  'exceeds_recycle_bin_quota',
+  'recycle_bin_disabled',
+  'recycle_bin_would_evict',
+  'recycle_bin_unavailable',
+  'dir_walk_cap_exceeded',
+  'dir_walk_timeout',
+  'invalid_safety_policy',
+]);
+
+export function WhyProtectedModal({
+  target,
+  onClose,
+}: {
+  target: WhyProtectedTarget | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const [loading, setLoading] = useState(false);
+  const [fetched, setFetched] = useState<SafetyExplainResponse | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+
+  const hasStructured = Boolean(
+    target && (target.block_code || target.offending_path || target.remediation_hint)
+  );
+
+  useEffect(() => {
+    setFetched(null);
+    setFetchError(null);
+    setCopiedPath(null);
+    if (!target?.path || hasStructured) {
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoading(true);
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/safety/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: target.path }),
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(
+            (data && typeof data.error === 'string' && data.error) || `HTTP ${res.status}`
+          );
+        }
+        if (!controller.signal.aborted && data && typeof data === 'object') {
+          setFetched(data as SafetyExplainResponse);
+        }
+      } catch (err: any) {
+        if (!controller.signal.aborted && err?.name !== 'AbortError') {
+          setFetchError(err?.message || t('whyProtected.error'));
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [target?.path, hasStructured, t]);
+
+  useModalFocusTrap(!!target, dialogRef, onClose);
+
+  if (!target) return null;
+
+  const blockCode = target.block_code ?? fetched?.block_code ?? null;
+  const blockedReason = target.blocked_reason ?? fetched?.blocked_reason ?? null;
+  const offendingPath = target.offending_path ?? fetched?.offending_path ?? null;
+  const remediationHint = target.remediation_hint ?? fetched?.remediation_hint ?? null;
+  const notBlocked = fetched && fetched.blocked === false && !blockedReason;
+
+  const ruleTitleKey = (
+    blockCode && KNOWN_BLOCK_CODES.has(blockCode)
+      ? `whyProtected.code.${blockCode}`
+      : 'whyProtected.code.generic'
+  ) as TranslationKey;
+
+  const handleCopy = async (val: string) => {
+    const ok = await copyToClipboard(val);
+    if (ok) {
+      setCopiedPath(val);
+      setTimeout(() => setCopiedPath((cur) => (cur === val ? null : cur)), 1500);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/35 backdrop-blur-[2px] p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="why-protected-title"
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+      >
+        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100 bg-violet-50/60">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="rounded-xl bg-violet-100 p-2 text-violet-700 shrink-0">
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 id="why-protected-title" className="text-sm font-bold text-slate-900">
+                {t('whyProtected.title')}
+              </h2>
+              <p className="text-[11px] text-slate-600">{t('whyProtected.subtitle')}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('a11y.closeDialog')}
+            className="rounded-xl p-1.5 text-slate-500 hover:bg-white/80 hover:text-slate-800 cursor-pointer shrink-0"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5 text-xs">
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-3">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+              {t('whyProtected.targetPath')}
+            </div>
+            <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">
+              {target.path}
+            </div>
+          </div>
+
+          {loading ? (
+            <div role="status" className="flex items-center gap-2 text-slate-600 py-3">
+              <RefreshCw className="h-4 w-4 animate-spin text-violet-600" aria-hidden="true" />
+              <span>{t('whyProtected.loading')}</span>
+            </div>
+          ) : fetchError ? (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800">
+              {fetchError}
+              {blockedReason && <div className="mt-1 text-slate-700">{blockedReason}</div>}
+            </div>
+          ) : notBlocked ? (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-blue-900">
+              {t('whyProtected.notBlocked')}
+            </div>
+          ) : (
+            <>
+              <div className="rounded-xl border border-violet-200 bg-violet-50/50 p-3 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-700">
+                    {t('whyProtected.ruleLabel')}
+                  </span>
+                  {blockCode && (
+                    <code className="rounded bg-white border border-violet-200 px-1.5 py-0.5 font-mono text-[10px] text-violet-800" dir="ltr">
+                      {blockCode}
+                    </code>
+                  )}
+                </div>
+                <div className="font-bold text-slate-900">{t(ruleTitleKey)}</div>
+                {blockedReason && <p className="text-slate-700 leading-relaxed">{blockedReason}</p>}
+              </div>
+
+              {offendingPath && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-800">
+                    {t('whyProtected.offendingPath')}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-900 break-all" dir="ltr">
+                    {offendingPath}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(offendingPath)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {copiedPath === offendingPath ? (
+                        <Check className="h-3 w-3 text-blue-600" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      {copiedPath === offendingPath ? t('common.copied') : t('common.copyPath')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openLocalFolder(offendingPath)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                    >
+                      <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                      {t('common.openFolderShort')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {remediationHint && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    {t('whyProtected.remediationLabel')}
+                  </div>
+                  <p className="text-slate-700 leading-relaxed">{remediationHint}</p>
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              {t('common.close')}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function RecycleConfirmModal({
   paths,
   groupHash,
   duplicateOnly,
   onCancel,
   onDone,
+  onAnnounce,
 }: {
   paths: string[] | null;
   groupHash?: string | null;
   duplicateOnly?: boolean;
   onCancel: () => void;
   onDone: (result: any) => void;
+  onAnnounce?: (message: string) => void;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
   const [preview, setPreview] = useState<{ request: string; plan?: CleanupPlan; error?: string } | null>(null);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
   const executing = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const request = paths?.length ? JSON.stringify({ paths, group_hash: groupHash, duplicate_only: duplicateOnly }) : '';
@@ -347,6 +608,7 @@ export function RecycleConfirmModal({
   useEffect(() => {
     setResult(null);
     setPreview(null);
+    setExplainTarget(null);
     if (!request) return;
     const abort = new AbortController();
     void (async () => {
@@ -373,7 +635,7 @@ export function RecycleConfirmModal({
     return () => abort.abort();
   }, [request, t]);
 
-  useModalFocusTrap(!!paths && paths.length > 0, dialogRef, () => {
+  useModalFocusTrap(!!paths && paths.length > 0 && !explainTarget, dialogRef, () => {
     if (!busy) onCancel();
   });
 
@@ -397,7 +659,10 @@ export function RecycleConfirmModal({
       });
       const data = await r.json();
       setResult(data);
-      if (r.ok && !data.error) onDone(data);
+      if (r.ok && !data.error) {
+        onAnnounce?.(t('a11y.cleanupResultAnnouncement', { moved: data.moved_count || 0 }));
+        onDone(data);
+      }
     } catch (e: any) {
       setResult({ error: e.message || t('prompt.execError') });
     } finally {
@@ -439,7 +704,29 @@ export function RecycleConfirmModal({
           {currentPreview?.plan?.items.map((item) => (
             <div key={item.id} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">
               {item.target}
-              {!isEligibleRecycleItem(item) && <span className="text-rose-700"> · {item.blocked_reason || t('modal.unavailable')}</span>}
+              {!isEligibleRecycleItem(item) && (
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1" dir="auto">
+                  <span>· {item.blocked_reason || t('modal.unavailable')}</span>
+                  {item.blocked_reason && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExplainTarget({
+                          path: item.target,
+                          block_code: item.block_code,
+                          blocked_reason: item.blocked_reason,
+                          offending_path: item.offending_path,
+                          remediation_hint: item.remediation_hint,
+                        })
+                      }
+                      aria-label={t('whyProtected.buttonAria', { path: item.target })}
+                      className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                    >
+                      {t('whyProtected.button')}
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
           ))}
           {!currentPreview && <div role="status">{t('modal.preparingPreview')}</div>}
@@ -500,6 +787,7 @@ export function RecycleConfirmModal({
           )}
         </div>
       </div>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </div>
   );
 }

@@ -12,6 +12,7 @@ import {
   isExecutableCleanerItem, isGuidedCliCleanerItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard, RiskBadge } from '../components/UiPrimitives';
+import { WhyProtectedModal, type WhyProtectedTarget } from '../components/InteractiveModals';
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
   filterPrecisionItems,
@@ -109,6 +110,7 @@ export function CleanersPanel({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
 
   // Two-step server plan state
   const [planning, setPlanning] = useState(false);
@@ -570,7 +572,27 @@ export function CleanersPanel({
                     <li key={item.id} className="break-all">
                       <span className="font-mono" dir="ltr">{item.target}</span>
                       {!isEligibleRecycleItem(item) && (
-                        <span className="text-rose-700"> · {item.blocked_reason || t('cleaners.unavailable')}</span>
+                        <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1">
+                          <span>· {item.blocked_reason || t('cleaners.unavailable')}</span>
+                          {item.blocked_reason && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExplainTarget({
+                                  path: item.target,
+                                  block_code: item.block_code,
+                                  blocked_reason: item.blocked_reason,
+                                  offending_path: item.offending_path,
+                                  remediation_hint: item.remediation_hint,
+                                })
+                              }
+                              aria-label={t('whyProtected.buttonAria', { path: item.target })}
+                              className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                            >
+                              {t('whyProtected.button')}
+                            </button>
+                          )}
+                        </span>
                       )}
                     </li>
                   ))}
@@ -682,7 +704,9 @@ export function CleanersPanel({
                         return (
                           <label
                             key={it.id}
-                            className={`flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-xs ${
+                            data-atlas-row=""
+                            tabIndex={0}
+                            className={`flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                               disabled ? 'opacity-60' : 'cursor-pointer hover:bg-blue-50/30'
                             }`}
                           >
@@ -700,7 +724,23 @@ export function CleanersPanel({
                                   <span className="font-semibold text-slate-900">{it.label}</span>
                                   <RiskBadge risk={it.risk} />
                                   {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
-                                  {it.blocked_reason && <Badge tone="coral">{t('cleaners.blockedBadge')}</Badge>}
+                                  {it.blocked_reason && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setExplainTarget({
+                                          path: it.path,
+                                          blocked_reason: it.blocked_reason,
+                                        });
+                                      }}
+                                      aria-label={t('whyProtected.buttonAria', { path: it.path })}
+                                      className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 hover:bg-rose-100 cursor-pointer"
+                                    >
+                                      {t('cleaners.blockedBadge')} · {t('whyProtected.button')}
+                                    </button>
+                                  )}
                                 </div>
                                 <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
                                   {it.path}
@@ -724,6 +764,7 @@ export function CleanersPanel({
           </div>
         )}
       </BentoCard>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </div>
   );
 }
