@@ -253,6 +253,53 @@ fn discover_git_repos() -> Vec<PathBuf> {
     found
 }
 
+/// Issue #120: read-only Git object/LFS footprint for one repo. `count_objects` is the stdout of
+/// `git count-objects -v`. Only sizes are measured and `git ...` maintenance commands are
+/// *recommended*; nothing under `.git/` is ever deleted or modified by ATLAS.
+pub(super) fn git_maintenance_entry(repo: &Path, count_objects: Option<&str>) -> Option<Value> {
+    let git_dir = repo.join(".git");
+    if !git_dir.is_dir() {
+        return None; // worktree/submodule `.git` file: the owning repo reports it
+    }
+    let bytes = |p: PathBuf| crate::cleaners::dir_stats_bounded(&p, 200_000).0;
+    let (pack_bytes, lfs_bytes) = (
+        bytes(git_dir.join("objects").join("pack")),
+        bytes(git_dir.join("lfs").join("objects")),
+    );
+    let stat = |key: &str| {
+        count_objects
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix(key)?
+                        .strip_prefix(':')?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    };
+    let loose_objects = stat("count");
+    let mut cmds: Vec<&str> = Vec::new();
+    if loose_objects >= 1000 || stat("garbage") > 0 {
+        cmds.push("git gc");
+    }
+    if pack_bytes >= 500 * 1024 * 1024 {
+        cmds.push("git repack -a -d --depth=250 --window=250");
+    }
+    if lfs_bytes > 0 {
+        cmds.push("git lfs prune");
+    }
+    Some(json!({
+        "repo_path": repo.to_string_lossy(),
+        "git_dir_bytes": bytes(git_dir),
+        "pack_bytes": pack_bytes,
+        "loose_objects": loose_objects,
+        "lfs_bytes": lfs_bytes,
+        "recommended_cmds": cmds,
+    }))
+}
+
 /// Native Rust Git repositories, worktrees, AI workspaces, and dev package cache collector.
 /// Gracefully skips git commands if `git.exe` is not installed.
 pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<(), String> {
@@ -267,6 +314,7 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
     let mut repos: Vec<Value> = Vec::new();
     let mut all_worktrees: Vec<Value> = Vec::new();
     let mut remote_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut git_maintenance: Vec<Value> = Vec::new();
 
     if git_available {
         on_log("[RUST] Discovering Git repositories & worktrees...".to_string());
@@ -277,6 +325,10 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| rstr.clone());
+            git_maintenance.extend(git_maintenance_entry(
+                &rpath,
+                run_git_in(&rpath, &["count-objects", "-v"]).as_deref(),
+            ));
             let total_mb = fmt_mb(dir_size_bytes_capped(&rpath, 8000));
             let git_dir_mb = fmt_mb(dir_size_bytes_capped(&rpath.join(".git"), 4000));
 
@@ -580,6 +632,7 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         },
         "repositories": repos,
         "duplicate_clones": duplicate_clones,
+        "git_maintenance": git_maintenance,
     });
     atomic_write_json(&data_dir.join("git_repos.json"), &git_out)
         .map_err(|e| format!("Failed to write git_repos.json: {}", e))?;
@@ -895,4 +948,76 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         fmt_gb(total_cache_bytes)
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod p4_git_maintenance_tests {
+    use super::*;
+
+    fn files(p: &Path) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        let mut st = vec![p.to_path_buf()];
+        while let Some(d) = st.pop() {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                v.push(e.path());
+                if e.path().is_dir() {
+                    st.push(e.path());
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn issue_120_sizes_packs_and_lfs_without_touching_git_dir() {
+        let repo = std::env::temp_dir().join(format!("atlas_p4git_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        let git = repo.join(".git");
+        fs::create_dir_all(git.join("objects").join("pack")).unwrap();
+        fs::create_dir_all(git.join("lfs").join("objects").join("aa").join("bb")).unwrap();
+        fs::write(
+            git.join("objects").join("pack").join("p.pack"),
+            vec![1u8; 1000],
+        )
+        .unwrap();
+        fs::write(
+            git.join("lfs")
+                .join("objects")
+                .join("aa")
+                .join("bb")
+                .join("blob"),
+            vec![2u8; 500],
+        )
+        .unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let before = files(&repo);
+
+        let out = "count: 2500\nsize: 10\nin-pack: 3\npacks: 1\nsize-pack: 1\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0\n";
+        let v = git_maintenance_entry(&repo, Some(out)).unwrap();
+        assert_eq!(v["pack_bytes"], 1000);
+        assert_eq!(v["lfs_bytes"], 500);
+        assert_eq!(v["loose_objects"], 2500);
+        assert_eq!(v["git_dir_bytes"], 1000 + 500 + 21);
+        assert_eq!(v["recommended_cmds"], json!(["git gc", "git lfs prune"]));
+        assert_eq!(files(&repo), before, "zero .git/ deletion or creation");
+        assert_eq!(
+            fs::read(git.join("objects").join("pack").join("p.pack"))
+                .unwrap()
+                .len(),
+            1000
+        );
+
+        // git missing/failed => still sized, no commands guessed from absent data.
+        let v = git_maintenance_entry(&repo, None).unwrap();
+        assert_eq!(v["loose_objects"], 0);
+        assert_eq!(v["recommended_cmds"], json!(["git lfs prune"]));
+
+        // `.git` as a file (linked worktree) is skipped.
+        let wt = repo.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt").unwrap();
+        assert!(git_maintenance_entry(&wt, None).is_none());
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

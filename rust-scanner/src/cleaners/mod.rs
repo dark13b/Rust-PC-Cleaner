@@ -353,6 +353,12 @@ pub fn scan_cleaners_with_data_dir(
                 opts,
             ));
         }
+        "browsers" => {
+            reports.push(pro_apps::phase4_pro::scan_browser_caches(opts));
+        }
+        "messaging" => {
+            reports.push(pro_apps::phase4_pro::scan_messaging_caches(opts));
+        }
         "ai_models" | "ai-models" => {
             reports.push(ai_models::scan_ai_models(opts));
             reports.push(ai_models::scan_ai_model_hygiene_report(opts));
@@ -428,6 +434,8 @@ pub fn scan_cleaners_with_data_dir(
         }
         "all" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
+            reports.push(pro_apps::phase4_pro::scan_browser_caches(opts));
+            reports.push(pro_apps::phase4_pro::scan_messaging_caches(opts));
             reports.push(ai_models::scan_ai_models(opts));
             reports.push(ai_models::scan_ai_model_hygiene_report(opts));
             reports.push(packages::scan_package_caches(opts));

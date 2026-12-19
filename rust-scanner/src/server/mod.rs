@@ -6,6 +6,8 @@ mod routes_cleaners;
 mod routes_data;
 mod routes_phase3_actions;
 mod routes_phase3_scan;
+mod routes_phase4_dev;
+mod routes_phase4_pro;
 mod routes_search;
 mod routes_system;
 #[cfg(any(not(test), feature = "dashboard-tests"))]
@@ -396,6 +398,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/adb/clean", post(api_adb_clean))
         .merge(routes_phase3_scan::router())
         .merge(routes_phase3_actions::router())
+        .merge(routes_phase4_dev::router())
+        .merge(routes_phase4_pro::router())
         .fallback(serve_embedded_spa)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(axum_middleware::from_fn_with_state(

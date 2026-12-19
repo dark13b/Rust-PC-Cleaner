@@ -66,6 +66,16 @@ pub enum CliCommand {
     Bench {
         target: String,
     },
+    Digest {
+        format: String,
+        output: Option<PathBuf>,
+        toast: bool,
+    },
+    Audit {
+        format: String,
+        redact_paths: bool,
+        output: Option<PathBuf>,
+    },
     Help,
     Version,
 }
@@ -794,6 +804,130 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                 .unwrap_or_else(|| "C:\\".to_string());
             CliCommand::Bench { target }
         }
+        "digest" => {
+            let mut format = if json_flag { "json" } else { "md" }.to_string();
+            let mut output: Option<PathBuf> = None;
+            let mut toast = false;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--format" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --format requires md, json, or html".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        format = val.trim().to_lowercase();
+                        j += 2;
+                    }
+                    "--output" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --output requires a file path".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        output = Some(PathBuf::from(val));
+                        j += 2;
+                    }
+                    "--toast" => {
+                        toast = true;
+                        j += 1;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas digest`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if !matches!(format.as_str(), "md" | "json" | "html") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported digest format '{}'. Expected: md, json, html",
+                        format
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Digest {
+                format,
+                output,
+                toast,
+            }
+        }
+        "audit" => {
+            let mut format = if json_flag { "json" } else { "sarif" }.to_string();
+            let mut redact_paths = false;
+            let mut output: Option<PathBuf> = None;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--format" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --format requires sarif, html, or json".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        format = val.trim().to_lowercase();
+                        j += 2;
+                    }
+                    "--redact-paths" => {
+                        redact_paths = true;
+                        j += 1;
+                    }
+                    "--output" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --output requires a file path".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        output = Some(PathBuf::from(val));
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas audit`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if !matches!(format.as_str(), "sarif" | "html" | "json") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported audit format '{}'. Expected: sarif, html, json",
+                        format
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Audit {
+                format,
+                redact_paths,
+                output,
+            }
+        }
         other => {
             return Err((
                 EXIT_USAGE,
@@ -837,6 +971,8 @@ CLI SUBCOMMANDS:\n\
   atlas rules test <file.toml> --dir <fixture> [--json]\n\
   atlas verify-backup <src> <dst> [--json]\n\
   atlas diff <dirA> <dirB> [--json]\n\
+  atlas digest [--format md|json|html] [--output <path>] [--toast] [--json]\n\
+  atlas audit [--format sarif|html|json] [--redact-paths] [--output <path>] [--json]\n\
   atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
   atlas journal <verify|repair> [--json]\n\

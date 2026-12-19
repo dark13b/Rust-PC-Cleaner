@@ -23,6 +23,7 @@ import {
 } from '../utils/organizerPlan';
 import { ComponentStoreCard, InstallerAuditCard } from '../components/Phase3ScanPanels';
 import { GameCompressPanel } from '../components/Phase3ActionPanels';
+import { Phase4ProPanels } from '../components/Phase4ProPanels';
 import { VirtualList } from '../components/VirtualList';
 
 interface CleanersPageProps {
@@ -1745,6 +1746,7 @@ export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersP
             <InstallerAuditCard />
             <ComponentStoreCard />
           </div>
+          <Phase4ProPanels />
           <RulePackTrustSection onChanged={onRefreshBundle} onToast={onToast} />
         </div>
       )}
