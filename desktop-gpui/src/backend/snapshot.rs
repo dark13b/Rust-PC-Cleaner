@@ -811,6 +811,116 @@ pub fn run_category_rescan(
     Ok(format!("Audit ({cat}) completed and datasets refreshed."))
 }
 
+pub fn build_local_search_index(
+    data_dir: &Path,
+    snapshot: &AtlasSnapshot,
+) -> atlas_scanner::search::SearchIndex {
+    use atlas_scanner::index::VolumeIndex;
+    use atlas_scanner::search::{SearchIndex, SearchRow};
+    use std::collections::HashSet;
+
+    let mut rows: Vec<SearchRow> = Vec::new();
+    let mut indexed_drives: HashSet<String> = HashSet::new();
+
+    for idx_path in VolumeIndex::list_index_files(data_dir) {
+        if let Ok(vol) = VolumeIndex::load_from_file(&idx_path) {
+            let Some(d) = vol
+                .drive_root
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase().to_string())
+            else {
+                continue;
+            };
+            if !indexed_drives.insert(d) {
+                continue;
+            }
+            for (_, entry) in vol.entries.iter() {
+                if entry.in_recycle_bin {
+                    continue;
+                }
+                rows.push(SearchRow {
+                    id: format!("{}:{}", vol.drive_root, entry.frn),
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                    is_dir: entry.is_dir,
+                    size_bytes: entry.allocated_size,
+                    mtime: entry.mtime,
+                });
+            }
+        }
+    }
+
+    let is_covered = |path: &str| -> bool {
+        let b = path.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let d = (b[0] as char).to_ascii_uppercase().to_string();
+            indexed_drives.contains(&d)
+        } else {
+            false
+        }
+    };
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut push_unique =
+        |id: String, name: String, path: String, is_dir: bool, size_bytes: u64| {
+            if is_covered(&path) {
+                return;
+            }
+            let key = path.to_ascii_lowercase();
+            if seen_paths.insert(key) {
+                rows.push(SearchRow {
+                    id,
+                    name,
+                    path,
+                    is_dir,
+                    size_bytes,
+                    mtime: 0,
+                });
+            }
+        };
+
+    for (i, d) in snapshot.largest_dirs.iter().enumerate() {
+        let name = Path::new(&d.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| d.path.clone());
+        push_unique(format!("dir-{i}"), name, d.path.clone(), true, d.bytes);
+    }
+    for (i, f) in snapshot.largest_files.iter().enumerate() {
+        push_unique(
+            format!("file-{i}"),
+            f.name.clone(),
+            f.path.clone(),
+            false,
+            f.bytes,
+        );
+    }
+    for (i, f) in snapshot.forgotten.large_forgotten_files.iter().enumerate() {
+        push_unique(
+            format!("fgt-{i}"),
+            f.name.clone(),
+            f.path.clone(),
+            false,
+            f.bytes,
+        );
+    }
+    for (gi, g) in snapshot.duplicate_groups.iter().enumerate() {
+        for (fi, f) in g.files.iter().enumerate() {
+            push_unique(
+                format!("dup-{gi}-{fi}"),
+                f.name.clone(),
+                f.path.clone(),
+                false,
+                g.file_size_bytes,
+            );
+        }
+    }
+
+    SearchIndex::new(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,5 +1039,104 @@ mod tests {
             select_visible_cleaner_paths(&report, &HashSet::from(["Temp".to_string()]), false);
         assert_eq!(expanded.len(), 19);
         assert!(expanded.contains(r"C:\Temp\f19.tmp"));
+    }
+
+    #[test]
+    fn local_search_index_handles_10k_rows_under_20ms() {
+        use atlas_scanner::search::{SearchIndex, SearchQuery, SearchRow};
+        use std::time::Instant;
+
+        let mut rows = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            rows.push(SearchRow {
+                id: format!("r-{i}"),
+                name: if i == 4321 {
+                    "target_blueprint_report.pdf".to_string()
+                } else {
+                    format!("document_{i}.txt")
+                },
+                path: format!(r"C:\Work\Folder{}\item_{i}.txt", i % 50),
+                is_dir: false,
+                size_bytes: 1024 + (i as u64),
+                mtime: 0,
+            });
+        }
+        let idx = SearchIndex::new(rows);
+        let query = SearchQuery::parse("blueprint_report", "").expect("valid query");
+        let t0 = Instant::now();
+        let page = idx.search(&query, 0, 12);
+        let elapsed = t0.elapsed();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].name, "target_blueprint_report.pdf");
+        assert!(
+            elapsed.as_millis() < 20,
+            "10k-row SearchIndex query exceeded 20ms: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn build_local_search_index_skips_older_checkpoint_for_same_drive() {
+        use atlas_scanner::index::{IndexedEntry, VolumeEntries, VolumeIndex};
+        use atlas_scanner::search::SearchQuery;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let data_dir = std::env::temp_dir().join(format!("atlas_idx_dedupe_{nanos}"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let make_vol = |frn: u64, name: &str, serial: u32, ts: u64| {
+            let entries: VolumeEntries = [(
+                frn,
+                IndexedEntry {
+                    frn,
+                    parent_frn: 5,
+                    name: name.to_string(),
+                    path: format!(r"C:\Work\{name}"),
+                    is_dir: false,
+                    attributes: 0x20,
+                    allocated_size: 4096,
+                    mtime: ts,
+                    ctime: ts,
+                    in_recycle_bin: false,
+                },
+            )]
+            .into_iter()
+            .collect();
+            VolumeIndex {
+                version: 2,
+                volume_serial: serial,
+                journal_id: 1,
+                last_usn: frn as i64,
+                drive_root: r"C:\".to_string(),
+                updated_at_unix: ts,
+                entries,
+            }
+        };
+
+        let older_path = make_vol(1, "stale_entry.txt", 100, 1000)
+            .save(&data_dir)
+            .unwrap();
+        // Ensure strictly older filesystem mtime for older checkpoint.
+        let older_time = SystemTime::now() - Duration::from_secs(120);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(&older_path)
+            .unwrap();
+        f.set_modified(older_time).unwrap();
+        drop(f);
+        let _newer_path = make_vol(2, "fresh_entry.txt", 101, 2000)
+            .save(&data_dir)
+            .unwrap();
+
+        let idx = build_local_search_index(&data_dir, &AtlasSnapshot::empty());
+        let stale = idx.search(&SearchQuery::parse("stale_entry", "").unwrap(), 0, 10);
+        let fresh = idx.search(&SearchQuery::parse("fresh_entry", "").unwrap(), 0, 10);
+        assert_eq!(stale.items.len(), 0);
+        assert_eq!(fresh.items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

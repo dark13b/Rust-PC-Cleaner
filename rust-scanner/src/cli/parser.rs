@@ -46,6 +46,24 @@ pub enum CliCommand {
     RulesVerify {
         file: PathBuf,
     },
+    RulesValidate {
+        file: PathBuf,
+    },
+    RulesTest {
+        file: PathBuf,
+        dir: PathBuf,
+    },
+    VerifyBackup {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    Diff {
+        dir_a: PathBuf,
+        dir_b: PathBuf,
+    },
+    Bench {
+        target: String,
+    },
     Help,
     Version,
 }
@@ -604,17 +622,152 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
         }
         "rules" => {
             let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
-            if sub != "verify" || sub_args.len() < 2 {
+            match sub {
+                "verify" => {
+                    if sub_args.len() < 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                            json_flag,
+                        ));
+                    }
+                    CliCommand::RulesVerify {
+                        file: PathBuf::from(&sub_args[1]),
+                    }
+                }
+                "validate" => {
+                    if sub_args.len() != 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules validate <file.toml> [--json]".to_string(),
+                            json_flag,
+                        ));
+                    }
+                    CliCommand::RulesValidate {
+                        file: PathBuf::from(&sub_args[1]),
+                    }
+                }
+                "test" => {
+                    if sub_args.len() < 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules test <file.toml> --dir <fixture> [--json]"
+                                .to_string(),
+                            json_flag,
+                        ));
+                    }
+                    let file = PathBuf::from(&sub_args[1]);
+                    let mut dir: Option<PathBuf> = None;
+                    let mut j = 2usize;
+                    while j < sub_args.len() {
+                        match sub_args[j].as_str() {
+                            "--dir" => {
+                                let Some(val) = sub_args.get(j + 1) else {
+                                    return Err((
+                                        EXIT_USAGE,
+                                        "INVALID_ARGS",
+                                        "Flag --dir requires a fixture directory path".to_string(),
+                                        json_flag,
+                                    ));
+                                };
+                                dir = Some(PathBuf::from(val));
+                                j += 2;
+                            }
+                            other if other.starts_with("--dir=") => {
+                                let val = &other["--dir=".len()..];
+                                if val.trim().is_empty() {
+                                    return Err((
+                                        EXIT_USAGE,
+                                        "INVALID_ARGS",
+                                        "Flag --dir= requires a non-empty directory path"
+                                            .to_string(),
+                                        json_flag,
+                                    ));
+                                }
+                                dir = Some(PathBuf::from(val.trim()));
+                                j += 1;
+                            }
+                            other => {
+                                return Err((
+                                    EXIT_USAGE,
+                                    "INVALID_ARGS",
+                                    format!(
+                                        "Unexpected argument '{}' for `atlas rules test`",
+                                        other
+                                    ),
+                                    json_flag,
+                                ));
+                            }
+                        }
+                    }
+                    let Some(dir) = dir else {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules test <file.toml> --dir <fixture> [--json]"
+                                .to_string(),
+                            json_flag,
+                        ));
+                    };
+                    CliCommand::RulesTest { file, dir }
+                }
+                _ => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        "Usage: atlas rules <verify|validate|test> <file.toml> [--dir <fixture>] [--json]"
+                            .to_string(),
+                        json_flag,
+                    ));
+                }
+            }
+        }
+        "verify-backup" => {
+            if sub_args.len() != 2 {
                 return Err((
                     EXIT_USAGE,
                     "INVALID_ARGS",
-                    "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                    "Usage: atlas verify-backup <src> <dst> [--json]".to_string(),
                     json_flag,
                 ));
             }
-            CliCommand::RulesVerify {
-                file: PathBuf::from(&sub_args[1]),
+            CliCommand::VerifyBackup {
+                src: PathBuf::from(&sub_args[0]),
+                dst: PathBuf::from(&sub_args[1]),
             }
+        }
+        "diff" => {
+            if sub_args.len() != 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas diff <dirA> <dirB> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::Diff {
+                dir_a: PathBuf::from(&sub_args[0]),
+                dir_b: PathBuf::from(&sub_args[1]),
+            }
+        }
+        "--bench" => {
+            if sub_args.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas --bench [DRIVE] [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            let target = sub_args
+                .first()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "C:\\".to_string());
+            CliCommand::Bench { target }
         }
         other => {
             return Err((
@@ -644,7 +797,7 @@ pub fn usage_text() -> String {
 SERVER & DESKTOP MODE (default when no subcommand is given):\n\
   atlas [--port <PORT>] [--no-browser] [--browser] [--gpui] [--tray] [--portable]\n\
         [--data-dir <PATH> | --data-dir=<PATH>] [--focus-path <PATH>]\n\
-  atlas --bench [DRIVE]\n\
+  atlas --bench [DRIVE] [--json]\n\
   atlas --register-context-menu | --unregister-context-menu\n\
   atlas --adb-devices | --adb-scan <SERIAL>\n\
 \n\
@@ -655,6 +808,10 @@ CLI SUBCOMMANDS:\n\
       (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
   atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
   atlas rules verify <file.toml> [--json]\n\
+  atlas rules validate <file.toml> [--json]\n\
+  atlas rules test <file.toml> --dir <fixture> [--json]\n\
+  atlas verify-backup <src> <dst> [--json]\n\
+  atlas diff <dirA> <dirB> [--json]\n\
   atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
   atlas restore (--last | --session <id>) [--json]\n\

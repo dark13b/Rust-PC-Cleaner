@@ -6,6 +6,18 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_EXCLUSIONS: usize = 500;
 pub const MAX_EXCLUSION_RULE_LEN: usize = 512;
+pub const MAX_SAVED_CLEANUP_PROFILES: usize = 64;
+pub const MAX_SAVED_CLEANUP_PROFILES_BYTES: usize = 64 * 1024;
+pub const PORTABLE_POLICY_SCHEMA: &str = "atlas-portable-policy/v1";
+const VALID_LANG_CODES: &[&str] = &["en", "ar", "de", "es", "ja", "ko", "tr", "zh"];
+const FORBIDDEN_POLICY_KEYS: &[&str] = &[
+    "ai_api_key",
+    "api_key",
+    "ai_key",
+    "ai_endpoint",
+    "ai_config",
+    "danger_mode_enabled",
+];
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DEFAULT_MIN_PROJECT_AGE_DAYS: u64 = 14;
@@ -72,6 +84,15 @@ pub struct AtlasSettings {
     /// Optional chart color palette identifier (e.g. `"default"`, `"colorblind"`, `"high-contrast"`).
     #[serde(default)]
     pub chart_palette: Option<String>,
+    /// Synchronized UI language code across dashboard and native desktop (`en|ar|de|es|ja|ko|tr|zh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Preferred UI theme mode (`system|light|dark`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    /// Saved portable cleanup profile definitions (capped at 64 entries / 64 KiB serialized).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_cleanup_profiles: Vec<serde_json::Value>,
 }
 
 impl Default for AtlasSettings {
@@ -89,6 +110,9 @@ impl Default for AtlasSettings {
             advanced_mode: false,
             high_contrast: false,
             chart_palette: None,
+            language: None,
+            theme_mode: None,
+            saved_cleanup_profiles: Vec::new(),
         }
     }
 }
@@ -130,7 +154,32 @@ impl AtlasSettings {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s.len() <= 64);
 
+        self.language = self.language.and_then(|s| normalize_language_code(&s));
+        self.theme_mode = self.theme_mode.and_then(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "system" | "light" | "dark" => Some(t),
+                _ => None,
+            }
+        });
+        self.saved_cleanup_profiles
+            .truncate(MAX_SAVED_CLEANUP_PROFILES);
+
         self
+    }
+}
+
+/// Normalizes a language tag to one of the 8 supported ATLAS locales (`None` if unsupported).
+pub fn normalize_language_code(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "zh-cn" | "zh-hans" => "zh",
+        other => other,
+    };
+    if VALID_LANG_CODES.contains(&mapped) {
+        Some(mapped.to_string())
+    } else {
+        None
     }
 }
 
@@ -157,11 +206,210 @@ fn validate_policy_fields(settings: &AtlasSettings) -> Result<(), String> {
                 "Exclusion rule exceeds maximum length of {MAX_EXCLUSION_RULE_LEN} bytes"
             ));
         }
+        if rule.chars().any(|c| c.is_control()) {
+            return Err("Exclusion rule must not contain control or NUL characters".to_string());
+        }
     }
     if !(1..=3650).contains(&settings.min_project_age_days) {
         return Err("Project age must be between 1 and 3650 days".to_string());
     }
+    if settings.saved_cleanup_profiles.len() > MAX_SAVED_CLEANUP_PROFILES {
+        return Err(format!(
+            "Settings support up to {MAX_SAVED_CLEANUP_PROFILES} saved cleanup profiles"
+        ));
+    }
+    let profiles_bytes =
+        serde_json::to_vec(&settings.saved_cleanup_profiles).map_err(|e| e.to_string())?;
+    if profiles_bytes.len() > MAX_SAVED_CLEANUP_PROFILES_BYTES {
+        return Err(format!(
+            "Saved cleanup profiles exceed maximum size of {MAX_SAVED_CLEANUP_PROFILES_BYTES} bytes"
+        ));
+    }
     Ok(())
+}
+
+fn default_policy_schema() -> String {
+    PORTABLE_POLICY_SCHEMA.to_string()
+}
+
+fn default_policy_version() -> u32 {
+    1
+}
+
+/// Portable, secret-free policy bundle for `GET /api/settings/policy-export` and
+/// `POST /api/settings/policy-import` (#170).
+/// Never includes `danger_mode_enabled` or AI credentials/endpoints.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortablePolicyBundle {
+    #[serde(default = "default_policy_schema")]
+    pub schema: String,
+    #[serde(default = "default_policy_version")]
+    pub policy_version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    #[serde(default)]
+    pub exclusions: Vec<String>,
+    #[serde(default = "default_min_project_age_days")]
+    pub min_project_age_days: u64,
+    #[serde(default)]
+    pub ignored_duplicate_groups: Vec<String>,
+    #[serde(default)]
+    pub saved_cleanup_profiles: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: u16,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_palette: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub advanced_mode: bool,
+}
+
+fn find_forbidden_policy_key(val: &serde_json::Value) -> Option<&'static str> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if let Some(&bad) = FORBIDDEN_POLICY_KEYS.iter().find(|&&fk| fk == kl) {
+                    return Some(bad);
+                }
+                if let Some(found) = find_forbidden_policy_key(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(find_forbidden_policy_key),
+        _ => None,
+    }
+}
+
+/// Exports non-sensitive portable policy settings from `data_dir` without secrets or Danger Mode.
+pub fn export_portable_policy(data_dir: &Path) -> Result<PortablePolicyBundle, String> {
+    let settings = SafetyPolicy::load(data_dir)?.settings;
+    Ok(PortablePolicyBundle {
+        schema: PORTABLE_POLICY_SCHEMA.to_string(),
+        policy_version: 1,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        exclusions: settings.exclusions,
+        min_project_age_days: settings.min_project_age_days,
+        ignored_duplicate_groups: settings.ignored_duplicate_groups,
+        saved_cleanup_profiles: settings.saved_cleanup_profiles,
+        language: settings.language,
+        font_scale: settings.font_scale,
+        reduced_motion: settings.reduced_motion,
+        high_contrast: settings.high_contrast,
+        chart_palette: settings.chart_palette,
+        theme_mode: settings.theme_mode,
+        advanced_mode: settings.advanced_mode,
+    })
+}
+
+/// Validates and imports a portable policy bundle into `<data_dir>/settings.json`.
+/// Rejects any payload carrying AI credentials/endpoints or `danger_mode_enabled`, and always
+/// leaves `danger_mode_enabled: false`.
+pub fn import_portable_policy(
+    data_dir: &Path,
+    raw: &serde_json::Value,
+    merge_exclusions: bool,
+    confirm_clear_exclusions: bool,
+) -> Result<AtlasSettings, (&'static str, String)> {
+    if let Some(bad_key) = find_forbidden_policy_key(raw) {
+        return Err((
+            "FORBIDDEN_POLICY_FIELD",
+            format!("Portable policy import rejects forbidden field '{bad_key}'"),
+        ));
+    }
+    let policy_val = raw.get("policy").unwrap_or(raw);
+    let obj = policy_val.as_object().ok_or_else(|| {
+        (
+            "INVALID_SETTINGS",
+            "Portable policy must be a JSON object".to_string(),
+        )
+    })?;
+    if let Some(schema) = obj.get("schema").and_then(|v| v.as_str()) {
+        if schema != PORTABLE_POLICY_SCHEMA {
+            return Err((
+                "UNSUPPORTED_POLICY_SCHEMA",
+                format!(
+                    "Unsupported policy schema '{schema}'; expected '{PORTABLE_POLICY_SCHEMA}'"
+                ),
+            ));
+        }
+    }
+    if let Some(ver) = obj.get("policy_version").and_then(|v| v.as_u64()) {
+        if ver != 1 {
+            return Err((
+                "UNSUPPORTED_POLICY_SCHEMA",
+                format!("Unsupported policy_version '{ver}'; expected 1"),
+            ));
+        }
+    }
+
+    let existing = SafetyPolicy::load(data_dir)
+        .map_err(|e| {
+            (
+                "CORRUPT_SETTINGS",
+                format!(
+                    "Refusing to import policy while existing settings.json is unreadable or corrupt: {e}"
+                ),
+            )
+        })?
+        .settings;
+
+    let incoming: PortablePolicyBundle = serde_json::from_value(serde_json::Value::Object(
+        obj.iter()
+            .filter(|(k, _)| *k != "merge_exclusions" && *k != "confirm_clear_exclusions")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    ))
+    .map_err(|e| ("INVALID_SETTINGS", format!("Invalid portable policy: {e}")))?;
+
+    let mut next_exclusions = if merge_exclusions {
+        let mut combined = existing.exclusions.clone();
+        combined.extend(incoming.exclusions);
+        combined
+    } else {
+        incoming.exclusions
+    };
+    if !existing.exclusions.is_empty() && next_exclusions.is_empty() && !confirm_clear_exclusions {
+        return Err((
+            "EXCLUSIONS_CLEAR_CONFIRM_REQUIRED",
+            "Clearing all exclusion rules requires explicit confirm_clear_exclusions: true"
+                .to_string(),
+        ));
+    }
+
+    // Deduplicate merged exclusions while preserving validation on raw rule lengths & control chars.
+    if merge_exclusions {
+        let mut seen = HashSet::new();
+        next_exclusions.retain(|r| seen.insert(r.trim().to_lowercase()));
+    }
+
+    let candidate = AtlasSettings {
+        exclusions: next_exclusions,
+        min_project_age_days: incoming.min_project_age_days,
+        ignored_duplicate_groups: incoming.ignored_duplicate_groups,
+        font_scale: incoming.font_scale,
+        reduced_motion: incoming.reduced_motion,
+        danger_mode_enabled: false,
+        tray_alerts_enabled: existing.tray_alerts_enabled,
+        tray_alert_threshold_gb: existing.tray_alert_threshold_gb,
+        tray_alert_interval_hours: existing.tray_alert_interval_hours,
+        advanced_mode: incoming.advanced_mode,
+        high_contrast: incoming.high_contrast,
+        chart_palette: incoming.chart_palette,
+        language: incoming.language,
+        theme_mode: incoming.theme_mode,
+        saved_cleanup_profiles: incoming.saved_cleanup_profiles,
+    };
+    save_settings(data_dir, &candidate).map_err(|e| ("INVALID_SETTINGS", e))
 }
 
 /// Validated, immutable safety settings from one data directory.
@@ -619,5 +867,48 @@ mod policy_validation_tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn language_theme_mode_and_profiles_roundtrip_and_validation() {
+        let root = std::env::temp_dir().join(crate::action::generate_plan_id());
+        std::fs::create_dir_all(&root).unwrap();
+
+        let s = AtlasSettings {
+            language: Some("ZH-CN".to_string()),
+            theme_mode: Some("DARK".to_string()),
+            saved_cleanup_profiles: vec![serde_json::json!({"name": "p1"})],
+            ..AtlasSettings::default()
+        };
+        let saved = save_settings(&root, &s).unwrap();
+        assert_eq!(saved.language.as_deref(), Some("zh"));
+        assert_eq!(saved.theme_mode.as_deref(), Some("dark"));
+        assert_eq!(saved.saved_cleanup_profiles.len(), 1);
+        assert_eq!(load_settings(&root), saved);
+
+        let invalid_lang = AtlasSettings {
+            language: Some("fr".to_string()),
+            theme_mode: Some("purple".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved2 = save_settings(&root, &invalid_lang).unwrap();
+        assert_eq!(saved2.language, None);
+        assert_eq!(saved2.theme_mode, None);
+
+        let ctrl_ex = AtlasSettings {
+            exclusions: vec!["D:\\Bad\0Rule".to_string()],
+            ..AtlasSettings::default()
+        };
+        assert!(save_settings(&root, &ctrl_ex).is_err());
+
+        let too_many = AtlasSettings {
+            exclusions: (0..=MAX_EXCLUSIONS).map(|i| format!("r{i}")).collect(),
+            ..AtlasSettings::default()
+        };
+        let bad_payload = serde_json::json!({ "exclusions": too_many.exclusions });
+        let err = import_portable_policy(&root, &bad_payload, false, true).unwrap_err();
+        assert_eq!(err.0, "INVALID_SETTINGS");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

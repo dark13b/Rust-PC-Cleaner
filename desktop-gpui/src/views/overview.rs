@@ -760,7 +760,6 @@ fn render_quick_clean_simple(
             );
 
         if let Some(prev) = &app.compress_preview {
-            let canon_exec = prev.canonical_path.clone();
             let canon_undo = prev.canonical_path.clone();
             expanded = expanded.child(
                 rtl_row(is_rtl)
@@ -806,8 +805,8 @@ fn render_quick_clean_simple(
                                     p,
                                 )
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.trigger_compress_execute(canon_exec.clone(), cx);
+                                    |this, _, _, cx| {
+                                        this.open_compress_confirm(cx);
                                     },
                                 )),
                             )

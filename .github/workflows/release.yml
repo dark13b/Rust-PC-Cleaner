@@ -67,7 +67,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-scanner
+          workspaces: |
+            rust-scanner
+            desktop-gpui
 
       - name: Run Rust tests and build release binaries
         working-directory: rust-scanner
@@ -78,12 +80,22 @@ jobs:
           cargo build --locked --release --bin atlas --bin atlas-gui
           if ($LASTEXITCODE) { throw 'Release build failed' }
 
+      - name: Run GPUI desktop tests and build release binary
+        working-directory: desktop-gpui
+        shell: pwsh
+        run: |
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE) { throw 'Desktop GPUI tests failed' }
+          cargo build --locked --release --bin atlas-desktop
+          if ($LASTEXITCODE) { throw 'Desktop GPUI release build failed' }
+
       - name: Stage release binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item rust-scanner/target/release/atlas.exe dist/atlas-windows-x64.exe
           Copy-Item rust-scanner/target/release/atlas-gui.exe dist/atlas-gui-windows-x64.exe
+          Copy-Item desktop-gpui/target/release/atlas-desktop.exe dist/atlas-desktop-windows-x64.exe
 
       - name: Check SignPath configuration
         id: signpath-config
@@ -104,6 +116,7 @@ jobs:
           path: |
             dist/atlas-windows-x64.exe
             dist/atlas-gui-windows-x64.exe
+            dist/atlas-desktop-windows-x64.exe
           retention-days: 1
           if-no-files-found: error
 
@@ -125,7 +138,7 @@ jobs:
         run: |
           $signedFiles = @(Get-ChildItem -Path dist-signed -Filter '*.exe' -Recurse)
           if ($signedFiles.Count -eq 0) { throw "No signed .exe found in dist-signed" }
-          foreach ($targetName in @('atlas-windows-x64.exe', 'atlas-gui-windows-x64.exe')) {
+          foreach ($targetName in @('atlas-windows-x64.exe', 'atlas-gui-windows-x64.exe', 'atlas-desktop-windows-x64.exe')) {
             $signed = $signedFiles | Where-Object { $_.Name -ieq $targetName } | Select-Object -First 1
             if (-not $signed) { throw "Missing signed $targetName in dist-signed" }
             $destPath = Join-Path dist $targetName
@@ -154,7 +167,7 @@ jobs:
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
               Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw "signtool.exe not found on runner" }
-            foreach ($exe in @('dist/atlas-windows-x64.exe', 'dist/atlas-gui-windows-x64.exe')) {
+            foreach ($exe in @('dist/atlas-windows-x64.exe', 'dist/atlas-gui-windows-x64.exe', 'dist/atlas-desktop-windows-x64.exe')) {
               & $signtool sign /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 `
                 /d "ATLAS PC Auditor & Cleaner" `
                 /du "https://github.com/dark13b/Rust-PC-Cleaner" `
@@ -177,10 +190,12 @@ jobs:
         run: |
           $hash = (Get-FileHash -Path dist/atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
           $guiHash = (Get-FileHash -Path dist/atlas-gui-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
-          $lines = "$hash  atlas-windows-x64.exe`n$guiHash  atlas-gui-windows-x64.exe`n"
+          $desktopHash = (Get-FileHash -Path dist/atlas-desktop-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          $lines = "$hash  atlas-windows-x64.exe`n$guiHash  atlas-gui-windows-x64.exe`n$desktopHash  atlas-desktop-windows-x64.exe`n"
           [IO.File]::WriteAllText((Resolve-Path dist).Path + "\SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
           "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "gui_sha256=$guiHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "desktop_sha256=$desktopHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Content dist/SHA256SUMS.txt
 
       - name: Attest SLSA build provenance
@@ -189,6 +204,7 @@ jobs:
           subject-path: |
             dist/atlas-windows-x64.exe
             dist/atlas-gui-windows-x64.exe
+            dist/atlas-desktop-windows-x64.exe
 
       - name: Prepare WinGet & Scoop manifests for release
         id: packaging
@@ -196,6 +212,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           RELEASE_SHA256: ${{ steps.checksum.outputs.sha256 }}
+          RELEASE_DESKTOP_SHA256: ${{ steps.checksum.outputs.desktop_sha256 }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
           SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
           SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
@@ -203,42 +220,65 @@ jobs:
           $version = $env:RELEASE_TAG.TrimStart('v')
           $shaLower = $env:RELEASE_SHA256.ToLower()
           $shaUpper = $env:RELEASE_SHA256.ToUpper()
+          $desktopShaLower = $env:RELEASE_DESKTOP_SHA256.ToLower()
+          $desktopShaUpper = $env:RELEASE_DESKTOP_SHA256.ToUpper()
           $url = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/atlas-windows-x64.exe"
+          $desktopUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/atlas-desktop-windows-x64.exe"
 
-          # Generate updated Scoop manifest
+          # Generate updated Scoop manifest (primary CLI/SPA + native GPUI desktop)
           $scoopOutDir = "dist/packaging/scoop"
           New-Item -ItemType Directory -Force -Path $scoopOutDir | Out-Null
           $scoop = Get-Content packaging/scoop/atlas.json -Raw | ConvertFrom-Json
           $scoop.version = $version
-          $scoop.architecture.'64bit'.url = $url
-          $scoop.architecture.'64bit'.hash = $shaLower
+          $scoop.architecture.'64bit'.url = @($url, $desktopUrl)
+          $scoop.architecture.'64bit'.hash = @($shaLower, $desktopShaLower)
+          $scoop | Add-Member -Force -NotePropertyName bin -NotePropertyValue @(@('atlas-windows-x64.exe', 'atlas'), @('atlas-desktop-windows-x64.exe', 'atlas-desktop'))
+          $scoop | Add-Member -Force -NotePropertyName shortcuts -NotePropertyValue (,@(@('atlas-desktop-windows-x64.exe', 'ATLAS Storage Guardian')))
           $scoop | ConvertTo-Json -Depth 10 | Set-Content -Path "$scoopOutDir/atlas.json" -Encoding utf8
 
-          # Generate updated WinGet manifests from latest template in repo (semver sort)
-          $templateDir = Get-ChildItem packaging/winget/manifests/d/dark13b/ATLAS -Directory |
-            Sort-Object { [version]($_.Name -replace '[-+].*$', '') } -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $wingetOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS/$version"
-          New-Item -ItemType Directory -Force -Path $wingetOutDir | Out-Null
-          foreach ($file in Get-ChildItem $templateDir -Filter '*.yaml') {
-            $content = Get-Content $file.FullName -Raw
-            $content = $content -replace 'PackageVersion:\s*\S+', "PackageVersion: $version"
-            $content = $content -replace 'InstallerUrl:\s*\S+', "InstallerUrl: $url"
-            $content = $content -replace 'InstallerSha256:\s*[0-9a-fA-F]{64}', "InstallerSha256: $shaUpper"
-            $content = $content -replace 'ReleaseNotesUrl:\s*\S+', "ReleaseNotesUrl: https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$($env:RELEASE_TAG)"
-            $content = $content -replace '# Created for ATLAS \(Rust-PC-Cleaner\) v\S+', "# Created for ATLAS (Rust-PC-Cleaner) $($env:RELEASE_TAG)"
-            [IO.File]::WriteAllText((Join-Path (Resolve-Path $wingetOutDir).Path $file.Name), $content, (New-Object System.Text.UTF8Encoding($false)))
+          # Helper to stamp and validate a single WinGet package directory
+          function Write-And-ValidateWinGetManifest {
+            param(
+              [string]$TemplateRoot,
+              [string]$OutDir,
+              [string]$InstallerUrl,
+              [string]$InstallerShaUpper
+            )
+            $templateDir = Get-ChildItem $TemplateRoot -Directory |
+              Sort-Object { [version]($_.Name -replace '[-+].*$', '') } -Descending | Select-Object -First 1 -ExpandProperty FullName
+            New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+            foreach ($file in Get-ChildItem $templateDir -Filter '*.yaml') {
+              $content = Get-Content $file.FullName -Raw
+              $content = $content -replace 'PackageVersion:\s*\S+', "PackageVersion: $version"
+              $content = $content -replace 'InstallerUrl:\s*\S+', "InstallerUrl: $InstallerUrl"
+              $content = $content -replace 'InstallerSha256:\s*[0-9a-fA-F]{64}', "InstallerSha256: $InstallerShaUpper"
+              $content = $content -replace 'ReleaseNotesUrl:\s*\S+', "ReleaseNotesUrl: https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$($env:RELEASE_TAG)"
+              $content = $content -replace '# Created for ATLAS \(Rust-PC-Cleaner\) v\S+', "# Created for ATLAS (Rust-PC-Cleaner) $($env:RELEASE_TAG)"
+              [IO.File]::WriteAllText((Join-Path (Resolve-Path $OutDir).Path $file.Name), $content, (New-Object System.Text.UTF8Encoding($false)))
+            }
+            $installers = @(Get-ChildItem -LiteralPath $OutDir -Filter '*.installer.yaml')
+            if ($installers.Count -ne 1) { throw "Expected one installer manifest in $OutDir" }
+            $manifest = Get-Content -LiteralPath $installers[0].FullName -Raw
+            if (!$manifest.Contains($InstallerShaUpper) -or !$manifest.Contains($InstallerUrl)) { throw "Invalid WinGet artifact in $OutDir" }
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget validate --manifest $OutDir
+              if ($LASTEXITCODE -ne 0) { throw "winget validate failed for $OutDir with exit code $LASTEXITCODE" }
+            }
           }
 
+          $wingetOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS/$version"
+          $wingetDesktopOutDir = "dist/packaging/winget/manifests/d/dark13b/ATLAS.Desktop/$version"
+          Write-And-ValidateWinGetManifest -TemplateRoot "packaging/winget/manifests/d/dark13b/ATLAS" -OutDir $wingetOutDir -InstallerUrl $url -InstallerShaUpper $shaUpper
+          Write-And-ValidateWinGetManifest -TemplateRoot "packaging/winget/manifests/d/dark13b/ATLAS.Desktop" -OutDir $wingetDesktopOutDir -InstallerUrl $desktopUrl -InstallerShaUpper $desktopShaUpper
+
           $saved = Get-Content "$scoopOutDir/atlas.json" -Raw | ConvertFrom-Json
-          if ($saved.architecture.'64bit'.hash -cne $shaLower -or $saved.architecture.'64bit'.url -cne $url) { throw 'Invalid Scoop artifact' }
-          $installers = @(Get-ChildItem -LiteralPath $wingetOutDir -Filter '*.installer.yaml')
-          if ($installers.Count -ne 1) { throw 'Expected one installer manifest' }
-          $manifest = Get-Content -LiteralPath $installers[0].FullName -Raw
-          if (!$manifest.Contains($shaUpper) -or !$manifest.Contains($url)) { throw 'Invalid WinGet artifact' }
-          if (Get-Command winget -ErrorAction SilentlyContinue) {
-            winget validate --manifest $wingetOutDir
-            if ($LASTEXITCODE -ne 0) { throw "winget validate failed with exit code $LASTEXITCODE" }
-          }
+          $savedUrls = @($saved.architecture.'64bit'.url)
+          $savedHashes = @($saved.architecture.'64bit'.hash)
+          $savedBins = @($saved.bin)
+          $savedShortcuts = @($saved.shortcuts)
+          if ($savedUrls.Count -ne 2 -or $savedHashes.Count -ne 2 -or $savedBins.Count -ne 2 -or $savedShortcuts.Count -ne 1) { throw 'Expected 2 Scoop URLs/hashes/bins and 1 shortcut' }
+          if ($savedShortcuts[0] -isnot [array] -or $savedShortcuts[0].Count -ne 2) { throw 'Expected Scoop shortcuts[0] to be a 2-element array' }
+          if ($savedHashes[0] -cne $shaLower -or $savedUrls[0] -cne $url -or $savedHashes[1] -cne $desktopShaLower -or $savedUrls[1] -cne $desktopUrl) { throw 'Invalid Scoop artifact' }
 
           $wingetEnabled = -not [string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)
           $scoopEnabled = (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SCOOP_BUCKET_REPO))
@@ -261,6 +301,7 @@ jobs:
           files: |
             dist/atlas-windows-x64.exe
             dist/atlas-gui-windows-x64.exe
+            dist/atlas-desktop-windows-x64.exe
             dist/SHA256SUMS.txt
 
       - name: Publish updated manifest to winget-pkgs
@@ -268,6 +309,15 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: dark13b.ATLAS
+          version: ${{ steps.packaging.outputs.version }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Publish updated Desktop manifest to winget-pkgs
+        if: steps.packaging.outputs.winget_enabled == 'true'
+        continue-on-error: true
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: dark13b.ATLAS.Desktop
           version: ${{ steps.packaging.outputs.version }}
           token: ${{ secrets.WINGET_TOKEN }}
 

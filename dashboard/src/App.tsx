@@ -4,10 +4,11 @@ import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
   Wrench, History, RotateCcw, Settings, Search, RefreshCw, Menu, X, Compass,
-  Command, Archive, Lock, Square, Sun, Moon, AlertTriangle,
+  Command, Archive, Lock, Square, Sun, Moon, AlertTriangle, HelpCircle,
 } from 'lucide-react';
 import { GlobalFileSearch } from './components/GlobalFileSearch';
 import { CommandPalette } from './components/CommandPalette';
+import { ShortcutCheatSheetModal } from './components/ShortcutCheatSheetModal';
 import { ToastBanner } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
 import { PageExportMenu } from './components/PageExportMenu';
@@ -19,7 +20,7 @@ import {
   AtlasBundle, AtlasSettings, DEFAULT_ATLAS_SETTINGS, DatasetName, PageId,
   ThemeMode, ToastVariant,
 } from './types';
-import { I18nProvider, PAGE_GROUPS, getNavLabel, useI18n } from './i18n';
+import { I18nProvider, PAGE_GROUPS, type Lang, getNavLabel, isValidLang, useI18n } from './i18n';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
 
@@ -258,6 +259,8 @@ function AtlasShell() {
   const [recycleRequest, setRecycleRequest] = useState<{ paths: string[]; duplicateOnly: boolean } | null>(null);
   const requestRecycle = (paths: string[], duplicateOnly = false) => setRecycleRequest({ paths, duplicateOnly });
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutModalOpen, setShortcutModalOpen] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [toast, setToast] = useState<{ message: string; variant: ToastVariant } | null>(null);
   const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
   const [settings, setSettings] = useState<AtlasSettings>(() => ({
@@ -272,10 +275,17 @@ function AtlasShell() {
     !settings.high_contrast &&
     (settings.theme_mode === 'dark' || (settings.theme_mode !== 'light' && systemDark));
 
+  const announceLive = useCallback((msg: string) => {
+    setLiveAnnouncement('');
+    // Reset then populate so assistive tech re-announces identical consecutive messages
+    queueMicrotask(() => setLiveAnnouncement(msg));
+  }, []);
+
   const showToast = useCallback((msg: string, variant: ToastVariant = 'success') => {
     setToast({ message: msg, variant });
+    announceLive(msg);
     setTimeout(() => setToast((cur) => (cur?.message === msg ? null : cur)), 3200);
-  }, []);
+  }, [announceLive]);
 
   const handleFocusStoragePath = useCallback((targetPath: string) => {
     setStorageFocusPath(targetPath);
@@ -339,6 +349,9 @@ function AtlasShell() {
           localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(adv));
         } catch {
           // ignore
+        }
+        if (isValidLang(data.language) && data.language !== lang) {
+          setLang(data.language);
         }
         setSettings({
           ...DEFAULT_ATLAS_SETTINGS,
@@ -420,6 +433,55 @@ function AtlasShell() {
     void saveSettings({ ...settings, advanced_mode: nextAdv });
   };
 
+  const handleLanguageChange = useCallback(
+    (next: Lang) => {
+      setLang(next);
+      setSettings((prev) => ({ ...prev, language: next }));
+      if (!settingsLoaded || authRequired) return;
+      void apiFetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...settings, language: next }),
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const saved = await res.json().catch(() => null);
+            if (saved && typeof saved === 'object') {
+              setSettings((prev) => ({ ...prev, ...saved }));
+            }
+          }
+        })
+        .catch(() => {
+          // silently ignore offline/unauth persistence failure
+        });
+    },
+    [setLang, settingsLoaded, authRequired, settings]
+  );
+
+  const handleSettingsImported = useCallback(
+    (saved: AtlasSettings) => {
+      const nextAdv = !!saved.advanced_mode;
+      setSettings((prev) => ({
+        ...DEFAULT_ATLAS_SETTINGS,
+        ...prev,
+        ...saved,
+        advanced_mode: nextAdv,
+      }));
+      if (isValidLang(saved.language)) {
+        setLang(saved.language);
+      }
+      if (!nextAdv && !SIMPLE_PAGES.has(page)) {
+        setPage('command');
+      }
+      try {
+        localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, String(nextAdv));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [setLang, page]
+  );
+
   // Redirect to Quick Clean if advanced_mode is turned off while on an Advanced-only route
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -482,15 +544,78 @@ function AtlasShell() {
   }, [settings.font_scale, settings.reduced_motion, settings.high_contrast, resolvedDark]);
 
   useEffect(() => {
+    const isEditableTarget = (node: EventTarget | null) => {
+      const el = node instanceof HTMLElement ? node : null;
+      if (!el) return false;
+      const tag = el.tagName.toLowerCase();
+      return (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        el.isContentEditable ||
+        el.getAttribute('contenteditable') === 'true'
+      );
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+
+      const otherModalOpen = paletteOpen || !!inspectPath || !!recycleRequest;
+      if (e.key === '?') {
+        if (!otherModalOpen) {
+          e.preventDefault();
+          setShortcutModalOpen((v) => !v);
+        }
+        return;
+      }
+
+      if (otherModalOpen || shortcutModalOpen) return;
+
+      if (e.key === 'j' || e.key === 'k') {
+        const rows = Array.from(document.querySelectorAll<HTMLElement>('#main-content [data-atlas-row]'));
+        if (rows.length === 0) return;
+        e.preventDefault();
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const currentIdx = active ? rows.findIndex((r) => r === active || r.contains(active)) : -1;
+        const nextIdx =
+          e.key === 'j'
+            ? currentIdx < 0
+              ? 0
+              : Math.min(rows.length - 1, currentIdx + 1)
+            : currentIdx < 0
+            ? rows.length - 1
+            : Math.max(0, currentIdx - 1);
+        const target = rows[nextIdx];
+        target.focus();
+        target.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        return;
+      }
+
+      if (e.key === ' ' || e.code === 'Space') {
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const targetTag = active?.tagName.toLowerCase();
+        if (targetTag === 'button' || targetTag === 'a' || targetTag === 'label') return;
+        const row = active?.closest?.('[data-atlas-row]') as HTMLElement | null;
+        if (!row) return;
+        const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)');
+        if (checkbox) {
+          e.preventDefault();
+          checkbox.click();
+        } else {
+          e.preventDefault();
+          row.click();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [paletteOpen, inspectPath, recycleRequest, shortcutModalOpen]);
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -616,11 +741,15 @@ function AtlasShell() {
           setCancellingScan(false);
           if (st.cancelled) {
             showToast(t('app.scanCancelled'), 'warning');
+            announceLive(t('a11y.scanCancelledAnnouncement'));
           } else if (typeof st.last_exit_code === 'number' && st.last_exit_code !== 0) {
             showToast(
               st.last_error || t('app.scanFailed', { code: st.last_exit_code }),
               'error'
             );
+            announceLive(t('a11y.scanFailedAnnouncement', { code: st.last_exit_code }));
+          } else {
+            announceLive(t('a11y.scanFinishedAnnouncement'));
           }
           refreshAllData();
         }
@@ -632,7 +761,7 @@ function AtlasShell() {
       }
     }, 2000);
     return () => clearInterval(id);
-  }, [scanStatus.running, authRequired, refreshAllData, showToast, t]);
+  }, [scanStatus.running, authRequired, refreshAllData, showToast, announceLive, t]);
 
   const triggerRescan = async (cat: string) => {
     try {
@@ -741,7 +870,7 @@ function AtlasShell() {
       onInspectPath: setInspectPath,
       onRequestRecycle: requestRecycle,
       lang,
-      onSetLang: setLang,
+      onSetLang: handleLanguageChange,
       onTriggerRescan: triggerRescan,
       onCancelRescan: cancelRescan,
       onFocusStoragePath: handleFocusStoragePath,
@@ -751,6 +880,7 @@ function AtlasShell() {
       scanStatus,
       settings,
       onSaveSettings: saveSettings,
+      onSettingsImported: handleSettingsImported,
       onIgnoreDuplicate: ignoreDuplicate,
       onUnignoreDuplicate: unignoreDuplicate,
       onToast: showToast,
@@ -844,6 +974,9 @@ function AtlasShell() {
         {t('a11y.skipToMain')}
       </a>
       <ToastBanner message={toast?.message ?? null} variant={toast?.variant ?? 'success'} />
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
+      </div>
 
       {/* Sidebar */}
       <aside
@@ -1055,7 +1188,16 @@ function AtlasShell() {
                   <Moon className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
                 )}
               </button>
-              <LanguageSelector variant="compact" />
+              <button
+                type="button"
+                onClick={() => setShortcutModalOpen(true)}
+                title={t('shortcuts.openAria')}
+                aria-label={t('shortcuts.openAria')}
+                className="inline-flex items-center justify-center rounded-xl border border-[#E5E2DC] bg-white p-2 text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
+              >
+                <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <LanguageSelector variant="compact" onSelectLang={handleLanguageChange} />
               <button
                 type="button"
                 disabled={scanStatus.running}
@@ -1169,8 +1311,14 @@ function AtlasShell() {
         advancedMode={isAdvanced}
         onToggleAdvancedMode={() => setAdvancedMode(!isAdvanced)}
         onNavigate={setPage}
-        onSetLang={setLang}
+        onSetLang={handleLanguageChange}
         onRescan={triggerRescan}
+      />
+
+      {/* Keyboard Shortcut Cheat Sheet (?) */}
+      <ShortcutCheatSheetModal
+        open={shortcutModalOpen}
+        onClose={() => setShortcutModalOpen(false)}
       />
 
       {/* Live Slide-Over Disk Inspector Drawer */}
@@ -1186,6 +1334,7 @@ function AtlasShell() {
         paths={recycleRequest?.paths ?? null}
         duplicateOnly={recycleRequest?.duplicateOnly}
         onCancel={() => setRecycleRequest(null)}
+        onAnnounce={announceLive}
         onDone={() => {
           if (inspectPath) setInspectPath(null);
           refreshAllData();

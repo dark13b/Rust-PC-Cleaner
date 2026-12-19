@@ -35,8 +35,9 @@ use middleware::{
 use routes_actions::{
     api_danger_delete, api_danger_plan, api_duplicates_ignore, api_duplicates_unignore,
     api_get_settings, api_history, api_inspect_path, api_operation_status, api_put_settings,
-    api_recycle, api_recycle_plan, api_restore, api_section_prompt_execute,
-    api_section_prompt_plan, api_snapshots_diff, api_verify_paths,
+    api_recycle, api_recycle_plan, api_restore, api_safety_explain, api_section_prompt_execute,
+    api_section_prompt_plan, api_settings_policy_export, api_settings_policy_import,
+    api_snapshots_diff, api_verify_paths,
 };
 use routes_cleaners::{
     api_cleaners_compress_execute, api_cleaners_compress_preview, api_cleaners_compress_undo,
@@ -312,6 +313,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/scan/cancel", post(api_scan_cancel))
         .route("/api/rescan/cancel", post(api_scan_cancel))
         .route("/api/inspect-path", post(api_inspect_path))
+        .route("/api/safety/explain", post(api_safety_explain))
         .route("/api/verify-paths", post(api_verify_paths))
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
@@ -342,6 +344,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/snapshots/diff", get(api_snapshots_diff))
         .route("/api/open-folder", post(api_open_folder))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
+        .route(
+            "/api/settings/policy-export",
+            get(api_settings_policy_export),
+        )
+        .route(
+            "/api/settings/policy-import",
+            post(api_settings_policy_import),
+        )
         .route("/api/duplicates/ignore", post(api_duplicates_ignore))
         .route("/api/duplicates/unignore", post(api_duplicates_unignore))
         .route("/api/startup", get(api_startup_list))

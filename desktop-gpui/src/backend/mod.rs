@@ -3,6 +3,7 @@ mod config;
 mod models;
 mod settings;
 mod snapshot;
+pub mod thumbnails;
 
 #[allow(unused_imports)]
 pub use actions::{
@@ -31,13 +32,14 @@ pub use models::{
 #[allow(unused_imports)]
 pub use settings::{
     disable_explorer_context_menu, enable_explorer_context_menu, generate_ai_metadata_preview,
-    get_context_menu_status, ignore_dup_group, is_process_elevated, load_ui_prefs,
-    persist_settings, run_growth_check_now, save_ui_prefs, toggle_ai_advisor, unignore_dup_group,
+    get_context_menu_status, ignore_dup_group, is_process_elevated, load_persisted_lang_code,
+    load_ui_prefs, persist_settings, run_growth_check_now, save_persisted_lang_code, save_ui_prefs,
+    toggle_ai_advisor, unignore_dup_group,
 };
 #[allow(unused_imports)]
 pub use snapshot::{
-    executable_safe_cleaners_bytes, is_executable_cleaner_item, is_guided_cli_cleaner_item,
-    load_snapshot, prune_cleaners_report, run_category_rescan, run_cleaners_scan,
-    run_cleaners_scan_with_age, run_full_storage_scan, run_full_storage_scan_cancellable,
-    select_visible_cleaner_paths, CLEANER_INITIAL_LIMIT,
+    build_local_search_index, executable_safe_cleaners_bytes, is_executable_cleaner_item,
+    is_guided_cli_cleaner_item, load_snapshot, prune_cleaners_report, run_category_rescan,
+    run_cleaners_scan, run_cleaners_scan_with_age, run_full_storage_scan,
+    run_full_storage_scan_cancellable, select_visible_cleaner_paths, CLEANER_INITIAL_LIMIT,
 };

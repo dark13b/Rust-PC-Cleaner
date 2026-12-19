@@ -1,10 +1,10 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, mono_text, pill_badge, primary_button,
+    bento_card, card_header, danger_button, mono_path_text, mono_text, pill_badge, primary_button,
     render_freshness_bar, rtl_row, secondary_button, static_kpi_tile, subtle_button, switch_toggle,
     text_input, BadgeTone, ToastVariant,
 };
-use crate::app::AtlasDesktopApp;
-use crate::i18n::{t, t_fmt};
+use crate::app::{AtlasDesktopApp, PendingStartupToggle};
+use crate::i18n::{t, t_fmt, Lang};
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use atlas_scanner::startup::{LeftoverRegistryKey, StartupEntry};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
@@ -16,16 +16,28 @@ fn fmt_ms_seconds(ms: Option<u64>) -> String {
     }
 }
 
-fn impact_badge(entry: &StartupEntry, p: ThemePalette) -> Div {
+fn impact_badge(entry: &StartupEntry, lang: Lang, p: ThemePalette) -> Div {
     let ms_suffix = entry
         .impact_ms
         .map(|ms| format!(" ({ms} ms)"))
         .unwrap_or_default();
     match entry.impact.to_ascii_lowercase().as_str() {
-        "high" => pill_badge(format!("High{ms_suffix}"), BadgeTone::Coral, p),
-        "medium" => pill_badge(format!("Medium{ms_suffix}"), BadgeTone::Amber, p),
-        "low" => pill_badge(format!("Low{ms_suffix}"), BadgeTone::Blue, p),
-        _ => pill_badge("Not measured", BadgeTone::Neutral, p),
+        "high" => pill_badge(
+            format!("{}{ms_suffix}", t(lang, "apps.impactHigh")),
+            BadgeTone::Coral,
+            p,
+        ),
+        "medium" => pill_badge(
+            format!("{}{ms_suffix}", t(lang, "apps.impactMedium")),
+            BadgeTone::Amber,
+            p,
+        ),
+        "low" => pill_badge(
+            format!("{}{ms_suffix}", t(lang, "apps.impactLow")),
+            BadgeTone::Blue,
+            p,
+        ),
+        _ => pill_badge(t(lang, "apps.impactNotMeasured"), BadgeTone::Neutral, p),
     }
 }
 
@@ -63,7 +75,7 @@ fn render_startup_manager_card(
                     .child(if bd.available {
                         pill_badge(fmt_ms_seconds(bd.boot_time_ms), BadgeTone::Blue, p)
                     } else {
-                        pill_badge("Unavailable", BadgeTone::Neutral, p)
+                        pill_badge(t(lang, "apps.bootUnavailable"), BadgeTone::Neutral, p)
                     }),
             )
             .child(if bd.available {
@@ -72,22 +84,30 @@ fn render_startup_manager_card(
                     .gap(px(14.0))
                     .text_size(p.text_xs_px())
                     .text_color(p.text_secondary)
-                    .child(format!("Total: {}", fmt_ms_seconds(bd.boot_time_ms)))
-                    .child(format!(
-                        "Main Path: {}",
-                        fmt_ms_seconds(bd.main_path_boot_time_ms)
+                    .child(t_fmt(
+                        lang,
+                        "apps.bootTotal",
+                        &[("time", fmt_ms_seconds(bd.boot_time_ms))],
                     ))
-                    .child(format!(
-                        "Post-Boot: {}",
-                        fmt_ms_seconds(bd.post_boot_time_ms)
+                    .child(t_fmt(
+                        lang,
+                        "apps.bootMainPath",
+                        &[("time", fmt_ms_seconds(bd.main_path_boot_time_ms))],
+                    ))
+                    .child(t_fmt(
+                        lang,
+                        "apps.bootPostBoot",
+                        &[("time", fmt_ms_seconds(bd.post_boot_time_ms))],
                     ))
             } else {
                 div()
                     .text_size(p.text_xs_px())
                     .text_color(p.text_muted)
-                    .child(bd.note.clone().unwrap_or_else(|| {
-                        "Windows Event 100 boot telemetry unavailable.".to_string()
-                    }))
+                    .child(
+                        bd.note
+                            .clone()
+                            .unwrap_or_else(|| t(lang, "apps.bootUnavailable").to_string()),
+                    )
             })
     } else {
         div()
@@ -98,7 +118,7 @@ fn render_startup_manager_card(
             .border_color(p.border)
             .text_size(p.text_xs_px())
             .text_color(p.text_muted)
-            .child("Loading Windows boot duration & startup entries...")
+            .child(t(lang, "apps.bootLoading"))
     };
 
     let undo_banner = app.last_startup_toggle.as_ref().map(|tog| {
@@ -142,12 +162,14 @@ fn render_startup_manager_card(
                     .py(px(10.0))
                     .text_size(p.text_xs_px())
                     .text_color(p.text_muted)
-                    .child("No startup entries detected."),
+                    .child(t(lang, "apps.startupEmpty")),
             );
         } else {
             for (idx, entry) in ov.entries.iter().enumerate() {
                 let scope_clone = entry.scope.clone();
                 let name_clone = entry.name.clone();
+                let command_clone = entry.command.clone();
+                let requires_admin = entry.requires_admin;
                 let next_enable = !entry.enabled;
                 let protected = entry.protected;
 
@@ -199,12 +221,11 @@ fn render_startup_manager_card(
                                                 p,
                                             ))
                                         })
-                                        .child(impact_badge(entry, p)),
+                                        .child(impact_badge(entry, lang, p)),
                                 )
                                 .child(
-                                    mono_text(p)
-                                        .text_color(p.text_muted)
-                                        .child(entry.command.clone()),
+                                    mono_path_text(&entry.command, p)
+                                        .text_color(p.text_muted),
                                 ),
                         )
                         .child(
@@ -225,10 +246,14 @@ fn render_startup_manager_card(
                                                 );
                                                 cx.notify();
                                             } else {
-                                                this.trigger_startup_toggle(
-                                                    scope_clone.clone(),
-                                                    name_clone.clone(),
-                                                    next_enable,
+                                                this.open_startup_confirm(
+                                                    PendingStartupToggle {
+                                                        scope: scope_clone.clone(),
+                                                        name: name_clone.clone(),
+                                                        command: command_clone.clone(),
+                                                        next_enable,
+                                                        requires_admin,
+                                                    },
                                                     cx,
                                                 );
                                             }
@@ -238,7 +263,11 @@ fn render_startup_manager_card(
                                     div()
                                         .text_size(p.text_xs_px())
                                         .text_color(p.text_muted)
-                                        .child(if entry.enabled { "Enabled" } else { "Disabled" }),
+                                        .child(if entry.enabled {
+                                            t(lang, "apps.startupEnabled")
+                                        } else {
+                                            t(lang, "apps.startupDisabled")
+                                        }),
                                 ),
                         ),
                 );

@@ -24,7 +24,7 @@ import {
   parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
-import { useModalFocusTrap } from './InteractiveModals';
+import { WhyProtectedModal, type WhyProtectedTarget, useModalFocusTrap } from './InteractiveModals';
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -398,7 +398,8 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const launchingRef = useRef(false);
   const recyclingRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap(!!target, dialogRef, onClose);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
+  useModalFocusTrap(!!target && !explainTarget, dialogRef, onClose);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
     failed: number;
@@ -794,7 +795,27 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                           <li key={it.id} dir="ltr" className="truncate rtl:text-right">
                             • {it.target}
                             {!isEligibleRecycleItem(it) && (
-                              <span className="text-rose-700"> · {it.blocked_reason || 'Unavailable'}</span>
+                              <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1" dir="auto">
+                                <span>· {it.blocked_reason || 'Unavailable'}</span>
+                                {it.blocked_reason && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExplainTarget({
+                                        path: it.target,
+                                        block_code: it.block_code,
+                                        blocked_reason: it.blocked_reason,
+                                        offending_path: it.offending_path,
+                                        remediation_hint: it.remediation_hint,
+                                      })
+                                    }
+                                    aria-label={t('whyProtected.buttonAria', { path: it.target })}
+                                    className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                  >
+                                    {t('whyProtected.button')}
+                                  </button>
+                                )}
+                              </span>
                             )}
                           </li>
                         ))}
@@ -866,9 +887,24 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                                 {f.path}
                               </div>
                               {f.block_reason && (
-                                <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-rose-700">
+                                <div className="mt-1 inline-flex flex-wrap items-center gap-1.5 text-[11px] text-rose-700">
                                   <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                  {f.block_reason}
+                                  <span>{f.block_reason}</span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setExplainTarget({
+                                        path: f.path,
+                                        blocked_reason: f.block_reason,
+                                      });
+                                    }}
+                                    aria-label={t('whyProtected.buttonAria', { path: f.path })}
+                                    className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                  >
+                                    {t('whyProtected.button')}
+                                  </button>
                                 </div>
                               )}
                             </div>
@@ -1017,6 +1053,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
           )}
         </div>
       </div>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { apiFetch } from '../api';
 import { Lang, PageId, fmtGB, normalizeRiskTier } from '../types';
 import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge, RiskBadge } from './UiPrimitives';
+import { WhyProtectedModal, type WhyProtectedTarget } from './InteractiveModals';
 
 function fmtMbOrGb(mb: number): string {
   return mb >= 1024 ? fmtGB(mb / 1024) : `${Number(mb.toFixed(2))} MB`;
@@ -32,6 +33,7 @@ export function SectionPromptBar({
   const [plan, setPlan] = useState<any>(null);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [execResult, setExecResult] = useState<any>(null);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
   const planAbortRef = useRef<AbortController | null>(null);
   const planSeqRef = useRef(0);
   const executingRef = useRef(false);
@@ -402,8 +404,26 @@ export function SectionPromptBar({
                             <div className="font-semibold text-slate-900 truncate">{it.label}</div>
                             <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{it.target}</div>
                             {blocked ? (
-                              <div className="text-[11px] font-medium text-violet-800 mt-0.5">
-                                <strong>{t('prompt.blockReasonLabel')}</strong> {it.blocked_reason}
+                              <div className="text-[11px] font-medium text-violet-800 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                <span>
+                                  <strong>{t('prompt.blockReasonLabel')}</strong> {it.blocked_reason}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExplainTarget({
+                                      path: it.target,
+                                      block_code: it.block_code,
+                                      blocked_reason: it.blocked_reason,
+                                      offending_path: it.offending_path,
+                                      remediation_hint: it.remediation_hint,
+                                    })
+                                  }
+                                  aria-label={t('whyProtected.buttonAria', { path: it.target })}
+                                  className="rounded-md border border-violet-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                >
+                                  {t('whyProtected.button')}
+                                </button>
                               </div>
                             ) : (
                               <div className="text-[10px] text-slate-600">{it.reason}</div>
@@ -450,6 +470,7 @@ export function SectionPromptBar({
           </m.div>
         )}
       </AnimatePresence>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </section>
   );
 }

@@ -493,30 +493,52 @@ pub fn build_cleaner_plan(
 
     for rep in &report.reports {
         for item in &rep.items {
-            let (snap_sz, snap_mtime, blocked, excluded_by_rule) = match item.action_kind.as_str() {
-                "recycle_file" | "recycle_dir" => {
-                    let p = Path::new(&item.path);
-                    let meta = fs::symlink_metadata(p).ok();
-                    let sz = meta
-                        .as_ref()
-                        .and_then(|m| if m.is_dir() { None } else { Some(m.len()) });
-                    let mtime = meta
-                        .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(system_time_to_unix_secs);
-                    match check_deletable_with_context(p, &safety_ctx) {
-                        Ok(_) => (sz, mtime, item.blocked_reason.clone(), false),
-                        Err(reason) => {
-                            let is_ex = reason.code == "user_excluded";
-                            if is_ex {
-                                excluded_by_rules_count += 1;
+            let (snap_sz, snap_mtime, blocked_meta, excluded_by_rule) =
+                match item.action_kind.as_str() {
+                    "recycle_file" | "recycle_dir" => {
+                        let p = Path::new(&item.path);
+                        let meta = fs::symlink_metadata(p).ok();
+                        let sz =
+                            meta.as_ref()
+                                .and_then(|m| if m.is_dir() { None } else { Some(m.len()) });
+                        let mtime = meta
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(system_time_to_unix_secs);
+                        match check_deletable_with_context(p, &safety_ctx) {
+                            Ok(_) => (
+                                sz,
+                                mtime,
+                                (item.blocked_reason.clone(), None, None, None),
+                                false,
+                            ),
+                            Err(reason) => {
+                                let is_ex = reason.code == "user_excluded";
+                                if is_ex {
+                                    excluded_by_rules_count += 1;
+                                }
+                                let hint = reason.resolved_remediation_hint();
+                                (
+                                    sz,
+                                    mtime,
+                                    (
+                                        Some(reason.message),
+                                        Some(reason.code.to_string()),
+                                        reason.offending_path,
+                                        Some(hint),
+                                    ),
+                                    is_ex,
+                                )
                             }
-                            (sz, mtime, Some(reason.message), is_ex)
                         }
                     }
-                }
-                _ => (None, None, item.blocked_reason.clone(), false),
-            };
+                    _ => (
+                        None,
+                        None,
+                        (item.blocked_reason.clone(), None, None, None),
+                        false,
+                    ),
+                };
 
             let target = match item.action_kind.as_str() {
                 "package_cache_cmd" => item.subcategory.clone(),
@@ -538,7 +560,10 @@ pub fn build_cleaner_plan(
                     || item.action_kind == "package_cache_cmd"
                     || item.action_kind == "pnputil_delete_driver"
                     || Path::new(&item.path).exists(),
-                blocked_reason: blocked,
+                blocked_reason: blocked_meta.0,
+                block_code: blocked_meta.1,
+                offending_path: blocked_meta.2,
+                remediation_hint: blocked_meta.3,
                 snapshot_size_bytes: snap_sz,
                 snapshot_mtime_secs: snap_mtime,
                 duplicate_proof: None,

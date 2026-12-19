@@ -73,7 +73,9 @@ export interface AtlasSettings {
   high_contrast?: boolean;
   chart_palette?: ChartPaletteId;
   theme_mode?: ThemeMode;
+  language?: Lang;
   advanced_mode?: boolean;
+  saved_cleanup_profiles?: unknown[];
   tray_alerts_enabled?: boolean;
   tray_alert_threshold_gb?: number;
   tray_alert_interval_hours?: number;
@@ -94,6 +96,116 @@ export const DEFAULT_ATLAS_SETTINGS: AtlasSettings = {
   tray_alert_interval_hours: 6,
 };
 
+export const PORTABLE_POLICY_SCHEMA = 'atlas-portable-policy/v1' as const;
+
+export const FORBIDDEN_POLICY_KEYS: ReadonlySet<string> = new Set([
+  'ai_api_key',
+  'api_key',
+  'ai_key',
+  'ai_endpoint',
+  'ai_config',
+  'danger_mode_enabled',
+]);
+
+export interface PortablePolicyBundle {
+  schema: typeof PORTABLE_POLICY_SCHEMA;
+  policy_version: number;
+  exported_at?: string;
+  exclusions: string[];
+  min_project_age_days: number;
+  ignored_duplicate_groups: string[];
+  saved_cleanup_profiles: unknown[];
+  language?: Lang;
+  font_scale: number;
+  reduced_motion: boolean;
+  high_contrast: boolean;
+  chart_palette: ChartPaletteId;
+  theme_mode: ThemeMode;
+  advanced_mode: boolean;
+}
+
+function findForbiddenPolicyKey(value: unknown, depth = 0): string | null {
+  if (!value || typeof value !== 'object' || depth > 4) return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenPolicyKey(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const [key, nested] of Object.entries(obj)) {
+    if (FORBIDDEN_POLICY_KEYS.has(key)) return key;
+    if (nested && typeof nested === 'object') {
+      const hit = findForbiddenPolicyKey(nested, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips any secret or Danger Mode keys before exporting a portable policy file (#170).
+ */
+export function sanitizePortablePolicyForExport(raw: unknown): PortablePolicyBundle {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const bundle: PortablePolicyBundle = {
+    schema: PORTABLE_POLICY_SCHEMA,
+    policy_version: typeof src.policy_version === 'number' ? src.policy_version : 1,
+    ...(typeof src.exported_at === 'string' ? { exported_at: src.exported_at } : {}),
+    exclusions: Array.isArray(src.exclusions) ? src.exclusions.filter((x): x is string => typeof x === 'string') : [],
+    min_project_age_days:
+      typeof src.min_project_age_days === 'number' && Number.isFinite(src.min_project_age_days)
+        ? src.min_project_age_days
+        : 14,
+    ignored_duplicate_groups: Array.isArray(src.ignored_duplicate_groups)
+      ? src.ignored_duplicate_groups.filter((x): x is string => typeof x === 'string')
+      : [],
+    saved_cleanup_profiles: Array.isArray(src.saved_cleanup_profiles) ? src.saved_cleanup_profiles : [],
+    ...(typeof src.language === 'string' ? { language: src.language as Lang } : {}),
+    font_scale: typeof src.font_scale === 'number' && Number.isFinite(src.font_scale) ? src.font_scale : 100,
+    reduced_motion: Boolean(src.reduced_motion),
+    high_contrast: Boolean(src.high_contrast),
+    chart_palette: (typeof src.chart_palette === 'string' ? src.chart_palette : 'default') as ChartPaletteId,
+    theme_mode: (typeof src.theme_mode === 'string' ? src.theme_mode : 'system') as ThemeMode,
+    advanced_mode: Boolean(src.advanced_mode),
+  };
+  return bundle;
+}
+
+/**
+ * Client-side defense-in-depth validation before posting a portable policy to `/api/settings/policy-import` (#170).
+ */
+export function validatePortablePolicyBeforeImport(
+  raw: unknown
+): { ok: true; policy: Record<string, unknown> } | { ok: false; code: 'INVALID_POLICY_JSON' | 'FORBIDDEN_POLICY_FIELD' | 'UNSUPPORTED_POLICY_SCHEMA'; field?: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'INVALID_POLICY_JSON' };
+  }
+  const root = raw as Record<string, unknown>;
+  const forbidden = findForbiddenPolicyKey(root);
+  if (forbidden) {
+    return { ok: false, code: 'FORBIDDEN_POLICY_FIELD', field: forbidden };
+  }
+  const candidate =
+    root.policy && typeof root.policy === 'object' && !Array.isArray(root.policy)
+      ? (root.policy as Record<string, unknown>)
+      : root;
+  if ('schema' in candidate && candidate.schema !== PORTABLE_POLICY_SCHEMA) {
+    return { ok: false, code: 'UNSUPPORTED_POLICY_SCHEMA' };
+  }
+  return { ok: true, policy: candidate };
+}
+
+export interface SafetyExplainResponse {
+  path: string;
+  blocked: boolean;
+  block_code?: string | null;
+  blocked_reason?: string | null;
+  offending_path?: string | null;
+  remediation_hint?: string | null;
+}
+
 export interface CleanupPlanItem {
   id: string;
   kind: string;
@@ -103,6 +215,9 @@ export interface CleanupPlanItem {
   exists_live: boolean;
   excluded_by_rule: boolean;
   blocked_reason?: string | null;
+  block_code?: string | null;
+  offending_path?: string | null;
+  remediation_hint?: string | null;
 }
 
 export interface CleanupPlan {
@@ -123,7 +238,10 @@ export function parseCleanupPlan(value: unknown): CleanupPlan {
       || typeof item.kind !== 'string' || typeof item.label !== 'string'
       || typeof item.target !== 'string' || !Number.isFinite(item.size_mb)
       || typeof item.exists_live !== 'boolean' || typeof item.excluded_by_rule !== 'boolean'
-      || (item.blocked_reason != null && typeof item.blocked_reason !== 'string')) {
+      || (item.blocked_reason != null && typeof item.blocked_reason !== 'string')
+      || (item.block_code != null && typeof item.block_code !== 'string')
+      || (item.offending_path != null && typeof item.offending_path !== 'string')
+      || (item.remediation_hint != null && typeof item.remediation_hint !== 'string')) {
       throw new Error('Invalid cleanup preview item.');
     }
     seen.add(item.id);
@@ -352,6 +470,7 @@ export interface CommonProps {
   scanStatus?: any;
   settings?: AtlasSettings;
   onSaveSettings?: (next: AtlasSettings) => Promise<void>;
+  onSettingsImported?: (saved: AtlasSettings) => void;
   onIgnoreDuplicate?: (hash: string) => Promise<void>;
   onUnignoreDuplicate?: (hash: string) => Promise<void>;
   onToast?: (msg: string, variant?: ToastVariant) => void;

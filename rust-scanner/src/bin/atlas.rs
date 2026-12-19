@@ -515,7 +515,11 @@ fn main() {
         std::process::exit(code);
     }
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
-        let target = args.get(pos + 1).map(String::as_str).unwrap_or("C:\\");
+        let target = args
+            .get(pos + 1)
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("C:\\");
         let report = atlas_scanner::scanner::benchmark_drive(target);
         println!("{}", report.format_report());
         return;

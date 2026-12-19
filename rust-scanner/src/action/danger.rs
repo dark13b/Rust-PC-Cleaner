@@ -687,6 +687,8 @@ pub fn execute_approved_danger_delete(selection: ApprovedSelection, reason: Opti
                     "irreversible": true,
                     "error": err_msg,
                     "block_code": block_reason.code,
+                    "offending_path": block_reason.offending_path,
+                    "remediation_hint": block_reason.resolved_remediation_hint(),
                 }));
                 continue;
             }
@@ -984,6 +986,9 @@ pub fn permanent_delete_paths_with_journal(
                 excluded_by_rule: false,
                 exists_live: exists,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 snapshot_size_bytes: None,
                 snapshot_mtime_secs: None,
                 duplicate_proof: None,
@@ -1058,6 +1063,8 @@ pub fn permanent_delete_paths_with_journal(
                     "irreversible": true,
                     "error": err_msg,
                     "block_code": block_reason.code,
+                    "offending_path": block_reason.offending_path,
+                    "remediation_hint": block_reason.resolved_remediation_hint(),
                 }));
                 continue;
             }

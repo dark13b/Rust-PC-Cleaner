@@ -1,17 +1,62 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, mono_text, pill_badge, primary_button,
+    bento_card, card_header, danger_button, mono_path_text, mono_text, pill_badge, primary_button,
     render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button, static_kpi_tile,
     subtle_button, switch_toggle, tab_bar_container, tab_pill, text_input, truncate_str, BadgeTone,
     ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
+use crate::backend::thumbnails::is_supported_image_ext;
 use crate::backend::{can_select_duplicate_copy, DuplicateFileEntry, DuplicateGroupItem};
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
 use crate::theme::{format_bytes, ThemePalette};
 use atlas_scanner::cleaners::perceptual::PerceptualAlgo;
-use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
+use gpui::{div, img, prelude::*, px, Context, Div, FontWeight, ObjectFit, SharedString};
 use std::collections::{HashMap, HashSet};
+
+fn render_duplicate_thumbnail(app: &AtlasDesktopApp, path: &str, p: ThemePalette) -> Option<Div> {
+    if !is_supported_image_ext(path) {
+        return None;
+    }
+    let frame = div()
+        .flex_shrink_0()
+        .w(px(44.0))
+        .h(px(44.0))
+        .rounded(px(6.0))
+        .bg(p.bg_surface)
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(tex) = app.thumbnail_cache.get(path) {
+        Some(
+            frame.child(
+                img(tex)
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(6.0))
+                    .object_fit(ObjectFit::Cover),
+            ),
+        )
+    } else {
+        let ext = path
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "IMG".to_string());
+        let short_ext: String = ext.chars().take(4).collect();
+        Some(
+            frame.child(
+                div()
+                    .text_size(p.font_px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_muted)
+                    .child(short_ext),
+            ),
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SmartDupPreset {
@@ -711,6 +756,12 @@ fn render_exact_duplicates_tab(
             let hash_ignore = group.hash.clone();
             let short_hash: String = group.hash.chars().take(16).collect();
 
+            let group_thumb_paths: Vec<String> = group
+                .files
+                .iter()
+                .filter(|f| is_supported_image_ext(&f.path))
+                .map(|f| f.path.clone())
+                .collect();
             let mut card = bento_card(p).child(
                 rtl_row(is_rtl)
                     .flex_wrap()
@@ -731,6 +782,9 @@ fn render_exact_duplicates_tab(
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.dup_expanded_groups.remove(&hash_toggle_open) {
                                     this.dup_expanded_groups.insert(hash_toggle_open.clone());
+                                    if !group_thumb_paths.is_empty() {
+                                        this.request_thumbnails(group_thumb_paths.clone(), cx);
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -931,9 +985,9 @@ fn render_exact_duplicates_tab(
                                         subtle_button(
                                             format!("dup-chk-{g_idx}-{f_idx}"),
                                             if is_selected {
-                                                "[x] Recycle"
+                                                t(lang, "duplicates.recycleCopy")
                                             } else {
-                                                "[ ] Keep"
+                                                t(lang, "duplicates.keepCopy")
                                             },
                                             if is_selected {
                                                 BadgeTone::Coral
@@ -954,6 +1008,10 @@ fn render_exact_duplicates_tab(
                                                 }
                                             }),
                                         ),
+                                    )
+                                    .when_some(
+                                        render_duplicate_thumbnail(app, &f.path, p),
+                                        |el, thumb| el.child(thumb),
                                     )
                                     .child(
                                         div()
@@ -985,13 +1043,12 @@ fn render_exact_duplicates_tab(
                                                                 },
                                                             ))
                                                             .child(
-                                                                mono_text(p)
+                                                                mono_path_text(&f.path, p)
                                                                     .text_color(if live_missing {
                                                                         p.text_muted
                                                                     } else {
                                                                         p.text_primary
-                                                                    })
-                                                                    .child(f.path.clone()),
+                                                                    }),
                                                             ),
                                                     ),
                                             )
@@ -1158,7 +1215,7 @@ fn render_perceptual_tab(
                 .text_size(p.text_xs_px())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_secondary)
-                .child("Max Hamming Distance:"),
+                .child(t(lang, "duplicates.maxDistance")),
         );
     for dist in [4u32, 8, 10, 12, 16] {
         let active = app.perceptual_max_distance == dist;
@@ -1234,7 +1291,7 @@ fn render_perceptual_tab(
                                 .text_size(p.text_xs_px())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_secondary)
-                                .child("Algorithm:"),
+                                .child(t(lang, "duplicates.algorithm")),
                         )
                         .child(
                             tab_pill(
@@ -1335,7 +1392,11 @@ fn render_perceptual_tab(
                                 .child(
                                     subtle_button(
                                         format!("perc-chk-{g_idx}-{i_idx}"),
-                                        if is_sel { "[x] Recycle" } else { "[ ] Keep" },
+                                        if is_sel {
+                                            t(lang, "duplicates.recycleCopy")
+                                        } else {
+                                            t(lang, "duplicates.keepCopy")
+                                        },
                                         if is_sel {
                                             BadgeTone::Coral
                                         } else {
@@ -1355,6 +1416,10 @@ fn render_perceptual_tab(
                                         },
                                     )),
                                 )
+                                .when_some(
+                                    render_duplicate_thumbnail(app, &item.path, p),
+                                    |el, thumb| el.child(thumb),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -1372,9 +1437,14 @@ fn render_perceptual_tab(
                                                         t(lang, "duplicates.primaryCopy")
                                                             .to_string()
                                                     } else {
-                                                        format!(
-                                                            "Distance: {}",
-                                                            item.distance_to_primary
+                                                        t_fmt(
+                                                            lang,
+                                                            "duplicates.distanceLabel",
+                                                            &[(
+                                                                "dist",
+                                                                item.distance_to_primary
+                                                                    .to_string(),
+                                                            )],
                                                         )
                                                     },
                                                     if item.is_primary {
@@ -1401,9 +1471,8 @@ fn render_perceptual_tab(
                                                 )),
                                         )
                                         .child(
-                                            mono_text(p)
-                                                .text_color(p.text_primary)
-                                                .child(item.path.clone()),
+                                            mono_path_text(&item.path, p)
+                                                .text_color(p.text_primary),
                                         ),
                                 ),
                         )

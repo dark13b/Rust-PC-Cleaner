@@ -11,8 +11,10 @@ mod tests;
 pub use bench::{benchmark_drive, BenchmarkBackendStats, BenchmarkReport};
 pub use duplicates::scan_dir_hardlinks_and_duplicates;
 pub use folder_dups::{
-    find_duplicate_and_similar_folders, find_duplicate_folders_from_stats, DuplicateFolderGroup,
-    FolderDuplicateReport, SimilarFolderPair,
+    diff_directories, find_duplicate_and_similar_folders, find_duplicate_folders_from_stats,
+    verify_backup_trees, BackupHashMismatch, BackupSizeMismatch, BackupVerifyReport,
+    DiffModifiedEntry, DirectoryDiffReport, DuplicateFolderGroup, FolderDuplicateReport,
+    SimilarFolderPair,
 };
 pub use fs_meta::{
     fmt_gb, fmt_mb, format_inaccessible_notice, get_fixed_drives, inspect_file_for_scan,

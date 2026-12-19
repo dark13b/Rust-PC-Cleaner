@@ -83,11 +83,11 @@ pub fn build_danger_delete_plan(
         let exists = meta_opt.is_some();
         let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
-        let (size_mb, blocked, excluded_by_rule) =
+        let (size_mb, blocked_meta, excluded_by_rule) =
             match check_deletable_for_permanent_delete(path_obj, &safety_ctx) {
                 Ok(target) => (
                     ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
-                    None,
+                    (None, None, None, None),
                     false,
                 ),
                 Err(reason) => {
@@ -95,11 +95,17 @@ pub fn build_danger_delete_plan(
                     if is_user_ex {
                         excluded_by_rules_count += 1;
                     }
+                    let hint = reason.resolved_remediation_hint();
                     (
                         snap_sz
                             .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
                             .unwrap_or(0.0),
-                        Some(reason.message),
+                        (
+                            Some(reason.message),
+                            Some(reason.code.to_string()),
+                            reason.offending_path,
+                            Some(hint),
+                        ),
                         is_user_ex,
                     )
                 }
@@ -124,7 +130,10 @@ pub fn build_danger_delete_plan(
             category: "Danger Mode".to_string(),
             excluded_by_rule,
             exists_live: exists,
-            blocked_reason: blocked,
+            blocked_reason: blocked_meta.0,
+            block_code: blocked_meta.1,
+            offending_path: blocked_meta.2,
+            remediation_hint: blocked_meta.3,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
             duplicate_proof: None,
@@ -182,11 +191,11 @@ fn build_recycle_plan(
         let exists = meta_opt.is_some();
         let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
-        let (size_mb, blocked, excluded_by_rule) =
+        let (size_mb, blocked_meta, excluded_by_rule) =
             match check_deletable_with_context(path_obj, &safety_ctx) {
                 Ok(target) => (
                     ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
-                    None,
+                    (None, None, None, None),
                     false,
                 ),
                 Err(reason) => {
@@ -194,11 +203,17 @@ fn build_recycle_plan(
                     if is_user_ex {
                         excluded_by_rules_count += 1;
                     }
+                    let hint = reason.resolved_remediation_hint();
                     (
                         snap_sz
                             .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
                             .unwrap_or(0.0),
-                        Some(reason.message),
+                        (
+                            Some(reason.message),
+                            Some(reason.code.to_string()),
+                            reason.offending_path,
+                            Some(hint),
+                        ),
                         is_user_ex,
                     )
                 }
@@ -223,7 +238,10 @@ fn build_recycle_plan(
             category: "Direct Selection".to_string(),
             excluded_by_rule,
             exists_live: exists,
-            blocked_reason: blocked,
+            blocked_reason: blocked_meta.0,
+            block_code: blocked_meta.1,
+            offending_path: blocked_meta.2,
+            remediation_hint: blocked_meta.3,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
             duplicate_proof: None,
@@ -388,13 +406,21 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 if prompt_mentions_image(&pl) && !cat.to_lowercase().contains("image") {
                     continue;
                 }
-                let (blocked, excluded_by_rule) =
+                let (blocked_meta, excluded_by_rule) =
                     match check_deletable_with_context(Path::new(&p), &safety_ctx) {
-                        Ok(_) => (None, false),
+                        Ok(_) => ((None, None, None, None), false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-
-                            (Some(r.message), is_ex)
+                            let hint = r.resolved_remediation_hint();
+                            (
+                                (
+                                    Some(r.message),
+                                    Some(r.code.to_string()),
+                                    r.offending_path,
+                                    Some(hint),
+                                ),
+                                is_ex,
+                            )
                         }
                     };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
@@ -409,7 +435,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     category: "Duplicates".to_string(),
                     excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: blocked,
+                    blocked_reason: blocked_meta.0,
+                    block_code: blocked_meta.1,
+                    offending_path: blocked_meta.2,
+                    remediation_hint: blocked_meta.3,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
                     duplicate_proof: None,
@@ -456,22 +485,45 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 if !is_safe_inactive {
                     continue;
                 }
-                let (blocked, excluded_by_rule) =
+                let (blocked_meta, excluded_by_rule) =
                     match crate::settings::check_exclusions_list(&path, &settings.exclusions)
                         .and_then(|()| {
                             crate::settings::check_exclusions_list(&repo, &settings.exclusions)
                         }) {
-                        Err(r) => (Some(r.message), true),
-                        Ok(()) => (
-                            crate::project_guard::validate_worktree_removal_with_data_dir(
+                        Err(r) => {
+                            let hint = r.resolved_remediation_hint();
+                            (
+                                (
+                                    Some(r.message),
+                                    Some(r.code.to_string()),
+                                    r.offending_path,
+                                    Some(hint),
+                                ),
+                                true,
+                            )
+                        }
+                        Ok(()) => {
+                            match crate::project_guard::validate_worktree_removal_with_data_dir(
                                 &repo,
                                 &path,
                                 Some(data_dir),
-                            )
-                            .err()
-                            .map(|r| r.to_block_reason().message),
-                            false,
-                        ),
+                            ) {
+                                Ok(_) => ((None, None, None, None), false),
+                                Err(r) => {
+                                    let br = r.to_block_reason();
+                                    let hint = br.resolved_remediation_hint();
+                                    (
+                                        (
+                                            Some(br.message),
+                                            Some(br.code.to_string()),
+                                            br.offending_path,
+                                            Some(hint),
+                                        ),
+                                        false,
+                                    )
+                                }
+                            }
+                        }
                     };
                 items.push(PlannedItem {
                     id: format!("WT-{}", idx + 1),
@@ -488,7 +540,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     category: "Git Worktrees".to_string(),
                     excluded_by_rule,
                     exists_live: exists,
-                    blocked_reason: blocked,
+                    blocked_reason: blocked_meta.0,
+                    block_code: blocked_meta.1,
+                    offending_path: blocked_meta.2,
+                    remediation_hint: blocked_meta.3,
                     snapshot_size_bytes: None,
                     snapshot_mtime_secs: None,
                     duplicate_proof: None,
@@ -562,13 +617,21 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 {
                     continue;
                 }
-                let (blocked, excluded_by_rule) =
+                let (blocked_meta, excluded_by_rule) =
                     match check_deletable_with_context(Path::new(&p), &safety_ctx) {
-                        Ok(_) => (None, false),
+                        Ok(_) => ((None, None, None, None), false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-
-                            (Some(r.message), is_ex)
+                            let hint = r.resolved_remediation_hint();
+                            (
+                                (
+                                    Some(r.message),
+                                    Some(r.code.to_string()),
+                                    r.offending_path,
+                                    Some(hint),
+                                ),
+                                is_ex,
+                            )
                         }
                     };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
@@ -595,7 +658,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     category,
                     excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: blocked,
+                    blocked_reason: blocked_meta.0,
+                    block_code: blocked_meta.1,
+                    offending_path: blocked_meta.2,
+                    remediation_hint: blocked_meta.3,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
                     duplicate_proof: None,
@@ -630,13 +696,21 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 if is_ai_model && !prompt_mentions_ai_models(&pl) {
                     continue;
                 }
-                let (blocked, excluded_by_rule) =
+                let (blocked_meta, excluded_by_rule) =
                     match check_deletable_with_context(Path::new(&p), &safety_ctx) {
-                        Ok(_) => (None, false),
+                        Ok(_) => ((None, None, None, None), false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-
-                            (Some(r.message), is_ex)
+                            let hint = r.resolved_remediation_hint();
+                            (
+                                (
+                                    Some(r.message),
+                                    Some(r.code.to_string()),
+                                    r.offending_path,
+                                    Some(hint),
+                                ),
+                                is_ex,
+                            )
                         }
                     };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
@@ -658,7 +732,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     category,
                     excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: blocked,
+                    blocked_reason: blocked_meta.0,
+                    block_code: blocked_meta.1,
+                    offending_path: blocked_meta.2,
+                    remediation_hint: blocked_meta.3,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
                     duplicate_proof: None,
@@ -694,12 +771,21 @@ pub(crate) fn build_section_plan_with_minimum_age(
                             if !matches_size(mb) {
                                 continue;
                             }
-                            let (blocked, excluded_by_rule) =
+                            let (blocked_meta, excluded_by_rule) =
                                 match check_deletable_with_context(&p, &safety_ctx) {
-                                    Ok(_) => (None, false),
+                                    Ok(_) => ((None, None, None, None), false),
                                     Err(r) => {
                                         let is_ex = r.code == "user_excluded";
-                                        (Some(r.message), is_ex)
+                                        let hint = r.resolved_remediation_hint();
+                                        (
+                                            (
+                                                Some(r.message),
+                                                Some(r.code.to_string()),
+                                                r.offending_path,
+                                                Some(hint),
+                                            ),
+                                            is_ex,
+                                        )
                                     }
                                 };
                             let (snap_sz, snap_mtime) = capture_live_snapshot(&p_str);
@@ -715,7 +801,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                                 category: "Temp & Caches".to_string(),
                                 excluded_by_rule,
                                 exists_live: true,
-                                blocked_reason: blocked,
+                                blocked_reason: blocked_meta.0,
+                                block_code: blocked_meta.1,
+                                offending_path: blocked_meta.2,
+                                remediation_hint: blocked_meta.3,
                                 snapshot_size_bytes: snap_sz,
                                 snapshot_mtime_secs: snap_mtime,
                                 duplicate_proof: None,
@@ -749,13 +838,21 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     continue;
                 }
                 let pro_safety_ctx = &safety_ctx;
-                let (blocked, excluded_by_rule) =
+                let (blocked_meta, excluded_by_rule) =
                     match check_deletable_with_context(Path::new(&p), pro_safety_ctx) {
-                        Ok(_) => (None, false),
+                        Ok(_) => ((None, None, None, None), false),
                         Err(r) => {
                             let is_ex = r.code == "user_excluded";
-
-                            (Some(r.message), is_ex)
+                            let hint = r.resolved_remediation_hint();
+                            (
+                                (
+                                    Some(r.message),
+                                    Some(r.code.to_string()),
+                                    r.offending_path,
+                                    Some(hint),
+                                ),
+                                is_ex,
+                            )
                         }
                     };
                 let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
@@ -774,7 +871,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                     category: "Project Caches".to_string(),
                     excluded_by_rule,
                     exists_live: true,
-                    blocked_reason: blocked,
+                    blocked_reason: blocked_meta.0,
+                    block_code: blocked_meta.1,
+                    offending_path: blocked_meta.2,
+                    remediation_hint: blocked_meta.3,
                     snapshot_size_bytes: snap_sz,
                     snapshot_mtime_secs: snap_mtime,
                     duplicate_proof: None,
@@ -829,13 +929,26 @@ pub(crate) fn build_section_plan_with_minimum_age(
                 };
                 for br in safe_branches {
                     br_idx += 1;
-                    let (blocked, excluded_by_rule) = if let Some(ref r) = repo_excl {
-                        (Some(r.message.clone()), true)
+                    let (blocked_meta, excluded_by_rule) = if let Some(ref r) = repo_excl {
+                        (
+                            (
+                                Some(r.message.clone()),
+                                Some(r.code.to_string()),
+                                r.offending_path.clone(),
+                                Some(r.resolved_remediation_hint()),
+                            ),
+                            true,
+                        )
                     } else {
                         (
-                            validate_safe_branch_delete(repo_path, &br)
-                                .err()
-                                .map(|s| s.to_string()),
+                            (
+                                validate_safe_branch_delete(repo_path, &br)
+                                    .err()
+                                    .map(|s| s.to_string()),
+                                None,
+                                None,
+                                None,
+                            ),
                             false,
                         )
                     };
@@ -852,7 +965,10 @@ pub(crate) fn build_section_plan_with_minimum_age(
                         category: "Git Branches".to_string(),
                         excluded_by_rule,
                         exists_live: path_obj.exists(),
-                        blocked_reason: blocked,
+                        blocked_reason: blocked_meta.0,
+                        block_code: blocked_meta.1,
+                        offending_path: blocked_meta.2,
+                        remediation_hint: blocked_meta.3,
                         snapshot_size_bytes: None,
                         snapshot_mtime_secs: None,
                         duplicate_proof: None,
@@ -914,6 +1030,9 @@ pub(crate) fn build_section_plan_with_minimum_age(
                         excluded_by_rule: false,
                         exists_live: true,
                         blocked_reason: None,
+                        block_code: None,
+                        offending_path: None,
+                        remediation_hint: None,
                         snapshot_size_bytes: None,
                         snapshot_mtime_secs: None,
                         duplicate_proof: None,

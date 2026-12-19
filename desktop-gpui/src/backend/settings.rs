@@ -8,14 +8,62 @@ use atlas_scanner::platform::context_menu::{
 };
 use atlas_scanner::platform::tray::{evaluate_growth_alert, GrowthAlertReport};
 use atlas_scanner::settings::{
-    ignore_duplicate_group, save_settings, unignore_duplicate_group, AtlasSettings,
+    ignore_duplicate_group, load_settings, save_settings, unignore_duplicate_group, AtlasSettings,
 };
+use serde_json::{json, Value};
 use std::path::Path;
 
 const UI_PREFS_FILENAME: &str = "ui_prefs.json";
+const SETTINGS_FILENAME: &str = "settings.json";
+
+/// Reads `settings.json["language"]` without requiring a compile-time field on
+/// `AtlasSettings` (keeps `desktop-gpui` decoupled across parallel branches).
+/// Falls back to `ui_prefs.lang` when absent or empty.
+pub fn load_persisted_lang_code(data_dir: &Path, ui_prefs: &UiPrefs) -> String {
+    if let Some(code) = safe_read_json(&data_dir.join(SETTINGS_FILENAME))
+        .and_then(|v| {
+            v.get("language")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.is_empty())
+    {
+        return code;
+    }
+    ui_prefs.lang.clone()
+}
+
+/// Persists `"language"` into `<data_dir>/settings.json` while preserving all existing fields.
+pub fn save_persisted_lang_code(data_dir: &Path, lang_code: &str) -> Result<(), String> {
+    let settings_path = data_dir.join(SETTINGS_FILENAME);
+    let mut doc = safe_read_json(&settings_path)
+        .filter(Value::is_object)
+        .or_else(|| serde_json::to_value(load_settings(data_dir)).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("language".to_string(), json!(lang_code));
+        obj.entry("policy_version".to_string())
+            .or_insert_with(|| json!(1));
+    }
+    atomic_write_json(&settings_path, &doc)
+        .map_err(|e| format!("Failed to write settings.json language: {e}"))
+}
 
 pub fn persist_settings(data_dir: &Path, settings: AtlasSettings) -> Result<AtlasSettings, String> {
-    save_settings(data_dir, &settings)
+    // Preserve `language` written via JSON helper so saving unrelated settings never drops it.
+    let existing_lang = safe_read_json(&data_dir.join(SETTINGS_FILENAME))
+        .and_then(|v| {
+            v.get("language")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty());
+    let saved = save_settings(data_dir, &settings)?;
+    if let Some(lang) = existing_lang {
+        let _ = save_persisted_lang_code(data_dir, &lang);
+    }
+    Ok(saved)
 }
 
 pub fn ignore_dup_group(data_dir: &Path, hash: &str) -> Result<AtlasSettings, String> {
@@ -144,4 +192,49 @@ pub fn is_process_elevated() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn is_process_elevated() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("atlas_gpui_settings_{tag}_{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn language_sync_reads_and_preserves_settings_json_language() {
+        let dir = unique_temp_dir("lang_sync");
+        let prefs = UiPrefs {
+            lang: "en".to_string(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(load_persisted_lang_code(&dir, &prefs), "en");
+
+        // Write Arabic into settings.json; load_persisted_lang_code must prefer it over ui_prefs.
+        save_persisted_lang_code(&dir, "ar").expect("save ar");
+        assert_eq!(load_persisted_lang_code(&dir, &prefs), "ar");
+
+        // Saving unrelated settings (exclusions) must preserve `"language"`.
+        let mut settings = load_settings(&dir);
+        settings.exclusions = vec![r"D:\Keep".to_string()];
+        let saved = persist_settings(&dir, settings).expect("persist settings");
+        assert_eq!(saved.exclusions, vec![r"D:\Keep".to_string()]);
+        assert_eq!(load_persisted_lang_code(&dir, &prefs), "ar");
+
+        // Switching to Japanese updates settings.json without losing exclusions.
+        save_persisted_lang_code(&dir, "ja").expect("save ja");
+        assert_eq!(load_persisted_lang_code(&dir, &prefs), "ja");
+        let reloaded = load_settings(&dir);
+        assert_eq!(reloaded.exclusions, vec![r"D:\Keep".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

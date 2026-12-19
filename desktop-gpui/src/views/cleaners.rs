@@ -1283,7 +1283,6 @@ fn render_compress_tab(
         });
 
     if let Some(pv) = &app.compress_preview {
-        let canon_exec = pv.canonical_path.clone();
         let canon_undo = pv.canonical_path.clone();
         let cmd_copy = pv.command_preview.clone();
         let cmd_bg = if p.high_contrast {
@@ -1460,8 +1459,8 @@ fn render_compress_tab(
                         .gap(px(8.0))
                         .child(
                             primary_button("cmp-exec-btn", t(lang, "compress.executeBtn"), p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_compress_execute(canon_exec.clone(), cx);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_compress_confirm(cx);
                                 })),
                         )
                         .child(

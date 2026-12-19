@@ -1,6 +1,6 @@
 use super::primitives::{
-    danger_button, mono_text, pill_badge, primary_button, rtl_row, secondary_button, subtle_button,
-    text_input, BadgeTone,
+    danger_button, mono_path_text, mono_text, pill_badge, primary_button, rtl_row,
+    secondary_button, subtle_button, text_input, truncate_str, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
@@ -17,6 +17,8 @@ pub enum PaletteAction {
     ToggleDark,
     ToggleHighContrast,
     SetLang(Lang),
+    InspectPath(String),
+    FocusStorageDir(String),
 }
 
 #[derive(Clone, Debug)]
@@ -100,13 +102,35 @@ pub fn filtered_palette_commands(app: &AtlasDesktopApp) -> Vec<PaletteCommand> {
     if query.is_empty() {
         return all;
     }
-    all.into_iter()
+    let mut matched: Vec<PaletteCommand> = all
+        .into_iter()
         .filter(|c| {
             c.label.to_lowercase().contains(&query)
                 || c.group.to_lowercase().contains(&query)
                 || c.hint.to_lowercase().contains(&query)
         })
-        .collect()
+        .collect();
+
+    for row in &app.palette_file_results {
+        let action = if row.is_dir {
+            PaletteAction::FocusStorageDir(row.path.clone())
+        } else {
+            PaletteAction::InspectPath(row.path.clone())
+        };
+        let hint = if row.is_dir {
+            "Folder".to_string()
+        } else {
+            format_bytes(row.size_bytes)
+        };
+        matched.push(PaletteCommand {
+            id: format!("pal-file-{}", row.id),
+            group: if row.is_dir { "DIR" } else { "FILE" }.to_string(),
+            label: format!("{}  —  {}", row.name, truncate_str(&row.path, 52)),
+            hint,
+            action,
+        });
+    }
+    matched
 }
 
 /// Upgraded Dry-Run Recycle Modal:
@@ -822,15 +846,34 @@ pub fn render_command_palette_modal(
         .overflow_y_scroll();
 
     if cmds.is_empty() {
+        let empty_msg = if app.palette_searching {
+            t(lang, "modal.paletteSearching")
+        } else {
+            t(lang, "modal.paletteNoMatches")
+        };
         list = list.child(
             div()
                 .py(px(24.0))
                 .text_center()
                 .text_size(p.text_xs_px())
                 .text_color(p.text_muted)
-                .child(t(lang, "modal.paletteNoMatches")),
+                .child(empty_msg),
         );
     } else {
+        if !app.palette_file_results.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .text_size(p.font_px(10.0))
+                    .text_color(p.text_muted)
+                    .child(t_fmt(
+                        lang,
+                        "modal.paletteFilesHeading",
+                        &[("count", app.palette_file_results.len().to_string())],
+                    )),
+            );
+        }
         for (idx, cmd) in cmds.into_iter().enumerate() {
             let is_sel = idx == selected_idx;
             let action = cmd.action.clone();
@@ -1063,11 +1106,7 @@ pub fn render_inspector_drawer(
                     .bg(p.bg_surface_alt)
                     .border_1()
                     .border_color(p.border)
-                    .child(
-                        mono_text(p)
-                            .text_color(p.text_primary)
-                            .child(info.path.clone()),
-                    ),
+                    .child(mono_path_text(&info.path, p).text_color(p.text_primary)),
             )
             .child(
                 div()
@@ -1283,4 +1322,236 @@ fn meta_tile(label: &str, val: String, p: ThemePalette) -> Div {
                 .text_color(p.text_primary)
                 .child(val),
         )
+}
+
+/// Explicit dry-run confirmation gate before toggling a Windows Startup entry (#143).
+pub fn render_startup_confirm_modal(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<gpui::Stateful<Div>> {
+    let pending = app.pending_startup_toggle.as_ref()?.clone();
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let prompt_key = if pending.next_enable {
+        "apps.startupConfirmEnable"
+    } else {
+        "apps.startupConfirmDisable"
+    };
+    let card = div()
+        .id("startup-confirm-card")
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w(px(520.0))
+        .p(px(22.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .shadow(p.modal_shadows())
+        .child(
+            rtl_row(is_rtl)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_card_title_px())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(t(lang, "apps.startupConfirmTitle")),
+                )
+                .child(pill_badge(pending.scope.clone(), BadgeTone::Blue, p)),
+        )
+        .child(
+            div()
+                .text_size(p.text_sm_px())
+                .text_color(p.text_secondary)
+                .child(t_fmt(
+                    lang,
+                    prompt_key,
+                    &[
+                        ("name", pending.name.clone()),
+                        ("scope", pending.scope.clone()),
+                    ],
+                )),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(p.bg_surface_alt)
+                .border_1()
+                .border_color(p.border)
+                .child(mono_path_text(&pending.command, p).text_color(p.text_primary)),
+        )
+        .when(pending.requires_admin, |el| {
+            el.child(pill_badge(
+                t(lang, "common.adminRequired"),
+                BadgeTone::Amber,
+                p,
+            ))
+        })
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.border_strong)
+                .text_size(p.text_xs_px())
+                .text_color(p.accent_text)
+                .child(t(lang, "apps.startupConfirmUndo")),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    secondary_button("startup-confirm-cancel", t(lang, "common.cancel"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_startup_confirm(cx);
+                        })),
+                )
+                .child(
+                    primary_button("startup-confirm-ok", t(lang, "common.confirm"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_startup_toggle(cx);
+                        }),
+                    ),
+                ),
+        );
+
+    Some(
+        div()
+            .id("startup-confirm-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(p.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_startup_confirm(cx);
+            }))
+            .child(if p.high_contrast {
+                card.border_2()
+            } else {
+                card.border_1()
+            }),
+    )
+}
+
+/// Explicit dry-run confirmation gate before executing NTFS LZX `compact.exe` (#143).
+pub fn render_compress_confirm_modal(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<gpui::Stateful<Div>> {
+    if !app.compress_confirm_open {
+        return None;
+    }
+    let pv = app.compress_preview.as_ref()?;
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let card = div()
+        .id("compress-confirm-card")
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w(px(560.0))
+        .p(px(22.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .shadow(p.modal_shadows())
+        .child(
+            div()
+                .text_size(p.text_card_title_px())
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(t(lang, "compress.confirmTitle")),
+        )
+        .child(
+            div()
+                .text_size(p.text_sm_px())
+                .text_color(p.text_secondary)
+                .child(t_fmt(
+                    lang,
+                    "compress.confirmSub",
+                    &[
+                        ("files", pv.file_count.to_string()),
+                        ("mb", format!("{:.1}", pv.estimated_saved_mb)),
+                    ],
+                )),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(p.bg_surface_alt)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(mono_path_text(&pv.canonical_path, p).text_color(p.text_primary))
+                .child(mono_path_text(&pv.command_preview, p).text_color(p.text_muted)),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.border_strong)
+                .text_size(p.text_xs_px())
+                .text_color(p.accent_text)
+                .child(t(lang, "compress.confirmUndo")),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    secondary_button("compress-confirm-cancel", t(lang, "common.cancel"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_compress_confirm(cx);
+                        })),
+                )
+                .child(
+                    primary_button("compress-confirm-ok", t(lang, "common.confirm"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_compress_execute(cx);
+                        }),
+                    ),
+                ),
+        );
+
+    Some(
+        div()
+            .id("compress-confirm-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(p.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_compress_confirm(cx);
+            }))
+            .child(if p.high_contrast {
+                card.border_2()
+            } else {
+                card.border_1()
+            }),
+    )
 }
