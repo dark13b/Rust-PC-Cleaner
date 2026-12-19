@@ -1,3 +1,6 @@
+#[path = "phase4_pro.rs"]
+pub mod phase4_pro;
+
 use crate::cleaners::{
     age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
     now_unix_secs, system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
@@ -700,6 +703,7 @@ pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
         }
         items.extend(scan_revit_collaboration_caches(&cdirs, journal_min_age));
     }
+    items.extend(phase4_pro::scan_phase4_pro_items(opts));
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();

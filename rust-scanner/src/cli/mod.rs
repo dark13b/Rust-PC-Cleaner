@@ -1,3 +1,4 @@
+mod audit_digest;
 mod commands;
 mod mcp;
 mod parser;
@@ -38,6 +39,9 @@ pub const MCP_READONLY_TOOLS: &[&str] = &[
     "history",
     "cleaners_scan",
     "what_grew",
+    "compare_snapshots",
+    "explain_blocked_path",
+    "storage_search",
 ];
 pub const MCP_READONLY_RESOURCES: &[&str] =
     &["atlas://summary", "atlas://storage", "atlas://history"];

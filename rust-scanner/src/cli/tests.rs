@@ -301,7 +301,7 @@ fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
     )
     .expect("list reply");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap_or(""))
@@ -315,7 +315,10 @@ fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
             "plan_cleanup",
             "history",
             "cleaners_scan",
-            "what_grew"
+            "what_grew",
+            "compare_snapshots",
+            "explain_blocked_path",
+            "storage_search"
         ]
     );
     for t in tools {
@@ -1235,4 +1238,108 @@ fn journal_verify_and_repair_cli_commands() {
     assert_eq!(repair_out.envelope.data["quarantined_count"], json!(1));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase4_mcp_new_readonly_tools_and_unc_rejection() {
+    let base = make_temp_dir("atlas_p4_mcp_new");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).expect("dirs");
+    fs::write(
+        data_dir.join("storage.json"),
+        serde_json::json!({
+            "generated_at": "2026-12-19T00:00:00Z",
+            "largest_files": [
+                {"path": "C:\\Work\\report.rvt", "name": "report.rvt", "bytes": 5000, "mtime": "2026-12-01T00:00:00Z"},
+                {"path": "C:\\Temp\\big.iso", "name": "big.iso", "bytes": 9000, "mtime": "2026-12-01T00:00:00Z"}
+            ],
+            "largest_dirs": [
+                {"path": "C:\\Work", "bytes": 12000}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cmp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "compare_snapshots", "arguments": {"base": "last_scan", "target": "latest", "limit": 5}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(cmp["result"]["isError"], json!(false));
+    assert_eq!(
+        cmp["result"]["structuredContent"]["baseline"],
+        json!("last_scan")
+    );
+
+    for bad in [
+        r"\\evilserver\share\file.txt",
+        r"\\?\UNC\evilserver\share\file.txt",
+        r"\\.\PhysicalDrive0",
+        "",
+    ] {
+        let err = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "explain_blocked_path", "arguments": {"path": bad}}
+            }),
+            &data_dir,
+        )
+        .unwrap();
+        assert_eq!(err["error"]["code"], json!(-32602), "must reject {bad}");
+    }
+    let blocked_file = base.join("model.rvt");
+    fs::write(&blocked_file, b"revit").unwrap();
+    let expl = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "explain_blocked_path", "arguments": {"path": blocked_file.to_string_lossy()}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(expl["result"]["structuredContent"]["blocked"], json!(true));
+    assert_eq!(
+        expl["result"]["structuredContent"]["block_code"],
+        json!("protected_pro_asset")
+    );
+
+    let srch = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "storage_search", "arguments": {"query": "ext:iso", "limit": 5}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(
+        srch["result"]["structuredContent"]["returned_count"],
+        json!(1)
+    );
+    assert_eq!(
+        srch["result"]["structuredContent"]["matches"][0]["name"],
+        json!("big.iso")
+    );
+
+    let d = parse_cli_args(&s(&["digest", "--format", "html", "--toast"])).unwrap();
+    assert!(
+        matches!(d.command, CliCommand::Digest { ref format, toast: true, .. } if format == "html")
+    );
+    let a = parse_cli_args(&s(&["audit", "--format", "sarif", "--redact-paths"])).unwrap();
+    assert!(
+        matches!(a.command, CliCommand::Audit { ref format, redact_paths: true, .. } if format == "sarif")
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

@@ -9,7 +9,7 @@ ATLAS (`atlas.exe`) provides a machine-readable CLI and a local inspection and p
    - Step 1 (Agent or Human): Generate a persisted 15-minute plan via `atlas plan <section> "<filter>" --json` or MCP `plan_cleanup`.
    - Step 2 (Human only): Review the exact `item_id`s and confirm in the ATLAS dashboard or run `atlas clean --plan <plan_id> --items <id1,id2> --apply`.
 3. **Dry-run is the default**: `atlas clean --plan <id> --items <ids>` performs a read-only live safety re-check and never deletes files unless `--apply` is explicitly passed.
-4. ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
+4. ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 5. **Protected roots & AI-agent data**: Drive roots, Windows/Program Files, profile roots, known folder roots, CAD/BIM/creative masters (`.rvt`, `.dwg`, `.ifc`, `.blend`, `.psd`, etc.), dirty git worktrees, and AI-agent memory/config folders (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`) are blocked server-side.
 
 ## CLI Subcommands
@@ -88,6 +88,9 @@ Add ATLAS to Claude Code, Gemini CLI, or any MCP-compatible client:
 5. `history` — Past cleanup and restore sessions from `journal.jsonl` (`limit`: 1–100, default 20).
 6. `cleaners_scan` — Inspect specialized cleaner candidates.
 7. `what_grew` — Compare snapshot sizes.
+8. `compare_snapshots` — Compare folder deltas between any two snapshots (`base`, `target`, `limit`: 1–100, default 25).
+9. `explain_blocked_path` — Explain why a local path is protected or allowed (rejects UNC and device paths).
+10. `storage_search` — Offline search over `largest_files` and `largest_dirs` in `storage.json` (`limit`: 1–100, default 25).
 
 No execute, delete, recycle, or restore tool is exposed over MCP. Any attempt to call an unknown or mutating tool returns JSON-RPC error `-32601`.
 
