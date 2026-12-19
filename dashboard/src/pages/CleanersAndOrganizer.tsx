@@ -769,6 +769,143 @@ export function CleanersPanel({
   );
 }
 
+interface RulePackSummary {
+  file_name: string;
+  name: string;
+  rule_count: number;
+  target_summary: string[];
+  signature_status: 'verified_official' | 'verified_trusted' | 'untrusted_key' | 'tampered' | 'unsigned';
+  publisher_pubkey_hex: string | null;
+  fingerprint_blake3: string;
+  trusted: boolean;
+  dry_run_only: boolean;
+}
+
+export function RulePackTrustSection({
+  onChanged,
+  onToast,
+}: {
+  onChanged?: () => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [packs, setPacks] = useState<RulePackSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const loadPacks = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/cleaners/rules-packs');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setPacks(Array.isArray(data?.packs) ? data.packs : []);
+    } catch (e: any) {
+      setError(e?.message || t('cleaners.rulePacksLoadFailed'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadPacks();
+  }, []);
+
+  const updateTrust = async (action: 'trust' | 'revoke', pack: RulePackSummary) => {
+    if (!pack.publisher_pubkey_hex) return;
+    setBusyKey(pack.publisher_pubkey_hex);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/cleaners/rules-trust', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, pubkey_hex: pack.publisher_pubkey_hex, label: pack.name }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await loadPacks();
+      onChanged?.();
+      onToast?.(t(action === 'trust' ? 'cleaners.rulePacksTrustBtn' : 'cleaners.rulePacksRevokeBtn'), 'success');
+    } catch (e: any) {
+      setError(e?.message || t('cleaners.rulePacksLoadFailed'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const toneForStatus = (status: RulePackSummary['signature_status']): 'blue' | 'amber' | 'coral' | 'neutral' => {
+    if (status === 'verified_official' || status === 'verified_trusted') return 'blue';
+    if (status === 'tampered') return 'coral';
+    if (status === 'untrusted_key') return 'amber';
+    return 'neutral';
+  };
+
+  return (
+    <BentoCard title={t('cleaners.rulePacksTitle')} subtitle={t('cleaners.rulePacksSub')}>
+      {error && (
+        <div role="alert" className="mb-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          {error}
+        </div>
+      )}
+      {loading ? (
+        <div className="text-xs text-slate-500">{t('globalFiles.loading')}</div>
+      ) : packs.length === 0 ? (
+        <div className="text-xs text-slate-500">{t('cleaners.rulePacksEmpty')}</div>
+      ) : (
+        <div className="space-y-2.5">
+          {packs.map((pack) => (
+            <div key={pack.file_name} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-semibold text-slate-900">{pack.name}</span>
+                  <span className="font-mono text-[10px] text-slate-500" dir="ltr">{pack.file_name}</span>
+                  <Badge tone={toneForStatus(pack.signature_status)}>
+                    {t(`cleaners.rulePacksStatus.${pack.signature_status}`)}
+                  </Badge>
+                  {pack.dry_run_only && <Badge tone="amber">{t('cleaners.rulePacksDryRunOnly')}</Badge>}
+                </div>
+                {pack.publisher_pubkey_hex && pack.signature_status !== 'verified_official' && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pack.trusted ? (
+                      <button
+                        type="button"
+                        disabled={busyKey === pack.publisher_pubkey_hex}
+                        onClick={() => void updateTrust('revoke', pack)}
+                        className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('cleaners.rulePacksRevokeBtn')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyKey === pack.publisher_pubkey_hex || pack.signature_status === 'tampered'}
+                        onClick={() => void updateTrust('trust', pack)}
+                        className="rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('cleaners.rulePacksTrustBtn')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-600 font-mono break-all" dir="ltr">
+                {t('cleaners.rulePacksFingerprint')}: {pack.fingerprint_blake3}
+              </div>
+              {pack.target_summary.length > 0 && (
+                <div className="text-[11px] text-slate-600 break-all">
+                  <span className="font-semibold">{t('cleaners.rulePacksTargets')}:</span>{' '}
+                  <span className="font-mono" dir="ltr">{pack.target_summary.join(', ')}</span>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
 /* ==================== #24 NTFS LZX FOLDER COMPRESSION PANEL ==================== */
 export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, variant?: ToastVariant) => void }) {
   const { t } = useI18n();
@@ -1307,7 +1444,12 @@ export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersP
         ))}
       </div>
 
-      {tab === 'cleaners' && <CleanersPanel onRefreshBundle={onRefreshBundle} onToast={onToast} />}
+      {tab === 'cleaners' && (
+        <div className="space-y-4">
+          <CleanersPanel onRefreshBundle={onRefreshBundle} onToast={onToast} />
+          <RulePackTrustSection onChanged={onRefreshBundle} onToast={onToast} />
+        </div>
+      )}
       {tab === 'compress' && <FolderCompressionPanel onToast={onToast} />}
       {tab === 'organizer' && <SmartFolderOrganizerPanel onToast={onToast} />}
     </div>

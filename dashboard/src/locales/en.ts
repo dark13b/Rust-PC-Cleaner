@@ -1127,6 +1127,33 @@ export const en = {
   'settings.policyClearConfirmPrompt': 'This policy has empty exclusions and would clear your current rules. Confirm replacing them?',
   'settings.policyClearConfirmBtn': 'Confirm Import & Clear Exclusions',
   'settings.policySecurityNote': 'Secrets (API keys, endpoints) and Danger Mode are strictly excluded from export and rejected on import.',
+
+  // Rule-Pack Trust (#94), File-Lock Inspector (#139), Opt-In Update Checker (#169)
+  'cleaners.rulePacksTitle': 'Rule-Pack Trust Store',
+  'cleaners.rulePacksSub': 'Verify Ed25519 publisher signatures before community rule packs can be trusted.',
+  'cleaners.rulePacksEmpty': 'No external rule packs installed.',
+  'cleaners.rulePacksLoadFailed': 'Failed to load rule packs.',
+  'cleaners.rulePacksTrustBtn': 'Trust Publisher',
+  'cleaners.rulePacksRevokeBtn': 'Revoke Trust',
+  'cleaners.rulePacksDryRunOnly': 'Dry-run only',
+  'cleaners.rulePacksFingerprint': 'Fingerprint',
+  'cleaners.rulePacksTargets': 'Targets',
+  'cleaners.rulePacksStatus.verified_official': 'Official Verified',
+  'cleaners.rulePacksStatus.verified_trusted': 'Trusted',
+  'cleaners.rulePacksStatus.untrusted_key': 'Untrusted Key',
+  'cleaners.rulePacksStatus.tampered': 'Tampered',
+  'cleaners.rulePacksStatus.unsigned': 'Unsigned',
+  'modal.lockedByLabel': 'Locked by: {app} (PID {pid})',
+  'settings.updateTitle': 'Release Updates (Opt-In)',
+  'settings.updateSub': 'No network requests are made until you click Check for Updates.',
+  'settings.updateCheckBtn': 'Check for Updates',
+  'settings.updateChecking': 'Checking...',
+  'settings.updateAvailable': 'Update available: v{latest} (current v{current})',
+  'settings.updateUpToDate': 'You are up to date (v{current}).',
+  'settings.updateError': 'Update check failed.',
+  'settings.updateReleaseLink': 'View verified GitHub release',
+  'settings.updateShaTitle': 'SHA-256 Checksums',
+  'settings.updateUntrustedUrl': 'Rejected release URL outside the official repository.',
 } as const;
 
 export type TranslationKey = keyof typeof en;

@@ -43,5 +43,8 @@ export default defineConfig(async ({ mode }) => {
         '/api': 'http://127.0.0.1:8742',
       },
     },
+    test: {
+      exclude: ['node_modules', 'dist', 'e2e/**'],
+    },
   }
 })
