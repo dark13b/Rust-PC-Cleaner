@@ -3,6 +3,7 @@ import { ShieldCheck } from 'lucide-react';
 import { CommonProps, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, PathActions, severityTone } from '../components/UiPrimitives';
+import { Phase4DevPanels } from '../components/Phase4DevPanels';
 
 /* ==================== 06. PROJECT OBSERVATORY ==================== */
 export function ProjectObservatoryPage({ bundle, favorites, onToggleFavorite }: CommonProps) {
@@ -400,6 +401,8 @@ export function AiWorkspacesPage({ bundle, favorites, onToggleFavorite }: Common
           </div>
         </BentoCard>
       </div>
+
+      <Phase4DevPanels />
     </div>
   );
 }
