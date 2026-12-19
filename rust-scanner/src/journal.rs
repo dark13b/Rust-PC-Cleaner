@@ -1539,8 +1539,13 @@ pub fn restore_items(
                 };
             let dest_str = dest_path.to_string_lossy().to_string();
             let src_moved = PathBuf::from(moved_to_str);
-            let outcome =
-                crate::action::organizer_exec::move_file_no_overwrite(&src_moved, &dest_path);
+            let outcome = match fs::symlink_metadata(crate::safety::to_win32_path(&src_moved)) {
+                Ok(m) if !crate::platform::is_reparse_or_symlink(&m) && m.is_file() => {
+                    crate::action::organizer_exec::move_file_no_overwrite(&src_moved, &dest_path)
+                }
+                Ok(_) => Err("Refusing to undo organize_move on reparse point or non-file".into()),
+                Err(e) => Err(format!("Moved source missing for undo: {e}")),
+            };
             match outcome {
                 Ok(()) => {
                     let _ = append_record(

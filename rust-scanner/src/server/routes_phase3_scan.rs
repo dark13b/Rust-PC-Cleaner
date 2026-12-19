@@ -194,13 +194,19 @@ async fn api_cloud_footprint() -> Json<cloud_audit::CloudFootprintReport> {
 async fn api_cloud_dehydrate(
     Json(req): Json<DehydrateReq>,
 ) -> Result<Json<cloud_audit::CloudDehydrateResult>, (StatusCode, Json<Value>)> {
+    let mut validated_paths = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        let p = super::validate_local_fs_path(raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+        validated_paths.push(p);
+    }
     let onedrive_roots: Vec<PathBuf> = cloud_audit::discover_cloud_roots()
         .into_iter()
         .filter(|(name, _)| name == "OneDrive")
         .map(|(_, p)| p)
         .collect();
     match cloud_audit::dehydrate_onedrive_paths(
-        &req.paths,
+        &validated_paths,
         req.dry_run,
         req.confirmed,
         &onedrive_roots,
@@ -212,18 +218,20 @@ async fn api_cloud_dehydrate(
 
 async fn api_near_scan(
     Json(req): Json<NearScanReq>,
-) -> Json<perceptual::near_duplicates::NearDuplicateReport> {
-    let roots: Vec<PathBuf> = if req.roots.is_empty() {
-        std::env::var("USERPROFILE")
-            .ok()
-            .map(|p| {
-                let b = PathBuf::from(p);
-                vec![b.join("Documents"), b.join("Downloads"), b.join("Music")]
-            })
-            .unwrap_or_default()
-    } else {
-        req.roots.into_iter().map(PathBuf::from).collect()
-    };
+) -> Result<Json<perceptual::near_duplicates::NearDuplicateReport>, (StatusCode, Json<Value>)> {
+    if !req.roots.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Custom roots are not permitted over HTTP" })),
+        ));
+    }
+    let roots: Vec<PathBuf> = std::env::var("USERPROFILE")
+        .ok()
+        .map(|p| {
+            let b = PathBuf::from(p);
+            vec![b.join("Documents"), b.join("Downloads"), b.join("Music")]
+        })
+        .unwrap_or_default();
     let report = tokio::task::spawn_blocking(move || {
         perceptual::near_duplicates::scan_near_duplicates(&roots)
     })
@@ -232,7 +240,7 @@ async fn api_near_scan(
         doc_groups: Vec::new(),
         audio_groups: Vec::new(),
     });
-    Json(report)
+    Ok(Json(report))
 }
 
 async fn api_reparse_topology(
@@ -272,7 +280,9 @@ async fn api_external_analyze(
 async fn api_archive_peek(
     Json(req): Json<PathReq>,
 ) -> Result<Json<archive_peek::ArchivePeekReport>, (StatusCode, Json<Value>)> {
-    let path = PathBuf::from(req.path);
+    let clean = super::validate_local_fs_path(&req.path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    let path = PathBuf::from(clean);
     let res = tokio::task::spawn_blocking(move || archive_peek::peek_archive(&path))
         .await
         .map_err(|e| {
@@ -631,14 +641,18 @@ async fn api_preview_thumb(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ThumbQuery>,
 ) -> Response {
-    if !perceptual::is_path_in_dup_allowlist(&state.data_dir, &q.path, &[]) {
+    let clean = match super::validate_local_fs_path(&q.path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    if !perceptual::is_path_in_dup_allowlist(&state.data_dir, &clean, &[]) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Path is not in duplicate allowlist" })),
         )
             .into_response();
     }
-    let path = PathBuf::from(q.path);
+    let path = PathBuf::from(clean);
     match tokio::task::spawn_blocking(move || perceptual::generate_png_thumbnail(&path)).await {
         Ok(Ok(png)) => (
             StatusCode::OK,
@@ -666,13 +680,15 @@ async fn api_preview_exif(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut items = Vec::new();
     for raw in req.paths.into_iter().take(20) {
-        if !perceptual::is_path_in_dup_allowlist(&state.data_dir, &raw, &[]) {
+        let clean = super::validate_local_fs_path(&raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+        if !perceptual::is_path_in_dup_allowlist(&state.data_dir, &clean, &[]) {
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "Path is not in duplicate allowlist" })),
             ));
         }
-        if let Ok(item) = perceptual::extract_media_exif(Path::new(&raw)) {
+        if let Ok(item) = perceptual::extract_media_exif(Path::new(&clean)) {
             items.push(item);
         }
     }
@@ -724,6 +740,39 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn archive_peek_rejects_unc_and_near_scan_rejects_custom_roots() {
+        let dir = std::env::temp_dir().join(format!("atlas_p3_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new("127.0.0.1".to_string(), 0, dir.clone());
+        let app = router().with_state(state);
+
+        let unc_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/scanner/archive-peek")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({ "path": r"\\attacker\share\a.zip" }).to_string(),
+            ))
+            .unwrap();
+        let unc_resp = app.clone().oneshot(unc_req).await.unwrap();
+        assert_eq!(unc_resp.status(), StatusCode::BAD_REQUEST);
+
+        let roots_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/duplicates/near-scan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({ "roots": [r"\\attacker\share"] }).to_string(),
+            ))
+            .unwrap();
+        let roots_resp = app.oneshot(roots_req).await.unwrap();
+        assert_eq!(roots_resp.status(), StatusCode::BAD_REQUEST);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

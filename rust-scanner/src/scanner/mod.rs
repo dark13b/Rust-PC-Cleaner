@@ -31,7 +31,9 @@ pub use fs_meta::{
 pub use walk::try_scan_drive_mft_or_usn;
 
 use classify::pro_tool_name;
-use duplicates::{verify_exact_duplicates, DupCandidatesMap};
+#[cfg(test)]
+use duplicates::verify_exact_duplicates;
+use duplicates::{verify_exact_duplicates_with_cache, DupCandidatesMap};
 use fs_meta::{iso_from_unix, win32_long_path};
 use walk::{
     ingest_volume_index, walk_dir, FileEntryRec, ForgottenFileEntry, ProAssetsMap, WalkCtx,
@@ -351,8 +353,12 @@ pub fn run_storage_scan_with_summary_and_cancel(
     }
 
     check_cancelled()?;
-    let (verified_dups, total_dup_rec, total_dup_files) =
-        verify_exact_duplicates(dup_candidates, cancel.as_deref(), &on_log);
+    let (verified_dups, total_dup_rec, total_dup_files) = verify_exact_duplicates_with_cache(
+        dup_candidates,
+        cancel.as_deref(),
+        Some(data_dir),
+        &on_log,
+    );
     check_cancelled()?;
 
     // Build deep interactive folder hierarchy (depth 4, top 25 children per node)

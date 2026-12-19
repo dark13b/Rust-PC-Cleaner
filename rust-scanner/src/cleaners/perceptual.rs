@@ -811,10 +811,14 @@ pub fn parse_jpeg_exif(data: &[u8]) -> (Option<String>, Option<String>, Option<S
 
     let (mut make, mut model, mut date) = (None, None, None);
     let mut ifds = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     if let Some(ifd0) = u32_at(4) {
         ifds.push(ifd0 as usize);
     }
     while let Some(ifd_off) = ifds.pop() {
+        if visited.len() >= 8 || !visited.insert(ifd_off) {
+            continue;
+        }
         let Some(entries) = u16_at(ifd_off) else {
             continue;
         };
@@ -1093,5 +1097,29 @@ mod tests {
         assert_eq!(make.as_deref(), Some("Canon"));
         assert_eq!(model, None);
         assert_eq!(date.as_deref(), Some("2026:01:02 03:04:05"));
+    }
+
+    #[test]
+    fn jpeg_exif_cyclic_sub_ifd_terminates() {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at offset 8 with 1 entry pointing 0x8769 back to offset 8 (cycle!).
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpg.extend_from_slice(&seg_len.to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(&tiff);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        assert_eq!(parse_jpeg_exif(&jpg), (None, None, None));
     }
 }

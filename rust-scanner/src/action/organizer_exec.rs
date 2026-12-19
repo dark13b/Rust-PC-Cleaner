@@ -66,12 +66,12 @@ fn store_plan_moves(plan_id: &str, moves: HashMap<String, PlannedMoveEntry>) {
 }
 
 fn lookup_plan_moves(plan_id: &str) -> Option<HashMap<String, PlannedMoveEntry>> {
-    let map = dest_map().lock().unwrap_or_else(|e| e.into_inner());
-    let (created, entries) = map.get(plan_id)?;
+    let mut map = dest_map().lock().unwrap_or_else(|e| e.into_inner());
+    let (created, entries) = map.remove(plan_id)?;
     if created.elapsed() > crate::action::PLAN_TTL {
         return None;
     }
-    Some(entries.clone())
+    Some(entries)
 }
 
 fn classify_extension_bucket(path: &Path) -> &'static str {
@@ -223,6 +223,12 @@ pub fn build_organizer_plan(
     let mut dest_entries = HashMap::new();
     let mut idx = 0usize;
 
+    let safety_ctx = crate::safety::SafetyContext {
+        data_dir: Some(data_dir.to_path_buf()),
+        settings_dir: Some(data_dir.to_path_buf()),
+        ..crate::safety::SafetyContext::default()
+    };
+
     for entry in rd.flatten() {
         let from_path = entry.path();
         let Ok(meta) = fs::symlink_metadata(to_win32_path(&from_path)) else {
@@ -253,6 +259,10 @@ pub fn build_organizer_plan(
             Some("Reparse point or symlink skipped for safety".to_string())
         } else if is_cloud_placeholder(&meta) {
             Some("Cloud placeholder skipped to avoid hydration".to_string())
+        } else if let Err(reason) =
+            crate::safety::check_deletable_with_context(&from_path, &safety_ctx)
+        {
+            Some(reason.message)
         } else if crate::settings::check_user_exclusions(&from_path, data_dir).is_err() {
             Some("Excluded by user settings".to_string())
         } else {
@@ -338,6 +348,12 @@ pub fn execute_organizer_plan(
     let mut moved = Vec::new();
     let mut failed = Vec::new();
 
+    let safety_ctx = crate::safety::SafetyContext {
+        data_dir: Some(data_dir.to_path_buf()),
+        settings_dir: Some(data_dir.to_path_buf()),
+        ..crate::safety::SafetyContext::default()
+    };
+
     for item_id in item_ids {
         let Some(entry) = entries.get(item_id.trim()) else {
             failed.push(json!({"id": item_id, "error": "Unknown plan item"}));
@@ -348,6 +364,27 @@ pub fn execute_organizer_plan(
             continue;
         }
         let from_path = PathBuf::from(&entry.from);
+        // TOCTOU re-verification before moving.
+        let Ok(live_meta) = fs::symlink_metadata(to_win32_path(&from_path)) else {
+            failed.push(
+                json!({"id": item_id, "from": entry.from, "error": "Source file no longer exists"}),
+            );
+            continue;
+        };
+        if is_reparse_or_symlink(&live_meta) || !live_meta.is_file() {
+            failed.push(json!({"id": item_id, "from": entry.from, "error": "Reparse point or non-regular file blocked"}));
+            continue;
+        }
+        if is_cloud_placeholder(&live_meta) {
+            failed.push(
+                json!({"id": item_id, "from": entry.from, "error": "Cloud placeholder skipped"}),
+            );
+            continue;
+        }
+        if let Err(reason) = crate::safety::check_deletable_with_context(&from_path, &safety_ctx) {
+            failed.push(json!({"id": item_id, "from": entry.from, "error": reason.message}));
+            continue;
+        }
         let desired_to = PathBuf::from(&entry.to);
         let actual_to = match resolve_collision_free_dest(&desired_to) {
             Ok(p) => p,
@@ -464,6 +501,30 @@ mod tests {
             fs::read(&existing_dst).unwrap(),
             b"existing file must stay intact"
         );
+
+        // Single-use plan consumption: replay must fail.
+        assert!(execute_organizer_plan(&data_dir, &plan.plan_id, &[], true).is_err());
+
+        // Protected file (.rvt) must be blocked by safety::check_deletable_with_context.
+        let secret = inbox.join("model.rvt");
+        fs::write(&secret, b"revit model").unwrap();
+        let (_s2, plan2) = build_organizer_plan(&inbox, "category", &data_dir).unwrap();
+        let rvt_item = plan2
+            .moves
+            .iter()
+            .find(|m| m.from.ends_with("model.rvt"))
+            .unwrap();
+        assert!(rvt_item.blocked_reason.is_some());
+        let res2 = execute_organizer_plan(
+            &data_dir,
+            &plan2.plan_id,
+            std::slice::from_ref(&rvt_item.id),
+            true,
+        )
+        .unwrap();
+        assert_eq!(res2["moved_count"], 0);
+        assert_eq!(res2["failed_count"], 1);
+        assert!(secret.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -492,9 +492,20 @@ export function DuplicatesPage({
             )}
           </div>
 
-          <div ref={groupVirtual.containerRef} onScroll={groupVirtual.onScroll} className="space-y-3">
-            {displayedGroups.length > 80 && groupVirtual.topSpacer > 0 && <div style={{ height: groupVirtual.topSpacer }} aria-hidden="true" />}
-            {(displayedGroups.length > 80 ? groupVirtual.visibleIndices.map((i) => displayedGroups[i]) : displayedGroups).map((g: any) => {
+          {(() => {
+            const anyExpanded = displayedGroups.some((g: any) => !!expanded[g.hash_sha256]);
+            const useWindowing = displayedGroups.length > 80 && !anyExpanded;
+            const rowsToRender = useWindowing
+              ? groupVirtual.visibleIndices.map((i) => displayedGroups[i]).filter(Boolean)
+              : displayedGroups;
+            return (
+          <div
+            ref={groupVirtual.containerRef}
+            onScroll={groupVirtual.onScroll}
+            className={`space-y-3 ${useWindowing ? 'max-h-[720px] overflow-y-auto pe-1' : ''}`}
+          >
+            {useWindowing && groupVirtual.topSpacer > 0 && <div style={{ height: groupVirtual.topSpacer }} aria-hidden="true" />}
+            {rowsToRender.map((g: any) => {
               const isOpen = !!expanded[g.hash_sha256];
               const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
               const imagePaths = (g.files || []).map((f: any) => String(f.path || '')).filter((p: string) => IMAGE_EXT_RE.test(p));
@@ -618,6 +629,7 @@ export function DuplicatesPage({
                 </div>
               );
             })}
+            {useWindowing && groupVirtual.bottomSpacer > 0 && <div style={{ height: groupVirtual.bottomSpacer }} aria-hidden="true" />}
             {visibleGroups.length > displayedGroups.length && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
                 <span>
@@ -642,6 +654,8 @@ export function DuplicatesPage({
               </div>
             )}
           </div>
+            );
+          })()}
         </>
       )}
       <PhotoCompareModal

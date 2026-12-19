@@ -111,7 +111,13 @@ export function SpaceOverheadCard({ drive = 'C:' }: { drive?: string }) {
 }
 
 /* ==================== #106 TIME-TRAVEL TREEMAP DIFF ==================== */
-export function TimeTravelDiffPanel({ onInspectPath }: { onInspectPath: (p: string) => void }) {
+export function TimeTravelDiffPanel({
+  onInspectPath,
+  onDiffChange,
+}: {
+  onInspectPath: (p: string) => void;
+  onDiffChange?: (diff: SnapshotDiffResponse | null) => void;
+}) {
   const { t } = useI18n();
   const [snapshots, setSnapshots] = useState<{ id: string; created_at: string; total_bytes: number; folder_count: number }[]>([]);
   const [baseId, setBaseId] = useState('last_scan');
@@ -137,7 +143,9 @@ export function TimeTravelDiffPanel({ onInspectPath }: { onInspectPath: (p: stri
       const qs = new URLSearchParams({ base: baseId, target: targetId });
       const res = await apiFetch(`/api/snapshots/compare?${qs}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setDiff(await res.json());
+      const next = await res.json();
+      setDiff(next);
+      onDiffChange?.(next);
     } catch (e: any) {
       setError(e?.message || t('p3.unavailable'));
     } finally {
@@ -678,19 +686,22 @@ export function PhotoCompareModal({
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
   const [exifMap, setExifMap] = useState<Record<string, any>>({});
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   useModalFocusTrap(!!paths?.length, dialogRef, onClose);
 
   useEffect(() => {
     if (!paths || paths.length === 0) return;
-    setExifMap({}); setError(null);
+    setExifMap({}); setThumbUrls({}); setError(null);
     const abort = new AbortController();
+    const createdUrls: string[] = [];
+    const limited = paths.slice(0, 4);
     void (async () => {
       try {
         const res = await apiFetch('/api/preview/exif', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paths: paths.slice(0, 4) }),
+          body: JSON.stringify({ paths: limited }),
           signal: abort.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -703,7 +714,29 @@ export function PhotoCompareModal({
         if (!abort.signal.aborted) setError(e?.message || t('p3.unavailable'));
       }
     })();
-    return () => abort.abort();
+    void Promise.all(
+      limited.map(async (p) => {
+        try {
+          const res = await apiFetch(`/api/preview/thumb?path=${encodeURIComponent(p)}`, {
+            signal: abort.signal,
+          });
+          if (!res.ok || abort.signal.aborted) return;
+          const blob = await res.blob();
+          if (abort.signal.aborted || typeof URL.createObjectURL !== 'function') return;
+          const url = URL.createObjectURL(blob);
+          createdUrls.push(url);
+          setThumbUrls((prev) => ({ ...prev, [p]: url }));
+        } catch {
+          // Graceful fallback when thumbnail is unavailable
+        }
+      }),
+    );
+    return () => {
+      abort.abort();
+      for (const u of createdUrls) {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u);
+      }
+    };
   }, [paths, t]);
 
   if (!paths || paths.length === 0) return null;
@@ -723,11 +756,17 @@ export function PhotoCompareModal({
             const ex = exifMap[p];
             return (
               <div key={p} className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 text-xs min-w-0">
-                <img
-                  src={`/api/preview/thumb?path=${encodeURIComponent(p)}`}
-                  alt={p}
-                  className="h-44 w-full object-contain rounded-lg bg-slate-100"
-                />
+                {thumbUrls[p] ? (
+                  <img
+                    src={thumbUrls[p]}
+                    alt={p}
+                    className="h-44 w-full object-contain rounded-lg bg-slate-100"
+                  />
+                ) : (
+                  <div className="h-44 w-full rounded-lg bg-slate-100 flex items-center justify-center text-[11px] text-slate-400">
+                    {t('p3.unavailable')}
+                  </div>
+                )}
                 <div className="font-mono text-[10px] text-slate-700 break-all" dir="ltr">{p}</div>
                 {ex && (
                   <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-600">

@@ -147,7 +147,15 @@ pub fn scan_cloud_footprint() -> CloudFootprintReport {
     CloudFootprintReport { providers }
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn is_under_root(path: &Path, root: &Path) -> bool {
+    if has_parent_dir(path) || has_parent_dir(root) {
+        return false;
+    }
     let p = crate::safety::normalize_path_lower(&path.to_string_lossy());
     let r = crate::safety::normalize_path_lower(&root.to_string_lossy());
     let r = r.trim_end_matches('\\');
@@ -167,17 +175,40 @@ pub fn dehydrate_onedrive_paths(
     if allowed_roots.is_empty() {
         return Err("No OneDrive root configured on this machine.".into());
     }
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(win32_long_path(r)).ok())
+        .collect();
     let mut valid_paths: Vec<PathBuf> = Vec::new();
     let mut est_bytes = 0u64;
     for raw in paths.iter().take(200) {
-        let p = PathBuf::from(raw.trim());
-        if !allowed_roots.iter().any(|r| is_under_root(&p, r)) {
+        let trimmed = raw.trim();
+        let p = PathBuf::from(trimmed);
+        if has_parent_dir(&p) || !allowed_roots.iter().any(|r| is_under_root(&p, r)) {
             return Err(format!("Path is outside OneDrive root: {}", raw));
         }
         let meta = fs::symlink_metadata(win32_long_path(&p))
             .map_err(|_| format!("File not found: {}", raw))?;
+        if (meta.file_attributes() & super::fs_meta::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!("Reparse points cannot be dehydrated: {}", raw));
+        }
         if !meta.is_file() {
             return Err(format!("Only regular files can be dehydrated: {}", raw));
+        }
+        let parent = p
+            .parent()
+            .ok_or_else(|| format!("Invalid path parent: {}", raw))?;
+        let canon_parent = fs::canonicalize(win32_long_path(parent))
+            .map_err(|_| format!("Parent directory inaccessible: {}", raw))?;
+        if !canon_roots.iter().any(|cr| {
+            let cp = crate::safety::normalize_path_lower(&canon_parent.to_string_lossy());
+            let cr_s = crate::safety::normalize_path_lower(&cr.to_string_lossy());
+            let cr_t = cr_s.trim_end_matches('\\');
+            !cr_t.is_empty()
+                && (cp == cr_t
+                    || (cp.starts_with(cr_t) && cp.as_bytes().get(cr_t.len()) == Some(&b'\\')))
+        }) {
+            return Err(format!("Canonical path escapes OneDrive root: {}", raw));
         }
         if !should_skip_cloud_placeholder(meta.file_attributes()) {
             est_bytes = est_bytes.saturating_add(meta.len());
@@ -248,6 +279,12 @@ mod tests {
             std::slice::from_ref(&dir),
         )
         .is_err());
+
+        // Must reject ParentDir (..) traversal escaping OneDrive root.
+        let escaped = format!(r"{}\..\outside_onedrive.bin", dir.display());
+        assert!(
+            dehydrate_onedrive_paths(&[escaped], true, false, std::slice::from_ref(&dir),).is_err()
+        );
 
         // Dry run succeeds for path inside root without requiring confirmation.
         let res = dehydrate_onedrive_paths(

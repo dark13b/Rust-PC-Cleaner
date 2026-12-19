@@ -81,6 +81,7 @@ export function DiskMapPage({
   const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
   const [showFilterExport, setShowFilterExport] = useState(false);
   const [treemapView, setTreemapView] = useState<'treemap' | 'sunburst' | 'icicle' | 'table'>('treemap');
+  const [treemapDeltaMap, setTreemapDeltaMap] = useState<Record<string, { delta_bytes: number; percent_change?: number | null }>>({});
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
   const [refreshRevision, setRefreshRevision] = useState(0);
@@ -599,6 +600,7 @@ export function DiskMapPage({
               data={treemapData}
               colors={palette}
               otherLabel={t('storage.otherTail')}
+              deltaMap={treemapDeltaMap}
               onTileClick={(node: any) => {
                 void drillIntoNode(node);
               }}
@@ -810,7 +812,20 @@ export function DiskMapPage({
       </div>
 
       {/* Phase 3 Storage Diagnostics (#103, #106, #109, #110) */}
-      <TimeTravelDiffPanel onInspectPath={onInspectPath} />
+      <TimeTravelDiffPanel
+        onInspectPath={onInspectPath}
+        onDiffChange={(diff) => {
+          const map: Record<string, { delta_bytes: number; percent_change?: number | null }> = {};
+          for (const e of diff?.entries || []) {
+            if (e.path) {
+              const prev = (e as any).previous_bytes ?? (e as any).base_bytes ?? 0;
+              const pct = prev > 0 ? (e.delta_bytes / prev) * 100 : undefined;
+              map[String(e.path).toLowerCase()] = { delta_bytes: e.delta_bytes, percent_change: pct };
+            }
+          }
+          setTreemapDeltaMap(map);
+        }}
+      />
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <SpaceOverheadCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />
         <ReparseTopologyCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />

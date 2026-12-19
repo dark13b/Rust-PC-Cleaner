@@ -629,16 +629,23 @@ function layoutTreemap(items: TreemapItem[], width: number, height: number): Lay
   return out;
 }
 
+export interface TreemapDelta {
+  delta_bytes: number;
+  percent_change?: number | null;
+}
+
 export function SquarifiedTreemap({
   data,
   colors,
   onTileClick,
   otherLabel = 'Other',
+  deltaMap,
 }: {
   data: TreemapItem[];
   colors: readonly string[];
   onTileClick?: (node: any) => void;
   otherLabel?: string;
+  deltaMap?: Record<string, TreemapDelta>;
 }) {
   const { ref, width, height } = useContainerSize(800, 288);
   const [hovered, setHovered] = useState<{
@@ -647,6 +654,7 @@ export function SquarifiedTreemap({
     pct: number;
     files?: number;
     hasChildren: boolean;
+    delta?: TreemapDelta;
     x: number;
     y: number;
   } | null>(null);
@@ -696,6 +704,11 @@ export function SquarifiedTreemap({
           const clickable = !!(r.node && !isOther && onTileClick);
           const showTitle = r.width >= 44 && r.height >= 24;
           const showSize = r.width >= 52 && r.height >= 40;
+          const nodePath = String(r.node?.path || '').toLowerCase();
+          const tileDelta = deltaMap && nodePath ? deltaMap[nodePath] : undefined;
+          const deltaLabel = tileDelta
+            ? `${tileDelta.delta_bytes >= 0 ? '+' : '-'}${(Math.abs(tileDelta.delta_bytes) / 1_048_576).toFixed(0)} MB${typeof tileDelta.percent_change === 'number' ? ` (${tileDelta.percent_change >= 0 ? '+' : ''}${tileDelta.percent_change.toFixed(0)}%)` : ''}`
+            : null;
           const handleActivate = () => {
             if (clickable) onTileClick!(r.node);
           };
@@ -706,6 +719,7 @@ export function SquarifiedTreemap({
               pct,
               files: r.node?.files,
               hasChildren: !!(r.node?.children?.length),
+              delta: tileDelta,
               x: Math.min(Math.max(r.x + r.width / 2, 110), Math.max(110, width - 110)),
               y: Math.max(8, r.y),
             });
@@ -716,7 +730,7 @@ export function SquarifiedTreemap({
               key={`${r.name}-${r.index}`}
               role={clickable ? 'button' : undefined}
               tabIndex={clickable ? 0 : undefined}
-              aria-label={`${r.name}: ${fmtGB(r.size)} (${pct.toFixed(1)}%)`}
+              aria-label={`${r.name}: ${fmtGB(r.size)} (${pct.toFixed(1)}%)${deltaLabel ? ` ${deltaLabel}` : ''}`}
               onClick={handleActivate}
               onKeyDown={(e) => {
                 if (clickable && (e.key === 'Enter' || e.key === ' ')) {
@@ -751,6 +765,11 @@ export function SquarifiedTreemap({
                   {fmtGB(r.size)} {r.node?.children?.length ? '▸' : ''}
                 </text>
               )}
+              {deltaLabel && r.width >= 76 && r.height >= 54 && (
+                <text x={r.x + 8} y={r.y + 49} fill="#FEF08A" fontSize={10} fontWeight={600}>
+                  {deltaLabel}
+                </text>
+              )}
             </g>
           );
         })}
@@ -771,6 +790,12 @@ export function SquarifiedTreemap({
           {hovered.files !== undefined && hovered.files > 0 && (
             <div className="text-[10px] text-slate-300">
               {hovered.files.toLocaleString()} files
+            </div>
+          )}
+          {hovered.delta && (
+            <div className="text-[10px] font-mono text-amber-300 mt-0.5" dir="ltr">
+              Δ {hovered.delta.delta_bytes >= 0 ? '+' : '-'}{(Math.abs(hovered.delta.delta_bytes) / 1_048_576).toFixed(1)} MB
+              {typeof hovered.delta.percent_change === 'number' && ` (${hovered.delta.percent_change >= 0 ? '+' : ''}${hovered.delta.percent_change.toFixed(1)}%)`}
             </div>
           )}
           {hovered.hasChildren && (

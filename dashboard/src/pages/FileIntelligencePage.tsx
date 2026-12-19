@@ -36,8 +36,7 @@ export function FileIntelligencePage({
     return [...list].sort((a: any, b: any) => {
       if (sortBy === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
       if (sortBy === 'mtime') return String(b.mtime).localeCompare(String(a.mtime));
-      const v = useVirtualRows({ count: filtered.length, rowHeight: 54 });
-  return (b.bytes || 0) - (a.bytes || 0);
+      return (b.bytes || 0) - (a.bytes || 0);
     });
   }, [files, catFilter, query, sortBy, liveExists]);
 

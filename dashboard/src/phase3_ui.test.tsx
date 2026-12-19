@@ -16,6 +16,7 @@ import {
   BulkUninstallPanel, ColdArchivePanel, GameCompressPanel, RecoveryCenterPanel,
 } from './components/Phase3ActionPanels';
 import { CleanersPanel } from './pages/CleanersAndOrganizer';
+import { FileIntelligencePage } from './pages/FileIntelligencePage';
 
 const subscribeMock = vi.fn((_cb?: any) => () => {});
 vi.mock('./utils/storageStream', () => ({
@@ -203,14 +204,27 @@ describe('Phase 3 UI (#154, #148, #150, #103-#153)', () => {
     expect(onRecycle).toHaveBeenCalledWith(['C:\\b.pdf']);
   });
 
-  it('#153 PhotoCompareModal loads EXIF and thumb URLs', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({
-      ok: true,
-      json: async () => ({ items: [{ path: 'C:\\p1.jpg', width: 4000, height: 3000, size_bytes: 1024, mtime: '', camera_make: 'Sony', camera_model: 'A7', date_taken: '2026-01-01' }] }),
-    })));
-    wrap(<PhotoCompareModal paths={['C:\\p1.jpg']} onClose={vi.fn()} onRequestRecycle={vi.fn()} />);
+  it('#153 PhotoCompareModal loads EXIF and authenticated thumbnail blob via apiFetch', async () => {
+    const createUrl = vi.fn(() => 'blob:http://localhost/thumb-1');
+    const revokeUrl = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.includes('/api/preview/thumb')) {
+        return { ok: true, blob: async () => new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({ items: [{ path: 'C:\\p1.jpg', width: 4000, height: 3000, size_bytes: 1024, mtime: '', camera_make: 'Sony', camera_model: 'A7', date_taken: '2026-01-01' }] }),
+      };
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const view = wrap(<PhotoCompareModal paths={['C:\\p1.jpg']} onClose={vi.fn()} onRequestRecycle={vi.fn()} />);
     expect(await screen.findByText('4000 × 3000')).toBeTruthy();
-    expect(screen.getByAltText('C:\\p1.jpg').getAttribute('src')).toContain('/api/preview/thumb?path=');
+    expect(await screen.findByAltText('C:\\p1.jpg')).toBeTruthy();
+    expect(fetcher.mock.calls.some(([u]) => String(u).includes('/api/preview/thumb?path='))).toBe(true);
+    expect(screen.getByAltText('C:\\p1.jpg').getAttribute('src')).toBe('blob:http://localhost/thumb-1');
+    view.unmount();
+    expect(revokeUrl).toHaveBeenCalledWith('blob:http://localhost/thumb-1');
   });
 
   it('#105 ColdArchivePanel runs two-phase copy-verify then recycle-source', async () => {
@@ -327,5 +341,32 @@ describe('Phase 3 UI (#154, #148, #150, #103-#153)', () => {
     wrap(<AppxPackagesCard />);
     fireEvent.click(screen.getByRole('button', { name: 'Load' }));
     expect(await screen.findByText('Clipchamp')).toBeTruthy();
+  });
+
+  it('FileIntelligencePage renders >=3 largest_files sorted by size without hook/TDZ crash', () => {
+    const bundle: any = {
+      storage: {
+        generated_at: '2026-12-01T00:00:00Z',
+        largest_files: [
+          { name: 'small.bin', path: 'C:\\a\\small.bin', category: 'Other', bytes: 100, gb: 0.1, mtime: '2026-01-01' },
+          { name: 'large.iso', path: 'C:\\a\\large.iso', category: 'Archives', bytes: 5000, gb: 5.0, mtime: '2026-01-02' },
+          { name: 'mid.mp4', path: 'C:\\a\\mid.mp4', category: 'Video', bytes: 2000, gb: 2.0, mtime: '2026-01-03' },
+        ],
+      },
+      unnecessary_files: { categories: {} },
+    };
+    wrap(
+      <FileIntelligencePage
+        bundle={bundle}
+        favorites={[]}
+        onToggleFavorite={() => {}}
+        onNavigate={() => {}}
+        onInspectPath={() => {}}
+        onRequestRecycle={() => {}}
+      />
+    );
+    expect(screen.getByText('large.iso')).toBeTruthy();
+    expect(screen.getByText('mid.mp4')).toBeTruthy();
+    expect(screen.getByText('small.bin')).toBeTruthy();
   });
 });
