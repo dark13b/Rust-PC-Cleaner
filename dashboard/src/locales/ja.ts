@@ -902,7 +902,7 @@ export const ja: Partial<TranslationDict> = {
   'app.authSubtitle': '安全のため、ATLAS は起動時トークン付きで開かれたウィンドウからのリクエストのみを受け付けます。別のブラウザプロファイルで直接 URL を開いた場合、トークンは含まれません。',
   'app.authElevatedNote': 'ATLAS は現在管理者権限（昇格）で実行中です。セキュリティ上、昇格済みインスタンスは別ウィンドウへトークンを自動発行しません。元の ATLAS ウィンドウに戻るか、通常起動し直してください。',
   'app.authStep1': 'ATLAS ランチャー、システムトレイアイコン、またはスタートメニューからダッシュボードを開き直してください。',
-  'app.authStep2': '--no-browser で起動した場合は、ターミナルに表示された認証付き URL を開いてください。',
+  'app.authStep2': '{noBrowser} で起動した場合は、このオプションを {browser} に変更して同じコマンドをもう一度実行してください。',
   'app.authRetry': 'セッションを再確認',
   'app.cancelScan': 'スキャンを中止',
   'app.cancellingScan': '中止中...',

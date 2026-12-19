@@ -187,3 +187,31 @@ it('moves focus to the current page without navigating to the default route', as
     invalidateDatasetCache();
   }
 });
+
+it('explains how to reopen an unauthenticated session and lets the user try again', async () => {
+  const { default: App } = await import('../App');
+  const { invalidateDatasetCache, resetAtlasAuthForTest } = await import('../api');
+  let signedIn = false;
+  const original = window.location.href;
+  window.history.replaceState(null, '', '/');
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (!signedIn) return new Response(null, { status: 401 });
+    if (input === '/api/settings') return Response.json({ advanced_mode: true });
+    if (input === '/api/overview') return Response.json({ summary: {} });
+    return Response.json({ reports: [], packs: [], sessions: [], entries: [] });
+  }));
+  try {
+    render(<App />);
+    const retry = await screen.findByRole('button', { name: 'Check Session Again' });
+    expect(screen.getByText(/--no-browser.*--browser/)).toBeTruthy();
+    signedIn = true;
+    fireEvent.click(retry);
+    await screen.findByRole('button', { name: 'Cleaners & Compress' });
+    expect(screen.queryByText('ATLAS Session Authentication Required')).toBeNull();
+  } finally {
+    window.history.replaceState(null, '', original);
+    localStorage.clear();
+    invalidateDatasetCache();
+    resetAtlasAuthForTest();
+  }
+});

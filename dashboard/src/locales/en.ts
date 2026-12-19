@@ -908,7 +908,7 @@ export const en = {
   'app.authSubtitle': 'For your safety, ATLAS only accepts API requests from a window launched with its per-launch session token. Opening the localhost URL directly in another browser profile does not include that token.',
   'app.authElevatedNote': 'ATLAS is currently running as Administrator (elevated). For security, elevated instances do not auto-issue tokens to secondary browser launches. Switch back to the original ATLAS window or restart ATLAS normally.',
   'app.authStep1': 'Reopen the dashboard from the ATLAS desktop launcher, system tray icon, or Start menu.',
-  'app.authStep2': 'If you started ATLAS with --no-browser, copy the authenticated launch URL printed in the terminal.',
+  'app.authStep2': 'If you used {noBrowser}, run the same command again with {browser} in its place.',
   'app.authRetry': 'Check Session Again',
   'app.cancelScan': 'Cancel Scan',
   'app.cancellingScan': 'Cancelling...',

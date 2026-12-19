@@ -1380,7 +1380,7 @@ function AtlasShell() {
               )}
               <ol className="list-decimal ps-5 space-y-1.5 text-xs text-slate-700">
                 <li>{t('app.authStep1')}</li>
-                <li>{t('app.authStep2')}</li>
+                <li>{t('app.authStep2', { noBrowser: '\u2066--no-browser\u2069', browser: '\u2066--browser\u2069' })}</li>
               </ol>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button

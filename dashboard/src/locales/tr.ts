@@ -902,7 +902,7 @@ export const tr: Partial<TranslationDict> = {
   'app.authSubtitle': 'Güvenliğiniz için ATLAS yalnızca başlatma oturum belirteciyle açılan pencereden gelen istekleri kabul eder. Yerel adresi başka bir tarayıcı profilinde doğrudan açmak bu belirteci içermez.',
   'app.authElevatedNote': 'ATLAS şu anda Yönetici (yükseltilmiş) olarak çalışıyor. Güvenlik nedeniyle yükseltilmiş örnekler ikincil tarayıcı pencerelerine otomatik belirteç vermez. Orijinal ATLAS penceresine dönün veya ATLAS’ı normal şekilde yeniden başlatın.',
   'app.authStep1': 'Kontrol panelini ATLAS başlatıcısından, sistem tepsisi simgesinden veya Başlat menüsünden yeniden açın.',
-  'app.authStep2': 'ATLAS’ı --no-browser ile başlattıysanız, terminalde yazdırılan kimlik doğrulamalı URL’yi açın.',
+  'app.authStep2': '{noBrowser} seçeneğini kullandıysanız bu seçeneği {browser} ile değiştirip aynı komutu yeniden çalıştırın.',
   'app.authRetry': 'Oturumu Tekrar Kontrol Et',
   'app.cancelScan': 'Taramayı İptal Et',
   'app.cancellingScan': 'İptal ediliyor...',

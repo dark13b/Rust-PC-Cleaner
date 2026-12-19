@@ -902,7 +902,7 @@ export const es: Partial<TranslationDict> = {
   'app.authSubtitle': 'Por seguridad, ATLAS solo acepta solicitudes desde una ventana iniciada con su token de sesión. Abrir la URL local directamente en otro navegador no incluye ese token.',
   'app.authElevatedNote': 'ATLAS se está ejecutando como Administrador. Por seguridad, las instancias elevadas no emiten tokens automáticamente a ventanas secundarias. Vuelve a la ventana original de ATLAS o reinícialo normalmente.',
   'app.authStep1': 'Vuelve a abrir el panel desde el lanzador de ATLAS, el icono de la bandeja del sistema o el menú Inicio.',
-  'app.authStep2': 'Si iniciaste ATLAS con --no-browser, copia la URL autenticada impresa en la terminal.',
+  'app.authStep2': 'Si usaste {noBrowser}, vuelve a ejecutar el mismo comando sustituyendo esa opción por {browser}.',
   'app.authRetry': 'Comprobar sesión de nuevo',
   'app.cancelScan': 'Cancelar análisis',
   'app.cancellingScan': 'Cancelando...',

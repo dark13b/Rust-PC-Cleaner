@@ -902,7 +902,7 @@ export const zh: Partial<TranslationDict> = {
   'app.authSubtitle': '为保障安全，ATLAS 仅接受由本次启动会话令牌打开的窗口请求。在其他浏览器中直接打开本地地址不会携带该令牌。',
   'app.authElevatedNote': 'ATLAS 当前正以管理员权限运行。出于安全考虑，提权实例不会向其他浏览器窗口自动签发令牌。请切回原始 ATLAS 窗口或以普通权限重启 ATLAS。',
   'app.authStep1': '请通过 ATLAS 启动器、系统托盘图标或“开始”菜单重新打开仪表板。',
-  'app.authStep2': '如果您使用 --no-browser 启动了 ATLAS，请打开终端中打印的已认证链接。',
+  'app.authStep2': '如果启动时使用了 {noBrowser}，请将该选项改为 {browser}，然后重新运行同一条命令。',
   'app.authRetry': '重新检查会话',
   'app.cancelScan': '取消扫描',
   'app.cancellingScan': '正在取消...',

@@ -902,7 +902,7 @@ export const ko: Partial<TranslationDict> = {
   'app.authSubtitle': '보안을 위해 ATLAS는 실행별 세션 토큰으로 열린 창에서의 요청만 허용합니다. 다른 브라우저 프로필에서 로컬 주소를 직접 열면 토큰이 포함되지 않습니다.',
   'app.authElevatedNote': 'ATLAS가 현재 관리자 권한으로 실행 중입니다. 보안상 상승된 인스턴스는 보조 브라우저 창에 토큰을 자동 발급하지 않습니다. 원래 ATLAS 창으로 돌아가거나 일반 권한으로 다시 시작하세요.',
   'app.authStep1': 'ATLAS 런처, 시스템 트레이 아이콘 또는 시작 메뉴에서 대시보드를 다시 여세요.',
-  'app.authStep2': '--no-browser로 시작한 경우 터미널에 출력된 인증된 URL을 열어 주세요.',
+  'app.authStep2': '{noBrowser} 옵션으로 시작했다면 이 옵션을 {browser}로 바꾸고 같은 명령을 다시 실행하세요.',
   'app.authRetry': '세션 다시 확인',
   'app.cancelScan': '스캔 취소',
   'app.cancellingScan': '취소 중...',

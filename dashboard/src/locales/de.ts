@@ -902,7 +902,7 @@ export const de: Partial<TranslationDict> = {
   'app.authSubtitle': 'Zu Ihrer Sicherheit akzeptiert ATLAS API-Anfragen nur aus einem mit dem Sitzungstoken gestarteten Fenster. Das direkte Öffnen der Localhost-URL in einem anderen Browserprofil enthält dieses Token nicht.',
   'app.authElevatedNote': 'ATLAS läuft derzeit als Administrator (erhöht). Aus Sicherheitsgründen geben erhöhte Instanzen keine Token an sekundäre Browserfenster aus. Wechseln Sie zurück zum ursprünglichen ATLAS-Fenster oder starten Sie ATLAS normal neu.',
   'app.authStep1': 'Öffnen Sie das Dashboard erneut über den ATLAS-Launcher, das Taskleistensymbol oder das Startmenü.',
-  'app.authStep2': 'Wenn Sie ATLAS mit --no-browser gestartet haben, kopieren Sie die im Terminal ausgegebene authentifizierte URL.',
+  'app.authStep2': 'Wenn Sie {noBrowser} verwendet haben, ersetzen Sie diese Option durch {browser} und führen Sie denselben Befehl erneut aus.',
   'app.authRetry': 'Sitzung erneut prüfen',
   'app.cancelScan': 'Scan abbrechen',
   'app.cancellingScan': 'Wird abgebrochen...',
