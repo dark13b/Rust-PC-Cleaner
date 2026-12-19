@@ -4,6 +4,8 @@ import { apiFetch } from '../api';
 import { CommonProps, exportCSV, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, PathActions } from '../components/UiPrimitives';
+import { CloudFootprintCard, ForensicsCard } from '../components/Phase3ScanPanels';
+import { useVirtualRows } from '../components/VirtualList';
 
 export function FileIntelligencePage({
   bundle,
@@ -34,7 +36,8 @@ export function FileIntelligencePage({
     return [...list].sort((a: any, b: any) => {
       if (sortBy === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
       if (sortBy === 'mtime') return String(b.mtime).localeCompare(String(a.mtime));
-      return (b.bytes || 0) - (a.bytes || 0);
+      const v = useVirtualRows({ count: filtered.length, rowHeight: 54 });
+  return (b.bytes || 0) - (a.bytes || 0);
     });
   }, [files, catFilter, query, sortBy, liveExists]);
 
@@ -53,6 +56,7 @@ export function FileIntelligencePage({
     }
   };
 
+  const v = useVirtualRows({ count: filtered.length, rowHeight: 54 });
   return (
     <div className="space-y-5">
       <FreshnessBar
@@ -124,8 +128,8 @@ export function FileIntelligencePage({
           </div>
         }
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-start text-xs">
+        <div ref={v.containerRef} onScroll={v.onScroll} className="overflow-x-auto max-h-[600px] overflow-y-auto">
+          <table aria-rowcount={filtered.length} className="w-full text-start text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3 font-medium">{t('common.file')}</th>
@@ -136,9 +140,13 @@ export function FileIntelligencePage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.slice(0, 80).map((f: any) => (
+              {v.topSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.topSpacer, padding: 0 }} /></tr>}
+              {v.visibleIndices.map((idx) => {
+                const f = filtered[idx];
+                return (
                 <tr
                   key={f.path}
+                  aria-rowindex={idx + 1}
                   data-atlas-row=""
                   tabIndex={0}
                   aria-label={`${t('common.liveInspect')}: ${f.name}`}
@@ -177,11 +185,18 @@ export function FileIntelligencePage({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
+              {v.bottomSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.bottomSpacer, padding: 0 }} /></tr>}
             </tbody>
           </table>
         </div>
       </BentoCard>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <CloudFootprintCard />
+        <ForensicsCard onInspectPath={onInspectPath} />
+      </div>
     </div>
   );
 }

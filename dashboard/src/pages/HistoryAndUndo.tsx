@@ -12,6 +12,7 @@ import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import { fmtTime } from '../types';
 import { Badge, BentoCard } from '../components/UiPrimitives';
+import { RecoveryCenterPanel } from '../components/Phase3ActionPanels';
 
 export interface HistoryItemView {
   item_id: string;
@@ -280,6 +281,7 @@ interface HistoryAndUndoPageProps {
 
 export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPageProps) {
   const { t } = useI18n();
+  const [subTab, setSubTab] = useState<'history' | 'recovery'>('history');
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -375,6 +377,31 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
 
   return (
     <div className="space-y-5" aria-busy={loading || busyKey !== null}>
+      <div role="tablist" aria-label={t('p3.historyTabsAria')} className="flex flex-wrap items-center gap-2 min-w-0">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'history'}
+          onClick={() => setSubTab('history')}
+          className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${subTab === 'history' ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
+        >
+          {t('undo.title')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'recovery'}
+          onClick={() => setSubTab('recovery')}
+          className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${subTab === 'recovery' ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
+        >
+          {t('p3.recoveryTab')}
+        </button>
+      </div>
+
+      {subTab === 'recovery' ? (
+        <RecoveryCenterPanel onToast={onToast} />
+      ) : (
+      <>
       <BentoCard
         title={t('undo.title')}
         subtitle={t('undo.subtitle')}
@@ -688,6 +715,8 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
           );
         })}
       </div>
+      </>
+      )}
     </div>
   );
 }

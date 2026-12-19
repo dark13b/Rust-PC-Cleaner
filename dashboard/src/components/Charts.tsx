@@ -781,3 +781,254 @@ export function SquarifiedTreemap({
     </div>
   );
 }
+
+/* ==================== 6. SUNBURST CHART (#148) ==================== */
+interface SunburstArc {
+  name: string;
+  size: number;
+  depth: number;
+  d: string;
+  fill: string;
+  node?: any;
+  pct: number;
+}
+
+function buildSunburstArcs(
+  items: TreemapItem[],
+  colors: readonly string[],
+  cx: number,
+  cy: number,
+  rInner: number,
+  ringW: number
+): SunburstArc[] {
+  const valid = items
+    .map((d, i) => ({ ...d, size: Math.max(0, Number(d.size) || 0), idx: i }))
+    .filter((d) => d.size > 0);
+  const total = valid.reduce((s, d) => s + d.size, 0);
+  if (total <= 0) return [];
+
+  const polar = (r: number, angle: number) => {
+    const rad = ((angle - 90) * Math.PI) / 180;
+    return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+  };
+  const arcPath = (a0: number, a1: number, r0: number, r1: number) => {
+    const end = Math.min(a1, a0 + 359.9);
+    const p1 = polar(r1, a0);
+    const p2 = polar(r1, end);
+    const p3 = polar(r0, end);
+    const p4 = polar(r0, a0);
+    const large = end - a0 > 180 ? 1 : 0;
+    return `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${r1} ${r1} 0 ${large} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)} L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)} A ${r0} ${r0} 0 ${large} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)} Z`;
+  };
+
+  const out: SunburstArc[] = [];
+  let angle = 0;
+  for (const item of valid) {
+    const sweep = (item.size / total) * 360;
+    if (sweep < 1.2) {
+      angle += sweep;
+      continue;
+    }
+    const color = colors[item.idx % colors.length];
+    out.push({
+      name: item.name,
+      size: item.size,
+      depth: 0,
+      d: arcPath(angle, angle + sweep - 0.5, rInner, rInner + ringW),
+      fill: color,
+      node: item.node,
+      pct: (item.size / total) * 100,
+    });
+    const children: any[] = Array.isArray(item.node?.children)
+      ? item.node.children.filter((c: any) => (Number(c.gb || 0) > 0 || Number(c.bytes || 0) > 0)).slice(0, 8)
+      : [];
+    const childSum = children.reduce(
+      (s: number, c: any) => s + (Number(c.gb || 0) > 0 ? Number(c.gb) : Number(c.bytes || 0) / 1_073_741_824),
+      0
+    );
+    if (childSum > 0) {
+      let ca = angle;
+      for (const ch of children) {
+        const val = Number(ch.gb || 0) > 0 ? Number(ch.gb) : Number(ch.bytes || 0) / 1_073_741_824;
+        const cSweep = (val / childSum) * sweep;
+        if (cSweep >= 1.5) {
+          out.push({
+            name: String(ch.name || ''),
+            size: val,
+            depth: 1,
+            d: arcPath(ca, ca + cSweep - 0.4, rInner + ringW + 3, rInner + ringW * 2 - 2),
+            fill: color,
+            node: ch,
+            pct: (val / total) * 100,
+          });
+        }
+        ca += cSweep;
+      }
+    }
+    angle += sweep;
+  }
+  return out;
+}
+
+export function SunburstChart({
+  data,
+  colors,
+  onTileClick,
+}: {
+  data: TreemapItem[];
+  colors: readonly string[];
+  onTileClick?: (node: any) => void;
+}) {
+  const [hovered, setHovered] = useState<SunburstArc | null>(null);
+  const arcs = useMemo(() => buildSunburstArcs(data, colors, 120, 120, 34, 38), [data, colors]);
+
+  return (
+    <div className="relative h-full w-full flex items-center justify-center select-none" onMouseLeave={() => setHovered(null)}>
+      <svg viewBox="0 0 240 240" className="h-full w-full max-w-[260px]">
+        {arcs.map((a, idx) => {
+          const clickable = !!(a.node && onTileClick);
+          return (
+            <path
+              key={`${a.depth}-${a.name}-${idx}`}
+              d={a.d}
+              fill={a.fill}
+              fillOpacity={a.depth === 0 ? 0.92 : 0.65}
+              stroke="#FFFFFF"
+              strokeWidth={1.5}
+              role={clickable ? 'button' : undefined}
+              tabIndex={clickable ? 0 : undefined}
+              aria-label={`${a.name}: ${fmtGB(a.size)} (${a.pct.toFixed(1)}%)`}
+              onClick={() => clickable && onTileClick!(a.node)}
+              onKeyDown={(e) => {
+                if (clickable && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  onTileClick!(a.node);
+                }
+              }}
+              onMouseEnter={() => setHovered(a)}
+              onFocus={() => setHovered(a)}
+              onBlur={() => setHovered(null)}
+              style={{ cursor: clickable ? 'pointer' : 'default' }}
+            />
+          );
+        })}
+      </svg>
+      {hovered && (
+        <div role="tooltip" className="pointer-events-none absolute top-2 inset-x-0 mx-auto w-fit max-w-[220px] rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg">
+          <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
+          <div className="font-mono text-slate-200" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ==================== 7. ICICLE CHART (#148) ==================== */
+interface IcicleRect {
+  name: string;
+  size: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fill: string;
+  node?: any;
+  pct: number;
+}
+
+export function IcicleChart({
+  data,
+  colors,
+  onTileClick,
+}: {
+  data: TreemapItem[];
+  colors: readonly string[];
+  onTileClick?: (node: any) => void;
+}) {
+  const { ref, width, height } = useContainerSize(800, 260);
+  const [hovered, setHovered] = useState<IcicleRect | null>(null);
+
+  const rects = useMemo<IcicleRect[]>(() => {
+    const valid = data
+      .map((d, i) => ({ ...d, size: Math.max(0, Number(d.size) || 0), idx: i }))
+      .filter((d) => d.size > 0);
+    const total = valid.reduce((s, d) => s + d.size, 0);
+    if (total <= 0 || width <= 0 || height <= 0) return [];
+    const bandH = Math.floor(height / 2);
+    const out: IcicleRect[] = [];
+    let x = 0;
+    for (const item of valid) {
+      const w = (item.size / total) * width;
+      const fill = colors[item.idx % colors.length];
+      out.push({ name: item.name, size: item.size, x, y: 0, w, h: bandH - 2, fill, node: item.node, pct: (item.size / total) * 100 });
+      const children: any[] = Array.isArray(item.node?.children)
+        ? item.node.children.filter((c: any) => (Number(c.gb || 0) > 0 || Number(c.bytes || 0) > 0)).slice(0, 8)
+        : [];
+      const childSum = children.reduce(
+        (s: number, c: any) => s + (Number(c.gb || 0) > 0 ? Number(c.gb) : Number(c.bytes || 0) / 1_073_741_824),
+        0
+      );
+      if (childSum > 0) {
+        let cx = x;
+        for (const ch of children) {
+          const val = Number(ch.gb || 0) > 0 ? Number(ch.gb) : Number(ch.bytes || 0) / 1_073_741_824;
+          const cw = (val / childSum) * w;
+          if (cw >= 3) {
+            out.push({ name: String(ch.name || ''), size: val, x: cx, y: bandH, w: cw, h: height - bandH, fill, node: ch, pct: (val / total) * 100 });
+          }
+          cx += cw;
+        }
+      }
+      x += w;
+    }
+    return out;
+  }, [data, colors, width, height]);
+
+  return (
+    <div ref={ref} className="relative h-full w-full select-none" onMouseLeave={() => setHovered(null)}>
+      <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`}>
+        {rects.map((r, idx) => {
+          if (r.w < 2) return null;
+          const clickable = !!(r.node && onTileClick);
+          return (
+            <g
+              key={`${r.y}-${r.name}-${idx}`}
+              role={clickable ? 'button' : undefined}
+              tabIndex={clickable ? 0 : undefined}
+              aria-label={`${r.name}: ${fmtGB(r.size)} (${r.pct.toFixed(1)}%)`}
+              onClick={() => clickable && onTileClick!(r.node)}
+              onKeyDown={(e) => {
+                if (clickable && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  onTileClick!(r.node);
+                }
+              }}
+              onMouseEnter={() => setHovered(r)}
+              onFocus={() => setHovered(r)}
+              onBlur={() => setHovered(null)}
+              style={{ cursor: clickable ? 'pointer' : 'default' }}
+            >
+              <rect x={r.x} y={r.y} width={Math.max(1, r.w - 1)} height={Math.max(1, r.h - 1)} rx={4} fill={r.fill} fillOpacity={r.y === 0 ? 0.92 : 0.65} stroke="#FFFFFF" strokeWidth={1.5} />
+              {r.w >= 48 && (
+                <text x={r.x + 6} y={r.y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
+                  {r.name.slice(0, Math.max(3, Math.floor((r.w - 10) / 6.8)))}
+                </text>
+              )}
+              {r.w >= 58 && r.h >= 42 && (
+                <text x={r.x + 6} y={r.y + 34} fill="#FFFFFF" fillOpacity={0.9} fontSize={10}>
+                  {fmtGB(r.size)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {hovered && (
+        <div role="tooltip" className="pointer-events-none absolute top-2 right-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[220px]">
+          <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
+          <div className="font-mono text-slate-200" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+        </div>
+      )}
+    </div>
+  );
+}
