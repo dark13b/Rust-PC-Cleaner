@@ -478,7 +478,16 @@ pub fn scan_package_caches(opts: &CleanerOptions) -> CleanerScanReport {
         .min_age_days
         .unwrap_or(DEFAULT_PACKAGE_CACHE_MIN_AGE_DAYS);
     let specs = default_package_cache_specs();
-    scan_package_caches_with_specs(&specs, min_age_days)
+    let mut report = scan_package_caches_with_specs(&specs, min_age_days);
+    // Phase 4 (#115/#116/#121/#122): stale Gradle/NDK, sccache, dormant Rust `target/`, IDE and
+    // ML caches. All Recycle-Bin items, never preselected.
+    let roots = super::dev_env::phase4_dev::DevRoots::from_env();
+    let extra = super::dev_env::phase4_dev::phase4_cleaner_items(&roots, min_age_days);
+    report.total_cleanable_bytes += extra.iter().map(|i| i.size_bytes).sum::<u64>();
+    report.total_cleanable_mb = bytes_to_mb(report.total_cleanable_bytes);
+    report.items.extend(extra);
+    report.item_count = report.items.len();
+    report
 }
 
 /// Executes an allowlisted package manager cache clean command by `tool_key`.

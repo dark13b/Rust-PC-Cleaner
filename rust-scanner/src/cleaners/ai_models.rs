@@ -5,7 +5,7 @@ use crate::cleaners::{
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -924,4 +924,527 @@ pub fn scan_ai_models(opts: &CleanerOptions) -> CleanerScanReport {
     let min_age_days = opts.min_age_days.unwrap_or(DEFAULT_AI_MODEL_MIN_AGE_DAYS);
     let roots = AiModelRoots::from_env();
     scan_ai_models_with_roots(&roots, min_age_days)
+}
+
+// ============================================================================
+// Issue #114: Local AI Model Hub (read-only cross-runtime inventory)
+// ============================================================================
+
+const HUB_MIN_DUP_BYTES: u64 = 1_048_576;
+const HUB_HASH_CHUNK: u64 = 1_048_576;
+const HUB_WEIGHT_EXTS: &[&str] = &["gguf", "safetensors", "ckpt", "pt", "pth", "onnx"];
+/// Reparse point | offline | recall-on-open | recall-on-data-access (cloud placeholders).
+const HUB_SKIP_ATTRS: u32 = 0x400 | 0x1000 | 0x4_0000 | 0x40_0000;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HubModel {
+    pub id: String,
+    pub runtime: String,
+    pub category: String,
+    pub name: String,
+    pub quantization: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub last_used: Option<String>,
+    pub duplicate_group: Option<String>,
+    pub risk: String,
+    pub manifest_managed: bool,
+    pub remove_command: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AiHubReport {
+    pub total_bytes: u64,
+    pub duplicate_waste_bytes: u64,
+    pub models: Vec<HubModel>,
+}
+
+/// Extracts a quantization tag from a model/file name (`"unknown"` when none is recognised).
+pub fn parse_quantization(name: &str) -> &'static str {
+    let up = name.to_ascii_uppercase().replace('-', "_");
+    // `BF16` must precede `F16`, which it contains.
+    for (needle, label) in [
+        ("Q4_K_M", "Q4_K_M"),
+        ("Q5_K_M", "Q5_K_M"),
+        ("Q8_0", "Q8_0"),
+        ("BF16", "BF16"),
+        ("FP16", "FP16"),
+        ("F16", "FP16"),
+        ("FP8", "FP8"),
+        ("INT4", "INT4"),
+    ] {
+        if up.contains(needle) {
+            return label;
+        }
+    }
+    "unknown"
+}
+
+/// Jan model roots (`~/jan/models`, `%APPDATA%\Jan\data\models`) that exist.
+pub fn jan_model_roots(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
+    [
+        home.map(|h| h.join("jan").join("models")),
+        appdata.map(|a| a.join("Jan").join("data").join("models")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|p| p.is_dir())
+    .collect()
+}
+
+/// BLAKE3 over `size + first 1 MiB + last 1 MiB` (O(1) read per multi-GB weight file).
+fn head_tail_blake3(path: &Path, size: u64) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&size.to_le_bytes());
+    let mut buf = Vec::new();
+    f.by_ref().take(HUB_HASH_CHUNK).read_to_end(&mut buf).ok()?;
+    hasher.update(&buf);
+    if size > HUB_HASH_CHUNK {
+        f.seek(SeekFrom::Start(
+            size.saturating_sub(HUB_HASH_CHUNK).max(HUB_HASH_CHUNK),
+        ))
+        .ok()?;
+        buf.clear();
+        f.take(HUB_HASH_CHUNK).read_to_end(&mut buf).ok()?;
+        hasher.update(&buf);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+struct HubEntry {
+    model: HubModel,
+    /// Standalone weight file eligible for cross-runtime duplicate hashing.
+    weights: Option<(PathBuf, u64)>,
+}
+
+fn hub_entry(
+    runtime: &str,
+    category: &str,
+    name: String,
+    path: &Path,
+    size: u64,
+    last_used: Option<String>,
+    weights: Option<(PathBuf, u64)>,
+) -> HubEntry {
+    HubEntry {
+        model: HubModel {
+            id: String::new(),
+            runtime: runtime.to_string(),
+            category: category.to_string(),
+            quantization: parse_quantization(&name).to_string(),
+            name,
+            path: path.to_string_lossy().to_string(),
+            size_bytes: size,
+            last_used,
+            duplicate_group: None,
+            risk: "advanced".to_string(),
+            manifest_managed: false,
+            remove_command: None,
+        },
+        weights,
+    }
+}
+
+/// Ollama models enumerated from `manifests/` (name:tag, layer sizes, weights blob). Only the
+/// models root is read; `~/.ollama` config/keys are never opened.
+fn hub_ollama(root: &Path, out: &mut Vec<HubEntry>) {
+    let manifests = root.join("manifests");
+    let mut stack = vec![manifests.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_attributes() & HUB_SKIP_ATTRS != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Some(val) = fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            else {
+                continue;
+            };
+            let layers = val["layers"].as_array().cloned().unwrap_or_default();
+            let size: u64 = layers.iter().filter_map(|l| l["size"].as_u64()).sum();
+            let weights = layers
+                .iter()
+                .find(|l| {
+                    l["mediaType"]
+                        .as_str()
+                        .is_some_and(|m| m.ends_with(".model"))
+                })
+                .and_then(|l| {
+                    let hex = l["digest"].as_str()?.strip_prefix("sha256:")?;
+                    Some((
+                        root.join("blobs").join(format!("sha256-{hex}")),
+                        l["size"].as_u64()?,
+                    ))
+                });
+            // `<host>/<namespace>/<model>/<tag>` -> `model:tag` (`namespace/model:tag` if not library).
+            let rel: Vec<String> = p
+                .strip_prefix(&manifests)
+                .unwrap_or(&p)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            if rel.len() < 3 {
+                continue;
+            }
+            let (tag, model_parts) = (&rel[rel.len() - 1], &rel[1..rel.len() - 1]);
+            let model = if model_parts.first().is_some_and(|n| n == "library") {
+                model_parts[1..].join("/")
+            } else {
+                model_parts.join("/")
+            };
+            let name = format!("{model}:{tag}");
+            let (_, _, last_used) = metadata_age_and_last_used(&meta, now_unix_secs());
+            let weights_path = weights
+                .as_ref()
+                .map(|(w, _)| w.clone())
+                .unwrap_or_else(|| p.clone());
+            let mut e = hub_entry(
+                "ollama",
+                "llm",
+                name.clone(),
+                &weights_path,
+                size,
+                last_used,
+                weights,
+            );
+            e.model.manifest_managed = true;
+            e.model.remove_command = Some(format!("ollama rm {name}"));
+            out.push(e);
+        }
+    }
+}
+
+/// Hugging Face hub: one entry per `models--org--repo` directory (blobs counted once).
+fn hub_huggingface(root: &Path, out: &mut Vec<HubEntry>) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let Some(repo) = fname.strip_prefix("models--") else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_attributes() & HUB_SKIP_ATTRS != 0 {
+            continue;
+        }
+        let (size, newest, _) = dir_stats_bounded(&p, MAX_MODEL_WALK_ENTRIES);
+        out.push(hub_entry(
+            "huggingface",
+            "llm",
+            repo.replace("--", "/"),
+            &p,
+            size,
+            newest.and_then(unix_secs_to_rfc3339),
+            None,
+        ));
+    }
+}
+
+/// Standalone weight files (`.gguf`, `.safetensors`, ...) under `root`, at most 6 levels deep.
+fn hub_weight_files(root: &Path, runtime: &str, category: &str, out: &mut Vec<HubEntry>) {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > MAX_MODEL_WALK_ENTRIES {
+                return;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_attributes() & HUB_SKIP_ATTRS != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < 6 {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let is_weight = p.extension().is_some_and(|e| {
+                HUB_WEIGHT_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+            });
+            if !is_weight {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let (_, _, last_used) = metadata_age_and_last_used(&meta, now_unix_secs());
+            out.push(hub_entry(
+                runtime,
+                category,
+                rel,
+                &p,
+                meta.len(),
+                last_used,
+                Some((p.clone(), meta.len())),
+            ));
+        }
+    }
+}
+
+/// Read-only inventory across Ollama, LM Studio, Jan, Hugging Face and ComfyUI. Cross-runtime
+/// duplicates are `(size >= 1 MiB, head+tail BLAKE3)` matches spanning >= 2 runtimes.
+pub fn scan_ai_hub(roots: &AiModelRoots, jan: &[PathBuf]) -> AiHubReport {
+    let mut entries = Vec::new();
+    if let Some(p) = roots.ollama_models.as_ref().filter(|p| p.is_dir()) {
+        hub_ollama(p, &mut entries);
+    }
+    if let Some(p) = roots.huggingface_hub.as_ref().filter(|p| p.is_dir()) {
+        hub_huggingface(p, &mut entries);
+    }
+    for p in roots.lm_studio_models.iter().filter(|p| p.is_dir()) {
+        hub_weight_files(p, "lm_studio", "llm", &mut entries);
+    }
+    for p in jan.iter().filter(|p| p.is_dir()) {
+        hub_weight_files(p, "jan", "llm", &mut entries);
+    }
+    if let Some(root) = roots.comfyui_models.as_ref() {
+        for (sub, category) in [
+            ("checkpoints", "checkpoint"),
+            ("loras", "lora"),
+            ("controlnet", "controlnet"),
+            ("vae", "vae"),
+        ] {
+            let dir = root.join(sub);
+            if dir.is_dir() {
+                hub_weight_files(&dir, "comfyui", category, &mut entries);
+            }
+        }
+    }
+
+    // Hash only candidates that share a file size with another weight (cheap pre-filter).
+    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if let Some((_, sz)) = e
+            .weights
+            .as_ref()
+            .filter(|(_, sz)| *sz >= HUB_MIN_DUP_BYTES)
+        {
+            by_size.entry(*sz).or_default().push(i);
+        }
+    }
+    let mut groups: HashMap<(u64, String), Vec<usize>> = HashMap::new();
+    for (sz, idxs) in by_size.into_iter().filter(|(_, v)| v.len() > 1) {
+        for i in idxs {
+            let (path, _) = entries[i].weights.as_ref().unwrap();
+            let clean =
+                fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & HUB_SKIP_ATTRS == 0);
+            if let Some(h) = clean.then(|| head_tail_blake3(path, sz)).flatten() {
+                groups.entry((sz, h)).or_default().push(i);
+            }
+        }
+    }
+    let mut waste = 0u64;
+    for ((sz, hash), idxs) in groups {
+        let runtimes: HashSet<&str> = idxs
+            .iter()
+            .map(|&i| entries[i].model.runtime.as_str())
+            .collect();
+        if runtimes.len() < 2 {
+            continue;
+        }
+        waste += sz * (idxs.len() as u64 - 1);
+        for i in idxs {
+            entries[i].model.duplicate_group = Some(hash[..12].to_string());
+        }
+    }
+
+    entries.sort_by_key(|e| std::cmp::Reverse(e.model.size_bytes));
+    let models: Vec<HubModel> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut e)| {
+            e.model.id = format!("hub-{}-{}", e.model.runtime, i + 1);
+            e.model
+        })
+        .collect();
+    AiHubReport {
+        total_bytes: models.iter().map(|m| m.size_bytes).sum(),
+        duplicate_waste_bytes: waste,
+        models,
+    }
+}
+
+#[cfg(test)]
+mod hub_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("atlas_p4hub_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn files(p: &Path) -> Vec<(PathBuf, u64)> {
+        let mut v = Vec::new();
+        let mut st = vec![p.to_path_buf()];
+        while let Some(d) = st.pop() {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                let m = e.metadata().unwrap();
+                if m.is_dir() {
+                    st.push(e.path())
+                } else {
+                    v.push((e.path(), m.len()))
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn quantization_parser_covers_all_tags() {
+        for (n, q) in [
+            ("llama3:8b-instruct-q4_K_M", "Q4_K_M"),
+            ("mistral-7b.Q5_K_M.gguf", "Q5_K_M"),
+            ("model-q8_0.gguf", "Q8_0"),
+            ("flux-bf16.safetensors", "BF16"),
+            ("sdxl-fp16.safetensors", "FP16"),
+            ("unet-f16.gguf", "FP16"),
+            ("flux-fp8.safetensors", "FP8"),
+            ("awq-int4.bin", "INT4"),
+            ("plain.gguf", "unknown"),
+        ] {
+            assert_eq!(parse_quantization(n), q, "{n}");
+        }
+    }
+
+    #[test]
+    fn hub_inventories_runtimes_detects_cross_runtime_duplicates_and_never_touches_config() {
+        let base = tmp("hub");
+        let weights = vec![9u8; 2 * 1_048_576 + 17];
+        // Ollama manifest-backed model + a config/key file that must stay untouched.
+        let ollama = base.join(".ollama").join("models");
+        let hex = "ab".repeat(32);
+        fs::create_dir_all(ollama.join("blobs")).unwrap();
+        fs::write(ollama.join("blobs").join(format!("sha256-{hex}")), &weights).unwrap();
+        let mdir = ollama
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("llama3");
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(
+            mdir.join("8b-q4_K_M"),
+            format!(
+                r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}","size":{}}},{{"mediaType":"application/vnd.ollama.image.params","digest":"sha256:{}","size":10}}]}}"#,
+                weights.len(),
+                "cd".repeat(32)
+            ),
+        )
+        .unwrap();
+        fs::write(base.join(".ollama").join("id_ed25519"), b"PRIVATE KEY").unwrap();
+        // LM Studio + ComfyUI copy of the same weights, plus a distinct Jan model.
+        let lms = base.join(".lmstudio").join("models");
+        fs::create_dir_all(lms.join("org")).unwrap();
+        fs::write(lms.join("org").join("llama3-q4_k_m.gguf"), &weights).unwrap();
+        let comfy = base.join("ComfyUI").join("models");
+        fs::create_dir_all(comfy.join("loras")).unwrap();
+        fs::write(
+            comfy.join("loras").join("style-fp16.safetensors"),
+            vec![1u8; 2_000_000],
+        )
+        .unwrap();
+        fs::create_dir_all(comfy.join("custom_nodes")).unwrap();
+        fs::write(
+            comfy.join("custom_nodes").join("x.safetensors"),
+            vec![1u8; 10],
+        )
+        .unwrap();
+        let jan = base.join("jan").join("models");
+        fs::create_dir_all(&jan).unwrap();
+        fs::write(jan.join("tiny.gguf"), vec![3u8; 3_000_000]).unwrap();
+        let hf = base
+            .join("hf")
+            .join("hub")
+            .join("models--org--repo")
+            .join("blobs");
+        fs::create_dir_all(&hf).unwrap();
+        fs::write(hf.join("abc"), vec![5u8; 4096]).unwrap();
+
+        let roots = AiModelRoots {
+            ollama_models: Some(ollama.clone()),
+            huggingface_hub: Some(base.join("hf").join("hub")),
+            lm_studio_models: vec![lms],
+            comfyui_models: Some(comfy),
+            ..Default::default()
+        };
+        let before = files(&base);
+        let rep = scan_ai_hub(&roots, &jan_model_roots(Some(&base), None));
+
+        let by = |rt: &str| {
+            rep.models
+                .iter()
+                .filter(|m| m.runtime == rt)
+                .collect::<Vec<_>>()
+        };
+        let o = by("ollama");
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].name, "llama3:8b-q4_K_M");
+        assert_eq!(o[0].quantization, "Q4_K_M");
+        assert!(o[0].manifest_managed);
+        assert_eq!(
+            o[0].remove_command.as_deref(),
+            Some("ollama rm llama3:8b-q4_K_M")
+        );
+        assert!(o[0].duplicate_group.is_some());
+        assert_eq!(by("lm_studio")[0].duplicate_group, o[0].duplicate_group);
+        assert_eq!(rep.duplicate_waste_bytes, weights.len() as u64);
+        assert_eq!(
+            by("comfyui").len(),
+            1,
+            "only checkpoints/loras/controlnet/vae are scanned"
+        );
+        assert_eq!(by("comfyui")[0].category, "lora");
+        assert_eq!(by("jan").len(), 1);
+        assert_eq!(by("huggingface")[0].name, "org/repo");
+        assert!(rep.models.iter().all(|m| m.risk == "advanced"));
+        assert!(rep
+            .models
+            .iter()
+            .filter(|m| m.runtime != "ollama")
+            .all(|m| !m.manifest_managed && m.remove_command.is_none()));
+        assert_eq!(
+            before,
+            files(&base),
+            "read-only: nothing created, modified or removed"
+        );
+        assert_eq!(
+            fs::read(base.join(".ollama").join("id_ed25519")).unwrap(),
+            b"PRIVATE KEY"
+        );
+
+        // Same bytes inside ONE runtime are not a cross-runtime duplicate.
+        fs::write(
+            base.join("jan").join("models").join("copy.gguf"),
+            vec![3u8; 3_000_000],
+        )
+        .unwrap();
+        let rep = scan_ai_hub(
+            &AiModelRoots::default(),
+            &jan_model_roots(Some(&base), None),
+        );
+        assert_eq!(rep.models.len(), 2);
+        assert_eq!(rep.duplicate_waste_bytes, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

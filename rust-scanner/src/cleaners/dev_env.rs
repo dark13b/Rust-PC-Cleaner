@@ -3,6 +3,9 @@
 //! - Issue #41: Game-engine caches (Unreal VaultCache/DDC, dormant Unity Library/Bee, Godot `.godot/imported`)
 //! - Issue #46: Python/CUDA venv footprint & dormancy auditor + ComfyUI Desktop multi-install auditor
 
+#[path = "phase4_dev.rs"]
+pub mod phase4_dev;
+
 use crate::cleaners::{
     age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
     now_unix_secs, system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
