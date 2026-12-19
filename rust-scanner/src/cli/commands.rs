@@ -57,6 +57,8 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
             | CliCommand::RulesVerify { .. }
             | CliCommand::RulesValidate { .. }
             | CliCommand::RulesTest { .. }
+            | CliCommand::Digest { .. }
+            | CliCommand::Audit { .. }
     );
 
     let data_dir = match parsed.data_dir_override {
@@ -185,6 +187,63 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
         CliCommand::VerifyBackup { src, dst } => cmd_verify_backup(src, dst, json_mode),
         CliCommand::Diff { dir_a, dir_b } => cmd_diff(dir_a, dir_b, json_mode),
         CliCommand::Bench { target } => cmd_bench(target, json_mode),
+        CliCommand::Digest {
+            format,
+            output,
+            toast,
+        } => {
+            let report = super::audit_digest::build_digest_report(data_dir);
+            let rendered = super::audit_digest::format_digest(&report, format);
+            if let Some(ref out_path) = output {
+                if let Err(e) = super::audit_digest::atomic_write_text(out_path, &rendered) {
+                    return CliOutcome::err(EXIT_ERROR, "DIGEST_WRITE_FAILED", e, json_mode);
+                }
+            }
+            if *toast {
+                let _ = super::audit_digest::maybe_send_digest_toast(&report);
+            }
+            let data = if format == "json" {
+                serde_json::from_str(&rendered).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({
+                    "format": format,
+                    "output": output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "content": rendered,
+                })
+            };
+            CliOutcome::ok(
+                data,
+                rendered,
+                json_mode && format != "json" || (json_mode && output.is_some()),
+            )
+        }
+        CliCommand::Audit {
+            format,
+            redact_paths,
+            output,
+        } => {
+            let report = super::audit_digest::build_audit_report(data_dir, *redact_paths);
+            let rendered = super::audit_digest::format_audit(&report, format);
+            if let Some(ref out_path) = output {
+                if let Err(e) = super::audit_digest::atomic_write_text(out_path, &rendered) {
+                    return CliOutcome::err(EXIT_ERROR, "AUDIT_WRITE_FAILED", e, json_mode);
+                }
+            }
+            let data = serde_json::from_str(&rendered).unwrap_or_else(|_| {
+                json!({
+                    "format": format,
+                    "redacted": redact_paths,
+                    "total_findings": report.total_findings,
+                    "content": rendered,
+                })
+            });
+            CliOutcome::ok(
+                data,
+                rendered,
+                json_mode && format != "sarif" && format != "json"
+                    || (json_mode && output.is_some()),
+            )
+        }
         CliCommand::Help => CliOutcome::ok(
             json!({
                 "version": env!("CARGO_PKG_VERSION"),

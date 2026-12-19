@@ -64,7 +64,7 @@ ATLAS runs a local HTTP server (`127.0.0.1:<port>`, default `8742`) that serves 
 ### 7. AI Agent / MCP Safety Boundary
 - **Threat**: An autonomous AI agent invokes cleanup tools without human review.
 - **Mitigations (`rust-scanner/src/cli/mcp.rs`, `rust-scanner/src/cli/commands.rs`)**:
-  - `atlas mcp` exposes **7 non-destructive tools** (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`) and **3 read-only resources** (`atlas://summary`, `atlas://storage`, `atlas://history`). Only `plan_cleanup` writes a local signed dry-run plan (`readOnlyHint: false`, `destructiveHint: false`); there is no execute, delete, or restore tool over MCP.
+  - `atlas mcp` exposes **10 non-destructive tools** (`scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`) and **3 read-only resources** (`atlas://summary`, `atlas://storage`, `atlas://history`). Only `plan_cleanup` writes a local signed dry-run plan (`readOnlyHint: false`, `destructiveHint: false`); there is no execute, delete, or restore tool over MCP.
   - `atlas clean --plan <id> --items <ids>` is **dry-run by default**; `--apply` is required to move items to the Recycle Bin and atomically consumes the signed plan file.
 
 ### 8. Privacy, Optional Outbound Network & Distribution Integrity

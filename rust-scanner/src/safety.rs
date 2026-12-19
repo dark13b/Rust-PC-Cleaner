@@ -178,6 +178,8 @@ pub fn default_remediation_hint(code: &str) -> &'static str {
         "virtual_disk_protected" => "Virtual disk images (.vhdx/.vhd) are protected from accidental cleanup. Manage them through Hyper-V, WSL, or Docker.",
         "keystore_protected" => "Signing keystores (.jks/.keystore) are protected because losing them can permanently break app signing.",
         "ai_agent_protected" => "AI agent configuration and memory folders are protected. Only safe cache/logs/temp subdirectories can be recycled.",
+        "browser_profile_protected" => "Browser cookies, passwords, history, bookmarks, extensions, and site storage are strictly protected. Only browser cache folders can be cleaned.",
+        "messaging_session_protected" => "Messaging login keys, Telegram tdata roots, and chat databases are strictly protected. Only media cache subfolders can be cleaned.",
         "user_excluded" => "This path matches one of your custom exclusion rules in Settings. Remove or narrow that rule if you want to clean it.",
         "embedded_reparse_point" => "A symlink or NTFS junction lives inside this folder. Unlink or inspect it manually so cleanup cannot cross boundaries.",
         "reparse_point" => "Symlinks, NTFS junctions, and cloud placeholders are never followed or deleted automatically for safety.",
@@ -913,6 +915,112 @@ fn check_protected_extension(norm: &str, live_path: Option<&Path>) -> Option<Blo
     None
 }
 
+/// Protects browser credentials/cookies/history/bookmarks/extensions/site storage (`#125`)
+/// and messaging session keys/chat databases (`#129`) across all paths.
+pub fn check_browser_and_messaging_protection(norm: &str) -> Option<BlockReason> {
+    let parts: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let fname = *parts.last()?;
+    let base_fname = fname
+        .split(':')
+        .next()
+        .unwrap_or(fname)
+        .trim_end_matches(['.', ' ']);
+
+    // `#125`: Mozilla Firefox / Zen profile databases (never junk cache)
+    let mozilla_base = base_fname
+        .strip_suffix("-wal")
+        .or_else(|| base_fname.strip_suffix("-shm"))
+        .or_else(|| base_fname.strip_suffix("-journal"))
+        .unwrap_or(base_fname);
+    if matches!(
+        mozilla_base,
+        "places.sqlite" | "cookies.sqlite" | "logins.json" | "key4.db"
+    ) {
+        return Some(BlockReason::new(
+            "browser_profile_protected",
+            format!(
+                "Protected browser profile database '{}' cannot be cleaned",
+                base_fname
+            ),
+        ));
+    }
+
+    // `#125`: Chromium User Data protected files/folders (allow only profile-level Cache/Cache_Data, Code Cache, GPUCache)
+    if let Some(ud_idx) = parts.iter().position(|&s| s == "user data") {
+        let rel = &parts[ud_idx + 1..];
+        let is_chromium_cache = rel.len() >= 2
+            && (matches!(rel[1], "code cache" | "gpucache")
+                || (rel.len() >= 3 && rel[1] == "cache" && rel[2] == "cache_data"));
+        if !is_chromium_cache {
+            let chromium_protected = rel.iter().any(|&seg| {
+                let b = seg
+                    .split(':')
+                    .next()
+                    .unwrap_or(seg)
+                    .trim_end_matches(['.', ' ']);
+                let b_db = b
+                    .strip_suffix("-journal")
+                    .or_else(|| b.strip_suffix("-wal"))
+                    .or_else(|| b.strip_suffix("-shm"))
+                    .unwrap_or(b);
+                matches!(
+                    b_db,
+                    "cookies"
+                        | "login data"
+                        | "login data for account"
+                        | "web data"
+                        | "history"
+                        | "bookmarks"
+                        | "local storage"
+                        | "session storage"
+                        | "indexeddb"
+                        | "local extension settings"
+                        | "sync extension settings"
+                        | "managed extension settings"
+                ) || b_db.starts_with("extension")
+            });
+            if chromium_protected {
+                return Some(BlockReason::new(
+                    "browser_profile_protected",
+                    "Protected browser credential, cookie, history, bookmark, extension, or site-storage data cannot be cleaned",
+                ));
+            }
+        }
+    }
+
+    // `#129`: Telegram `tdata` — allow ONLY `tdata\user_data\media_cache` and `tdata\user_data\cache`
+    if let Some(td_idx) = parts.iter().position(|&s| s == "tdata") {
+        let rel = &parts[td_idx + 1..];
+        let is_allowed_media_cache =
+            rel.len() >= 2 && rel[0] == "user_data" && matches!(rel[1], "media_cache" | "cache");
+        if !is_allowed_media_cache {
+            return Some(BlockReason::new(
+                "messaging_session_protected",
+                "Protected Telegram tdata session, key, or settings path cannot be cleaned (only user_data\\media_cache and user_data\\cache are cleanable)",
+            ));
+        }
+    }
+
+    // `#129`: Messaging chat SQLite DBs (WhatsApp msgstore/ChatStorage/databases)
+    if base_fname.starts_with("msgstore") && base_fname.contains(".db")
+        || base_fname.starts_with("chatstorage.sqlite")
+        || (parts.iter().any(|&s| s.contains("whatsapp")) && parts.contains(&"databases"))
+    {
+        return Some(BlockReason::new(
+            "messaging_session_protected",
+            format!(
+                "Protected messaging chat database '{}' cannot be cleaned",
+                base_fname
+            ),
+        ));
+    }
+
+    None
+}
+
 fn check_static_rules(
     norm: &str,
     roots: &ProtectedRoots,
@@ -964,6 +1072,10 @@ fn check_static_rules(
     if let Some(reason) =
         check_ai_agent_protection_roots(norm, &roots.user_homes, roots.protect_all_user_profiles)
     {
+        return Some(reason);
+    }
+
+    if let Some(reason) = check_browser_and_messaging_protection(norm) {
         return Some(reason);
     }
 
@@ -2342,6 +2454,136 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .ends_with("keep.secret"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase4_protects_browser_profiles_telegram_tdata_and_pro_master_exts() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let root = make_temp_dir("phase4_safety_blocks");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let ctx = SafetyContext::for_data_dir(Some(&data_dir));
+
+        // `#125` Chromium profile protected vs cache-only allowlist
+        let chrome_profile = root
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default");
+        for blocked_rel in [
+            "Cookies",
+            r"Network\Cookies",
+            "Login Data",
+            "History",
+            "Bookmarks",
+            r"Extensions\ext1\manifest.json",
+            r"Local Storage\leveldb\000003.log",
+            r"Session Storage\000003.log",
+            r"IndexedDB\https_example.com_0.indexeddb.leveldb\LOCK",
+        ] {
+            let p = chrome_profile.join(blocked_rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"secret").unwrap();
+            let err = check_deletable_with_context(&p, &ctx)
+                .expect_err(&format!("Chrome path must be blocked: {blocked_rel}"));
+            assert_eq!(err.code, "browser_profile_protected", "path={blocked_rel}");
+        }
+        // Nested Cache\Cache_Data under a protected Chromium folder must still be blocked
+        let nested_bypass =
+            root.join(r"Google\Chrome\User Data\Profile 2\Cookies\Cache\Cache_Data\bypass.bin");
+        fs::create_dir_all(nested_bypass.parent().unwrap()).unwrap();
+        fs::write(&nested_bypass, b"secret").unwrap();
+        let bypass_err = check_deletable_with_context(&nested_bypass, &ctx)
+            .expect_err("Nested Cache_Data under Cookies must be blocked");
+        assert_eq!(bypass_err.code, "browser_profile_protected");
+        for allowed_rel in [
+            r"Cache\Cache_Data\f_0001",
+            r"Code Cache\js\entry",
+            r"GPUCache\data_0",
+        ] {
+            let p = chrome_profile.join(allowed_rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"cache").unwrap();
+            assert!(
+                check_deletable_with_context(&p, &ctx).is_ok(),
+                "Chrome cache path should be allowed: {allowed_rel}"
+            );
+        }
+
+        // `#125` Firefox / Zen protected DBs vs cache2\entries
+        let ff_profile = root
+            .join("Mozilla")
+            .join("Firefox")
+            .join("Profiles")
+            .join("abcd.default");
+        for blocked_rel in ["places.sqlite", "cookies.sqlite", "logins.json", "key4.db"] {
+            let p = ff_profile.join(blocked_rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"db").unwrap();
+            let err = check_deletable_with_context(&p, &ctx)
+                .expect_err(&format!("Firefox file must be blocked: {blocked_rel}"));
+            assert_eq!(err.code, "browser_profile_protected");
+        }
+        let ff_cache = ff_profile.join("cache2").join("entries").join("entry1");
+        fs::create_dir_all(ff_cache.parent().unwrap()).unwrap();
+        fs::write(&ff_cache, b"cache").unwrap();
+        assert!(check_deletable_with_context(&ff_cache, &ctx).is_ok());
+
+        // `#129` Telegram tdata & chat DBs
+        let tdata = root.join("Telegram Desktop").join("tdata");
+        for blocked_rel in [
+            "key_datas",
+            "D877F783D5D3EF8Cs",
+            "settings1",
+            "usertag",
+            r"user_data\settings",
+        ] {
+            let p = tdata.join(blocked_rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"tg").unwrap();
+            let err = check_deletable_with_context(&p, &ctx)
+                .expect_err(&format!("Telegram path must be blocked: {blocked_rel}"));
+            assert_eq!(err.code, "messaging_session_protected");
+        }
+        let tdata_root_err = check_deletable_with_context(&tdata, &ctx)
+            .expect_err("Telegram tdata root must be blocked");
+        assert_eq!(tdata_root_err.code, "messaging_session_protected");
+        for allowed_rel in [
+            r"user_data\media_cache\0\thumb.bin",
+            r"user_data\cache\0\item.bin",
+        ] {
+            let p = tdata.join(allowed_rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"media").unwrap();
+            assert!(check_deletable_with_context(&p, &ctx).is_ok());
+        }
+        for chat_db in [
+            r"WhatsApp\Databases\msgstore.db.crypt14",
+            r"WhatsApp\ChatStorage.sqlite",
+        ] {
+            let p = root.join(chat_db);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"db").unwrap();
+            let err = check_deletable_with_context(&p, &ctx)
+                .expect_err(&format!("Chat DB must be blocked: {chat_db}"));
+            assert_eq!(err.code, "messaging_session_protected");
+        }
+
+        // `#126/#127/#128/#132` Pro master extensions
+        let masters = root.join("masters");
+        fs::create_dir_all(&masters).unwrap();
+        for ext in [
+            "als", "flp", "rpp", "aep", "prproj", "drp", "cr3", "nef", "dng", "lrcat", "3mf",
+            "stl", "step", "sldprt",
+        ] {
+            let p = masters.join(format!("project.{ext}"));
+            fs::write(&p, b"master").unwrap();
+            let err = check_deletable_with_context(&p, &ctx)
+                .expect_err(&format!("Master .{ext} must be blocked"));
+            assert_eq!(err.code, "protected_pro_asset");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

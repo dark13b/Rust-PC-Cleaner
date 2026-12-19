@@ -4,7 +4,9 @@ use crate::action::{build_section_plan_with_store, PLAN_TTL};
 use crate::cleaners::{scan_cleaners, CleanerOptions};
 use crate::journal;
 use crate::paths::safe_read_json;
-use crate::snapshots::{compute_snapshot_diff, DiffBaseline};
+use crate::safety::explain_path_protection;
+use crate::search::{SearchIndex, SearchQuery, SearchRow};
+use crate::snapshots::{compare_snapshots_by_id, compute_snapshot_diff, DiffBaseline};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -150,6 +152,73 @@ pub fn mcp_tools_schema() -> Value {
                         "description": "Snapshot baseline to compare against"
                     }
                 },
+                "additionalProperties": false
+            },
+            "annotations": ro_annotations
+        },
+        {
+            "name": "compare_snapshots",
+            "description": "Read-only folder delta comparison between any two ATLAS storage snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": {
+                        "type": "string",
+                        "default": "last_scan",
+                        "description": "Baseline snapshot ID, 'last_scan', or 'last_week'"
+                    },
+                    "target": {
+                        "type": "string",
+                        "default": "latest",
+                        "description": "Target snapshot ID or 'latest'"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 25,
+                        "description": "Maximum number of folder delta entries to return"
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro_annotations
+        },
+        {
+            "name": "explain_blocked_path",
+            "description": "Read-only explanation of why a local filesystem path is protected or allowed by ATLAS safety rules. Rejects UNC and device paths.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Local filesystem path to explain"
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": ro_annotations
+        },
+        {
+            "name": "storage_search",
+            "description": "Read-only offline search over largest files and top folders in the latest storage.json scan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search text and optional filters (ext:, drive:, size:, kind:)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 25,
+                        "description": "Maximum number of matches to return"
+                    }
+                },
+                "required": ["query"],
                 "additionalProperties": false
             },
             "annotations": ro_annotations
@@ -444,6 +513,73 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
                     let payload = serde_json::to_value(&diff).unwrap_or_else(|_| json!({}));
                     Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
                 }
+                "compare_snapshots" => {
+                    let base = arguments
+                        .get("base")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("last_scan");
+                    let target = arguments
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("latest");
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, 100))
+                        .unwrap_or(25);
+                    let mut cmp = compare_snapshots_by_id(data_dir, base, target);
+                    cmp.entries.truncate(limit);
+                    let payload = serde_json::to_value(&cmp).unwrap_or_else(|_| json!({}));
+                    Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
+                }
+                "explain_blocked_path" => {
+                    let raw = arguments
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().any(|c| c.is_ascii_control())
+                        || is_unc_or_device_path(trimmed)
+                    {
+                        return Some(jsonrpc_err(
+                            resp_id,
+                            -32602,
+                            "explain_blocked_path requires a non-empty local path; UNC, network, device, and control-character paths are rejected",
+                        ));
+                    }
+                    let payload = explain_path_protection(Path::new(trimmed), Some(data_dir));
+                    Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
+                }
+                "storage_search" => {
+                    let query_raw = arguments
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if query_raw.is_empty() {
+                        return Some(jsonrpc_err(
+                            resp_id,
+                            -32602,
+                            "storage_search requires a non-empty `query` string argument",
+                        ));
+                    }
+                    let parsed = match SearchQuery::parse(query_raw, "") {
+                        Ok(q) => q,
+                        Err(e) => return Some(jsonrpc_err(resp_id, -32602, e)),
+                    };
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, 100))
+                        .unwrap_or(25);
+                    let payload = search_storage_json(data_dir, &parsed, limit);
+                    Some(jsonrpc_ok(resp_id, mcp_tool_result(payload)))
+                }
                 unknown => Some(jsonrpc_err(
                     resp_id,
                     -32601,
@@ -461,6 +597,87 @@ pub fn handle_mcp_request(req: &Value, data_dir: &Path) -> Option<Value> {
             format!("Unsupported MCP method '{}'", other),
         )),
     }
+}
+
+fn is_unc_or_device_path(raw: &str) -> bool {
+    let s = raw.replace('/', "\\");
+    let up = s.to_ascii_uppercase();
+    if up.starts_with(r"\\?\UNC\") || s.starts_with(r"\\.\") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+    } else {
+        s.starts_with(r"\\")
+    }
+}
+
+fn search_storage_json(data_dir: &Path, query: &SearchQuery, limit: usize) -> Value {
+    let Some(storage) = safe_read_json(&data_dir.join("storage.json")) else {
+        return json!({
+            "available": false,
+            "returned_count": 0,
+            "matches": [],
+            "note": "No storage.json found yet. Run `atlas scan` first."
+        });
+    };
+    let mut rows = Vec::new();
+    let mut push_rows = |arr: &[Value], is_dir: bool| {
+        for (i, v) in arr.iter().enumerate() {
+            let Some(path) = v.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string())
+                });
+            let size_bytes = v
+                .get("bytes")
+                .or_else(|| v.get("size_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mtime = v
+                .get("mtime")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp().max(0) as u64)
+                .or_else(|| v.get("mtime").and_then(Value::as_u64))
+                .unwrap_or(0);
+            rows.push(SearchRow {
+                id: format!("{}-{i}", if is_dir { "dir" } else { "file" }),
+                name,
+                path: path.to_string(),
+                is_dir,
+                size_bytes,
+                mtime,
+            });
+        }
+    };
+    if let Some(files) = storage.get("largest_files").and_then(Value::as_array) {
+        push_rows(files, false);
+    }
+    if let Some(dirs) = storage
+        .get("largest_dirs")
+        .or_else(|| storage.get("top_folders"))
+        .and_then(Value::as_array)
+    {
+        push_rows(dirs, true);
+    }
+    let idx = SearchIndex::new(rows);
+    let page = idx.search(query, 0, limit);
+    json!({
+        "available": true,
+        "generated_at": storage.get("generated_at").cloned().unwrap_or(Value::Null),
+        "returned_count": page.items.len(),
+        "matches": page.items,
+    })
 }
 
 pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024; // 1 MiB

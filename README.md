@@ -57,7 +57,7 @@ All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-mo
 - **Fail-Closed Recycle Bin + Append-Only Undo**: Uses COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are refused instead of silently nuked. Check the operation receipt in `<data_dir>/journal.jsonl` for recovery options. Exceptional permanent operations cannot be undone.
 - **Fast MFT + USN Incremental Scanning & Live Treemap**: Uses Windows NTFS MFT + USN journal deltas when elevated (second scan in seconds on NVMe) with a zero-admin `rayon` parallel fallback, hardlink-aware deduplicated totals (WinSxS, pnpm-store), Merkle-tree duplicate folder detection, cloud placeholder protection, and live SSE treemap updates.
 - **Arabic RTL & Accessible UI**: Full English + Arabic (RTL) interface (plus DE, ES, ZH, TR, JA, KO), HiDPI font scaling (`90%–150%`), `prefers-reduced-motion` support, keyboard navigation, table fallbacks for charts, and CI-verified `axe-core` accessibility.
-- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
+- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 
 ---
 
