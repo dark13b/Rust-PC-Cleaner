@@ -915,6 +915,10 @@ fn danger_mode_plan_requires_setting_random_challenge_and_executes_handle_verifi
     // 2. Enable Danger Mode explicitly in settings.json
     let settings = crate::settings::AtlasSettings {
         danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            crate::settings::current_unix_secs()
+                .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+        ),
         ..Default::default()
     };
     crate::settings::save_settings(&data_dir, &settings).unwrap();

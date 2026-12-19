@@ -1,4 +1,4 @@
-use super::config::probe_loopback_health;
+use super::config::probe_backend_health;
 use super::models::{
     AgeBucketItem, ApplicationsDataset, AtlasSnapshot, AuditHistoryEntry, CategoryItem,
     ClassificationItem, CleanupPlanActionItem, CleanupPlanDataset, ClutterCategorySummary,
@@ -84,7 +84,11 @@ fn parse_tree_node(val: &Value) -> Option<StorageTreeNode> {
 }
 
 /// Loads all ATLAS datasets from `data_dir`, bootstrapping if `summary.json` is missing.
-pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot {
+pub fn load_snapshot(
+    data_dir: &Path,
+    server_url: Option<&str>,
+    ipc_pipe: Option<&str>,
+) -> AtlasSnapshot {
     if !data_dir.join("summary.json").exists() {
         let _ = collect_system_bootstrap(data_dir, &|_| {});
     }
@@ -93,7 +97,7 @@ pub fn load_snapshot(data_dir: &Path, server_url: Option<&str>) -> AtlasSnapshot
     let ui_prefs = load_ui_prefs(data_dir);
     let ai_config = load_ai_config(data_dir);
     let history = read_history(data_dir, Some(40));
-    let server_connected = probe_loopback_health(server_url);
+    let server_connected = probe_backend_health(server_url, ipc_pipe);
 
     let summary_json = safe_read_json(&data_dir.join("summary.json")).unwrap_or(Value::Null);
     let storage_json = safe_read_json(&data_dir.join("storage.json")).unwrap_or(Value::Null);

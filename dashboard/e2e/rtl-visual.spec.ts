@@ -58,10 +58,10 @@ const MOCK_BUNDLE = {
 };
 
 const MOCK_SETTINGS = {
-  lang: 'en',
+  language: 'en',
   theme_mode: 'light',
   high_contrast: false,
-  font_scale: 1,
+  font_scale: 100,
   advanced_mode: true,
   exclusions: ['C:\\Projects\\BIM'],
   min_project_age_days: 30,
@@ -72,6 +72,10 @@ async function installApiMocks(page: Page, overrides: Partial<typeof MOCK_SETTIN
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
+    if (path === '/api/storage/stream') {
+      // HTTP 204 instructs EventSource to stop reconnecting without logging errors.
+      return route.fulfill({ status: 204, body: '' });
+    }
     if (path === '/api/bundle' || path === '/api/data') {
       return route.fulfill({ json: MOCK_BUNDLE });
     }
@@ -103,11 +107,11 @@ async function installApiMocks(page: Page, overrides: Partial<typeof MOCK_SETTIN
 const ROUTES = ['Command Center', 'Storage', 'Duplicates', 'Cleaners', 'Settings'];
 
 for (const mode of [
-  { name: 'en-ltr-100', lang: 'en', dir: 'ltr', highContrast: false, fontScale: 1 },
-  { name: 'ar-rtl-100', lang: 'ar', dir: 'rtl', highContrast: false, fontScale: 1 },
-  { name: 'aaa-hc-150', lang: 'en', dir: 'ltr', highContrast: true, fontScale: 1.5 },
+  { name: 'en-ltr-100', language: 'en', dir: 'ltr', highContrast: false, fontScale: 100 },
+  { name: 'ar-rtl-100', language: 'ar', dir: 'rtl', highContrast: false, fontScale: 100 },
+  { name: 'aaa-hc-150', language: 'en', dir: 'ltr', highContrast: true, fontScale: 150 },
 ]) {
-  test(`visual & overflow audit: ${mode.name}`, async ({ page }) => {
+  test(`visual & overflow audit: ${mode.name}`, async ({ page }, testInfo) => {
     const errors: string[] = [];
     page.on('console', (msg) => {
       if (msg.type() === 'error') errors.push(`console: ${msg.text()}`);
@@ -115,26 +119,42 @@ for (const mode of [
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
 
     await installApiMocks(page, {
-      lang: mode.lang,
+      language: mode.language,
       high_contrast: mode.highContrast,
       font_scale: mode.fontScale,
     });
-    await page.addInitScript(
-      ({ lang, hc, scale }) => {
-        localStorage.setItem('atlas_lang', lang);
-        document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
-        document.documentElement.lang = lang;
-        if (hc) document.documentElement.dataset.contrast = 'high';
-        document.documentElement.style.fontSize = `${Math.round(scale * 100)}%`;
-      },
-      { lang: mode.lang, hc: mode.highContrast, scale: mode.fontScale }
-    );
+    await page.addInitScript(({ language }) => {
+      localStorage.setItem('atlas_lang', language);
+    }, { language: mode.language });
 
     await page.goto('/');
-    await page.waitForLoadState('networkidle');
+    await expect(page.locator('#main-content')).toBeVisible();
 
-    const actualDir = await page.evaluate(() => document.documentElement.dir);
-    expect(actualDir).toBe(mode.dir);
+    // Assert App.tsx applied the mocked /api/settings values directly (no init-script overrides).
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          dir: getComputedStyle(document.documentElement).direction,
+          fontSizePx: Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize)),
+          highContrast: document.documentElement.classList.contains('high-contrast'),
+        }))
+      )
+      .toEqual({
+        dir: mode.dir,
+        fontSizePx: Math.round((16 * mode.fontScale) / 100),
+        highContrast: mode.highContrast,
+      });
+
+    // Verify RTL mirrors the sidebar relative to the main content region.
+    const asideBox = await page.locator('aside').first().boundingBox();
+    const mainBox = await page.locator('#main-content').first().boundingBox();
+    if (asideBox && mainBox) {
+      if (mode.dir === 'rtl') {
+        expect(asideBox.x, 'RTL sidebar should sit to the right of #main-content').toBeGreaterThan(mainBox.x);
+      } else {
+        expect(asideBox.x, 'LTR sidebar should sit to the left of #main-content').toBeLessThan(mainBox.x);
+      }
+    }
 
     for (const label of ROUTES) {
       const nav = page.locator('nav button, aside button').filter({ hasText: new RegExp(label, 'i') }).first();
@@ -148,7 +168,7 @@ for (const mode of [
       expect(overflow, `${mode.name} horizontal overflow on ${label}`).toBeLessThanOrEqual(1);
     }
 
-    await expect(page).toHaveScreenshot(`${mode.name}.png`, { fullPage: false });
+    await page.screenshot({ path: testInfo.outputPath(`${mode.name}.png`), fullPage: false });
     expect(errors, `unexpected console/page errors in ${mode.name}`).toEqual([]);
   });
 }

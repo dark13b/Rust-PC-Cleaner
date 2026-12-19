@@ -174,3 +174,10 @@ jobs:
       - run: npm install --no-save @playwright/test
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test e2e/rtl-visual.spec.ts
+      - name: Upload Playwright RTL & visual screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-rtl-screenshots
+          path: dashboard/test-results
+          if-no-files-found: warn

@@ -36,6 +36,7 @@ pub(super) struct CompressUndoRequest {
 }
 
 pub(super) async fn api_cleaners_scan(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<CleanersScanQuery>,
 ) -> (StatusCode, Json<Value>) {
     let opts = crate::cleaners::CleanerOptions {
@@ -43,9 +44,11 @@ pub(super) async fn api_cleaners_scan(
         scan_roots: Vec::new(),
     };
     let cat = query.category;
-    let report =
-        tokio::task::spawn_blocking(move || crate::cleaners::scan_cleaners(cat.as_deref(), &opts))
-            .await;
+    let data_dir = state.data_dir.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        crate::cleaners::scan_cleaners_with_data_dir(cat.as_deref(), &opts, Some(&data_dir))
+    })
+    .await;
     match report {
         Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
         Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),

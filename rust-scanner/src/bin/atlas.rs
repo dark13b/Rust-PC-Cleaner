@@ -542,14 +542,15 @@ fn main() {
         std::process::exit(2);
     }) {
         let owner_sid = match parse_flag_value(&args, "--owner-sid") {
-            Ok(Some(sid)) => sid,
-            Ok(None) => match atlas_scanner::platform::ipc_dacl::current_user_sid_string() {
-                Ok(sid) => sid,
-                Err(e) => {
-                    eprintln!("Failed to resolve --owner-sid: {e}");
-                    std::process::exit(1);
-                }
-            },
+            Ok(Some(sid)) if sid.starts_with("S-1-") => sid,
+            Ok(Some(sid)) => {
+                eprintln!("Error: --owner-sid must be a valid Windows SID starting with 'S-1-' (got '{sid}')");
+                std::process::exit(2);
+            }
+            Ok(None) => {
+                eprintln!("Error: --mft-helper-pipe requires explicit --owner-sid <S-1-...>");
+                std::process::exit(2);
+            }
             Err(e) => {
                 eprintln!("Error: {e}");
                 std::process::exit(2);

@@ -1915,7 +1915,10 @@ pub fn scan_builtin_pack(pack_src: &str, opts: &CleanerOptions) -> CleanerScanRe
 }
 
 pub fn scan_community_rules(opts: &CleanerOptions) -> Vec<CleanerScanReport> {
-    scan_community_rules_with_data_dir(opts, &resolve_data_dir_path(false))
+    scan_community_rules_with_data_dir(
+        opts,
+        &resolve_data_dir_path(crate::paths::is_portable_mode()),
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

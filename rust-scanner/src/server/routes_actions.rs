@@ -755,6 +755,9 @@ pub(super) async fn api_put_settings(
                     .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
             );
             log_security_event("danger_mode_unlock", "ok", None);
+        } else if existing.danger_mode_enabled && next_settings.danger_mode_enabled {
+            // Never let a subsequent PUT /api/settings extend or clear the active TTL.
+            next_settings.danger_mode_expires_at_unix = existing.danger_mode_expires_at_unix;
         } else if !next_settings.danger_mode_enabled {
             next_settings.danger_mode_expires_at_unix = None;
         }

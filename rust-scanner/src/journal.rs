@@ -737,6 +737,31 @@ pub fn repair_journal(data_dir: &Path) -> Result<RepairReport, String> {
             .sync_data()
             .map_err(|e| format!("failed to sync quarantine file: {e}"))?;
 
+        // Re-chain salvaged entries that carried hash-chain fields so `journal verify` passes
+        // cleanly after quarantining corrupted middle lines (#98 + #101).
+        let mut expected_prev: Option<String> = None;
+        for (line, entry) in salvaged_lines.iter_mut().zip(salvaged_entries.iter_mut()) {
+            if entry.prev_hash.is_some() || entry.entry_hash.is_some() {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(obj) = val.as_object_mut() {
+                        let prev = expected_prev
+                            .clone()
+                            .unwrap_or_else(|| JOURNAL_GENESIS_HASH.to_string());
+                        let canonical = canonical_fields_json(obj);
+                        let new_hash = compute_entry_hash(&prev, &canonical);
+                        obj.insert("prev_hash".to_string(), serde_json::json!(&prev));
+                        obj.insert("entry_hash".to_string(), serde_json::json!(&new_hash));
+                        if let Ok(serialized) = serde_json::to_string(&val) {
+                            *line = serialized;
+                            entry.prev_hash = Some(prev);
+                            entry.entry_hash = Some(new_hash.clone());
+                            expected_prev = Some(new_hash);
+                        }
+                    }
+                }
+            }
+        }
+
         let tmp = data_dir.join(format!(
             ".journal_repair_{}_{}.tmp",
             std::process::id(),
@@ -2063,6 +2088,50 @@ mod chain_and_sqlite_tests {
         let hist = read_history(&dir, Some(10));
         assert_eq!(hist.total_sessions, 1);
         assert_eq!(hist.sessions[0].total_items, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_rechains_salvaged_hashed_entries_after_quarantining_corrupt_middle_line() {
+        let dir = temp_dir("repair_rechain");
+        append_record(
+            &dir,
+            &sample_rec("c1", "s1", "2026-01-01T01:00:00.000Z", r"C:\Temp\c1.txt"),
+        )
+        .unwrap();
+        append_record(
+            &dir,
+            &sample_rec("c2", "s1", "2026-01-01T02:00:00.000Z", r"C:\Temp\c2.txt"),
+        )
+        .unwrap();
+        append_record(
+            &dir,
+            &sample_rec("c3", "s1", "2026-01-01T03:00:00.000Z", r"C:\Temp\c3.txt"),
+        )
+        .unwrap();
+
+        // Corrupt line 2 in the middle of the hash chain.
+        let jpath = journal_path(&dir);
+        let orig = fs::read_to_string(&jpath).unwrap();
+        let lines: Vec<&str> = orig.lines().collect();
+        fs::write(
+            &jpath,
+            format!("{}\n{{corrupt json\n{}\n", lines[0], lines[2]),
+        )
+        .unwrap();
+
+        let rep = repair_journal(&dir).unwrap();
+        assert_eq!(rep.salvaged_count, 2);
+        assert_eq!(rep.quarantined_count, 1);
+
+        let check = verify_journal_chain(&dir);
+        assert!(
+            check.ok,
+            "repaired hash chain must verify cleanly: {:?}",
+            check.error
+        );
+        assert_eq!(check.verified_count, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

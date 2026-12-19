@@ -329,8 +329,21 @@ pub fn scan_cleaners(
     category: Option<&str>,
     opts: &CleanerOptions,
 ) -> Result<AllCleanersReport, String> {
+    scan_cleaners_with_data_dir(category, opts, None)
+}
+
+/// Runs one or all cleaners using `data_dir` for community rule-pack discovery and trust lookup.
+pub fn scan_cleaners_with_data_dir(
+    category: Option<&str>,
+    opts: &CleanerOptions,
+    data_dir: Option<&Path>,
+) -> Result<AllCleanersReport, String> {
     let cat = category.unwrap_or("all").trim().to_lowercase();
     let mut reports = Vec::new();
+    let scan_community = |opts: &CleanerOptions| match data_dir {
+        Some(dir) => rules_engine::scan_community_rules_with_data_dir(opts, dir),
+        None => rules_engine::scan_community_rules(opts),
+    };
 
     match cat.as_str() {
         "pro_apps" | "pro-apps" => {
@@ -411,7 +424,7 @@ pub fn scan_cleaners(
             reports.push(perceptual::scan_perceptual_similar(opts));
         }
         "rules" | "community_rules" => {
-            reports.extend(rules_engine::scan_community_rules(opts));
+            reports.extend(scan_community(opts));
         }
         "all" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
@@ -444,7 +457,7 @@ pub fn scan_cleaners(
                 rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
                 opts,
             ));
-            reports.extend(rules_engine::scan_community_rules(opts));
+            reports.extend(scan_community(opts));
             if !opts.scan_roots.is_empty() {
                 reports.push(hygiene::scan_hygiene(opts));
                 reports.push(hygiene::scan_zero_byte_files(opts));
@@ -485,7 +498,7 @@ pub fn build_cleaner_plan(
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
 ) -> Result<(StoredPlan, Value), String> {
-    let report = scan_cleaners(category, opts)?;
+    let report = scan_cleaners_with_data_dir(category, opts, data_dir)?;
     let plan_id = generate_plan_id();
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
 

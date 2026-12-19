@@ -305,6 +305,7 @@ impl AtlasDesktopApp {
         let focus_handle = cx.focus_handle();
         let data_dir = config.data_dir.clone();
         let server_url = config.server_url.clone();
+        let ipc_pipe = config.ipc_pipe.clone();
         let focus_path_boot = config.focus_path.clone();
 
         cx.spawn(async move |this, cx| {
@@ -312,7 +313,8 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
                         let ctx_menu = get_context_menu_status();
                         (snap, diff, ctx_menu)
@@ -1417,6 +1419,7 @@ impl AtlasDesktopApp {
         self.busy_label = Some("Refreshing ATLAS data...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
+        let ipc_pipe = self.config.ipc_pipe.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1424,7 +1427,8 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
                         (snap, diff)
                     }))
@@ -1461,6 +1465,7 @@ impl AtlasDesktopApp {
         self.scan_live_log = Some("Indexing local volumes...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
+        let ipc_pipe = self.config.ipc_pipe.clone();
         let cancel = self.scan_cancel_flag.clone();
         let baseline = self.what_grew_baseline;
         let log_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1500,7 +1505,8 @@ impl AtlasDesktopApp {
                                 *guard = Some(line);
                             }
                         });
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, baseline);
                         (res, snap, diff)
                     }));
@@ -1544,6 +1550,7 @@ impl AtlasDesktopApp {
         self.scan_live_log = Some(format!("Scanning {cat} datasets...").into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
+        let ipc_pipe = self.config.ipc_pipe.clone();
         let cancel = self.scan_cancel_flag.clone();
         let log_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let done_flag = Arc::new(AtomicBool::new(false));
@@ -1582,7 +1589,8 @@ impl AtlasDesktopApp {
                                 *guard = Some(line);
                             }
                         });
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         (res, snap)
                     }));
                     done_flag.store(true, Ordering::Relaxed);
@@ -2205,6 +2213,7 @@ impl AtlasDesktopApp {
         self.busy_label = Some("Moving approved items to Recycle Bin...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
+        let ipc_pipe = self.config.ipc_pipe.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -2213,7 +2222,8 @@ impl AtlasDesktopApp {
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
                         let res = execute_recycle_preview_with_report(&data_dir, &preview);
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         (res, snap)
                     }))
                 })
@@ -2349,6 +2359,7 @@ impl AtlasDesktopApp {
         self.busy_label = Some("Restoring files from Recycle Bin...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
+        let ipc_pipe = self.config.ipc_pipe.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -2363,7 +2374,8 @@ impl AtlasDesktopApp {
                         } else {
                             Err("No restorable items selected.".to_string())
                         };
-                        let snap = load_snapshot(&data_dir, server_url.as_deref());
+                        let snap =
+                            load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         (res, snap)
                     }))
                 })

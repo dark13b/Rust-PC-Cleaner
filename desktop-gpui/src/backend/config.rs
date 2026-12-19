@@ -12,7 +12,6 @@ use std::time::Duration;
 pub struct LaunchConfig {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
-    #[allow(dead_code)]
     pub ipc_pipe: Option<String>,
     pub focus_path: Option<String>,
 }
@@ -161,7 +160,6 @@ pub fn probe_loopback_health(server_url: Option<&str>) -> bool {
 }
 
 /// Probes `/api/health` over a local Windows Named Pipe (`#96`, zero TCP sockets).
-#[allow(dead_code)]
 pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
     let Some(raw) = ipc_pipe else {
         return false;
@@ -206,12 +204,11 @@ pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
 }
 
 /// Prefers Named Pipe zero-TCP IPC when configured, falling back to loopback HTTP health check.
-#[allow(dead_code)]
-pub fn probe_backend_health(config: &LaunchConfig) -> bool {
-    if config.ipc_pipe.is_some() {
-        return probe_ipc_pipe_health(config.ipc_pipe.as_deref());
+pub fn probe_backend_health(server_url: Option<&str>, ipc_pipe: Option<&str>) -> bool {
+    if ipc_pipe.is_some() {
+        return probe_ipc_pipe_health(ipc_pipe);
     }
-    probe_loopback_health(config.server_url.as_deref())
+    probe_loopback_health(server_url)
 }
 
 #[cfg(test)]
@@ -353,7 +350,7 @@ mod tests {
             }
         });
 
-        assert!(probe_ipc_pipe_health(Some(&pipe_name)));
+        assert!(probe_backend_health(None, Some(&pipe_name)));
         server.join().expect("pipe server thread panicked");
     }
 

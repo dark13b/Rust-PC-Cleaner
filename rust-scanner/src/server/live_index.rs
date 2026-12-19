@@ -755,7 +755,7 @@ pub fn spawn_usn_delta_producer(state: Arc<AppState>) -> Option<tokio::task::Joi
         state.volume_snapshots.worker_status_set("disabled");
         return None;
     }
-    if !mft::is_elevated() {
+    if !mft::is_elevated() && mft::get_mft_helper_pipe().is_none() {
         if std::env::var("ATLAS_SCOPED_WATCH").is_ok_and(|value| value == "0") {
             state
                 .volume_snapshots

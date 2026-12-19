@@ -472,8 +472,9 @@ impl SafetyPolicy {
         validate_policy_fields(&settings)?;
         let mut settings = settings.sanitize();
         if settings.danger_mode_enabled {
-            if let Some(exp) = settings.danger_mode_expires_at_unix {
-                if now_unix >= exp {
+            match settings.danger_mode_expires_at_unix {
+                Some(exp) if now_unix < exp => {}
+                _ => {
                     settings.danger_mode_enabled = false;
                     settings.danger_mode_expires_at_unix = None;
                 }
@@ -854,6 +855,17 @@ mod tests {
             .expect("load after expiry");
         assert!(!expired.settings.danger_mode_enabled);
         assert_eq!(expired.settings.danger_mode_expires_at_unix, None);
+
+        // Missing expiry must fail closed.
+        let missing_exp = AtlasSettings {
+            danger_mode_enabled: true,
+            danger_mode_expires_at_unix: None,
+            ..AtlasSettings::default()
+        };
+        save_settings(&dir, &missing_exp).expect("save missing expiry");
+        let fail_closed = SafetyPolicy::load_at(&dir, base_ts).expect("load missing expiry");
+        assert!(!fail_closed.settings.danger_mode_enabled);
+        assert_eq!(fail_closed.settings.danger_mode_expires_at_unix, None);
 
         // Portable policy export must never include danger_mode_expires_at_unix.
         let exported = export_portable_policy(&dir).expect("export policy");
