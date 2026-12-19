@@ -1118,7 +1118,7 @@ function AtlasShell() {
 
             {/* Global Search (Advanced Mode) */}
             {isAdvanced && (
-              <div className="relative flex-1 max-w-md hidden md:block">
+              <div className="relative flex-1 min-w-0 max-w-md hidden md:block">
                 <Search className="h-4 w-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
                   type="search"
@@ -1154,7 +1154,7 @@ function AtlasShell() {
             )}
 
             {/* Right controls */}
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
               <PageExportMenu
                 page={page}
                 title={currentHeading}

@@ -41,12 +41,12 @@ export function BentoCard({
     >
       <div className="relative z-10">
         {(title || action) && (
-          <div className="mb-4 flex items-start justify-between gap-3">
-            <div>
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
               {title && <h3 className="text-[15px] font-semibold tracking-tight text-slate-900">{title}</h3>}
               {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
             </div>
-            {action && <div className="shrink-0">{action}</div>}
+            {action && <div className="shrink-0 max-w-full">{action}</div>}
           </div>
         )}
         {children}
@@ -105,7 +105,7 @@ export function ChartTableToggle({
     <div
       role="group"
       aria-label={t('a11y.chartFallbackToggle')}
-      className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px]"
+      className="inline-flex flex-wrap items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px] max-w-full"
     >
       <button
         type="button"
