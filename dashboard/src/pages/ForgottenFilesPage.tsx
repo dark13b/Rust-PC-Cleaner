@@ -7,6 +7,9 @@ import {
   Badge, BentoCard, ChartTableToggle, FreshnessBar, PathActions,
   getChartPalette, severityTone,
 } from '../components/UiPrimitives';
+import { SupersededInstallersCard } from '../components/Phase3ScanPanels';
+import { ColdArchivePanel } from '../components/Phase3ActionPanels';
+import { useVirtualRows } from '../components/VirtualList';
 
 export function ForgottenFilesPage({
   bundle,
@@ -14,6 +17,7 @@ export function ForgottenFilesPage({
   onToggleFavorite,
   onInspectPath,
   onRequestRecycle,
+  onToast,
   settings,
 }: CommonProps) {
   const { t } = useI18n();
@@ -27,6 +31,8 @@ export function ForgottenFilesPage({
     count: v.count || 0,
   }));
 
+  const forgottenFiles = fg.large_forgotten_files || [];
+  const v = useVirtualRows({ count: forgottenFiles.length, rowHeight: 54 });
   return (
     <div className="space-y-5">
       <FreshnessBar timestamp={fg.generated_at} note={t('forgotten.freshnessNote')} />
@@ -72,8 +78,8 @@ export function ForgottenFilesPage({
       </BentoCard>
 
       <BentoCard title={t('forgotten.inactiveTitle')} subtitle={t('forgotten.inactiveSub')}>
-        <div className="overflow-x-auto">
-          <table className="w-full text-start text-xs">
+        <div ref={v.containerRef} onScroll={v.onScroll} className="overflow-x-auto max-h-[600px] overflow-y-auto">
+          <table aria-rowcount={forgottenFiles.length} className="w-full text-start text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3">{t('common.file')}</th>
@@ -84,9 +90,13 @@ export function ForgottenFilesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(fg.large_forgotten_files || []).slice(0, 80).map((f: any) => (
+              {v.topSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.topSpacer, padding: 0 }} /></tr>}
+              {v.visibleIndices.map((idx) => {
+                const f = forgottenFiles[idx];
+                return (
                 <tr
                   key={f.path}
+                  aria-rowindex={idx + 1}
                   data-atlas-row=""
                   tabIndex={0}
                   aria-label={`${t('common.liveInspect')}: ${f.name}`}
@@ -128,11 +138,18 @@ export function ForgottenFilesPage({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
+              {v.bottomSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.bottomSpacer, padding: 0 }} /></tr>}
             </tbody>
           </table>
         </div>
       </BentoCard>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <ColdArchivePanel onToast={onToast} />
+        <SupersededInstallersCard onRequestRecycle={onRequestRecycle} />
+      </div>
     </div>
   );
 }

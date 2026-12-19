@@ -21,6 +21,9 @@ import {
   OrganizerFileInput, OrganizerMode, buildOrganizerMovePlan,
   buildSafeOrganizerScript, isSafeOrganizerFolderName,
 } from '../utils/organizerPlan';
+import { ComponentStoreCard, InstallerAuditCard } from '../components/Phase3ScanPanels';
+import { GameCompressPanel } from '../components/Phase3ActionPanels';
+import { VirtualList } from '../components/VirtualList';
 
 interface CleanersPageProps {
   bundle: AtlasBundle;
@@ -28,7 +31,7 @@ interface CleanersPageProps {
   onToast?: (msg: string, variant?: ToastVariant) => void;
 }
 
-type CleanerTab = 'cleaners' | 'compress' | 'organizer';
+type CleanerTab = 'cleaners' | 'compress' | 'games' | 'organizer';
 
 interface CleanerExecLogEntry {
   id?: string;
@@ -211,6 +214,19 @@ export function CleanersPanel({
     () => selectedItems.reduce((acc, it) => acc + (it.size_bytes || 0), 0),
     [selectedItems]
   );
+
+  const applyCleanupProfile = (preset: 'quick_safe' | 'dev_cache' | 'deep_review') => {
+    const next = new Set<string>();
+    for (const it of executableItems) {
+      const text = `${it.cleaner} ${it.subcategory} ${it.label} ${it.path}`.toLowerCase();
+      if (preset === 'quick_safe' && it.risk === 'safe') next.add(it.id);
+      else if (preset === 'dev_cache' && /(cache|npm|pip|cargo|node|gradle|maven|docker|temp|build|target)/.test(text)) next.add(it.id);
+      else if (preset === 'deep_review' && (it.risk === 'safe' || it.risk === 'moderate')) next.add(it.id);
+    }
+    setSelectedIds(next);
+    setPlan(null);
+    onToast?.(t('p3.profileAppliedToast', { count: next.size }), 'success');
+  };
 
   const buildPlan = async () => {
     if (selectedItems.length === 0) return;
@@ -462,6 +478,26 @@ export function CleanersPanel({
           </div>
         ) : (
           <div className="space-y-4">
+            {/* #149 Saved Cleanup Profiles (always dry-run first) */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs min-w-0">
+              <span className="font-semibold text-slate-600">{t('p3.profilesLabel')}</span>
+              {([
+                { id: 'quick_safe', label: t('p3.profileQuickSafe') },
+                { id: 'dev_cache', label: t('p3.profileDevCache') },
+                { id: 'deep_review', label: t('p3.profileDeepReview') },
+              ] as const).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyCleanupProfile(p.id)}
+                  className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+                >
+                  {p.label}
+                </button>
+              ))}
+              <span className="text-[10px] text-slate-500">{t('p3.profilesDryRunNote')}</span>
+            </div>
+
             {/* Summary Strip */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-50 border border-slate-100 p-3 text-xs">
               <div className="flex flex-wrap items-center gap-3">
@@ -622,7 +658,8 @@ export function CleanersPanel({
                       </span>
                     </div>
                     <div className="space-y-1.5">
-                      {visibleItems.map((it) => {
+                      {(() => {
+                        const renderCleanerRow = (it: CleanerItem) => {
                         const isExecutable = isExecutableCleanerItem(it);
                         const isGuidedCli = isGuidedCliCleanerItem(it) || (!isExecutable && !!it.command_preview && !it.blocked_reason);
 
@@ -755,7 +792,19 @@ export function CleanersPanel({
                             </span>
                           </label>
                         );
-                      })}
+                        };
+                        return visibleItems.length > 80 ? (
+                          <VirtualList
+                            items={visibleItems}
+                            rowHeight={76}
+                            ariaLabel={cat.cleaner}
+                            getKey={(it) => it.id}
+                            renderRow={renderCleanerRow}
+                          />
+                        ) : (
+                          visibleItems.map(renderCleanerRow)
+                        );
+                      })()}
                     </div>
                   </div>
                 );
@@ -1166,7 +1215,42 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string,
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<OrganizerFileInput[]>([]);
   const [existingDestPaths, setExistingDestPaths] = useState<string[]>([]);
+  const [execBusy, setExecBusy] = useState(false);
+  const [execMsg, setExecMsg] = useState<string | null>(null);
   const keywordFolderValid = isSafeOrganizerFolderName(keywordFolder);
+
+  const executeNativeOrganizer = async () => {
+    if (!inspectedDir || (mode !== 'category' && mode !== 'date') || execBusy) return;
+    setExecBusy(true); setError(null); setExecMsg(null);
+    try {
+      const planRes = await apiFetch('/api/organizer/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ root: inspectedDir, mode }),
+      });
+      const planData = await planRes.json().catch(() => ({}));
+      if (!planRes.ok || planData.error) throw new Error(planData.error || `HTTP ${planRes.status}`);
+      const eligibleIds = (planData.moves || []).filter((m: any) => !m.blocked_reason).map((m: any) => m.id);
+      if (eligibleIds.length === 0) {
+        setExecMsg(t('p3.organizerNoMoves'));
+        return;
+      }
+      const execRes = await apiFetch('/api/organizer/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan_id: planData.plan_id, item_ids: eligibleIds, confirmed: true }),
+      });
+      const execData = await execRes.json().catch(() => ({}));
+      if (!execRes.ok || execData.error) throw new Error(execData.error || `HTTP ${execRes.status}`);
+      const msg = t('p3.organizerDone', { count: eligibleIds.length });
+      setExecMsg(msg);
+      onToast?.(msg, 'success');
+    } catch (e: any) {
+      setError(e?.message || t('p3.unavailable'));
+    } finally {
+      setExecBusy(false);
+    }
+  };
 
   const inspectFolder = async (dirPath: string) => {
     const trimmed = dirPath.trim();
@@ -1365,13 +1449,25 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string,
                 <button
                   type="button"
                   onClick={exportMoveScript}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('organizer.exportScriptBtn', { count: plannedMoves.length })}
                 </button>
+                {(mode === 'category' || mode === 'date') && (
+                  <button
+                    type="button"
+                    disabled={execBusy}
+                    onClick={executeNativeOrganizer}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    {execBusy ? t('cleaners.movingBtn') : t('p3.organizerExecBtn')}
+                  </button>
+                )}
               </div>
             </div>
+            {execMsg && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">{execMsg}</div>}
 
             <div className="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-200">
               <table className="w-full text-start text-xs">
@@ -1418,11 +1514,12 @@ export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersP
 
   return (
     <div className="space-y-4">
-      <div role="tablist" aria-label={t('cleaners.tablistAria')} className="flex flex-wrap gap-2">
+      <div role="tablist" aria-label={t('cleaners.tablistAria')} className="flex flex-wrap gap-2 min-w-0">
         {(
           [
             { id: 'cleaners', label: t('cleaners.tabCleaners'), icon: Sparkles },
             { id: 'compress', label: t('cleaners.tabCompress'), icon: Archive },
+            { id: 'games', label: t('p3.tabGames'), icon: Play },
             { id: 'organizer', label: t('cleaners.tabOrganizer'), icon: FolderSync },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
@@ -1447,10 +1544,15 @@ export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersP
       {tab === 'cleaners' && (
         <div className="space-y-4">
           <CleanersPanel onRefreshBundle={onRefreshBundle} onToast={onToast} />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <InstallerAuditCard />
+            <ComponentStoreCard />
+          </div>
           <RulePackTrustSection onChanged={onRefreshBundle} onToast={onToast} />
         </div>
       )}
       {tab === 'compress' && <FolderCompressionPanel onToast={onToast} />}
+      {tab === 'games' && <GameCompressPanel onToast={onToast} />}
       {tab === 'organizer' && <SmartFolderOrganizerPanel onToast={onToast} />}
     </div>
   );

@@ -825,7 +825,11 @@ pub fn read_all_records(data_dir: &Path) -> Vec<JournalRecord> {
 fn is_recycle_action_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "recycle_file" | "recycle_dir" | "recycle_duplicate" | "run_cache_clean_item"
+        "recycle_file"
+            | "recycle_dir"
+            | "recycle_duplicate"
+            | "run_cache_clean_item"
+            | "organize_move"
     )
 }
 
@@ -1483,8 +1487,17 @@ pub fn restore_items(
         return Err("No restorable recycled items found for the requested selection".to_string());
     }
 
-    let _com = ComGuard::init()?;
-    let entries = enumerate_recycle_bin_entries()?;
+    let has_recycle_targets = targets.iter().any(|r| r.action_kind != "organize_move");
+    let _com = if has_recycle_targets {
+        Some(ComGuard::init()?)
+    } else {
+        None
+    };
+    let entries = if has_recycle_targets {
+        enumerate_recycle_bin_entries()?
+    } else {
+        Vec::new()
+    };
     let mut claimed: HashSet<usize> = HashSet::new();
 
     let restore_session_id = new_session_id();
@@ -1493,6 +1506,102 @@ pub fn restore_items(
     let mut failed_count = 0usize;
 
     for rec in &targets {
+        if rec.action_kind == "organize_move" {
+            let Some(ref moved_to_str) = rec.restored_path else {
+                failed_count += 1;
+                results.push(RestoreItemResult {
+                    item_id: rec.item_id.clone(),
+                    original_path: rec.original_path.clone(),
+                    restored_path: None,
+                    renamed_on_conflict: false,
+                    ok: false,
+                    error: Some(
+                        "Missing moved destination path in organize_move record".to_string(),
+                    ),
+                });
+                continue;
+            };
+            let (dest_path, _new_name, renamed) =
+                match resolve_non_overwriting_path(Path::new(&rec.original_path)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed_count += 1;
+                        results.push(RestoreItemResult {
+                            item_id: rec.item_id.clone(),
+                            original_path: rec.original_path.clone(),
+                            restored_path: None,
+                            renamed_on_conflict: false,
+                            ok: false,
+                            error: Some(e),
+                        });
+                        continue;
+                    }
+                };
+            let dest_str = dest_path.to_string_lossy().to_string();
+            let src_moved = PathBuf::from(moved_to_str);
+            let outcome =
+                crate::action::organizer_exec::move_file_no_overwrite(&src_moved, &dest_path);
+            match outcome {
+                Ok(()) => {
+                    let _ = append_record(
+                        data_dir,
+                        &JournalRecord {
+                            item_id: new_item_id(),
+                            session_id: restore_session_id.clone(),
+                            timestamp: now_rfc3339(),
+                            action_kind: "restore".to_string(),
+                            original_path: rec.original_path.clone(),
+                            size: rec.size,
+                            mtime: rec.mtime,
+                            plan_id: rec.plan_id.clone(),
+                            result: "ok".to_string(),
+                            error: None,
+                            restored_path: Some(dest_str.clone()),
+                            restored_item_id: Some(rec.item_id.clone()),
+                        },
+                    );
+                    restored_count += 1;
+                    results.push(RestoreItemResult {
+                        item_id: rec.item_id.clone(),
+                        original_path: rec.original_path.clone(),
+                        restored_path: Some(dest_str),
+                        renamed_on_conflict: renamed,
+                        ok: true,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    let _ = append_record(
+                        data_dir,
+                        &JournalRecord {
+                            item_id: new_item_id(),
+                            session_id: restore_session_id.clone(),
+                            timestamp: now_rfc3339(),
+                            action_kind: "restore".to_string(),
+                            original_path: rec.original_path.clone(),
+                            size: rec.size,
+                            mtime: rec.mtime,
+                            plan_id: rec.plan_id.clone(),
+                            result: "error".to_string(),
+                            error: Some(e.clone()),
+                            restored_path: None,
+                            restored_item_id: Some(rec.item_id.clone()),
+                        },
+                    );
+                    results.push(RestoreItemResult {
+                        item_id: rec.item_id.clone(),
+                        original_path: rec.original_path.clone(),
+                        restored_path: None,
+                        renamed_on_conflict: renamed,
+                        ok: false,
+                        error: Some(e),
+                    });
+                }
+            }
+            continue;
+        }
+
         let Some(entry_idx) = find_matching_entry_index(&entries, &claimed, rec) else {
             failed_count += 1;
             let err_msg =

@@ -525,6 +525,137 @@ fn uncertain_file_still_matches_intent(intent: &serde_json::Value, target_path: 
     live_vol == expected_vol && live_index == expected_index
 }
 
+/// Read-only view of an active path-scoped receipt or unresolved operation record (#151).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveReceiptView {
+    pub operation_id: String,
+    pub plan_id: String,
+    pub operation_kind: String,
+    pub state: String,
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn metadata_rfc3339(meta: &fs::Metadata, created: bool) -> String {
+    let st = if created {
+        meta.created().or_else(|_| meta.modified())
+    } else {
+        meta.modified()
+    };
+    st.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| chrono::DateTime::<chrono::Utc>::from_timestamp(d.as_secs() as i64, 0))
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
+/// Lists active path-scoped receipts under `<data_dir>/operation-receipts/active/` plus any
+/// unresolved (`in_flight` / `uncertain`) records under `<data_dir>/operation-results/`.
+pub fn list_active_receipts(data_dir: &Path) -> Vec<ActiveReceiptView> {
+    let mut out = Vec::new();
+    let active_dir = data_dir.join("operation-receipts").join("active");
+    if let Ok(rd) = fs::read_dir(&active_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let op_id = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let meta = fs::metadata(&path).ok();
+            let started_at = meta
+                .as_ref()
+                .map(|m| metadata_rfc3339(m, true))
+                .unwrap_or_default();
+            let updated_at = meta
+                .as_ref()
+                .map(|m| metadata_rfc3339(m, false))
+                .unwrap_or_default();
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+            let intent = lines
+                .next()
+                .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+            let last = lines
+                .next_back()
+                .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+            let operation_kind = intent
+                .as_ref()
+                .and_then(|v| v["operation"].as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let state = last
+                .as_ref()
+                .and_then(|v| v["state"].as_str())
+                .unwrap_or("in_flight")
+                .to_string();
+            let error = last
+                .as_ref()
+                .and_then(|v| v["error"].as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    intent
+                        .as_ref()
+                        .and_then(|v| v["path"].as_str())
+                        .map(|p| format!("Active receipt for {p}"))
+                });
+            out.push(ActiveReceiptView {
+                operation_id: op_id.clone(),
+                plan_id: op_id,
+                operation_kind,
+                state,
+                started_at,
+                updated_at,
+                error,
+            });
+        }
+    }
+
+    let results_dir = operation_results_dir(data_dir);
+    if let Ok(rd) = fs::read_dir(&results_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(rec) = serde_json::from_str::<OperationRecord>(&raw) {
+                    if matches!(
+                        rec.state,
+                        OperationState::InFlight | OperationState::Uncertain
+                    ) {
+                        let state = if rec.state == OperationState::InFlight {
+                            "in_flight"
+                        } else {
+                            "uncertain"
+                        };
+                        out.push(ActiveReceiptView {
+                            operation_id: rec.operation_id,
+                            plan_id: rec.plan_id,
+                            operation_kind: rec.operation_kind,
+                            state: state.to_string(),
+                            started_at: rec.started_at,
+                            updated_at: rec.updated_at,
+                            error: rec.error,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.operation_id.cmp(&b.operation_id))
+    });
+    out
+}
+
 /// Reconciles active receipts that were recorded as `uncertain` or `aborted_clean` when the
 /// underlying non-directory file is demonstrably still identical on disk (for `recycle`/`permanent_delete`)
 /// or already recorded as completed/aborted_clean, archiving resolved receipts so paths are not wedged.

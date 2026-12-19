@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HorizontalBarChart, SquarifiedTreemap } from '../components/Charts';
+import { HorizontalBarChart, IcicleChart, SquarifiedTreemap, SunburstChart } from '../components/Charts';
 import {
   FolderTree, ChevronRight, ArrowLeft, Download, Trash2, Eye,
   Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2, X,
@@ -14,6 +14,9 @@ import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
+import {
+  ExternalVolumesCard, ReparseTopologyCard, SpaceOverheadCard, TimeTravelDiffPanel,
+} from '../components/Phase3ScanPanels';
 import { exportAuditReport } from '../utils/exportReport';
 import { StreamConnectionState, subscribeStorageStream } from '../utils/storageStream';
 
@@ -77,7 +80,7 @@ export function DiskMapPage({
   const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
   const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
   const [showFilterExport, setShowFilterExport] = useState(false);
-  const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
+  const [treemapView, setTreemapView] = useState<'treemap' | 'sunburst' | 'icicle' | 'table'>('treemap');
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
   const [refreshRevision, setRefreshRevision] = useState(0);
@@ -486,7 +489,24 @@ export function DiskMapPage({
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               </span>
             )}
-            <ChartTableToggle mode={treemapView} onChange={setTreemapView} />
+            <div role="group" aria-label={t('p3.vizModeAria')} className="inline-flex flex-wrap items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px] max-w-full min-w-0">
+              {([
+                { id: 'treemap', label: t('p3.vizTreemap') },
+                { id: 'sunburst', label: t('p3.vizSunburst') },
+                { id: 'icicle', label: t('p3.vizIcicle') },
+                { id: 'table', label: t('a11y.viewTable') },
+              ] as const).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={treemapView === m.id}
+                  onClick={() => setTreemapView(m.id)}
+                  className={`rounded-lg px-2 py-1 font-medium cursor-pointer ${treemapView === m.id ? 'bg-blue-600 text-white' : 'text-slate-600 hover:text-slate-900'}`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
             {trail.length > 0 ? (
               <button
                 type="button"
@@ -573,7 +593,7 @@ export function DiskMapPage({
           ))}
         </nav>
 
-        {treemapView === 'chart' ? (
+        {treemapView === 'treemap' ? (
           <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('storage.treemapTitle')}>
             <SquarifiedTreemap
               data={treemapData}
@@ -583,6 +603,14 @@ export function DiskMapPage({
                 void drillIntoNode(node);
               }}
             />
+          </div>
+        ) : treemapView === 'sunburst' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizSunburst')}>
+            <SunburstChart data={treemapData} colors={palette} onTileClick={(node: any) => { void drillIntoNode(node); }} />
+          </div>
+        ) : treemapView === 'icicle' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizIcicle')}>
+            <IcicleChart data={treemapData} colors={palette} onTileClick={(node: any) => { void drillIntoNode(node); }} />
           </div>
         ) : (
           <div className="overflow-x-auto max-h-72 overflow-y-auto">
@@ -780,6 +808,14 @@ export function DiskMapPage({
           </div>
         </BentoCard>
       </div>
+
+      {/* Phase 3 Storage Diagnostics (#103, #106, #109, #110) */}
+      <TimeTravelDiffPanel onInspectPath={onInspectPath} />
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <SpaceOverheadCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />
+        <ReparseTopologyCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />
+      </div>
+      <ExternalVolumesCard />
     </div>
   );
 }

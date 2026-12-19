@@ -1130,7 +1130,12 @@ function AtlasShell() {
                 />
                 {search.trim() && (
                   <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
-                    <GlobalFileSearch query={search} fallbackFiles={bundle?.storage?.largest_files || []} />
+                    <GlobalFileSearch
+                      query={search}
+                      fallbackFiles={bundle?.storage?.largest_files || []}
+                      onInspectPath={(p) => { setSearch(''); setInspectPath(p); }}
+                      onRequestRecycle={(paths) => { setSearch(''); setRecycleRequest({ paths, duplicateOnly: false }); }}
+                    />
                     {searchResults.map((h, i) => (
                       <button
                         type="button"

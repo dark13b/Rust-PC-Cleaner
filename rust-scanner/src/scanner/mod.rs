@@ -1,8 +1,14 @@
+pub mod archive_peek;
 mod bench;
 mod classify;
+pub mod cloud_audit;
 mod duplicates;
 mod folder_dups;
-mod fs_meta;
+pub mod forensics;
+pub mod fs_meta;
+pub mod hash_cache;
+pub mod readonly_volume;
+pub mod reparse_topology;
 mod walk;
 
 #[cfg(test)]

@@ -199,3 +199,335 @@ pub(super) fn sys_time_to_unix(st: Result<SystemTime, std::io::Error>) -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+// ============================================================================
+// #103: Space overhead analyzer (VSS shadow storage, sparse delta, NTFS ADS)
+// ============================================================================
+
+const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AdsStreamEntry {
+    pub path: String,
+    pub stream_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SpaceOverheadReport {
+    pub drive: String,
+    pub visible_bytes: u64,
+    pub vss_used_bytes: Option<u64>,
+    pub vss_allocated_bytes: Option<u64>,
+    pub vss_requires_elevation: bool,
+    pub system_volume_info_bytes: u64,
+    pub sparse_saved_bytes: u64,
+    pub ads_total_bytes: u64,
+    pub top_ads_streams: Vec<AdsStreamEntry>,
+}
+
+fn parse_size_unit_bytes(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let num_raw = parts.next()?.replace(',', "");
+    let num: f64 = num_raw.parse().ok()?;
+    let unit = parts.next().unwrap_or("B").to_ascii_uppercase();
+    let mul = match unit.as_str() {
+        "B" | "BYTES" => 1.0,
+        "KB" | "KIB" => 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mul).round() as u64)
+}
+
+/// Parses read-only `vssadmin list shadowstorage` output (handles English and localized lines
+/// by extracting `(used_bytes, allocated_bytes)` from numeric+unit pairs when present).
+pub fn parse_vss_shadowstorage(
+    output: &str,
+    target_drive: &str,
+) -> (Option<u64>, Option<u64>, bool) {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("sufficient permissions")
+        || lower.contains("access is denied")
+        || lower.contains("elevated")
+    {
+        return (None, None, true);
+    }
+    let drive_needle = format!(
+        "({}:)",
+        target_drive
+            .trim()
+            .chars()
+            .find(|c| c.is_ascii_alphabetic())
+            .unwrap_or('C')
+            .to_ascii_lowercase()
+    );
+    let mut in_matching_block = false;
+    let mut used: Option<u64> = None;
+    let mut allocated: Option<u64> = None;
+    let mut seen_sizes_in_block: Vec<u64> = Vec::new();
+
+    for line in output.lines() {
+        let t = line.trim();
+        let tl = t.to_ascii_lowercase();
+        if tl.contains(&drive_needle) {
+            in_matching_block = true;
+            seen_sizes_in_block.clear();
+            continue;
+        }
+        if t.is_empty() && in_matching_block {
+            break;
+        }
+        if !in_matching_block {
+            continue;
+        }
+        if let Some((_, rhs)) = t.split_once(':') {
+            let rhs_t = rhs.trim();
+            // Strip trailing percentage like "(12%)"
+            let clean = rhs_t.split('(').next().unwrap_or(rhs_t).trim();
+            if let Some(bytes) = parse_size_unit_bytes(clean) {
+                if tl.contains("used") {
+                    used = Some(bytes);
+                } else if tl.contains("allocated") {
+                    allocated = Some(bytes);
+                }
+                seen_sizes_in_block.push(bytes);
+            }
+        }
+    }
+    // Localized fallback: first numeric size = used, second = allocated
+    if used.is_none() && !seen_sizes_in_block.is_empty() {
+        used = Some(seen_sizes_in_block[0]);
+    }
+    if allocated.is_none() && seen_sizes_in_block.len() >= 2 {
+        allocated = Some(seen_sizes_in_block[1]);
+    }
+    (used, allocated, false)
+}
+
+#[repr(C)]
+struct Win32FindStreamData {
+    stream_size: i64,
+    c_stream_name: [u16; 296],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn FindFirstStreamW(
+        lp_file_name: *const u16,
+        info_level: u32,
+        lp_find_stream_data: *mut std::ffi::c_void,
+        dw_flags: u32,
+    ) -> *mut std::ffi::c_void;
+    fn FindNextStreamW(
+        h_find_stream: *mut std::ffi::c_void,
+        lp_find_stream_data: *mut std::ffi::c_void,
+    ) -> i32;
+    fn FindClose(h_find_file: *mut std::ffi::c_void) -> i32;
+}
+
+/// Enumerates named Alternate Data Streams (`:$DATA` excluded) on a single NTFS file.
+pub fn list_file_ads_streams(path: &Path) -> Vec<AdsStreamEntry> {
+    let long_p = win32_long_path(path);
+    let wide = to_wide(long_p.as_os_str());
+    let mut data: Win32FindStreamData = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, (&mut data as *mut _) as *mut _, 0) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        let len = data
+            .c_stream_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_stream_name.len());
+        let name = String::from_utf16_lossy(&data.c_stream_name[..len]);
+        if !name.is_empty() && !name.eq_ignore_ascii_case("::$DATA") && data.stream_size > 0 {
+            out.push(AdsStreamEntry {
+                path: path.to_string_lossy().to_string(),
+                stream_name: name,
+                size_bytes: data.stream_size as u64,
+            });
+        }
+        let next = unsafe { FindNextStreamW(handle, (&mut data as *mut _) as *mut _) };
+        if next == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    out
+}
+
+/// Scans a directory root for sparse savings and NTFS Alternate Data Streams (bounded).
+pub fn scan_ads_and_sparse(root: &Path, max_files: usize) -> (u64, u64, Vec<AdsStreamEntry>) {
+    use std::os::windows::fs::MetadataExt;
+    let mut sparse_saved = 0u64;
+    let mut ads_total = 0u64;
+    let mut top_ads: Vec<AdsStreamEntry> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(win32_long_path(&dir)) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if seen >= max_files {
+                break;
+            }
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(win32_long_path(&p)) else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !meta.is_file() || should_skip_cloud_placeholder(attrs) {
+                continue;
+            }
+            seen += 1;
+            let logical = meta.len();
+            if (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+                let alloc = allocated_file_size(&p, logical);
+                sparse_saved = sparse_saved.saturating_add(logical.saturating_sub(alloc));
+            }
+            for s in list_file_ads_streams(&p) {
+                ads_total = ads_total.saturating_add(s.size_bytes);
+                top_ads.push(s);
+            }
+        }
+    }
+    top_ads.sort_by_key(|s| std::cmp::Reverse(s.size_bytes));
+    top_ads.truncate(50);
+    (sparse_saved, ads_total, top_ads)
+}
+
+pub fn analyze_space_overhead(drive: &str, visible_bytes: u64) -> SpaceOverheadReport {
+    let letter = drive
+        .trim()
+        .chars()
+        .find(|c| c.is_ascii_alphabetic())
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let drive_label = format!("{letter}:");
+    let root = PathBuf::from(format!("{letter}:\\"));
+
+    let (vss_used_bytes, vss_allocated_bytes, vss_requires_elevation) = {
+        let vss = crate::platform::resolve_system32_exe("vssadmin.exe");
+        let mut cmd = std::process::Command::new(vss);
+        cmd.args(["list", "shadowstorage"]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match crate::project_guard::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(5),
+        ) {
+            Some(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                parse_vss_shadowstorage(&text, &drive_label)
+            }
+            None => (None, None, false),
+        }
+    };
+
+    let svi_path = root.join("System Volume Information");
+    let system_volume_info_bytes = std::fs::read_dir(&svi_path)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+
+    let sample_dir = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|_| letter == 'C')
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let (sparse_saved_bytes, ads_total_bytes, top_ads_streams) =
+        scan_ads_and_sparse(&sample_dir, 5_000);
+
+    SpaceOverheadReport {
+        drive: drive_label,
+        visible_bytes,
+        vss_used_bytes,
+        vss_allocated_bytes,
+        vss_requires_elevation,
+        system_volume_info_bytes,
+        sparse_saved_bytes,
+        ads_total_bytes,
+        top_ads_streams,
+    }
+}
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::*;
+
+    #[test]
+    fn vss_parser_english_localized_and_elevation_denied() {
+        let en = "\
+For volume: (C:)\\\\?\\Volume{abc}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{abc}\\
+   Used Shadow Copy Storage space: 4.50 GB (2%)
+   Allocated Shadow Copy Storage space: 10.00 GB (4%)
+   Maximum Shadow Copy Storage space: 20.00 GB (8%)
+";
+        let (used, alloc, elev) = parse_vss_shadowstorage(en, "C:");
+        assert!(!elev);
+        assert_eq!(used, Some((4.5 * 1024.0 * 1024.0 * 1024.0) as u64));
+        assert_eq!(alloc, Some(10 * 1024 * 1024 * 1024));
+
+        // Localized labels still extract used/allocated numerically.
+        let de = "\
+Für Volume: (C:)\\\\?\\Volume{abc}\\
+   Volumenkopie-Speicherort: (C:)\\\\?\\Volume{abc}\\
+   Verwendeter Speicherplatz: 2.00 GB (1%)
+   Zugewiesener Speicherplatz: 5.00 GB (2%)
+";
+        let (used_de, alloc_de, elev_de) = parse_vss_shadowstorage(de, "C:");
+        assert!(!elev_de);
+        assert_eq!(used_de, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(alloc_de, Some(5 * 1024 * 1024 * 1024));
+
+        let denied = "Error: You don't have the sufficient permissions to perform this command.";
+        assert_eq!(parse_vss_shadowstorage(denied, "C:"), (None, None, true));
+    }
+
+    #[test]
+    fn detects_ntfs_ads_stream_in_tempdir() {
+        let dir = std::env::temp_dir().join(format!("atlas_ads_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"main").unwrap();
+        let ads_path = format!("{}:atlas_stream", file.display());
+        if std::fs::write(&ads_path, b"hidden_payload_1234").is_ok() {
+            let (sparse, total, top) = scan_ads_and_sparse(&dir, 100);
+            let _ = sparse;
+            assert!(total >= 19);
+            assert!(top
+                .iter()
+                .any(|s| s.stream_name.contains("atlas_stream") && s.size_bytes == 19));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

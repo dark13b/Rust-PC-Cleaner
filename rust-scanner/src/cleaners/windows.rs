@@ -986,3 +986,276 @@ pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
         ))
     }
 }
+
+// ============================================================================
+// #130: Read-only C:\Windows\Installer orphan audit (UserData LocalPackage)
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InstallerOrphanEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InstallerAuditReport {
+    pub installer_dir: String,
+    pub read_only: bool,
+    pub referenced_count: usize,
+    pub referenced_bytes: u64,
+    pub orphaned_count: usize,
+    pub orphaned_bytes: u64,
+    pub orphans: Vec<InstallerOrphanEntry>,
+}
+
+/// Cross-references files in `installer_dir` against `referenced_packages` (case-insensitive filenames).
+pub fn audit_installer_dir(
+    installer_dir: &Path,
+    referenced_packages: &HashSet<String>,
+) -> InstallerAuditReport {
+    let mut referenced_count = 0usize;
+    let mut referenced_bytes = 0u64;
+    let mut orphans = Vec::new();
+    let mut orphaned_bytes = 0u64;
+
+    if let Ok(rd) = fs::read_dir(installer_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "msi" | "msp") {
+                continue;
+            }
+            let sz = meta.len();
+            let fname_l = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let full_l = p.to_string_lossy().to_ascii_lowercase();
+            if referenced_packages.contains(&fname_l) || referenced_packages.contains(&full_l) {
+                referenced_count += 1;
+                referenced_bytes = referenced_bytes.saturating_add(sz);
+            } else {
+                orphaned_bytes = orphaned_bytes.saturating_add(sz);
+                let (_mt, _age, modified) = metadata_age_and_last_used(&meta, now_unix_secs());
+                orphans.push(InstallerOrphanEntry {
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    modified: modified.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    orphans.sort_by_key(|o| std::cmp::Reverse(o.size_bytes));
+    InstallerAuditReport {
+        installer_dir: installer_dir.to_string_lossy().to_string(),
+        read_only: true,
+        referenced_count,
+        referenced_bytes,
+        orphaned_count: orphans.len(),
+        orphaned_bytes,
+        orphans,
+    }
+}
+
+pub fn collect_windows_installer_references() -> HashSet<String> {
+    use crate::platform::registry::{RegKey, HKEY_LOCAL_MACHINE};
+    let mut refs = HashSet::new();
+    let root_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+    let Ok(userdata) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(root_path) else {
+        return refs;
+    };
+    for sid in userdata.enum_keys().flatten() {
+        if let Ok(prods) = userdata.open_subkey(&format!(r"{sid}\Products")) {
+            for prod in prods.enum_keys().flatten() {
+                if let Ok(ip) = prods.open_subkey(&format!(r"{prod}\InstallProperties")) {
+                    if let Ok(lp) = ip.get_value::<String>("LocalPackage") {
+                        let lp_l = lp.trim().to_ascii_lowercase();
+                        if !lp_l.is_empty() {
+                            if let Some(name) = Path::new(&lp_l).file_name() {
+                                refs.insert(name.to_string_lossy().to_string());
+                            }
+                            refs.insert(lp_l);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(patches) = userdata.open_subkey(&format!(r"{sid}\Patches")) {
+            for patch in patches.enum_keys().flatten() {
+                if let Ok(pk) = patches.open_subkey(&patch) {
+                    if let Ok(lp) = pk.get_value::<String>("LocalPackage") {
+                        let lp_l = lp.trim().to_ascii_lowercase();
+                        if !lp_l.is_empty() {
+                            if let Some(name) = Path::new(&lp_l).file_name() {
+                                refs.insert(name.to_string_lossy().to_string());
+                            }
+                            refs.insert(lp_l);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub fn audit_windows_installer_orphans() -> InstallerAuditReport {
+    let sys_root = env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let dir = PathBuf::from(sys_root).join("Installer");
+    let refs = collect_windows_installer_references();
+    audit_installer_dir(&dir, &refs)
+}
+
+// ============================================================================
+// #137: WinSxS / Component Store & system file footprint analyzer
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ComponentStoreReport {
+    pub elevated: bool,
+    pub hiberfil_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub swapfile_bytes: u64,
+    pub winsxs_actual_bytes: Option<u64>,
+    pub winsxs_reclaimable_bytes: Option<u64>,
+    pub cleanup_recommended: Option<bool>,
+    pub dism_note: String,
+    pub guided_commands: Vec<String>,
+}
+
+fn parse_dism_size_bytes(line: &str) -> Option<u64> {
+    let (_, rhs) = line.split_once(':')?;
+    let mut parts = rhs.split_whitespace();
+    let num: f64 = parts.next()?.replace(',', "").parse().ok()?;
+    let unit = parts.next().unwrap_or("B").to_ascii_uppercase();
+    let mul = match unit.as_str() {
+        "B" | "BYTES" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mul).round() as u64)
+}
+
+/// Parses `DISM /Online /Cleanup-Image /AnalyzeComponentStore /English` output.
+pub fn parse_dism_component_store(output: &str) -> (Option<u64>, Option<u64>, Option<bool>) {
+    let mut actual = None;
+    let mut reclaimable = None;
+    let mut recommended = None;
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("actual size of component store") {
+            actual = parse_dism_size_bytes(line);
+        } else if low.contains("back ups and disabled features")
+            || low.contains("backups and disabled features")
+        {
+            reclaimable = parse_dism_size_bytes(line);
+        } else if low.contains("component store cleanup recommended") {
+            recommended = Some(low.contains("yes"));
+        }
+    }
+    (actual, reclaimable, recommended)
+}
+
+pub fn analyze_component_store(run_dism: bool) -> ComponentStoreReport {
+    let elevated = mft::is_elevated();
+    let sys_drive = env::var("SystemDrive")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let root = PathBuf::from(format!("{}\\", sys_drive.trim_end_matches('\\')));
+    let file_len = |name: &str| {
+        fs::symlink_metadata(root.join(name))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+
+    let (mut actual, mut reclaimable, mut rec) = (None, None, None);
+    let dism_note = if !run_dism {
+        "DISM analysis skipped (pass run_dism=true when elevated).".to_string()
+    } else if !elevated {
+        "DISM /AnalyzeComponentStore requires Administrator privileges.".to_string()
+    } else {
+        let mut cmd = Command::new(resolve_system32_exe("DISM.exe"));
+        cmd.args([
+            "/Online",
+            "/Cleanup-Image",
+            "/AnalyzeComponentStore",
+            "/English",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        match crate::project_guard::run_command_with_timeout(&mut cmd, Duration::from_secs(120)) {
+            Some(out) if out.status.success() => {
+                let text = decode_child_output(&out.stdout);
+                let parsed = parse_dism_component_store(&text);
+                actual = parsed.0;
+                reclaimable = parsed.1;
+                rec = parsed.2;
+                "DISM component store analysis completed.".to_string()
+            }
+            Some(out) => format!("DISM exited with code {:?}.", out.status.code()),
+            None => "DISM analysis timed out or unavailable.".to_string(),
+        }
+    };
+
+    ComponentStoreReport {
+        elevated,
+        hiberfil_bytes: file_len("hiberfil.sys"),
+        pagefile_bytes: file_len("pagefile.sys"),
+        swapfile_bytes: file_len("swapfile.sys"),
+        winsxs_actual_bytes: actual,
+        winsxs_reclaimable_bytes: reclaimable,
+        cleanup_recommended: rec,
+        dism_note,
+        guided_commands: vec![
+            "Dism.exe /Online /Cleanup-Image /StartComponentCleanup".to_string(),
+            "powercfg.exe /hibernate off".to_string(),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod phase3_win_tests {
+    use super::*;
+
+    #[test]
+    fn installer_orphan_crossref_and_dism_parser() {
+        let dir = std::env::temp_dir().join(format!("atlas_inst_audit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("referenced.msi"), vec![0u8; 1024]).unwrap();
+        fs::write(dir.join("orphan.msi"), vec![0u8; 2048]).unwrap();
+
+        let mut refs = HashSet::new();
+        refs.insert("referenced.msi".to_string());
+        let rep = audit_installer_dir(&dir, &refs);
+        assert!(rep.read_only);
+        assert_eq!(rep.referenced_count, 1);
+        assert_eq!(rep.referenced_bytes, 1024);
+        assert_eq!(rep.orphaned_count, 1);
+        assert_eq!(rep.orphaned_bytes, 2048);
+        assert!(rep.orphans[0].path.ends_with("orphan.msi"));
+
+        let dism = "\
+Actual Size of Component Store : 8.50 GB
+Back ups and Disabled Features : 2.00 GB
+Component Store Cleanup Recommended : Yes
+";
+        let (a, r, rec) = parse_dism_component_store(dism);
+        assert_eq!(a, Some((8.5 * 1024.0 * 1024.0 * 1024.0) as u64));
+        assert_eq!(r, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(rec, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

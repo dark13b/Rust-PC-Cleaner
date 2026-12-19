@@ -9,6 +9,7 @@ import {
   isEligibleRecycleItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { type TranslationKey, useI18n } from '../i18n';
+import { ARCHIVE_EXT_RE, ArchivePeekSection } from './Phase3ScanPanels';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -296,6 +297,11 @@ export function InspectorDrawer({
                     <div className="font-medium text-slate-800 mt-0.5" dir="ltr">{fmtTime(info.ctime)}</div>
                   </div>
                 </div>
+              )}
+
+              {/* #111 Archive Peek (Zero-Extract) */}
+              {info.exists && !info.is_dir && ARCHIVE_EXT_RE.test(String(info.path || path)) && (
+                <ArchivePeekSection path={info.path || path} />
               )}
 
               {/* Live Directory Browser inside Drawer */}
