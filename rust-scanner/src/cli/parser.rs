@@ -36,6 +36,8 @@ pub enum CliCommand {
     History {
         limit: Option<usize>,
     },
+    JournalVerify,
+    JournalRepair,
     Restore {
         last: bool,
         session_id: Option<String>,
@@ -620,6 +622,29 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
             }
             CliCommand::Restore { last, session_id }
         }
+        "journal" => {
+            let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+            if sub_args.len() != 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas journal <verify|repair> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            match sub {
+                "verify" => CliCommand::JournalVerify,
+                "repair" => CliCommand::JournalRepair,
+                _ => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        "Usage: atlas journal <verify|repair> [--json]".to_string(),
+                        json_flag,
+                    ));
+                }
+            }
+        }
         "rules" => {
             let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
             match sub {
@@ -814,6 +839,7 @@ CLI SUBCOMMANDS:\n\
   atlas diff <dirA> <dirB> [--json]\n\
   atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
+  atlas journal <verify|repair> [--json]\n\
   atlas restore (--last | --session <id>) [--json]\n\
   atlas status [--json]\n\
   atlas selftest [--json]\n\

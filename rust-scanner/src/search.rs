@@ -494,7 +494,7 @@ impl SearchIndex {
         Self::search_many([(self, None)], query, offset, limit)
     }
 
-    pub(crate) fn search_many<'a>(
+    pub fn search_many<'a>(
         indexes: impl IntoIterator<Item = (&'a Self, Option<&'a HashSet<String>>)>,
         query: &SearchQuery,
         offset: usize,

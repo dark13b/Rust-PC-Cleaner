@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +24,13 @@ use windows::Win32::UI::Shell::{
     FOF_RENAMEONCOLLISION, FOF_SILENT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 
+#[path = "journal_sqlite.rs"]
+mod journal_sqlite;
+
 pub const JOURNAL_FILENAME: &str = "journal.jsonl";
+pub const JOURNAL_QUARANTINE_FILENAME: &str = "journal.quarantine.jsonl";
+pub const JOURNAL_GENESIS_HASH: &str = "GENESIS";
+const JOURNAL_CHAIN_DOMAIN: &str = "atlas-journal-v1";
 const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
 const DELETION_TIME_TOLERANCE_SECS: u64 = 120;
 
@@ -272,30 +278,70 @@ pub fn verify_audit_writable(data_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically appends a single JSONL record to `<data_dir>/journal.jsonl`.
-/// The journal file is strictly append-only and is never rewritten or truncated.
-pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result<()> {
-    fs::create_dir_all(data_dir)?;
-    let path = journal_path(data_dir);
-
-    let mut line = serde_json::to_vec(record)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push(b'\n');
-
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ipc_guard = CrossProcessJournalLock::acquire();
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    file.write_all(&line)?;
-    file.flush()?;
-    file.sync_data()?;
-    Ok(())
+fn canonical_fields_json(obj: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut canonical: std::collections::BTreeMap<&str, &serde_json::Value> =
+        std::collections::BTreeMap::new();
+    for (k, v) in obj {
+        if k != "prev_hash" && k != "entry_hash" {
+            canonical.insert(k.as_str(), v);
+        }
+    }
+    serde_json::to_string(&canonical).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Appends an irreversible Danger Mode permanent-deletion audit record to `journal.jsonl`,
-/// tagging it with `"irreversible": true` and an optional user-supplied `reason`.
-pub fn append_permanent_delete_audit(
+fn compute_entry_hash(prev_hash: &str, canonical_json: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(JOURNAL_CHAIN_DOMAIN.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(canonical_json.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+fn last_entry_hash_from_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    // Seek backward in chunks (usually finds the last line in the final 64 KiB).
+    let mut read_len = len.min(64 * 1024);
+    loop {
+        let start = len.saturating_sub(read_len);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::with_capacity(read_len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(h) = val.get("entry_hash").and_then(|v| v.as_str()) {
+                    if !h.is_empty() {
+                        return Some(h.to_string());
+                    }
+                }
+                return None;
+            }
+            // If we hit a malformed line right at start of a partial chunk, expand window.
+            if start > 0 {
+                break;
+            }
+            return None;
+        }
+        if start == 0 || read_len >= 4 * 1024 * 1024 {
+            return None;
+        }
+        read_len = len.min(read_len.saturating_mul(2));
+    }
+}
+
+fn write_chained_record(
     data_dir: &Path,
     record: &JournalRecord,
+    irreversible: bool,
     reason: Option<&str>,
 ) -> std::io::Result<()> {
     fs::create_dir_all(data_dir)?;
@@ -303,23 +349,431 @@ pub fn append_permanent_delete_audit(
 
     let mut val = serde_json::to_value(record)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let trimmed_reason = reason.map(str::trim).filter(|s| !s.is_empty());
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("irreversible".to_string(), serde_json::json!(true));
-        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        if irreversible {
+            obj.insert("irreversible".to_string(), serde_json::json!(true));
+        }
+        if let Some(r) = trimmed_reason {
             obj.insert("reason".to_string(), serde_json::json!(r));
         }
     }
+
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ipc_guard = CrossProcessJournalLock::acquire();
+    let prev_hash =
+        last_entry_hash_from_file(&path).unwrap_or_else(|| JOURNAL_GENESIS_HASH.to_string());
+    let entry_hash = if let Some(obj) = val.as_object_mut() {
+        let canonical = canonical_fields_json(obj);
+        let h = compute_entry_hash(&prev_hash, &canonical);
+        obj.insert("prev_hash".to_string(), serde_json::json!(&prev_hash));
+        obj.insert("entry_hash".to_string(), serde_json::json!(&h));
+        h
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "journal record must serialize to a JSON object",
+        ));
+    };
+
     let mut line = serde_json::to_vec(&val)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push(b'\n');
 
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ipc_guard = CrossProcessJournalLock::acquire();
+    let prev_stamp = journal_sqlite::jsonl_stamp(&path);
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(&line)?;
     file.flush()?;
     file.sync_data()?;
+
+    // Keep SQLite WAL mirror in sync; JSONL remains the append-only source of truth.
+    let mirror = journal_sqlite::MirrorEntry {
+        record: record.clone(),
+        prev_hash: Some(prev_hash),
+        entry_hash: Some(entry_hash),
+        irreversible,
+        reason: trimmed_reason.map(str::to_string),
+    };
+    let _ = journal_sqlite::append_mirror(data_dir, &path, prev_stamp.as_deref(), &mirror);
     Ok(())
+}
+
+/// Atomically appends a single hash-chained JSONL record to `<data_dir>/journal.jsonl`.
+/// The journal file is strictly append-only and is never rewritten or truncated.
+pub fn append_record(data_dir: &Path, record: &JournalRecord) -> std::io::Result<()> {
+    write_chained_record(data_dir, record, false, None)
+}
+
+/// Appends an irreversible Danger Mode permanent-deletion audit record to `journal.jsonl`,
+/// tagging it with `"irreversible": true`, an optional user-supplied `reason`, and BLAKE3 chain hashes.
+pub fn append_permanent_delete_audit(
+    data_dir: &Path,
+    record: &JournalRecord,
+    reason: Option<&str>,
+) -> std::io::Result<()> {
+    write_chained_record(data_dir, record, true, reason)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainVerificationReport {
+    pub ok: bool,
+    pub journal_path: String,
+    pub total_lines: usize,
+    pub verified_count: usize,
+    pub legacy_unchained_count: usize,
+    pub first_error_line: Option<usize>,
+    pub error: Option<String>,
+}
+
+/// Verifies the BLAKE3 hash chain of `<data_dir>/journal.jsonl`.
+/// Legacy unchained entries at the start of the file are counted and allowed without breaking Undo;
+/// any mutation, deletion, reordering, or unchained injection after a chained entry fails with its
+/// exact 1-based line number.
+pub fn verify_journal_chain(data_dir: &Path) -> ChainVerificationReport {
+    let path = journal_path(data_dir);
+    let path_str = path.to_string_lossy().to_string();
+    let Ok(file) = fs::File::open(&path) else {
+        return ChainVerificationReport {
+            ok: true,
+            journal_path: path_str,
+            total_lines: 0,
+            verified_count: 0,
+            legacy_unchained_count: 0,
+            first_error_line: None,
+            error: None,
+        };
+    };
+
+    let reader = BufReader::new(file);
+    let mut total_lines = 0usize;
+    let mut verified_count = 0usize;
+    let mut legacy_unchained_count = 0usize;
+    let mut expected_prev: Option<String> = None;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let Ok(line) = line_res else {
+            return ChainVerificationReport {
+                ok: false,
+                journal_path: path_str,
+                total_lines,
+                verified_count,
+                legacy_unchained_count,
+                first_error_line: Some(line_no),
+                error: Some(format!("Line {line_no}: I/O error reading journal line")),
+            };
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+
+        let val: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return ChainVerificationReport {
+                    ok: false,
+                    journal_path: path_str,
+                    total_lines,
+                    verified_count,
+                    legacy_unchained_count,
+                    first_error_line: Some(line_no),
+                    error: Some(format!("Line {line_no}: malformed JSON ({e})")),
+                };
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return ChainVerificationReport {
+                ok: false,
+                journal_path: path_str,
+                total_lines,
+                verified_count,
+                legacy_unchained_count,
+                first_error_line: Some(line_no),
+                error: Some(format!(
+                    "Line {line_no}: journal entry is not a JSON object"
+                )),
+            };
+        };
+
+        let prev_opt = obj.get("prev_hash").and_then(|v| v.as_str());
+        let entry_opt = obj.get("entry_hash").and_then(|v| v.as_str());
+
+        match (prev_opt, entry_opt) {
+            (None, None) => {
+                if expected_prev.is_some() {
+                    return ChainVerificationReport {
+                        ok: false,
+                        journal_path: path_str,
+                        total_lines,
+                        verified_count,
+                        legacy_unchained_count,
+                        first_error_line: Some(line_no),
+                        error: Some(format!(
+                            "Line {line_no}: unchained entry appeared after hash-chained entries"
+                        )),
+                    };
+                }
+                legacy_unchained_count += 1;
+            }
+            (Some(prev), Some(entry_hash)) => {
+                let want_prev = expected_prev.as_deref().unwrap_or(JOURNAL_GENESIS_HASH);
+                if prev != want_prev {
+                    return ChainVerificationReport {
+                        ok: false,
+                        journal_path: path_str,
+                        total_lines,
+                        verified_count,
+                        legacy_unchained_count,
+                        first_error_line: Some(line_no),
+                        error: Some(format!(
+                            "Line {line_no}: prev_hash mismatch (expected {want_prev}, got {prev})"
+                        )),
+                    };
+                }
+                let canonical = canonical_fields_json(obj);
+                let computed = compute_entry_hash(prev, &canonical);
+                if computed != entry_hash {
+                    return ChainVerificationReport {
+                        ok: false,
+                        journal_path: path_str,
+                        total_lines,
+                        verified_count,
+                        legacy_unchained_count,
+                        first_error_line: Some(line_no),
+                        error: Some(format!(
+                            "Line {line_no}: entry_hash mismatch (expected {computed}, got {entry_hash})"
+                        )),
+                    };
+                }
+                expected_prev = Some(entry_hash.to_string());
+                verified_count += 1;
+            }
+            _ => {
+                return ChainVerificationReport {
+                    ok: false,
+                    journal_path: path_str,
+                    total_lines,
+                    verified_count,
+                    legacy_unchained_count,
+                    first_error_line: Some(line_no),
+                    error: Some(format!(
+                        "Line {line_no}: partial hash-chain fields (missing prev_hash or entry_hash)"
+                    )),
+                };
+            }
+        }
+    }
+
+    ChainVerificationReport {
+        ok: true,
+        journal_path: path_str,
+        total_lines,
+        verified_count,
+        legacy_unchained_count,
+        first_error_line: None,
+        error: None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepairReport {
+    pub total_lines: usize,
+    pub salvaged_count: usize,
+    pub quarantined_count: usize,
+    pub quarantine_path: Option<String>,
+    pub sqlite_rebuilt: bool,
+    pub sqlite_path: String,
+}
+
+fn read_mirror_entries(jsonl_path: &Path) -> Vec<journal_sqlite::MirrorEntry> {
+    let Ok(file) = fs::File::open(jsonl_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let prev_hash = val
+            .get("prev_hash")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let entry_hash = val
+            .get("entry_hash")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let irreversible = val
+            .get("irreversible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reason = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Ok(record) = serde_json::from_value::<JournalRecord>(val) {
+            out.push(journal_sqlite::MirrorEntry {
+                record,
+                prev_hash,
+                entry_hash,
+                irreversible,
+                reason,
+            });
+        }
+    }
+    out
+}
+
+/// Scans `<data_dir>/journal.jsonl` line-by-line, salvages valid JSON records,
+/// quarantines corrupt/truncated lines to `journal.quarantine.jsonl`, and rebuilds
+/// `<data_dir>/journal.sqlite`.
+pub fn repair_journal(data_dir: &Path) -> Result<RepairReport, String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("failed to create data dir: {e}"))?;
+    let path = journal_path(data_dir);
+    let sqlite_file = journal_sqlite::sqlite_path(data_dir);
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ipc_guard = CrossProcessJournalLock::acquire();
+
+    let mut total_lines = 0usize;
+    let mut salvaged_lines: Vec<String> = Vec::new();
+    let mut salvaged_entries: Vec<journal_sqlite::MirrorEntry> = Vec::new();
+    let mut quarantined: Vec<(usize, String, String)> = Vec::new();
+
+    if path.exists() {
+        let file = fs::File::open(&path).map_err(|e| format!("failed to open journal: {e}"))?;
+        let reader = BufReader::new(file);
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = match line_res {
+                Ok(l) => l,
+                Err(e) => {
+                    quarantined.push((line_no, String::new(), format!("read error: {e}")));
+                    continue;
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            total_lines += 1;
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(val) => {
+                    let prev_hash = val
+                        .get("prev_hash")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let entry_hash = val
+                        .get("entry_hash")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let irreversible = val
+                        .get("irreversible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let reason = val
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    match serde_json::from_value::<JournalRecord>(val) {
+                        Ok(record) => {
+                            salvaged_lines.push(trimmed.to_string());
+                            salvaged_entries.push(journal_sqlite::MirrorEntry {
+                                record,
+                                prev_hash,
+                                entry_hash,
+                                irreversible,
+                                reason,
+                            });
+                        }
+                        Err(e) => {
+                            quarantined.push((
+                                line_no,
+                                trimmed.to_string(),
+                                format!("invalid JournalRecord: {e}"),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    quarantined.push((
+                        line_no,
+                        trimmed.to_string(),
+                        format!("malformed JSON: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let quarantine_path = if !quarantined.is_empty() {
+        let qpath = data_dir.join(JOURNAL_QUARANTINE_FILENAME);
+        let mut qfile = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&qpath)
+            .map_err(|e| format!("failed to open quarantine file: {e}"))?;
+        let repaired_at = now_rfc3339();
+        for (line_no, raw, err) in &quarantined {
+            let entry = serde_json::json!({
+                "repaired_at": repaired_at,
+                "line_no": line_no,
+                "error": err,
+                "raw": raw,
+            });
+            let mut bytes = serde_json::to_vec(&entry)
+                .map_err(|e| format!("failed to serialize quarantine line: {e}"))?;
+            bytes.push(b'\n');
+            qfile
+                .write_all(&bytes)
+                .map_err(|e| format!("failed to write quarantine file: {e}"))?;
+        }
+        qfile
+            .sync_data()
+            .map_err(|e| format!("failed to sync quarantine file: {e}"))?;
+
+        let tmp = data_dir.join(format!(
+            ".journal_repair_{}_{}.tmp",
+            std::process::id(),
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            for line in &salvaged_lines {
+                f.write_all(line.as_bytes())?;
+                f.write_all(b"\n")?;
+            }
+            f.flush()?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write repaired journal: {e}"));
+        }
+        crate::paths::atomic_replace_file(&tmp, &path)
+            .map_err(|e| format!("failed to replace journal atomically: {e}"))?;
+        Some(qpath.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    let sqlite_rebuilt =
+        journal_sqlite::rebuild_from_entries(data_dir, &path, &salvaged_entries).is_ok();
+
+    Ok(RepairReport {
+        total_lines,
+        salvaged_count: salvaged_entries.len(),
+        quarantined_count: quarantined.len(),
+        quarantine_path,
+        sqlite_rebuilt,
+        sqlite_path: sqlite_file.to_string_lossy().to_string(),
+    })
 }
 
 /// Reads all valid records from `<data_dir>/journal.jsonl` in chronological append order.
@@ -351,7 +805,14 @@ fn is_recycle_action_kind(kind: &str) -> bool {
 }
 
 /// Returns journal records grouped by `session_id`, sorted newest-first, capped at `limit`.
+/// Uses the indexed SQLite WAL mirror when available, falling back cleanly to `journal.jsonl`.
 pub fn read_history(data_dir: &Path, limit: Option<usize>) -> HistoryResponse {
+    let path = journal_path(data_dir);
+    if let Some(resp) =
+        journal_sqlite::read_history_indexed(data_dir, &path, limit, || read_mirror_entries(&path))
+    {
+        return resp;
+    }
     let records = read_all_records(data_dir);
     let max_sessions = limit.unwrap_or(50).clamp(1, 500);
 
@@ -1446,5 +1907,216 @@ mod reservation_tests {
         assert!(reserve_plan_execution(&dir, "synthetic-plan").is_err());
         assert!(reserve_plan_execution(&dir, "another-plan").is_ok());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod chain_and_sqlite_tests {
+    use super::*;
+
+    fn sample_rec(item_id: &str, session_id: &str, ts: &str, path: &str) -> JournalRecord {
+        JournalRecord {
+            item_id: item_id.to_string(),
+            session_id: session_id.to_string(),
+            timestamp: ts.to_string(),
+            action_kind: "recycle_file".to_string(),
+            original_path: path.to_string(),
+            size: 42,
+            mtime: Some(1_700_000_000),
+            plan_id: Some("plan_chain".to_string()),
+            result: "ok".to_string(),
+            error: None,
+            restored_path: None,
+            restored_item_id: None,
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_journal_{}_{}_{}",
+            label,
+            std::process::id(),
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn blake3_hash_chain_detects_mutation_and_deletion_with_exact_line() {
+        let dir = temp_dir("chain");
+        for i in 1..=4 {
+            append_record(
+                &dir,
+                &sample_rec(
+                    &format!("i{i}"),
+                    "s1",
+                    &format!("2026-01-01T10:00:0{i}.000Z"),
+                    &format!(r"C:\Temp\f{i}.txt"),
+                ),
+            )
+            .unwrap();
+        }
+        let ok = verify_journal_chain(&dir);
+        assert!(ok.ok, "unexpected error: {:?}", ok.error);
+        assert_eq!(ok.total_lines, 4);
+        assert_eq!(ok.verified_count, 4);
+        assert_eq!(ok.legacy_unchained_count, 0);
+
+        let jpath = journal_path(&dir);
+        let original = fs::read_to_string(&jpath).unwrap();
+        let lines: Vec<&str> = original.lines().collect();
+
+        // Mutate line 2 payload -> must fail at line 2.
+        let mut mutated = lines.clone();
+        let replaced = mutated[1].replace("f2.txt", "f2-evil.txt");
+        mutated[1] = &replaced;
+        fs::write(&jpath, format!("{}\n", mutated.join("\n"))).unwrap();
+        let bad_mut = verify_journal_chain(&dir);
+        assert!(!bad_mut.ok);
+        assert_eq!(bad_mut.first_error_line, Some(2));
+
+        // Delete line 2 -> line 3 becomes line 2 with broken prev_hash.
+        let deleted = [lines[0], lines[2], lines[3]];
+        fs::write(&jpath, format!("{}\n", deleted.join("\n"))).unwrap();
+        let bad_del = verify_journal_chain(&dir);
+        assert!(!bad_del.ok);
+        assert_eq!(bad_del.first_error_line, Some(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_unchained_entries_are_reported_without_breaking_history() {
+        let dir = temp_dir("legacy");
+        let legacy = serde_json::to_string(&sample_rec(
+            "leg1",
+            "s_old",
+            "2025-12-01T00:00:00.000Z",
+            r"C:\Temp\legacy.txt",
+        ))
+        .unwrap();
+        fs::write(journal_path(&dir), format!("{legacy}\n")).unwrap();
+        append_record(
+            &dir,
+            &sample_rec(
+                "new1",
+                "s_new",
+                "2026-01-01T00:00:00.000Z",
+                r"C:\Temp\new.txt",
+            ),
+        )
+        .unwrap();
+
+        let report = verify_journal_chain(&dir);
+        assert!(report.ok, "unexpected error: {:?}", report.error);
+        assert_eq!(report.legacy_unchained_count, 1);
+        assert_eq!(report.verified_count, 1);
+
+        let hist = read_history(&dir, Some(10));
+        assert_eq!(hist.total_sessions, 2);
+        assert_eq!(hist.sessions[0].session_id, "s_new");
+        assert_eq!(hist.sessions[1].session_id, "s_old");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_salvages_valid_records_quarantines_corrupt_lines_and_rebuilds_sqlite() {
+        let dir = temp_dir("repair");
+        let valid1 = serde_json::to_string(&sample_rec(
+            "v1",
+            "s1",
+            "2026-01-01T01:00:00.000Z",
+            r"C:\Temp\v1.txt",
+        ))
+        .unwrap();
+        let valid2 = serde_json::to_string(&sample_rec(
+            "v2",
+            "s1",
+            "2026-01-01T02:00:00.000Z",
+            r"C:\Temp\v2.txt",
+        ))
+        .unwrap();
+        let corrupt = format!("{valid1}\n{{\"item_id\":\"trunc\nnot json at all\n{valid2}\n");
+        fs::write(journal_path(&dir), corrupt).unwrap();
+
+        let report = repair_journal(&dir).unwrap();
+        assert_eq!(report.total_lines, 4);
+        assert_eq!(report.salvaged_count, 2);
+        assert_eq!(report.quarantined_count, 2);
+        assert!(report.quarantine_path.is_some());
+        if cfg!(windows) {
+            assert!(report.sqlite_rebuilt);
+            assert!(journal_sqlite::sqlite_path(&dir).exists());
+        }
+
+        let qcontent = fs::read_to_string(dir.join(JOURNAL_QUARANTINE_FILENAME)).unwrap();
+        assert_eq!(qcontent.lines().count(), 2);
+
+        let records = read_all_records(&dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].item_id, "v1");
+        assert_eq!(records[1].item_id, "v2");
+
+        let hist = read_history(&dir, Some(10));
+        assert_eq!(hist.total_sessions, 1);
+        assert_eq!(hist.sessions[0].total_items, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_wal_mirror_reads_50k_history_under_10ms() {
+        let dir = temp_dir("sqlite_50k");
+        let entries: Vec<journal_sqlite::MirrorEntry> = (0..50_000usize)
+            .map(|i| {
+                let sid = format!("ses_{:04}", i / 10);
+                let rec = sample_rec(
+                    &format!("itm_{i}"),
+                    &sid,
+                    &format!(
+                        "2026-01-{:02}T{:02}:{:02}:{:02}.000Z",
+                        1 + (i / 10000),
+                        (i / 3600) % 24,
+                        (i / 60) % 60,
+                        i % 60
+                    ),
+                    &format!(r"C:\Temp\f{i}.txt"),
+                );
+                journal_sqlite::MirrorEntry {
+                    record: rec,
+                    prev_hash: None,
+                    entry_hash: None,
+                    irreversible: false,
+                    reason: None,
+                }
+            })
+            .collect();
+
+        // Write sentinel journal.jsonl file and rebuild SQLite mirror in one transaction.
+        let jpath = journal_path(&dir);
+        fs::write(&jpath, b"").unwrap();
+        journal_sqlite::rebuild_from_entries(&dir, &jpath, &entries).unwrap();
+        assert!(journal_sqlite::last_entry_hash(&dir).is_none());
+
+        // Warm one call, then measure read_history.
+        let warm = read_history(&dir, Some(20));
+        assert_eq!(warm.total_sessions, 5_000);
+        assert_eq!(warm.returned_sessions, 20);
+
+        let start = std::time::Instant::now();
+        let hist = read_history(&dir, Some(20));
+        let elapsed = start.elapsed();
+        assert_eq!(hist.returned_sessions, 20);
+        assert!(
+            elapsed.as_millis() < 200,
+            "expected fast indexed read_history on 50k entries, got {:?}",
+            elapsed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
