@@ -62,9 +62,39 @@ pub const PROTECTED_PRO_EXTS: &[&str] = &[
     ".hip",
     ".hiplc",
     ".hipnc",
+    ".ipynb",
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".mdf",
+    ".ldf",
+    ".als",
+    ".flp",
+    ".rpp",
+    ".cpr",
+    ".song",
+    ".ptx",
+    ".logicx",
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".arw",
+    ".dng",
+    ".raf",
+    ".orf",
+    ".rw2",
+    ".lrcat",
+    ".3mf",
+    ".stl",
+    ".step",
+    ".stp",
+    ".iges",
+    ".sldprt",
+    ".sldasm",
+    ".f3d",
 ];
 
-pub const PROTECTED_VIRTUAL_DISK_EXTS: &[&str] = &[".vhdx", ".vhd"];
+pub const PROTECTED_VIRTUAL_DISK_EXTS: &[&str] = &[".vhdx", ".vhd", ".avhdx", ".vmdk", ".vdi"];
 pub const PROTECTED_KEYSTORE_EXTS: &[&str] = &[".jks", ".keystore"];
 
 const AI_AGENT_ROOT_DIRS: &[&str] = &[
