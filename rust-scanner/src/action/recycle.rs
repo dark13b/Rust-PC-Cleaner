@@ -630,10 +630,16 @@ pub fn recycle_paths_with_journal(
                         restored_item_id: None,
                     },
                 );
+                let locked_by = if target.is_dir {
+                    Vec::new()
+                } else {
+                    crate::platform::file_locks::inspect_locking_processes(&target.canonical_path)
+                };
                 results.push(json!({
                     "path": p,
                     "ok": false,
                     "error": e,
+                    "locked_by": locked_by,
                 }));
             }
         }

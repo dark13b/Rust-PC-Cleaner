@@ -17,7 +17,10 @@ const FORBIDDEN_POLICY_KEYS: &[&str] = &[
     "ai_endpoint",
     "ai_config",
     "danger_mode_enabled",
+    "danger_mode_expires_at_unix",
 ];
+
+pub const DANGER_MODE_TTL_SECS: u64 = 600; // 10 minutes (#95)
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DEFAULT_MIN_PROJECT_AGE_DAYS: u64 = 14;
@@ -62,9 +65,12 @@ pub struct AtlasSettings {
     #[serde(default)]
     pub reduced_motion: bool,
     /// Opt-in Danger Mode for permanent deletion (strictly disabled by default; requires
-    /// explicit unlock + per-batch typed confirmation phrase).
+    /// explicit unlock + native OS confirmation + per-batch typed confirmation phrase).
     #[serde(default)]
     pub danger_mode_enabled: bool,
+    /// Optional unix timestamp when Danger Mode automatically expires (10-min TTL, #95).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_mode_expires_at_unix: Option<u64>,
     /// Opt-in Windows System Tray scheduled read-only growth alerts (#54, disabled by default).
     #[serde(default)]
     pub tray_alerts_enabled: bool,
@@ -104,6 +110,7 @@ impl Default for AtlasSettings {
             font_scale: DEFAULT_FONT_SCALE,
             reduced_motion: false,
             danger_mode_enabled: false,
+            danger_mode_expires_at_unix: None,
             tray_alerts_enabled: false,
             tray_alert_threshold_gb: crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB,
             tray_alert_interval_hours: crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS,
@@ -399,6 +406,7 @@ pub fn import_portable_policy(
         font_scale: incoming.font_scale,
         reduced_motion: incoming.reduced_motion,
         danger_mode_enabled: false,
+        danger_mode_expires_at_unix: None,
         tray_alerts_enabled: existing.tray_alerts_enabled,
         tray_alert_threshold_gb: existing.tray_alert_threshold_gb,
         tray_alert_interval_hours: existing.tray_alert_interval_hours,
@@ -419,8 +427,20 @@ pub struct SafetyPolicy {
     pub revision: String,
 }
 
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl SafetyPolicy {
     pub fn load(data_dir: &Path) -> Result<Self, String> {
+        Self::load_at(data_dir, current_unix_secs())
+    }
+
+    /// Loads `settings.json` evaluating Danger Mode TTL expiration at `now_unix`.
+    pub fn load_at(data_dir: &Path, now_unix: u64) -> Result<Self, String> {
         let path = settings_path(data_dir);
         let mut doc: serde_json::Value = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)
@@ -450,7 +470,18 @@ impl SafetyPolicy {
         let settings: AtlasSettings =
             serde_json::from_value(doc).map_err(|err| format!("Invalid settings.json: {err}"))?;
         validate_policy_fields(&settings)?;
-        let settings = settings.sanitize();
+        let mut settings = settings.sanitize();
+        if settings.danger_mode_enabled {
+            match settings.danger_mode_expires_at_unix {
+                Some(exp) if now_unix < exp => {}
+                _ => {
+                    settings.danger_mode_enabled = false;
+                    settings.danger_mode_expires_at_unix = None;
+                }
+            }
+        } else {
+            settings.danger_mode_expires_at_unix = None;
+        }
         let bytes = serde_json::to_vec(&settings).map_err(|err| err.to_string())?;
         Ok(Self {
             settings,
@@ -801,6 +832,46 @@ mod tests {
         };
         let saved_blank = save_settings(&dir, &blank).expect("save blank palette");
         assert_eq!(saved_blank.chart_palette, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danger_mode_ttl_auto_disables_after_600_seconds() {
+        let dir = make_temp_dir("danger_ttl");
+        let base_ts = 1_700_000_000u64;
+        let s = AtlasSettings {
+            danger_mode_enabled: true,
+            danger_mode_expires_at_unix: Some(base_ts + DANGER_MODE_TTL_SECS),
+            ..AtlasSettings::default()
+        };
+        save_settings(&dir, &s).expect("save danger ttl");
+
+        let active = SafetyPolicy::load_at(&dir, base_ts + DANGER_MODE_TTL_SECS - 1)
+            .expect("load before expiry");
+        assert!(active.settings.danger_mode_enabled);
+
+        let expired = SafetyPolicy::load_at(&dir, base_ts + DANGER_MODE_TTL_SECS + 1)
+            .expect("load after expiry");
+        assert!(!expired.settings.danger_mode_enabled);
+        assert_eq!(expired.settings.danger_mode_expires_at_unix, None);
+
+        // Missing expiry must fail closed.
+        let missing_exp = AtlasSettings {
+            danger_mode_enabled: true,
+            danger_mode_expires_at_unix: None,
+            ..AtlasSettings::default()
+        };
+        save_settings(&dir, &missing_exp).expect("save missing expiry");
+        let fail_closed = SafetyPolicy::load_at(&dir, base_ts).expect("load missing expiry");
+        assert!(!fail_closed.settings.danger_mode_enabled);
+        assert_eq!(fail_closed.settings.danger_mode_expires_at_unix, None);
+
+        // Portable policy export must never include danger_mode_expires_at_unix.
+        let exported = export_portable_policy(&dir).expect("export policy");
+        let val = serde_json::to_value(exported).unwrap();
+        assert!(val.get("danger_mode_expires_at_unix").is_none());
+        assert!(val.get("danger_mode_enabled").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

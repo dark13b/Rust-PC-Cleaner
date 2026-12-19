@@ -1,10 +1,15 @@
 pub mod context_menu;
 pub mod desktop;
+pub mod file_locks;
+pub mod ipc_dacl;
 pub mod linux;
 pub mod macos;
+pub mod mft_helper;
+pub mod os_confirm;
 #[cfg(target_os = "windows")]
 pub mod registry;
 pub mod tray;
+pub mod update_checker;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

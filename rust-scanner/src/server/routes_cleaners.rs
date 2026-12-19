@@ -36,6 +36,7 @@ pub(super) struct CompressUndoRequest {
 }
 
 pub(super) async fn api_cleaners_scan(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<CleanersScanQuery>,
 ) -> (StatusCode, Json<Value>) {
     let opts = crate::cleaners::CleanerOptions {
@@ -43,9 +44,11 @@ pub(super) async fn api_cleaners_scan(
         scan_roots: Vec::new(),
     };
     let cat = query.category;
-    let report =
-        tokio::task::spawn_blocking(move || crate::cleaners::scan_cleaners(cat.as_deref(), &opts))
-            .await;
+    let data_dir = state.data_dir.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        crate::cleaners::scan_cleaners_with_data_dir(cat.as_deref(), &opts, Some(&data_dir))
+    })
+    .await;
     match report {
         Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
         Ok(Err(message)) => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
@@ -295,6 +298,55 @@ pub(super) async fn api_cleaners_compress_undo(
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "Decompression failed"})),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RulesTrustRequest {
+    action: String,
+    pubkey_hex: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// Lists community rule packs with Ed25519 signature status and trust metadata (#94).
+pub(super) async fn api_cleaners_rules_packs(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let packs = crate::cleaners::rules_engine::list_community_rule_packs(&data_dir);
+        json!({ "packs": packs })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "packs": [] }));
+    Json(res)
+}
+
+/// Adds or revokes a user-trusted Ed25519 community rule-pack publisher key (#94).
+pub(super) async fn api_cleaners_rules_trust(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RulesTrustRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let action = req.action.trim().to_ascii_lowercase();
+    let pubkey_hex = req.pubkey_hex;
+    let label = req.label;
+    let res = tokio::task::spawn_blocking(move || match action.as_str() {
+        "trust" => crate::cleaners::rule_signing::trust_publisher(&data_dir, &pubkey_hex, &label),
+        "revoke" => crate::cleaners::rule_signing::revoke_publisher(&data_dir, &pubkey_hex),
+        _ => Err("Invalid action; expected 'trust' or 'revoke'".to_string()),
+    })
+    .await;
+
+    match res {
+        Ok(Ok(publishers)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "trusted_publishers": publishers })),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Failed to update trusted publishers store" })),
         ),
     }
 }

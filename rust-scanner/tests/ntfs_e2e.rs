@@ -60,6 +60,10 @@ impl TempSandbox {
     fn enable_danger_mode(&self) {
         let settings = AtlasSettings {
             danger_mode_enabled: true,
+            danger_mode_expires_at_unix: Some(
+                atlas_scanner::settings::current_unix_secs()
+                    .saturating_add(atlas_scanner::settings::DANGER_MODE_TTL_SECS),
+            ),
             ..Default::default()
         };
         save_settings(&self.data_dir, &settings).expect("enable danger mode in sandbox");
@@ -170,6 +174,10 @@ fn ntfs_intermediate_directory_junction_blocks_root_escape() {
     // 4. User exclusion on `outside` MUST catch traversed path through `sub_junc/victim.txt`
     let excluded_settings = AtlasSettings {
         danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            atlas_scanner::settings::current_unix_secs()
+                .saturating_add(atlas_scanner::settings::DANGER_MODE_TTL_SECS),
+        ),
         exclusions: vec![outside.to_string_lossy().to_string()],
         ..Default::default()
     };

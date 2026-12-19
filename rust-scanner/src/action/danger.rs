@@ -1282,6 +1282,10 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         let settings = crate::settings::AtlasSettings {
             danger_mode_enabled: true,
+            danger_mode_expires_at_unix: Some(
+                crate::settings::current_unix_secs()
+                    .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+            ),
             ..Default::default()
         };
         crate::settings::save_settings(&data_dir, &settings).unwrap();
@@ -1347,6 +1351,10 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         let settings = crate::settings::AtlasSettings {
             danger_mode_enabled: true,
+            danger_mode_expires_at_unix: Some(
+                crate::settings::current_unix_secs()
+                    .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+            ),
             ..Default::default()
         };
         crate::settings::save_settings(&data_dir, &settings).unwrap();

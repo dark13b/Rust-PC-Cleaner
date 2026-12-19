@@ -220,6 +220,17 @@ export function InspectorDrawer({
                 <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">{info.path}</div>
               </div>
 
+              {/* File-Lock Inspector (#139) */}
+              {Array.isArray(info.locked_by) && info.locked_by.length > 0 && (
+                <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-1 text-xs text-amber-950">
+                  {info.locked_by.map((proc: { pid: number; app_name: string }, idx: number) => (
+                    <div key={`${proc.pid}-${idx}`} className="font-semibold">
+                      {t('modal.lockedByLabel', { app: proc.app_name, pid: proc.pid })}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Quick Actions */}
               {info.exists && (
                 <div className="flex flex-wrap gap-2">
@@ -671,14 +682,14 @@ export function RecycleConfirmModal({
     }
   };
 
-  const failedEntries: { path: string; reason: string }[] = result
+  const failedEntries: { path: string; reason: string; lockedBy?: { pid: number; app_name: string }[] }[] = result
     ? [
         ...((result.results || [])
           .filter((r: any) => !r.ok)
-          .map((r: any) => ({ path: r.path, reason: r.error || 'Blocked' }))),
+          .map((r: any) => ({ path: r.path, reason: r.error || 'Blocked', lockedBy: Array.isArray(r.locked_by) ? r.locked_by : undefined }))),
         ...((result.logs || [])
           .filter((l: any) => !l.ok)
-          .map((l: any) => ({ path: l.target, reason: l.message || 'Blocked' }))),
+          .map((l: any) => ({ path: l.target, reason: l.message || 'Blocked', lockedBy: Array.isArray(l.locked_by) ? l.locked_by : undefined }))),
       ]
     : [];
 
@@ -759,6 +770,15 @@ export function RecycleConfirmModal({
                 {failedEntries.slice(0, 10).map((f, i) => (
                   <div key={i} className="text-[11px] text-rose-700 break-all">
                     <span className="font-mono" dir="ltr">{f.path}</span> — {f.reason}
+                    {f.lockedBy && f.lockedBy.length > 0 && (
+                      <div className="mt-0.5 font-semibold text-amber-900">
+                        {f.lockedBy.map((proc, idx) => (
+                          <span key={`${proc.pid}-${idx}`} className="me-2">
+                            {t('modal.lockedByLabel', { app: proc.app_name, pid: proc.pid })}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

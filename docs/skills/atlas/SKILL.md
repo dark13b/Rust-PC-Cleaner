@@ -59,3 +59,7 @@ Show the user:
 - `3`: Plan/session not found or expired
 - `4`: Blocked by safety policy or forged item ID
 - `5`: Partial failure (some items succeeded, some failed)
+
+## Bilingual Evaluation Gate
+
+Before changing agent workflows or MCP output shapes, run `python verification/agent_evals.py --selftest` against the 36-case Arabic/English fixture in `verification/fixtures/bilingual_eval_traces.jsonl` (`passed >= 33`, `0` critical failures, `median_token_ratio <= 0.75`).

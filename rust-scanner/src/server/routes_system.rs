@@ -720,3 +720,50 @@ pub(super) async fn api_adb_clean(
         ),
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct FileLocksRequest {
+    path: String,
+}
+
+/// Read-only Windows Restart Manager file-lock query (`POST /api/system/file-locks`, #139).
+pub(super) async fn api_system_file_locks(
+    Json(req): Json<FileLocksRequest>,
+) -> (StatusCode, Json<Value>) {
+    let target = match super::validate_local_fs_path(&req.path) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })));
+        }
+    };
+    let path_for_task = target.clone();
+    let locked_by = tokio::task::spawn_blocking(move || {
+        crate::platform::file_locks::inspect_locking_processes(Path::new(&path_for_task))
+    })
+    .await
+    .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({ "path": target, "locked_by": locked_by })),
+    )
+}
+
+/// Manual-only signed release update check (`POST /api/system/update-check`, #169).
+pub(super) async fn api_system_update_check() -> (StatusCode, Json<Value>) {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::platform::update_checker::check_for_updates(&current)
+    })
+    .await;
+    match res {
+        Ok(Ok(info)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Update check task failed: {e}") })),
+        ),
+    }
+}

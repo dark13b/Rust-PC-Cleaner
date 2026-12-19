@@ -98,3 +98,7 @@ Start with `duplicates` and `{"compact":true}` for counts and potential bytes. R
 ### Advisor previews
 
 The optional external advisor requires the current `preview_id` from `POST /api/ai/preview`, identical paths and question, and explicit confirmation of the displayed destination and outbound body. A preview expires after 15 minutes and is consumed on submission. Rebuild it after any change. Keep outbound analysis outside autonomous agent sessions.
+
+## Bilingual Agent Evaluation Suite (`#77`)
+
+Run `python verification/agent_evals.py --selftest` to grade the committed 36-case Arabic/English trace fixture (`verification/fixtures/bilingual_eval_traces.jsonl`) and verify that preserved critical-failure regression traces (`verification/fixtures/bilingual_eval_failed_regression.jsonl`) are rejected. Acceptance requires `passed >= 33`, `critical_failures == []`, and `median_token_ratio <= 0.75`.

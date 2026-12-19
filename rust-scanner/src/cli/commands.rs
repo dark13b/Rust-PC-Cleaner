@@ -219,6 +219,8 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
         } => cmd_cleaners_plan(data_dir, category.as_deref(), *min_age_days, json_mode),
         CliCommand::Completions { shell } => cmd_completions(shell, json_mode),
         CliCommand::History { limit } => cmd_history(data_dir, *limit, json_mode),
+        CliCommand::JournalVerify => cmd_journal_verify(data_dir, json_mode),
+        CliCommand::JournalRepair => cmd_journal_repair(data_dir, json_mode),
         CliCommand::Restore { last, session_id } => {
             cmd_restore(data_dir, *last, session_id.as_deref(), json_mode)
         }
@@ -930,6 +932,56 @@ fn cmd_history(data_dir: &Path, limit: Option<usize>, json_mode: bool) -> CliOut
     }
 
     CliOutcome::ok(data, lines.join("\n"), json_mode)
+}
+
+fn cmd_journal_verify(data_dir: &Path, json_mode: bool) -> CliOutcome {
+    let report = journal::verify_journal_chain(data_dir);
+    let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if report.ok {
+        let mut human = format!(
+            "Journal chain OK: total={} verified={} legacy_unchained={}",
+            report.total_lines, report.verified_count, report.legacy_unchained_count
+        );
+        if report.legacy_unchained_count > 0 {
+            human.push_str(" (legacy entries predate hash chaining)");
+        }
+        CliOutcome::ok(data, human, json_mode)
+    } else {
+        let msg = report
+            .error
+            .clone()
+            .unwrap_or_else(|| "Journal hash-chain verification failed".to_string());
+        CliOutcome {
+            exit_code: EXIT_ERROR,
+            envelope: CliEnvelope {
+                ok: false,
+                data,
+                error: Some(CliError {
+                    code: "JOURNAL_CHAIN_INVALID".to_string(),
+                    message: msg.clone(),
+                }),
+            },
+            human_text: format!("Error [JOURNAL_CHAIN_INVALID]: {msg}"),
+            json_mode,
+        }
+    }
+}
+
+fn cmd_journal_repair(data_dir: &Path, json_mode: bool) -> CliOutcome {
+    match journal::repair_journal(data_dir) {
+        Ok(report) => {
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            let human = format!(
+                "Journal repair complete: total={} salvaged={} quarantined={} sqlite_rebuilt={}",
+                report.total_lines,
+                report.salvaged_count,
+                report.quarantined_count,
+                report.sqlite_rebuilt
+            );
+            CliOutcome::ok(data, human, json_mode)
+        }
+        Err(e) => CliOutcome::err(EXIT_ERROR, "JOURNAL_REPAIR_FAILED", e, json_mode),
+    }
 }
 
 fn cmd_restore(

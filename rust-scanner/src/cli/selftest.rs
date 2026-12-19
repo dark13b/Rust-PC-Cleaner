@@ -409,6 +409,10 @@ reason = "selftest"
     let _ = ensure_data_dirs(&danger_data_dir);
     let danger_settings = crate::settings::AtlasSettings {
         danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            crate::settings::current_unix_secs()
+                .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+        ),
         ..Default::default()
     };
     let _ = crate::settings::save_settings(&danger_data_dir, &danger_settings);

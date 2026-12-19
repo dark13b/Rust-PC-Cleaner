@@ -16,6 +16,9 @@ async fn raw_duplicate_and_repurposed_danger_plans_are_refused() {
     let (app, state) = test_app();
     let mut settings = load_settings(&state.data_dir);
     settings.danger_mode_enabled = true;
+    settings.danger_mode_expires_at_unix = Some(
+        crate::settings::current_unix_secs().saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+    );
     save_settings(&state.data_dir, &settings).unwrap();
 
     // 1. Raw duplicate paths on /api/recycle -> 400
@@ -173,6 +176,9 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
     // 2. Enable Danger Mode explicitly in Settings
     let mut s = load_settings(&data_dir);
     s.danger_mode_enabled = true;
+    s.danger_mode_expires_at_unix = Some(
+        crate::settings::current_unix_secs().saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+    );
     save_settings(&data_dir, &s).unwrap();
 
     // 3. Build Danger Plan #1 and test wrong challenge_code -> 400 and NEVER echoes expected code
@@ -767,6 +773,10 @@ async fn portable_policy_export_import_strips_and_rejects_secrets_and_danger_mod
         font_scale: 120,
         reduced_motion: true,
         danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            crate::settings::current_unix_secs()
+                .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+        ),
         high_contrast: true,
         chart_palette: Some("okabe-ito".to_string()),
         language: Some("ar".to_string()),
@@ -849,5 +859,224 @@ async fn portable_policy_export_import_strips_and_rejects_secrets_and_danger_mod
         json!("Weekly Safe")
     );
 
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn danger_mode_requires_native_os_confirmation_sets_ttl_and_logs_journal() {
+    let (app, state) = test_app();
+
+    // 1. Declined OS prompt keeps danger_mode_enabled == false and logs danger_mode_denied.
+    {
+        let _guard = crate::platform::os_confirm::override_global_for_test(false);
+        let req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "danger_mode_enabled": true, "confirm_danger_mode": true }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["code"], json!("DANGER_MODE_OS_CONFIRM_DENIED"));
+        assert!(!load_settings(&state.data_dir).danger_mode_enabled);
+    }
+
+    // 2. Approved OS prompt sets 600s TTL and logs danger_mode_unlock.
+    {
+        let _guard = crate::platform::os_confirm::override_global_for_test(true);
+        let req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "danger_mode_enabled": true, "confirm_danger_mode": true }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = load_settings(&state.data_dir);
+        assert!(saved.danger_mode_enabled);
+        let exp = saved.danger_mode_expires_at_unix.expect("TTL must be set");
+        let now = crate::settings::current_unix_secs();
+        assert!(exp >= now && exp <= now + crate::settings::DANGER_MODE_TTL_SECS + 5);
+
+        // 3. Subsequent PUT /api/settings with null or forged far-future expiry preserves the active TTL.
+        let req_bypass = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "danger_mode_enabled": true,
+                    "danger_mode_expires_at_unix": u64::MAX,
+                    "font_scale": 110
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_bypass = app.clone().oneshot(req_bypass).await.unwrap();
+        assert_eq!(resp_bypass.status(), StatusCode::OK);
+        let after_bypass = load_settings(&state.data_dir);
+        assert!(after_bypass.danger_mode_enabled);
+        assert_eq!(after_bypass.danger_mode_expires_at_unix, Some(exp));
+
+        let req_null = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "danger_mode_enabled": true,
+                    "danger_mode_expires_at_unix": null
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_null = app.clone().oneshot(req_null).await.unwrap();
+        assert_eq!(resp_null.status(), StatusCode::OK);
+        let after_null = load_settings(&state.data_dir);
+        assert_eq!(after_null.danger_mode_expires_at_unix, Some(exp));
+    }
+
+    let journal_txt = fs::read_to_string(state.data_dir.join(crate::journal::JOURNAL_FILENAME))
+        .expect("journal.jsonl written");
+    assert!(journal_txt.contains("danger_mode_denied"));
+    assert!(journal_txt.contains("danger_mode_unlock"));
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn cleaners_rules_packs_and_trust_store_endpoints_work() {
+    let (app, state) = test_app();
+    let req_list = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/cleaners/rules-packs")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req_list).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["packs"].is_array());
+
+    // Reject invalid key hex on /api/cleaners/rules-trust
+    let req_bad = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/cleaners/rules-trust")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "action": "trust", "pubkey_hex": "bad", "label": "X" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_bad).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Ensure scan_cleaners_with_data_dir / GET /api/cleaners/scan reads rules.d from state.data_dir.
+    let rules_dir = state.data_dir.join("rules.d");
+    fs::create_dir_all(&rules_dir).unwrap();
+    let cache_dir = state.data_dir.join("portable_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let sample_pack = format!(
+        "[pack]\nname = \"portable-demo\"\ncategory = \"portable_demo\"\n\n[[rule]]\nid = \"PD-1\"\napp = \"Dummy\"\nsubcategory = \"dummy\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
+        cache_dir.to_string_lossy().replace('\\', "\\\\")
+    );
+    fs::write(rules_dir.join("portable.toml"), sample_pack).unwrap();
+    let req_scan = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/cleaners/scan?category=rules")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let scan_resp = app.oneshot(req_scan).await.unwrap();
+    assert_eq!(scan_resp.status(), StatusCode::OK);
+    let scan_body: Value =
+        serde_json::from_slice(&scan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        scan_body["reports"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected rules scan to load pack from state.data_dir/rules.d, got {scan_body}"
+    );
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn file_locks_endpoint_and_inspect_path_report_locked_by() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (app, state) = test_app();
+    let locked_file = state.data_dir.join("held_open.tmp");
+    let handle = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(&locked_file)
+        .unwrap();
+    let path_str = locked_file.to_string_lossy().to_string();
+
+    let req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/system/file-locks")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "path": path_str }).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pid = std::process::id() as u64;
+    assert!(
+        body["locked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pid"].as_u64() == Some(pid)),
+        "Expected PID {pid} in /api/system/file-locks response: {body}"
+    );
+
+    let req_inspect = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/inspect-path")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "path": path_str }).to_string()))
+        .unwrap();
+    let resp2 = app.oneshot(req_inspect).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body2["locked_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["pid"].as_u64() == Some(pid)));
+
+    drop(handle);
     let _ = fs::remove_dir_all(&state.data_dir);
 }

@@ -1189,3 +1189,50 @@ fn rules_validate_and_test_authoring_kit() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn journal_verify_and_repair_cli_commands() {
+    let root = make_temp_dir("atlas_journal_cli");
+    let rec = crate::journal::JournalRecord {
+        item_id: "i1".to_string(),
+        session_id: "s1".to_string(),
+        timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        action_kind: "recycle_file".to_string(),
+        original_path: r"C:\Temp\a.txt".to_string(),
+        size: 10,
+        mtime: None,
+        plan_id: None,
+        result: "ok".to_string(),
+        error: None,
+        restored_path: None,
+        restored_item_id: None,
+    };
+    crate::journal::append_record(&root, &rec).unwrap();
+    let mut rec2 = rec.clone();
+    rec2.item_id = "i2".to_string();
+    crate::journal::append_record(&root, &rec2).unwrap();
+
+    let verify_parsed = parse_cli_args(&s(&["journal", "verify", "--json"])).unwrap();
+    let verify_ok = execute_cli_command(&verify_parsed.command, &root, true);
+    assert_eq!(verify_ok.exit_code, 0);
+    assert_eq!(verify_ok.envelope.data["ok"], json!(true));
+    assert_eq!(verify_ok.envelope.data["verified_count"], json!(2));
+
+    // Corrupt line 2 and append a garbage line
+    let jpath = crate::journal::journal_path(&root);
+    let content = fs::read_to_string(&jpath).unwrap();
+    let tampered = content.replace("i2", "i2_tampered") + "{truncated\n";
+    fs::write(&jpath, tampered).unwrap();
+
+    let verify_bad = execute_cli_command(&verify_parsed.command, &root, true);
+    assert_eq!(verify_bad.exit_code, 1);
+    assert_eq!(verify_bad.envelope.data["first_error_line"], json!(2));
+
+    let repair_parsed = parse_cli_args(&s(&["journal", "repair", "--json"])).unwrap();
+    let repair_out = execute_cli_command(&repair_parsed.command, &root, true);
+    assert_eq!(repair_out.exit_code, 0);
+    assert_eq!(repair_out.envelope.data["salvaged_count"], json!(2));
+    assert_eq!(repair_out.envelope.data["quarantined_count"], json!(1));
+
+    let _ = fs::remove_dir_all(&root);
+}
