@@ -532,8 +532,9 @@ fn collect_found(r: &DevRoots, now: u64) -> Vec<Found> {
 fn audit_mobile_sdk(r: &DevRoots, found: &[Found]) -> Value {
     let mut items = Vec::new();
     let mut avd_bytes = 0u64;
+    let mut sys_img_bytes = 0u64;
     let mut ios_bytes = 0u64;
-    // AVDs and iOS device backups are read-only: removal goes through avdmanager / iTunes.
+    // AVDs, Android system images, and iOS device backups are read-only: removal goes through avdmanager / sdkmanager / iTunes.
     let backups = [
         r.roaming
             .join("Apple Computer")
@@ -546,6 +547,11 @@ fn audit_mobile_sdk(r: &DevRoots, found: &[Found]) -> Value {
         .filter(|p| dir_name_lower(p).ends_with(".avd"))
         .map(|p| ("avd", p))
         .chain(
+            child_dirs(&r.android_sdk.join("system-images"))
+                .into_iter()
+                .map(|p| ("system_image", p)),
+        )
+        .chain(
             backups
                 .iter()
                 .flat_map(|b| child_dirs(b))
@@ -555,6 +561,7 @@ fn audit_mobile_sdk(r: &DevRoots, found: &[Found]) -> Value {
         let (size, _) = dir_size(&p);
         match kind {
             "avd" => avd_bytes += size,
+            "system_image" => sys_img_bytes += size,
             _ => ios_bytes += size,
         }
         items.push(json!({
@@ -581,6 +588,7 @@ fn audit_mobile_sdk(r: &DevRoots, found: &[Found]) -> Value {
     }
     json!({
         "avd_bytes": avd_bytes,
+        "system_images_bytes": sys_img_bytes,
         "stale_gradle_dists_bytes": gradle_bytes,
         "stale_ndk_bytes": ndk_bytes,
         "ios_backups_bytes": ios_bytes,

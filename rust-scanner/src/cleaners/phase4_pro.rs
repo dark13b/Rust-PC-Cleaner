@@ -992,6 +992,30 @@ pub fn scan_cad_slicer_caches_in_roots(
     out
 }
 
+pub fn default_daw_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Ok(home) = env::var("USERPROFILE") else {
+        return roots;
+    };
+    let h = PathBuf::from(home);
+    for (parent, sub) in [
+        ("Documents", "Ableton"),
+        ("Documents", "Image-Line"),
+        ("Documents", "REAPER Media"),
+        ("Documents", "Studio One"),
+        ("Documents", "Pro Tools"),
+        ("Music", "Ableton"),
+        ("Music", "FL Studio"),
+        ("Music", "REAPER"),
+    ] {
+        let p = h.join(parent).join(sub);
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
 pub fn build_pro_cleaners_summary(min_age_days: u64) -> ProCleanersSummary {
     let local = env::var("LOCALAPPDATA").ok().map(PathBuf::from);
     let roaming = env::var("APPDATA").ok().map(PathBuf::from);
@@ -1004,6 +1028,7 @@ pub fn build_pro_cleaners_summary(min_age_days: u64) -> ProCleanersSummary {
         .map(discover_browser_caches_under)
         .unwrap_or_default();
     let msg_items = discover_messaging_caches_under(roaming.as_deref(), local.as_deref());
+    let daw_audio = scan_daw_audio_in_roots(&default_daw_roots(), min_age_days);
     let video_motion =
         scan_video_motion_in_roots(local.as_deref(), roaming.as_deref(), min_age_days);
     let cad_3d_slicers = scan_cad_slicer_caches_in_roots(roaming.as_deref(), local.as_deref());
@@ -1026,7 +1051,7 @@ pub fn build_pro_cleaners_summary(min_age_days: u64) -> ProCleanersSummary {
             protected_note: MESSAGING_PROTECTED_NOTE.to_string(),
             items: msg_items,
         },
-        daw_audio: Vec::new(),
+        daw_audio,
         video_motion,
         photo_raw_helper,
         cad_3d_slicers,
@@ -1126,6 +1151,77 @@ pub fn scan_phase4_pro_items(opts: &CleanerOptions) -> Vec<CleanerItem> {
     } else {
         let local = env::var("LOCALAPPDATA").ok().map(PathBuf::from);
         let roaming = env::var("APPDATA").ok().map(PathBuf::from);
+        for e in scan_daw_audio_in_roots(&default_daw_roots(), min_age) {
+            push_cleaner_item(
+                &mut items,
+                "PRO-DAW",
+                "pro_apps",
+                &e.kind,
+                format!("{} ({})", e.app, e.kind),
+                PathBuf::from(e.path),
+                e.size_bytes,
+                None,
+                &e.risk,
+                e.kind == "freeze_bounce_cache",
+                format!("DAW {} (stems & masters protected)", e.kind),
+                now_secs,
+            );
+        }
+        if let Some(pics) = env::var("USERPROFILE")
+            .ok()
+            .map(|h| PathBuf::from(h).join("Pictures"))
+            .filter(|p| p.is_dir())
+        {
+            let photo = scan_photo_raw_helper_in_roots(&[pics], min_age);
+            for lr in photo.lightroom_caches {
+                push_cleaner_item(
+                    &mut items,
+                    "PRO-LR",
+                    "pro_apps",
+                    "lightroom_cache",
+                    "Lightroom preview cache".to_string(),
+                    PathBuf::from(lr.path),
+                    lr.size_bytes,
+                    None,
+                    "moderate",
+                    true,
+                    "Lightroom *.lrdata cache (.lrcat catalog protected)".to_string(),
+                    now_secs,
+                );
+            }
+            for pair in photo.raw_jpeg_pairs {
+                push_cleaner_item(
+                    &mut items,
+                    "PRO-JPG",
+                    "pro_apps",
+                    "raw_jpeg_pair",
+                    "JPEG sibling with RAW master".to_string(),
+                    PathBuf::from(pair.jpeg_sibling_path),
+                    pair.jpeg_bytes,
+                    None,
+                    "advanced",
+                    false,
+                    format!("Sibling of protected RAW master '{}'", pair.raw_master_path),
+                    now_secs,
+                );
+            }
+            for xmp in photo.orphan_xmp_sidecars {
+                push_cleaner_item(
+                    &mut items,
+                    "PRO-XMP",
+                    "pro_apps",
+                    "orphan_xmp",
+                    "Orphan XMP sidecar".to_string(),
+                    PathBuf::from(xmp.path),
+                    xmp.size_bytes,
+                    None,
+                    "advanced",
+                    false,
+                    "XMP sidecar with no sibling photo/RAW file".to_string(),
+                    now_secs,
+                );
+            }
+        }
         for e in scan_video_motion_in_roots(local.as_deref(), roaming.as_deref(), min_age) {
             push_cleaner_item(
                 &mut items,

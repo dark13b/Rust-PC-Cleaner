@@ -18,8 +18,9 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize)]
@@ -214,8 +215,47 @@ pub fn maybe_send_digest_toast(report: &DigestReport) -> Result<(), String> {
     send_growth_toast(&alert)
 }
 
-/// Atomically writes `content` to `output_path` via temp file + `atomic_replace_file`.
+/// Validates and atomically writes `content` to `output_path` via temp file + `atomic_replace_file`.
+/// Rejects UNC/device paths, control chars, wildcards, non-report extensions, directories, and reparse points.
 pub fn atomic_write_text(output_path: &Path, content: &str) -> Result<(), String> {
+    let raw = output_path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Output path cannot be empty".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_ascii_control() || matches!(c, '"' | '*' | '?'))
+    {
+        return Err("Output path contains invalid characters".to_string());
+    }
+    let unified = trimmed.replace('/', "\\");
+    if unified.starts_with(r"\\") {
+        return Err("UNC and Win32 device output paths are not permitted".to_string());
+    }
+    let ext_ok = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "md" | "json" | "html" | "sarif" | "txt"
+            )
+        });
+    if !ext_ok {
+        return Err(
+            "Output file must use a report extension (.md, .json, .html, .sarif, or .txt)"
+                .to_string(),
+        );
+    }
+    if let Ok(meta) = fs::symlink_metadata(output_path) {
+        if meta.is_dir() {
+            return Err("Output path is a directory".to_string());
+        }
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return Err("Output path must not be a symlink or reparse point".to_string());
+        }
+    }
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -224,7 +264,11 @@ pub fn atomic_write_text(output_path: &Path, content: &str) -> Result<(), String
         }
     }
     let tmp = output_path.with_extension(format!("atlas-tmp-{}", std::process::id()));
-    let mut f = File::create(&tmp)
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .map_err(|e| format!("Cannot create temp output '{}': {e}", tmp.display()))?;
     f.write_all(content.as_bytes())
         .map_err(|e| format!("Failed writing temp output '{}': {e}", tmp.display()))?;
@@ -377,7 +421,9 @@ pub fn build_audit_report(data_dir: &Path, redact: bool) -> AuditReport {
 }
 
 pub fn format_audit(report: &AuditReport, format: &str) -> String {
-    let raw = match format {
+    // Redaction is applied strictly to finding fields in `build_audit_report` BEFORE
+    // serialization so JSON keys, SARIF schema fields, and HTML tags are never corrupted.
+    match format {
         "sarif" => {
             let results: Vec<Value> = report
                 .findings
@@ -436,19 +482,6 @@ pub fn format_audit(report: &AuditReport, format: &str) -> String {
             )
         }
         _ => serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string()),
-    };
-    if report.redacted {
-        let userprofile = env::var("USERPROFILE").ok();
-        let username = env::var("USERNAME").ok();
-        let computername = env::var("COMPUTERNAME").ok();
-        redact_pii_with(
-            &raw,
-            userprofile.as_deref(),
-            username.as_deref(),
-            computername.as_deref(),
-        )
-    } else {
-        raw
     }
 }
 
@@ -556,6 +589,36 @@ fn scrub_sids(input: &str) -> String {
     out
 }
 
+fn replace_ascii_ci_bounded(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let hay_low = input.to_ascii_lowercase();
+    let ned_low = needle.to_ascii_lowercase();
+    if hay_low.len() != input.len() {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = hay_low[pos..].find(&ned_low) {
+        let hit = pos + rel;
+        let end = hit + ned_low.len();
+        let left_ok = hit == 0 || !bytes[hit - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            out.push_str(&input[pos..hit]);
+            out.push_str(replacement);
+            pos = end;
+        } else {
+            out.push_str(&input[pos..hit + 1]);
+            pos = hit + 1;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
 /// Scrubs `%USERPROFILE%` (both `\` and `/`), `?:/Users/<name>`, `USERNAME`, `COMPUTERNAME`,
 /// and Windows domain/local SIDs (`S-1-5-21-*`).
 pub fn redact_pii_with(
@@ -576,10 +639,10 @@ pub fn redact_pii_with(
     s = scrub_users_segments(&s);
     s = scrub_sids(&s);
     if let Some(u) = username.filter(|v| v.len() >= 2) {
-        s = replace_ascii_ci(&s, u, "<USER>");
+        s = replace_ascii_ci_bounded(&s, u, "<USER>");
     }
     if let Some(c) = computername.filter(|v| v.len() >= 2) {
-        s = replace_ascii_ci(&s, c, "<HOST>");
+        s = replace_ascii_ci_bounded(&s, c, "<HOST>");
     }
     s
 }
@@ -654,5 +717,45 @@ mod tests {
         assert!(html.contains("ATLAS Hygiene Audit"));
         let js: Value = serde_json::from_str(&format_audit(&rep, "json")).unwrap();
         assert_eq!(js["total_findings"], json!(1));
+    }
+
+    #[test]
+    fn redaction_respects_boundaries_and_never_corrupts_json_keys() {
+        let msg = redact_pii_with(
+            "version=2.1.0 driver=ntfs user=er host=tr entries=3",
+            None,
+            Some("er"),
+            Some("tr"),
+        );
+        assert!(msg.contains("version=2.1.0"), "corrupted version: {msg}");
+        assert!(msg.contains("driver=ntfs"), "corrupted driver: {msg}");
+        assert!(msg.contains("entries=3"), "corrupted entries: {msg}");
+        assert!(msg.contains("user=<USER>"), "missed user: {msg}");
+        assert!(msg.contains("host=<HOST>"), "missed host: {msg}");
+
+        let rep = AuditReport {
+            generated_at: "2026-12-19T00:00:00Z".to_string(),
+            redacted: true,
+            total_findings: 1,
+            findings: vec![AuditFinding {
+                rule_id: "ATLAS-TEST".to_string(),
+                category: "storage".to_string(),
+                level: "warning".to_string(),
+                message: msg,
+                location: Some(r"C:\Users\<USER>\test.txt".to_string()),
+            }],
+        };
+        let sarif_str = format_audit(&rep, "sarif");
+        let sarif: Value = serde_json::from_str(&sarif_str).expect("SARIF must remain valid JSON");
+        assert_eq!(sarif["version"], json!("2.1.0"));
+        assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], json!("ATLAS"));
+    }
+
+    #[test]
+    fn atomic_write_text_rejects_unc_device_and_non_report_paths() {
+        assert!(atomic_write_text(Path::new(r"\\attacker\share\report.html"), "x").is_err());
+        assert!(atomic_write_text(Path::new(r"\\.\pipe\foo.json"), "x").is_err());
+        assert!(atomic_write_text(Path::new(r"C:\temp\payload.exe"), "x").is_err());
+        assert!(atomic_write_text(Path::new(""), "x").is_err());
     }
 }

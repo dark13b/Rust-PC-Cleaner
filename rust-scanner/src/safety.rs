@@ -948,44 +948,50 @@ pub fn check_browser_and_messaging_protection(norm: &str) -> Option<BlockReason>
         ));
     }
 
-    // `#125`: Chromium User Data protected files/folders (allow only profile-level Cache/Cache_Data, Code Cache, GPUCache)
+    // `#125`: Chromium User Data — fail-closed allowlist (ONLY profile-level Cache\Cache_Data, Code Cache, GPUCache)
     if let Some(ud_idx) = parts.iter().position(|&s| s == "user data") {
         let rel = &parts[ud_idx + 1..];
-        let is_chromium_cache = rel.len() >= 2
+        let is_valid_profile_dir = rel.first().is_some_and(|&p| {
+            !matches!(
+                p.split(':')
+                    .next()
+                    .unwrap_or(p)
+                    .trim_end_matches(['.', ' ']),
+                "local state"
+                    | "first run"
+                    | "crashpad"
+                    | "extensions"
+                    | "shadercache"
+                    | "grshadercache"
+                    | "widevinecdm"
+            )
+        });
+        let is_chromium_cache = is_valid_profile_dir
+            && rel.len() >= 2
             && (matches!(rel[1], "code cache" | "gpucache")
                 || (rel.len() >= 3 && rel[1] == "cache" && rel[2] == "cache_data"));
         if !is_chromium_cache {
-            let chromium_protected = rel.iter().any(|&seg| {
-                let b = seg
-                    .split(':')
-                    .next()
-                    .unwrap_or(seg)
-                    .trim_end_matches(['.', ' ']);
-                let b_db = b
-                    .strip_suffix("-journal")
-                    .or_else(|| b.strip_suffix("-wal"))
-                    .or_else(|| b.strip_suffix("-shm"))
-                    .unwrap_or(b);
-                matches!(
-                    b_db,
-                    "cookies"
-                        | "login data"
-                        | "login data for account"
-                        | "web data"
-                        | "history"
-                        | "bookmarks"
-                        | "local storage"
-                        | "session storage"
-                        | "indexeddb"
-                        | "local extension settings"
-                        | "sync extension settings"
-                        | "managed extension settings"
-                ) || b_db.starts_with("extension")
-            });
-            if chromium_protected {
+            return Some(BlockReason::new(
+                "browser_profile_protected",
+                "Protected Chromium profile, credential, cookie, history, session, extension, or site-storage data cannot be cleaned (only Cache\\Cache_Data, Code Cache, and GPUCache are cleanable)",
+            ));
+        }
+    }
+
+    // `#125`: Mozilla Firefox / Zen / forks — fail-closed allowlist (ONLY <profile>\cache2)
+    if let Some(prof_idx) = parts.iter().position(|&s| s == "profiles") {
+        if prof_idx > 0
+            && matches!(
+                parts[prof_idx - 1],
+                "firefox" | "zen" | "librewolf" | "waterfox" | "floorp" | "thunderbird"
+            )
+        {
+            let rel = &parts[prof_idx + 1..];
+            let is_mozilla_cache = rel.len() >= 2 && rel[1] == "cache2";
+            if !is_mozilla_cache {
                 return Some(BlockReason::new(
                     "browser_profile_protected",
-                    "Protected browser credential, cookie, history, bookmark, extension, or site-storage data cannot be cleaned",
+                    "Protected browser profile, database, session, preference, or site-storage data cannot be cleaned (only cache2 is cleanable)",
                 ));
             }
         }
@@ -2490,6 +2496,28 @@ mod tests {
                 .expect_err(&format!("Chrome path must be blocked: {blocked_rel}"));
             assert_eq!(err.code, "browser_profile_protected", "path={blocked_rel}");
         }
+        // Fail-closed Chromium profile roots, Local State DPAPI key, Preferences, Sessions
+        for extra_blocked in [
+            root.join(r"Google\Chrome\User Data"),
+            root.join(r"Google\Chrome\User Data\Default"),
+            root.join(r"Google\Chrome\User Data\Local State"),
+            root.join(r"Google\Chrome\User Data\Default\Preferences"),
+            root.join(r"Google\Chrome\User Data\Default\Secure Preferences"),
+            root.join(r"Google\Chrome\User Data\Default\Sessions\Tabs_1"),
+        ] {
+            if extra_blocked
+                .file_name()
+                .is_some_and(|n| n != "User Data" && n != "Default")
+            {
+                fs::create_dir_all(extra_blocked.parent().unwrap()).unwrap();
+                fs::write(&extra_blocked, b"secret").unwrap();
+            } else {
+                fs::create_dir_all(&extra_blocked).unwrap();
+            }
+            let err = check_deletable_with_context(&extra_blocked, &ctx)
+                .expect_err(&format!("Chrome path must be blocked: {extra_blocked:?}"));
+            assert_eq!(err.code, "browser_profile_protected");
+        }
         // Nested Cache\Cache_Data under a protected Chromium folder must still be blocked
         let nested_bypass =
             root.join(r"Google\Chrome\User Data\Profile 2\Cookies\Cache\Cache_Data\bypass.bin");
@@ -2518,7 +2546,16 @@ mod tests {
             .join("Firefox")
             .join("Profiles")
             .join("abcd.default");
-        for blocked_rel in ["places.sqlite", "cookies.sqlite", "logins.json", "key4.db"] {
+        for blocked_rel in [
+            "places.sqlite",
+            "cookies.sqlite",
+            "logins.json",
+            "key4.db",
+            "prefs.js",
+            "sessionstore.jsonlz4",
+            "cert9.db",
+            r"storage\default\https+++example.com\idb\idb.sqlite",
+        ] {
             let p = ff_profile.join(blocked_rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, b"db").unwrap();
@@ -2526,6 +2563,9 @@ mod tests {
                 .expect_err(&format!("Firefox file must be blocked: {blocked_rel}"));
             assert_eq!(err.code, "browser_profile_protected");
         }
+        let ff_root_err = check_deletable_with_context(&ff_profile, &ctx)
+            .expect_err("Firefox profile root must be blocked");
+        assert_eq!(ff_root_err.code, "browser_profile_protected");
         let ff_cache = ff_profile.join("cache2").join("entries").join("entry1");
         fs::create_dir_all(ff_cache.parent().unwrap()).unwrap();
         fs::write(&ff_cache, b"cache").unwrap();

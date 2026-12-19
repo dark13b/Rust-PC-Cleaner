@@ -703,7 +703,15 @@ pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
         }
         items.extend(scan_revit_collaboration_caches(&cdirs, journal_min_age));
     }
-    items.extend(phase4_pro::scan_phase4_pro_items(opts));
+    let mut seen_paths: std::collections::HashSet<String> = items
+        .iter()
+        .map(|i| normalize_path_lower(&i.path))
+        .collect();
+    for item in phase4_pro::scan_phase4_pro_items(opts) {
+        if seen_paths.insert(normalize_path_lower(&item.path)) {
+            items.push(item);
+        }
+    }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();

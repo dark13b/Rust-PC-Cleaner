@@ -29,14 +29,39 @@ pub struct AutorunsAuditReport {
 fn extract_exe_path(raw: &str) -> String {
     let expanded = crate::platform::expand_env_strings_win(raw.trim());
     let s = expanded.trim();
-    if let Some(rest) = s.strip_prefix('"') {
+    let extracted = if let Some(rest) = s.strip_prefix('"') {
         rest.split('"').next().unwrap_or(rest).trim().to_string()
-    } else if let Some(idx) = s.to_ascii_lowercase().find(".exe") {
-        s[..idx + 4].trim().to_string()
-    } else if let Some(idx) = s.to_ascii_lowercase().find(".dll") {
-        s[..idx + 4].trim().to_string()
     } else {
-        s.split_whitespace().next().unwrap_or(s).to_string()
+        let low = s.to_ascii_lowercase();
+        let best = [".exe", ".dll", ".sys"]
+            .into_iter()
+            .filter_map(|ext| low.find(ext).map(|i| i + 4))
+            .min();
+        if let Some(end) = best {
+            s[..end].trim().to_string()
+        } else {
+            s.split_whitespace().next().unwrap_or(s).to_string()
+        }
+    };
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let sys_root = sys_root.trim_end_matches(['\\', '/']);
+    let stripped = extracted.strip_prefix(r"\??\").unwrap_or(&extracted).trim();
+    let low = stripped.to_ascii_lowercase();
+    if low.starts_with(r"\systemroot\") {
+        format!(r"{sys_root}\{}", &stripped[12..])
+    } else if low.starts_with(r"systemroot\") {
+        format!(r"{sys_root}\{}", &stripped[11..])
+    } else if low.starts_with(r"system32\") {
+        format!(r"{sys_root}\System32\{}", &stripped[9..])
+    } else if low.starts_with(r"syswow64\") {
+        format!(r"{sys_root}\SysWOW64\{}", &stripped[9..])
+    } else if low.starts_with(r"drivers\") {
+        format!(r"{sys_root}\System32\drivers\{}", &stripped[8..])
+    } else {
+        stripped.to_string()
     }
 }
 
@@ -320,6 +345,28 @@ mod tests {
         assert_eq!(
             extract_exe_path(r"C:\Windows\System32\svchost.exe -k netsvcs"),
             r"C:\Windows\System32\svchost.exe"
+        );
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys_root = sys_root.trim_end_matches(['\\', '/']);
+        assert_eq!(
+            extract_exe_path(r"\SystemRoot\System32\drivers\ntfs.sys"),
+            format!(r"{sys_root}\System32\drivers\ntfs.sys")
+        );
+        assert_eq!(
+            extract_exe_path(r"system32\svchost.exe -k netsvcs"),
+            format!(r"{sys_root}\System32\svchost.exe")
+        );
+        assert_eq!(
+            extract_exe_path(r"\??\C:\Windows\System32\drivers\acpi.sys"),
+            r"C:\Windows\System32\drivers\acpi.sys"
+        );
+        assert_eq!(
+            extract_exe_path(r"SystemRoot\System32\drivers\disk.sys"),
+            format!(r"{sys_root}\System32\drivers\disk.sys")
+        );
+        assert_eq!(
+            extract_exe_path(r"drivers\tcpip.sys"),
+            format!(r"{sys_root}\System32\drivers\tcpip.sys")
         );
         assert!(is_microsoft_path(r"C:\Windows\System32\svchost.exe"));
         assert!(!is_microsoft_path(r"C:\ThirdParty\agent.exe"));
