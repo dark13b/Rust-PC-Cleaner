@@ -298,3 +298,52 @@ pub(super) async fn api_cleaners_compress_undo(
         ),
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct RulesTrustRequest {
+    action: String,
+    pubkey_hex: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// Lists community rule packs with Ed25519 signature status and trust metadata (#94).
+pub(super) async fn api_cleaners_rules_packs(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let data_dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let packs = crate::cleaners::rules_engine::list_community_rule_packs(&data_dir);
+        json!({ "packs": packs })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "packs": [] }));
+    Json(res)
+}
+
+/// Adds or revokes a user-trusted Ed25519 community rule-pack publisher key (#94).
+pub(super) async fn api_cleaners_rules_trust(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RulesTrustRequest>,
+) -> (StatusCode, Json<Value>) {
+    let data_dir = state.data_dir.clone();
+    let action = req.action.trim().to_ascii_lowercase();
+    let pubkey_hex = req.pubkey_hex;
+    let label = req.label;
+    let res = tokio::task::spawn_blocking(move || match action.as_str() {
+        "trust" => crate::cleaners::rule_signing::trust_publisher(&data_dir, &pubkey_hex, &label),
+        "revoke" => crate::cleaners::rule_signing::revoke_publisher(&data_dir, &pubkey_hex),
+        _ => Err("Invalid action; expected 'trust' or 'revoke'".to_string()),
+    })
+    .await;
+
+    match res {
+        Ok(Ok(publishers)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "trusted_publishers": publishers })),
+        ),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Failed to update trusted publishers store" })),
+        ),
+    }
+}

@@ -5,6 +5,7 @@ pub mod hygiene;
 pub mod packages;
 pub mod perceptual;
 pub mod pro_apps;
+pub mod rule_signing;
 pub mod rules_engine;
 pub mod steam;
 pub mod windows;

@@ -1915,8 +1915,174 @@ pub fn scan_builtin_pack(pack_src: &str, opts: &CleanerOptions) -> CleanerScanRe
 }
 
 pub fn scan_community_rules(opts: &CleanerOptions) -> Vec<CleanerScanReport> {
-    load_community_rule_packs(None)
-        .iter()
-        .map(|pack| scan_rule_pack_inner(pack, opts, None, true))
-        .collect()
+    scan_community_rules_with_data_dir(opts, &resolve_data_dir_path(false))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommunityPackSummary {
+    pub file_name: String,
+    pub name: String,
+    pub rule_count: usize,
+    pub target_summary: Vec<String>,
+    pub signature_status: String,
+    pub publisher_pubkey_hex: Option<String>,
+    pub fingerprint_blake3: String,
+    pub trusted: bool,
+    pub dry_run_only: bool,
+}
+
+/// Lists all valid community rule packs in `<data_dir>/rules.d/*.toml` with Ed25519 trust metadata.
+pub fn list_community_rule_packs(data_dir: &Path) -> Vec<CommunityPackSummary> {
+    let dir = data_dir.join("rules.d");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(raw_bytes) = fs::read(&p) else {
+            continue;
+        };
+        let Ok(src) = std::str::from_utf8(&raw_bytes) else {
+            continue;
+        };
+        let Ok(pack) = parse_rule_pack(src) else {
+            continue;
+        };
+        if !validate_rule_pack(&pack).is_empty() {
+            continue;
+        }
+        let ver =
+            crate::cleaners::rule_signing::verify_pack_file_signature(&p, &raw_bytes, data_dir);
+        let trusted = ver.status.is_verified();
+        let target_summary: Vec<String> = pack
+            .rules
+            .iter()
+            .flat_map(|r| r.paths.iter().cloned())
+            .take(12)
+            .collect();
+        out.push(CommunityPackSummary {
+            file_name: entry.file_name().to_string_lossy().to_string(),
+            name: pack.name,
+            rule_count: pack.rules.len(),
+            target_summary,
+            signature_status: ver.status.as_str().to_string(),
+            publisher_pubkey_hex: ver.publisher_pubkey_hex,
+            fingerprint_blake3: ver.fingerprint_blake3,
+            trusted,
+            dry_run_only: !trusted,
+        });
+    }
+    out.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    out
+}
+
+/// Scans community rule packs in `<data_dir>/rules.d/*.toml`, enforcing Ed25519 trust policy:
+/// unsigned, untrusted, or tampered packs NEVER auto-preselect and remain strictly dry-run-only.
+pub fn scan_community_rules_with_data_dir(
+    opts: &CleanerOptions,
+    data_dir: &Path,
+) -> Vec<CleanerScanReport> {
+    let dir = data_dir.join("rules.d");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut reports = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(raw_bytes) = fs::read(&p) else {
+            continue;
+        };
+        let Ok(src) = std::str::from_utf8(&raw_bytes) else {
+            continue;
+        };
+        let Ok(pack) = parse_rule_pack(src) else {
+            continue;
+        };
+        if !validate_rule_pack(&pack).is_empty() {
+            continue;
+        }
+        let ver =
+            crate::cleaners::rule_signing::verify_pack_file_signature(&p, &raw_bytes, data_dir);
+        let mut rep = scan_rule_pack_inner(&pack, opts, None, true);
+        if !ver.status.is_verified() {
+            enforce_dry_run_only_report(&mut rep, ver.status.as_str());
+        }
+        reports.push(rep);
+    }
+    reports
+}
+
+/// Forces all items in an unverified community pack report to `preselected = false` and
+/// `info_only = true` (`action_kind = "info"`), zeroing cleanable totals.
+pub fn enforce_dry_run_only_report(report: &mut CleanerScanReport, sig_status: &str) {
+    for item in &mut report.items {
+        item.preselected = false;
+        item.info_only = true;
+        item.action_kind = "info".to_string();
+        item.blocked_reason = Some(format!(
+            "Unverified community rule pack ({sig_status}): dry-run only until publisher is trusted."
+        ));
+    }
+    report.total_cleanable_bytes = 0;
+    report.total_cleanable_mb = 0.0;
+    report.notes.push(format!(
+        "Pack signature status '{sig_status}': items kept dry-run-only (preselected=false, info_only=true)."
+    ));
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_community_pack_forces_dry_run_and_never_preselects() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_comm_rule_sig_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let rules_dir = dir.join("rules.d");
+        let cache_dir = dir.join("DummyAppCache");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("old.tmp"), b"stale cache").unwrap();
+
+        let pack_src = format!(
+            "[pack]\nname = \"unsigned-demo\"\ncategory = \"community_demo\"\n\n[[rule]]\nid = \"CD-1\"\napp = \"Dummy\"\nsubcategory = \"dummy\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
+            cache_dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        fs::write(rules_dir.join("unsigned.toml"), &pack_src).unwrap();
+
+        let list = list_community_rule_packs(&dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].signature_status, "unsigned");
+        assert!(!list[0].trusted);
+        assert!(list[0].dry_run_only);
+
+        let reports = scan_community_rules_with_data_dir(&CleanerOptions::default(), &dir);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].total_cleanable_bytes, 0);
+        for item in &reports[0].items {
+            assert!(!item.preselected);
+            assert!(item.info_only);
+            assert_eq!(item.action_kind, "info");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

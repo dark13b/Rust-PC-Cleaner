@@ -1,8 +1,8 @@
-//! Perceptual similar-image & similar-video finder (`dHash` / `pHash`) — Issue #50.
+//! Perceptual similar-image & similar-video finder (`dHash` / `pHash`) — Issue #50 / #97.
 //!
-//! Zero-dependency implementation:
+//! Pure-Rust image decoding (zero `gdiplus.dll` FFI, zero `unsafe` decoder code):
 //! - Pure-Rust `dHash` (9x8 horizontal gradient) and `pHash` (32x32 2D DCT 8x8 low-freq)
-//! - Fast native BMP/PPM/PGM decoder + Windows GDI+ (`gdiplus.dll`) decoder for JPEG/PNG/GIF/TIFF
+//! - Fast native BMP/PPM/PGM decoder + `image` crate (`Limits`-bounded) for PNG/JPEG/GIF/BMP/TIFF/WebP/PNM
 //! - Optional `ffmpeg` keyframe sampling for videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`)
 //! - Strict server-side keep-at-least-one invariant (`validate_perceptual_delete_selection`)
 
@@ -12,28 +12,33 @@ use crate::cleaners::{
     CleanerScanReport,
 };
 use crate::safety::normalize_path_lower;
+use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::f64::consts::PI;
-use std::ffi::OsStr;
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::io::Cursor;
+#[cfg(target_os = "windows")]
 use std::os::windows::fs::MetadataExt;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(target_os = "windows")]
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 10;
 const MAX_MEDIA_FILES: usize = 20_000;
 const MAX_DECODE_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (SYS-15)
+const MAX_IMAGE_DIM: u32 = 8_192;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "ppm", "pgm",
+    "jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp", "ppm", "pgm",
 ];
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
 
@@ -303,178 +308,54 @@ pub fn decode_pnm_bytes(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
-/// Windows GDI+ fallback decoder for JPEG, PNG, GIF, TIFF (zero external crates).
-mod gdiplus_decode {
-    use super::*;
-    use std::ffi::c_void;
-    use std::ptr;
-
-    #[repr(C)]
-    struct GdiplusStartupInput {
-        gdiplus_version: u32,
-        debug_event_callback: *const c_void,
-        suppress_background_thread: i32,
-        suppress_external_codecs: i32,
+/// Pure-Rust `image`-crate decoder bounded by strict pixel dimensions and allocation limits.
+pub fn decode_image_bytes_luma(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if data.is_empty() || (data.len() as u64) > MAX_DECODE_FILE_BYTES {
+        return None;
     }
+    let mut reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
 
-    #[repr(C)]
-    struct GpRect {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
+    let img = reader.decode().ok()?;
+    let gray = img.to_luma8();
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM as usize || h > MAX_IMAGE_DIM as usize {
+        return None;
     }
-
-    #[repr(C)]
-    struct BitmapData {
-        width: u32,
-        height: u32,
-        stride: i32,
-        pixel_format: i32,
-        scan0: *mut u8,
-        reserved: usize,
-    }
-
-    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
-    const IMAGE_LOCK_MODE_READ: u32 = 1;
-
-    #[link(name = "gdiplus")]
-    extern "system" {
-        fn GdiplusStartup(
-            token: *mut usize,
-            input: *const GdiplusStartupInput,
-            output: *mut c_void,
-        ) -> i32;
-        fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut c_void) -> i32;
-        fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
-        fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
-        fn GdipBitmapLockBits(
-            bitmap: *mut c_void,
-            rect: *const GpRect,
-            flags: u32,
-            format: i32,
-            locked_bitmap_data: *mut BitmapData,
-        ) -> i32;
-        fn GdipBitmapUnlockBits(bitmap: *mut c_void, locked_bitmap_data: *mut BitmapData) -> i32;
-        fn GdipDisposeImage(image: *mut c_void) -> i32;
-    }
-
-    static GDIPLUS_TOKEN: OnceLock<Result<usize, ()>> = OnceLock::new();
-
-    fn ensure_gdiplus_initialized() -> bool {
-        GDIPLUS_TOKEN
-            .get_or_init(|| {
-                let mut token = 0usize;
-                let input = GdiplusStartupInput {
-                    gdiplus_version: 1,
-                    debug_event_callback: ptr::null(),
-                    suppress_background_thread: 0,
-                    suppress_external_codecs: 0,
-                };
-                if unsafe { GdiplusStartup(&mut token, &input, ptr::null_mut()) } == 0 {
-                    Ok(token)
-                } else {
-                    Err(())
-                }
-            })
-            .is_ok()
-    }
-
-    pub fn decode_with_gdiplus(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
-        if !ensure_gdiplus_initialized() {
-            return None;
-        }
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let mut bmp: *mut c_void = ptr::null_mut();
-            let result = (|| {
-                if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
-                    return None;
-                }
-                let (mut w, mut h) = (0u32, 0u32);
-                if GdipGetImageWidth(bmp, &mut w) != 0
-                    || GdipGetImageHeight(bmp, &mut h) != 0
-                    || w == 0
-                    || h == 0
-                    || w > 16_384
-                    || h > 16_384
-                {
-                    return None;
-                }
-                let rect = GpRect {
-                    x: 0,
-                    y: 0,
-                    width: w as i32,
-                    height: h as i32,
-                };
-                let mut bdata = BitmapData {
-                    width: 0,
-                    height: 0,
-                    stride: 0,
-                    pixel_format: 0,
-                    scan0: ptr::null_mut(),
-                    reserved: 0,
-                };
-                if GdipBitmapLockBits(
-                    bmp,
-                    &rect,
-                    IMAGE_LOCK_MODE_READ,
-                    PIXEL_FORMAT_32BPP_ARGB,
-                    &mut bdata,
-                ) != 0
-                {
-                    return None;
-                }
-
-                // Strictly validate returned BitmapData dimensions, stride, and pixel format
-                // before any pointer arithmetic (SYS-15).
-                let uw = w as usize;
-                let uh = h as usize;
-                let min_stride = uw.checked_mul(4)?;
-                let stride_abs = bdata.stride.unsigned_abs() as usize;
-                let valid_buffer = !bdata.scan0.is_null()
-                    && bdata.pixel_format == PIXEL_FORMAT_32BPP_ARGB
-                    && (bdata.width as usize) >= uw
-                    && (bdata.height as usize) >= uh
-                    && stride_abs >= min_stride;
-
-                let decoded = if valid_buffer {
-                    let mut luma = vec![0u8; uw.checked_mul(uh)?];
-                    for y in 0..uh {
-                        let row_offset = (y as isize).checked_mul(bdata.stride as isize)?;
-                        let row_ptr = bdata.scan0.offset(row_offset);
-                        for x in 0..uw {
-                            let px = row_ptr.add(x * 4);
-                            let b = *px;
-                            let g = *px.add(1);
-                            let r = *px.add(2);
-                            luma[y * uw + x] = rgb_to_luma(r, g, b);
-                        }
-                    }
-                    Some((uw, uh, luma))
-                } else {
-                    None
-                };
-                let _ = GdipBitmapUnlockBits(bmp, &mut bdata);
-                decoded
-            })();
-            if !bmp.is_null() {
-                let _ = GdipDisposeImage(bmp);
-            }
-            result
-        }
-    }
+    Some((w, h, gray.into_raw()))
 }
 
 /// Returns `true` when file attributes indicate a reparse point or cloud-only placeholder
 /// (`FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`)
-/// that must never be opened (prevents triggering OneDrive/cloud downloads via GDI+ or `ffmpeg`).
+/// that must never be opened (prevents triggering OneDrive/cloud downloads).
+#[cfg(target_os = "windows")]
 #[inline]
 pub fn should_skip_media_attrs(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || is_cloud_placeholder_attr(attrs)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+pub fn should_skip_media_attrs(_attrs: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn metadata_attrs(meta: &fs::Metadata) -> u32 {
+    meta.file_attributes()
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+fn metadata_attrs(_meta: &fs::Metadata) -> u32 {
+    0
 }
 
 /// Builds the `ffmpeg` keyframe-extraction command using lossless `OsStr` path passing.
@@ -494,39 +375,42 @@ fn build_ffmpeg_command(path: &Path) -> Command {
             "-vcodec",
             "ppm",
             "-",
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
+        ]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-/// Decodes an image file into `(width, height, grayscale_luma)`.
+/// Decodes an image file into `(width, height, grayscale_luma)` using pure-Rust decoders only.
 pub fn decode_image_luma(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if should_skip_media_attrs(meta.file_attributes()) || meta.len() > MAX_DECODE_FILE_BYTES {
+    if meta.file_type().is_symlink()
+        || should_skip_media_attrs(metadata_attrs(&meta))
+        || meta.len() > MAX_DECODE_FILE_BYTES
+    {
         return None;
     }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "bmp" | "ppm" | "pgm") {
-        if let Ok(bytes) = fs::read(path) {
-            if ext == "bmp" {
-                if let Some(res) = decode_bmp_bytes(&bytes) {
-                    return Some(res);
-                }
-            } else if let Some(res) = decode_pnm_bytes(&bytes) {
-                return Some(res);
-            }
+    let bytes = fs::read(path).ok()?;
+    if ext == "bmp" {
+        if let Some(res) = decode_bmp_bytes(&bytes) {
+            return Some(res);
+        }
+    } else if matches!(ext.as_str(), "ppm" | "pgm") {
+        if let Some(res) = decode_pnm_bytes(&bytes) {
+            return Some(res);
         }
     }
-    gdiplus_decode::decode_with_gdiplus(path)
+    decode_image_bytes_luma(&bytes)
 }
 
 /// Computes a perceptual hash for a video by sampling a representative keyframe via `ffmpeg` (if installed).
 fn hash_video_keyframe(path: &Path, algo: PerceptualAlgo) -> Option<(usize, usize, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if should_skip_media_attrs(meta.file_attributes()) {
+    if meta.file_type().is_symlink() || should_skip_media_attrs(metadata_attrs(&meta)) {
         return None;
     }
     let mut cmd = build_ffmpeg_command(path);
@@ -599,7 +483,7 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if should_skip_media_attrs(meta.file_attributes()) {
+                if meta.file_type().is_symlink() || should_skip_media_attrs(metadata_attrs(&meta)) {
                     continue;
                 }
                 if meta.is_dir() {
@@ -816,10 +700,61 @@ pub fn scan_perceptual_similar(opts: &CleanerOptions) -> CleanerScanReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+    #[cfg(target_os = "windows")]
+    use std::ffi::{OsStr, OsString};
+    #[cfg(target_os = "windows")]
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[cfg(target_os = "windows")]
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_OFFLINE};
 
+    #[test]
+    fn pure_rust_image_decoder_handles_png_corrupt_and_dimension_bombs() {
+        // Encode a valid 16x16 horizontal gradient PNG via `image`.
+        let mut png_bytes = Vec::new();
+        let img = image::GrayImage::from_fn(16, 16, |x, _y| image::Luma([(x * 16) as u8]));
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let (w, h, luma) = decode_image_bytes_luma(&png_bytes).expect("decode png");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(luma.len(), 256);
+        assert_eq!(dhash_from_luma(w, h, &luma), u64::MAX);
+        // pHash is deterministic across identical images.
+        assert_eq!(phash_from_luma(w, h, &luma), phash_from_luma(w, h, &luma));
+
+        // Truncated/corrupt PNG returns None cleanly without panic.
+        assert!(decode_image_bytes_luma(&png_bytes[..png_bytes.len() / 2]).is_none());
+        assert!(decode_image_bytes_luma(b"not an image at all").is_none());
+        assert!(decode_image_bytes_luma(&[]).is_none());
+
+        // Oversized PNG header bomb (10000x10000 > MAX_IMAGE_DIM=8192) is rejected cleanly.
+        let mut bomb = Vec::from([0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&10_000u32.to_be_bytes());
+        bomb.extend_from_slice(&10_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bomb.extend_from_slice(&0u32.to_be_bytes());
+        assert!(decode_image_bytes_luma(&bomb).is_none());
+    }
+
+    #[test]
+    fn perceptual_module_contains_no_gdiplus_or_decoder_unsafe() {
+        let src = include_str!("perceptual.rs");
+        let prod_code: String = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!prod_code.contains("gdiplus"));
+        assert!(!prod_code.contains("unsafe "));
+        assert!(!prod_code.contains("scan0"));
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn perceptual_skips_cloud_placeholder_attributes_and_preserves_osstr_for_ffmpeg() {
         const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;

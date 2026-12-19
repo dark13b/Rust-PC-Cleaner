@@ -1,3 +1,4 @@
+pub mod ipc_pipe;
 pub(crate) mod live_index;
 mod middleware;
 mod routes_actions;
@@ -41,7 +42,7 @@ use routes_actions::{
 };
 use routes_cleaners::{
     api_cleaners_compress_execute, api_cleaners_compress_preview, api_cleaners_compress_undo,
-    api_cleaners_plan, api_cleaners_scan,
+    api_cleaners_plan, api_cleaners_rules_packs, api_cleaners_rules_trust, api_cleaners_scan,
 };
 use routes_data::{
     api_bundle, api_data, api_index_children, api_overview, api_rescan_status, api_rescan_trigger,
@@ -53,6 +54,7 @@ use routes_system::{
     api_apps_leftovers_reg_remove, api_apps_leftovers_scan, api_apps_uninstall, api_open_folder,
     api_platform_context_menu_get, api_platform_context_menu_set, api_platform_growth_check,
     api_platform_info, api_startup_list, api_startup_toggle, api_startup_undo,
+    api_system_file_locks, api_system_update_check,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -327,6 +329,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/cleaners/scan", get(api_cleaners_scan))
         .route("/api/cleaners/plan", post(api_cleaners_plan))
+        .route("/api/cleaners/rules-packs", get(api_cleaners_rules_packs))
+        .route("/api/cleaners/rules-trust", post(api_cleaners_rules_trust))
         .route(
             "/api/cleaners/compress/preview",
             post(api_cleaners_compress_preview),
@@ -377,6 +381,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/platform/growth-check",
             post(api_platform_growth_check),
         )
+        .route("/api/system/file-locks", post(api_system_file_locks))
+        .route("/api/system/update-check", post(api_system_update_check))
         .route(
             "/api/ai/config",
             get(api_ai_config_get).put(api_ai_config_put),

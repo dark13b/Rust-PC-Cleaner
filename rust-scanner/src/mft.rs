@@ -4,7 +4,33 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static MFT_HELPER_PIPE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn mft_helper_pipe_slot() -> &'static RwLock<Option<String>> {
+    MFT_HELPER_PIPE.get_or_init(|| RwLock::new(None))
+}
+
+/// Configures an optional elevated read-only MFT/USN Named Pipe helper (#93).
+pub fn set_mft_helper_pipe(pipe: Option<String>) {
+    if let Ok(mut slot) = mft_helper_pipe_slot().write() {
+        *slot = pipe;
+    }
+}
+
+/// Returns the currently configured MFT/USN helper Named Pipe, if any.
+pub fn get_mft_helper_pipe() -> Option<String> {
+    mft_helper_pipe_slot().read().ok().and_then(|s| s.clone())
+}
+
+fn active_helper_pipe_if_unprivileged() -> Option<String> {
+    if is_elevated() {
+        return None;
+    }
+    get_mft_helper_pipe()
+}
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
     ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
@@ -199,6 +225,22 @@ pub fn is_elevated() -> bool {
 
 /// Queries volume serial number and filesystem name via `GetVolumeInformationW`.
 pub fn query_volume_info(drive: &str) -> Result<VolumeInfo, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::QueryVolume {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::Volume { volume } => Ok(volume.into()),
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    query_volume_info_local(drive)
+}
+
+pub(crate) fn query_volume_info_local(drive: &str) -> Result<VolumeInfo, MftError> {
     let letter = normalize_drive_letter(drive)?;
     let root_path = format!("{}:\\", letter);
     let wide_root = to_wide(OsStr::new(&root_path));
@@ -330,6 +372,24 @@ fn query_usn_journal_handle(handle: HANDLE) -> Result<UsnJournalInfo, MftError> 
 
 /// Queries the active USN journal metadata for a local NTFS drive.
 pub fn query_usn_journal(drive: &str) -> Result<UsnJournalInfo, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::QueryUsnJournal {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::UsnJournal { journal } => {
+                Ok(journal.into())
+            }
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    query_usn_journal_local(drive)
+}
+
+pub(crate) fn query_usn_journal_local(drive: &str) -> Result<UsnJournalInfo, MftError> {
     let vol = query_volume_info(drive)?;
     if !vol.is_ntfs {
         return Err(MftError::NotNtfs(vol.fs_name));
@@ -483,6 +543,21 @@ pub(crate) fn combine_allocated_size(low: u32, high: u32, last_err: u32, logical
 /// Resolves allocated size (via `GetCompressedFileSizeW`), mtime, and ctime for a file path.
 /// NEVER opens cloud placeholders or reparse points. Handles >260-char paths via `\\?\`.
 pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::ResolveMetadata {
+            path: path.to_string_lossy().to_string(),
+            attrs,
+        };
+        if let Ok(crate::platform::mft_helper::MftHelperResponse::Metadata { meta }) =
+            crate::platform::mft_helper::call_mft_helper(&pipe, &req)
+        {
+            return meta;
+        }
+    }
+    resolve_file_metadata_local(path, attrs)
+}
+
+pub(crate) fn resolve_file_metadata_local(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
     if is_cloud_placeholder(attrs) || is_reparse_point(attrs) {
         return None;
     }
@@ -592,6 +667,36 @@ impl JournalMetadata {
 /// Requires elevation and a local NTFS volume; returns `MftError::NotElevated` or `MftError::NotNtfs`
 /// otherwise so callers can seamlessly fall back to the rayon directory walker.
 pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::EnumerateMft {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::MftScan {
+                volume,
+                journal,
+                entries,
+                cloud_skipped,
+                reparse_skipped,
+                elapsed_ms,
+            } => Ok(MftScanResult {
+                volume: volume.into(),
+                journal: journal.into(),
+                entries: entries.into_iter().map(Into::into).collect(),
+                cloud_skipped,
+                reparse_skipped,
+                elapsed_ms,
+            }),
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    enumerate_mft_local(drive)
+}
+
+pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError> {
     let t0 = Instant::now();
     let volume = query_volume_info(drive)?;
     if !volume.is_ntfs {
@@ -719,6 +824,32 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
 /// Returns `MftError::JournalChanged` if the journal ID changed or `start_usn` is no longer valid,
 /// and `MftError::DeltasTooLarge` if the number of records exceeds `max_deltas`.
 pub fn read_usn_deltas(
+    drive: &str,
+    journal_id: u64,
+    start_usn: i64,
+    max_deltas: usize,
+) -> Result<(Vec<UsnDelta>, i64), MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::ReadUsnDeltas {
+            drive: drive.to_string(),
+            journal_id,
+            start_usn,
+            max_deltas,
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::UsnDeltas { deltas, next_usn } => {
+                Ok((deltas.into_iter().map(Into::into).collect(), next_usn))
+            }
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    read_usn_deltas_local(drive, journal_id, start_usn, max_deltas)
+}
+
+pub(crate) fn read_usn_deltas_local(
     drive: &str,
     journal_id: u64,
     start_usn: i64,

@@ -119,6 +119,12 @@ fn inspect_local_path(target: &str) -> Value {
         }
     }
 
+    let locked_by = if is_dir {
+        Vec::new()
+    } else {
+        crate::platform::file_locks::inspect_locking_processes(p)
+    };
+
     json!({
         "path": target,
         "name": name,
@@ -130,6 +136,7 @@ fn inspect_local_path(target: &str) -> Value {
         "mtime": system_time_to_iso(meta.modified()),
         "ctime": system_time_to_iso(meta.created()),
         "children": children,
+        "locked_by": locked_by,
     })
 }
 
@@ -687,26 +694,87 @@ pub(super) async fn api_put_settings(
                 )
             })?
             .settings;
-        if !existing.danger_mode_enabled
-            && req.settings.danger_mode_enabled
-            && !req.confirm_danger_mode
-        {
+        let mut next_settings = req.settings;
+        let enabling_danger = !existing.danger_mode_enabled && next_settings.danger_mode_enabled;
+        let clearing_exclusions =
+            !existing.exclusions.is_empty() && next_settings.exclusions.is_empty();
+
+        if enabling_danger && !req.confirm_danger_mode {
             return Err((
                 "DANGER_MODE_CONFIRM_REQUIRED",
                 "Enabling Danger Mode requires explicit confirm_danger_mode: true".to_string(),
             ));
         }
-        if !existing.exclusions.is_empty()
-            && req.settings.exclusions.is_empty()
-            && !req.confirm_clear_exclusions
-        {
+        if clearing_exclusions && !req.confirm_clear_exclusions {
             return Err((
                 "EXCLUSIONS_CLEAR_CONFIRM_REQUIRED",
                 "Clearing all exclusion rules requires explicit confirm_clear_exclusions: true"
                     .to_string(),
             ));
         }
-        save_settings(&data_dir, &req.settings).map_err(|e| ("INVALID_SETTINGS", e))
+
+        let log_security_event = |action_kind: &str, result: &str, err: Option<String>| {
+            let _ = crate::journal::append_record(
+                &data_dir,
+                &crate::journal::JournalRecord {
+                    item_id: crate::journal::new_item_id(),
+                    session_id: crate::journal::new_session_id(),
+                    timestamp: crate::journal::now_rfc3339(),
+                    action_kind: action_kind.to_string(),
+                    original_path: "settings.json".to_string(),
+                    size: 0,
+                    mtime: None,
+                    plan_id: None,
+                    result: result.to_string(),
+                    error: err,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            );
+        };
+
+        if enabling_danger {
+            let approved = crate::platform::os_confirm::prompt_native_confirmation(
+                "ATLAS — Enable Danger Mode?",
+                "Danger Mode allows PERMANENT file deletion (bypassing the Recycle Bin) for 10 minutes.\n\nOnly click Yes if you initiated this request yourself.",
+            );
+            if !approved {
+                log_security_event(
+                    "danger_mode_denied",
+                    "denied",
+                    Some("Native OS confirmation declined".to_string()),
+                );
+                return Err((
+                    "DANGER_MODE_OS_CONFIRM_DENIED",
+                    "Danger Mode unlock was declined at the native OS confirmation prompt."
+                        .to_string(),
+                ));
+            }
+            next_settings.danger_mode_expires_at_unix = Some(
+                crate::settings::current_unix_secs()
+                    .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+            );
+            log_security_event("danger_mode_unlock", "ok", None);
+        } else if !next_settings.danger_mode_enabled {
+            next_settings.danger_mode_expires_at_unix = None;
+        }
+
+        if clearing_exclusions {
+            let approved = crate::platform::os_confirm::prompt_native_confirmation(
+                "ATLAS — Clear All Exclusions?",
+                "You are about to remove ALL user protection exclusion rules.\n\nOnly click Yes if you initiated this request yourself.",
+            );
+            if !approved {
+                return Err((
+                    "EXCLUSIONS_CLEAR_OS_CONFIRM_DENIED",
+                    "Clearing exclusions was declined at the native OS confirmation prompt."
+                        .to_string(),
+                ));
+            }
+            log_security_event("exclusions_wipe", "ok", None);
+        }
+
+        save_settings(&data_dir, &next_settings).map_err(|e| ("INVALID_SETTINGS", e))
     })
     .await;
     match res {

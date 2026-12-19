@@ -504,11 +504,66 @@ fn parse_server_data_dir_arg(args: &[String]) -> Result<Option<PathBuf>, String>
     Ok(None)
 }
 
+fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let eq_prefix = format!("{flag}=");
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == flag {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("Flag {flag} requires a value"));
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(format!("Invalid value for {flag}: '{val}'"));
+            }
+            return Ok(Some(trimmed.to_string()));
+        } else if let Some(rest) = a.strip_prefix(&eq_prefix) {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(format!("Invalid value for {flag}: '{rest}'"));
+            }
+            return Ok(Some(trimmed.to_string()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn main() {
     // P1 #100: Lock DLL search order & apply Win32 process mitigations at earliest entry.
     let _ = atlas_scanner::platform::harden_windows_process();
 
     let args: Vec<String> = env::args().collect();
+
+    // #93: Read-only elevated MFT/USN helper mode (never binds HTTP).
+    if let Some(pipe_name) = parse_flag_value(&args, "--mft-helper-pipe").unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    }) {
+        let owner_sid = match parse_flag_value(&args, "--owner-sid") {
+            Ok(Some(sid)) => sid,
+            Ok(None) => match atlas_scanner::platform::ipc_dacl::current_user_sid_string() {
+                Ok(sid) => sid,
+                Err(e) => {
+                    eprintln!("Failed to resolve --owner-sid: {e}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) =
+            atlas_scanner::platform::mft_helper::run_mft_helper_pipe_server(&pipe_name, &owner_sid)
+        {
+            eprintln!("MFT helper error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let cli_args = if args.len() > 1 { &args[1..] } else { &[] };
     if atlas_scanner::cli::is_cli_invocation(cli_args) {
         let code = atlas_scanner::cli::run_cli_from_args(cli_args);
@@ -838,8 +893,62 @@ async fn run_server_main(args: Vec<String>) {
     }
 
     let tray_mode = args.iter().any(|a| a == "--tray");
+    let ipc_only = args.iter().any(|a| a == "--ipc-only");
+    let ipc_pipe_override = match parse_flag_value(&args, "--ipc-pipe") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(2);
+        }
+    };
     let prefer_gpui = args.iter().any(|a| a == "--gpui");
     let desktop_mode = !args.iter().any(|a| a == "--browser");
+
+    // #93: Configure optional unprivileged MFT helper proxy if specified via env.
+    if let Ok(helper_pipe) = env::var("ATLAS_MFT_HELPER_PIPE") {
+        let trimmed = helper_pipe.trim();
+        if !trimmed.is_empty() {
+            atlas_scanner::mft::set_mft_helper_pipe(Some(trimmed.to_string()));
+        }
+    }
+
+    // #96: Zero-TCP Named Pipe IPC server mode (never calls TcpListener::bind).
+    if ipc_only {
+        let pipe_name = ipc_pipe_override
+            .unwrap_or_else(atlas_scanner::server::ipc_pipe::default_ipc_pipe_name);
+        if !data_dir.join("summary.json").exists() {
+            let dd = data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = collect_system_bootstrap(&dd, &|line| println!("{}", line));
+            })
+            .await;
+        }
+        let state = AppState::new("127.0.0.1".to_string(), 80, data_dir.clone());
+        let _usn_producer = spawn_usn_delta_producer(Arc::clone(&state));
+        println!("ATLAS IPC-only Named Pipe server listening on {pipe_name} (zero TCP sockets)");
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("\nShutting down ATLAS IPC pipe server cleanly...");
+        };
+        if let Err(e) =
+            atlas_scanner::server::ipc_pipe::serve_ipc_pipe(&pipe_name, state, shutdown).await
+        {
+            report_fatal_startup_error("ATLAS IPC Server Error", &e);
+        }
+        return;
+    }
+
+    // #93: Refuse to bind HTTP axum while elevated unless explicitly overridden.
+    let allow_elevated = env::var("ATLAS_ALLOW_ELEVATED_SERVER").ok();
+    if atlas_scanner::platform::mft_helper::should_refuse_elevated_http_server(
+        atlas_scanner::mft::is_elevated(),
+        allow_elevated.as_deref(),
+    ) {
+        report_fatal_startup_error(
+            "ATLAS Security Policy",
+            "Refusing to start the HTTP/UI server while elevated (Administrator). Run ATLAS normally without elevation (or use --mft-helper-pipe for read-only MFT access). Set ATLAS_ALLOW_ELEVATED_SERVER=1 only to override explicitly.",
+        );
+    }
     let focus_path: Option<String> = args
         .windows(2)
         .find(|w| w[0] == "--focus-path")
