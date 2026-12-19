@@ -134,6 +134,83 @@ pub fn build_gpui_desktop_args(
     args
 }
 
+/// Builds candidate Edge/Chrome executables on Windows from environment variables
+/// (`ProgramFiles(x86)`, `ProgramFiles`, `LOCALAPPDATA`) so non-C: installs and per-user
+/// Chrome/Edge installations are detected reliably.
+pub fn windows_app_mode_candidates(
+    program_files_x86: Option<&str>,
+    program_files: Option<&str>,
+    local_app_data: Option<&str>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    let pf86 = program_files_x86
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let pf = program_files
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+
+    out.push((
+        "Microsoft Edge (WebView2 App Mode)",
+        pf86.join("Microsoft")
+            .join("Edge")
+            .join("Application")
+            .join("msedge.exe"),
+    ));
+    out.push((
+        "Microsoft Edge (WebView2 App Mode)",
+        pf.join("Microsoft")
+            .join("Edge")
+            .join("Application")
+            .join("msedge.exe"),
+    ));
+    if let Some(lad) = local_app_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        out.push((
+            "Microsoft Edge (WebView2 App Mode)",
+            lad.join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+        ));
+    }
+    out.push((
+        "Google Chrome (App Mode)",
+        pf.join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe"),
+    ));
+    out.push((
+        "Google Chrome (App Mode)",
+        pf86.join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe"),
+    ));
+    if let Some(lad) = local_app_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        out.push((
+            "Google Chrome (App Mode)",
+            lad.join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+        ));
+    }
+    out
+}
+
 /// Finds the system chromeless app-mode host (Microsoft Edge or Chrome/Chromium),
 /// falling back to the default browser when none is installed.
 pub fn detect_app_mode_runtime() -> DesktopRuntimeInfo {
@@ -141,31 +218,18 @@ pub fn detect_app_mode_runtime() -> DesktopRuntimeInfo {
 
     #[cfg(target_os = "windows")]
     {
-        let candidates: &[(&str, &str)] = &[
-            (
-                "Microsoft Edge (WebView2 App Mode)",
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            ),
-            (
-                "Microsoft Edge (WebView2 App Mode)",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            ),
-            (
-                "Google Chrome (App Mode)",
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            ),
-            (
-                "Google Chrome (App Mode)",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            ),
-        ];
+        let pf86 = std::env::var("ProgramFiles(x86)").ok();
+        let pf = std::env::var("ProgramFiles").ok();
+        let lad = std::env::var("LOCALAPPDATA").ok();
+        let candidates =
+            windows_app_mode_candidates(pf86.as_deref(), pf.as_deref(), lad.as_deref());
 
         for (name, path) in candidates {
-            if Path::new(path).is_file() {
+            if path.is_file() {
                 return DesktopRuntimeInfo {
                     available: true,
-                    runtime_name: (*name).to_string(),
-                    executable: Some((*path).to_string()),
+                    runtime_name: name.to_string(),
+                    executable: Some(path.to_string_lossy().to_string()),
                     webview2_installed: wv2,
                 };
             }
@@ -234,7 +298,7 @@ pub fn build_app_window_args(url: &str, profile_dir: &Path) -> Vec<String> {
         format!("--app={}", url),
         format!("--user-data-dir={}", profile_dir.to_string_lossy()),
         "--class=ATLAS".to_string(),
-        "--window-size=1360,860".to_string(),
+        "--window-size=1180,700".to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-extensions".to_string(),
@@ -310,7 +374,7 @@ pub fn launch_desktop_window(
 fn open_browser_fallback(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("rundll32.exe");
+        let mut c = Command::new(crate::platform::resolve_system32_exe("rundll32.exe"));
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
@@ -356,7 +420,30 @@ mod tests {
         assert!(args.iter().any(|a| a == "--app=http://127.0.0.1:8742"));
         assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
         assert!(args.iter().any(|a| a == "--class=ATLAS"));
+        assert!(args.iter().any(|a| a == "--window-size=1180,700"));
         assert!(args.iter().any(|a| a == "--disable-extensions"));
+    }
+
+    #[test]
+    fn windows_candidates_use_env_vars_and_include_per_user_chrome() {
+        let cands = windows_app_mode_candidates(
+            Some(r"D:\PF86"),
+            Some(r"D:\PF"),
+            Some(r"E:\Users\Alice\AppData\Local"),
+        );
+        let paths: Vec<String> = cands
+            .iter()
+            .map(|(_, p)| p.to_string_lossy().to_string())
+            .collect();
+        assert!(paths
+            .iter()
+            .any(|p| p == r"D:\PF86\Microsoft\Edge\Application\msedge.exe"));
+        assert!(paths
+            .iter()
+            .any(|p| p == r"D:\PF\Google\Chrome\Application\chrome.exe"));
+        assert!(paths
+            .iter()
+            .any(|p| p == r"E:\Users\Alice\AppData\Local\Google\Chrome\Application\chrome.exe"));
     }
 
     #[test]

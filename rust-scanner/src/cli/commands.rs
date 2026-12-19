@@ -1,6 +1,8 @@
 use super::mcp::run_mcp_stdio;
 use super::parser::{parse_cli_args, usage_text, CliCommand};
-use super::plan_store::{count_active_persisted_plans, load_persisted_plan, save_persisted_plan};
+use super::plan_store::{
+    consume_persisted_plan, count_active_persisted_plans, load_persisted_plan, save_persisted_plan,
+};
 use super::selftest::cmd_selftest;
 use super::{
     CliEnvelope, CliError, CliOutcome, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_PARTIAL,
@@ -17,8 +19,8 @@ use crate::collectors::{
 use crate::journal;
 use crate::mft;
 use crate::paths::{
-    ensure_data_dirs, ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path,
-    safe_read_json, set_portable_mode,
+    ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, safe_read_json,
+    set_portable_mode,
 };
 use crate::scanner::run_storage_scan;
 use crate::sync::sync_after_recycle;
@@ -44,17 +46,40 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
         set_portable_mode(true);
     }
 
+    let needs_writable_data_dir = !matches!(
+        parsed.command,
+        CliCommand::Help
+            | CliCommand::Version
+            | CliCommand::Completions { .. }
+            | CliCommand::Bench { .. }
+            | CliCommand::VerifyBackup { .. }
+            | CliCommand::Diff { .. }
+            | CliCommand::RulesVerify { .. }
+            | CliCommand::RulesValidate { .. }
+            | CliCommand::RulesTest { .. }
+            | CliCommand::Digest { .. }
+            | CliCommand::Audit { .. }
+    );
+
     let data_dir = match parsed.data_dir_override {
         Some(dir) => {
-            let _ = ensure_data_dirs(&dir);
+            if needs_writable_data_dir {
+                if let Err(e) = ensure_writable_data_dir(&dir) {
+                    let outcome = CliOutcome::err(
+                        EXIT_ERROR,
+                        "DATA_DIR_NOT_WRITABLE",
+                        e.to_string(),
+                        parsed.json,
+                    );
+                    outcome.print();
+                    return outcome.exit_code;
+                }
+            }
             dir
         }
         None => {
             let dir = resolve_data_dir_path(parsed.portable);
-            if !matches!(
-                parsed.command,
-                CliCommand::Help | CliCommand::Version | CliCommand::Completions { .. }
-            ) {
+            if needs_writable_data_dir {
                 if let Err(e) = ensure_writable_data_dir(&dir) {
                     let outcome = CliOutcome::err(
                         EXIT_ERROR,
@@ -95,14 +120,129 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
                 );
                 CliOutcome::ok(json!(rep), text, json_mode)
             } else {
-                let summary = rep
-                    .errors
-                    .iter()
-                    .map(|e| format!("[{}.{}] {}", e.rule_id, e.field, e.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let summary = format_rule_errors(&rep.errors);
                 CliOutcome::err(EXIT_BLOCKED, "INVALID_RULE_PACK", summary, json_mode)
             }
+        }
+        CliCommand::RulesValidate { file } => {
+            let rep = crate::cleaners::rules_engine::validate_rule_file_only(file);
+            if rep.ok {
+                let text = format!(
+                    "OK: rule pack '{}' (category={}, {} rules) is valid",
+                    rep.pack_name, rep.category, rep.rule_count
+                );
+                CliOutcome::ok(json!(rep), text, json_mode)
+            } else {
+                let summary = format_rule_errors(&rep.errors);
+                CliOutcome {
+                    exit_code: EXIT_BLOCKED,
+                    envelope: CliEnvelope {
+                        ok: false,
+                        data: json!(rep),
+                        error: Some(CliError {
+                            code: "INVALID_RULE_PACK".to_string(),
+                            message: summary.clone(),
+                        }),
+                    },
+                    human_text: summary,
+                    json_mode,
+                }
+            }
+        }
+        CliCommand::RulesTest { file, dir } => {
+            match crate::cleaners::rules_engine::test_rule_file_in_dir(file, dir) {
+                Err(msg) => CliOutcome::err(EXIT_NOT_FOUND, "FIXTURE_DIR_ERROR", msg, json_mode),
+                Ok(rep) if rep.ok => {
+                    let items_found = rep
+                        .dry_run_report
+                        .as_ref()
+                        .map(|r| r.item_count)
+                        .unwrap_or(0);
+                    let text = format!(
+                        "OK: rule pack '{}' matched {} fixture item(s) (read-only dry-run in '{}')",
+                        rep.pack_name,
+                        items_found,
+                        dir.display()
+                    );
+                    CliOutcome::ok(json!(rep), text, json_mode)
+                }
+                Ok(rep) => {
+                    let summary = format_rule_errors(&rep.errors);
+                    CliOutcome {
+                        exit_code: EXIT_BLOCKED,
+                        envelope: CliEnvelope {
+                            ok: false,
+                            data: json!(rep),
+                            error: Some(CliError {
+                                code: "INVALID_RULE_PACK".to_string(),
+                                message: summary.clone(),
+                            }),
+                        },
+                        human_text: summary,
+                        json_mode,
+                    }
+                }
+            }
+        }
+        CliCommand::VerifyBackup { src, dst } => cmd_verify_backup(src, dst, json_mode),
+        CliCommand::Diff { dir_a, dir_b } => cmd_diff(dir_a, dir_b, json_mode),
+        CliCommand::Bench { target } => cmd_bench(target, json_mode),
+        CliCommand::Digest {
+            format,
+            output,
+            toast,
+        } => {
+            let report = super::audit_digest::build_digest_report(data_dir);
+            let rendered = super::audit_digest::format_digest(&report, format);
+            if let Some(ref out_path) = output {
+                if let Err(e) = super::audit_digest::atomic_write_text(out_path, &rendered) {
+                    return CliOutcome::err(EXIT_ERROR, "DIGEST_WRITE_FAILED", e, json_mode);
+                }
+            }
+            if *toast {
+                let _ = super::audit_digest::maybe_send_digest_toast(&report);
+            }
+            let data = if format == "json" {
+                serde_json::from_str(&rendered).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({
+                    "format": format,
+                    "output": output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "content": rendered,
+                })
+            };
+            CliOutcome::ok(
+                data,
+                rendered,
+                json_mode && format != "json" || (json_mode && output.is_some()),
+            )
+        }
+        CliCommand::Audit {
+            format,
+            redact_paths,
+            output,
+        } => {
+            let report = super::audit_digest::build_audit_report(data_dir, *redact_paths);
+            let rendered = super::audit_digest::format_audit(&report, format);
+            if let Some(ref out_path) = output {
+                if let Err(e) = super::audit_digest::atomic_write_text(out_path, &rendered) {
+                    return CliOutcome::err(EXIT_ERROR, "AUDIT_WRITE_FAILED", e, json_mode);
+                }
+            }
+            let data = serde_json::from_str(&rendered).unwrap_or_else(|_| {
+                json!({
+                    "format": format,
+                    "redacted": redact_paths,
+                    "total_findings": report.total_findings,
+                    "content": rendered,
+                })
+            });
+            CliOutcome::ok(
+                data,
+                rendered,
+                json_mode && format != "sarif" && format != "json"
+                    || (json_mode && output.is_some()),
+            )
         }
         CliCommand::Help => CliOutcome::ok(
             json!({
@@ -138,6 +278,8 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
         } => cmd_cleaners_plan(data_dir, category.as_deref(), *min_age_days, json_mode),
         CliCommand::Completions { shell } => cmd_completions(shell, json_mode),
         CliCommand::History { limit } => cmd_history(data_dir, *limit, json_mode),
+        CliCommand::JournalVerify => cmd_journal_verify(data_dir, json_mode),
+        CliCommand::JournalRepair => cmd_journal_repair(data_dir, json_mode),
         CliCommand::Restore { last, session_id } => {
             cmd_restore(data_dir, *last, session_id.as_deref(), json_mode)
         }
@@ -149,6 +291,62 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             "Use run_mcp_stdio() for `atlas mcp`",
             json_mode,
         ),
+    }
+}
+
+fn format_rule_errors(errors: &[crate::cleaners::rules_engine::RuleValidationError]) -> String {
+    errors
+        .iter()
+        .map(|e| match e.line {
+            Some(ln) => format!("[{}.{}@line {}] {}", e.rule_id, e.field, ln, e.message),
+            None => format!("[{}.{}] {}", e.rule_id, e.field, e.message),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn cmd_bench(target: &str, json_mode: bool) -> CliOutcome {
+    let report = crate::scanner::benchmark_drive(target);
+    let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    CliOutcome::ok(data, report.format_report(), json_mode)
+}
+
+fn cmd_verify_backup(src: &Path, dst: &Path, json_mode: bool) -> CliOutcome {
+    match crate::scanner::verify_backup_trees(src, dst) {
+        Err(msg) => CliOutcome::err(EXIT_ERROR, "VERIFY_BACKUP_FAILED", msg, json_mode),
+        Ok(report) => {
+            let human = report.format_human();
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if report.bit_identical {
+                CliOutcome::ok(data, human, json_mode)
+            } else {
+                CliOutcome {
+                    exit_code: EXIT_ERROR,
+                    envelope: CliEnvelope {
+                        ok: false,
+                        data,
+                        error: Some(CliError {
+                            code: "BACKUP_MISMATCH".to_string(),
+                            message: "Backup verification found differences or unreadable entries"
+                                .to_string(),
+                        }),
+                    },
+                    human_text: human,
+                    json_mode,
+                }
+            }
+        }
+    }
+}
+
+fn cmd_diff(dir_a: &Path, dir_b: &Path, json_mode: bool) -> CliOutcome {
+    match crate::scanner::diff_directories(dir_a, dir_b) {
+        Err(msg) => CliOutcome::err(EXIT_NOT_FOUND, "DIFF_FAILED", msg, json_mode),
+        Ok(report) => {
+            let human = report.format_human();
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            CliOutcome::ok(data, human, json_mode)
+        }
     }
 }
 
@@ -611,12 +809,29 @@ pub(super) fn cmd_clean(
     apply: bool,
     json_mode: bool,
 ) -> CliOutcome {
-    let persisted = match load_persisted_plan(data_dir, plan_id) {
-        Ok(p) => p,
-        Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+    let persisted = if apply {
+        match consume_persisted_plan(data_dir, plan_id) {
+            Ok(p) => p,
+            Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+        }
+    } else {
+        match load_persisted_plan(data_dir, plan_id) {
+            Ok(p) => p,
+            Err((exit_code, code, msg)) => return CliOutcome::err(exit_code, code, msg, json_mode),
+        }
     };
 
-    let stored = persisted.into_stored_plan();
+    let Some(stored) = persisted.into_stored_plan() else {
+        return CliOutcome::err(
+            EXIT_NOT_FOUND,
+            "PLAN_EXPIRED",
+            format!(
+                "Plan '{}' expired or predates the current system boot; re-run `atlas plan`",
+                plan_id
+            ),
+            json_mode,
+        );
+    };
     let approval = match stored.approve(plan_id, item_ids, PlanRoute::Cli, data_dir) {
         Ok(approval) => approval,
         Err(err) => return CliOutcome::err(EXIT_BLOCKED, err.code, err.message, json_mode),
@@ -650,6 +865,9 @@ pub(super) fn cmd_clean(
                 "risk": it.risk,
                 "would_execute": live_block.is_none() && it.kind != "info",
                 "blocked_reason": live_block,
+                "block_code": it.block_code,
+                "offending_path": it.offending_path,
+                "remediation_hint": it.remediation_hint,
             }));
         }
 
@@ -773,6 +991,56 @@ fn cmd_history(data_dir: &Path, limit: Option<usize>, json_mode: bool) -> CliOut
     }
 
     CliOutcome::ok(data, lines.join("\n"), json_mode)
+}
+
+fn cmd_journal_verify(data_dir: &Path, json_mode: bool) -> CliOutcome {
+    let report = journal::verify_journal_chain(data_dir);
+    let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if report.ok {
+        let mut human = format!(
+            "Journal chain OK: total={} verified={} legacy_unchained={}",
+            report.total_lines, report.verified_count, report.legacy_unchained_count
+        );
+        if report.legacy_unchained_count > 0 {
+            human.push_str(" (legacy entries predate hash chaining)");
+        }
+        CliOutcome::ok(data, human, json_mode)
+    } else {
+        let msg = report
+            .error
+            .clone()
+            .unwrap_or_else(|| "Journal hash-chain verification failed".to_string());
+        CliOutcome {
+            exit_code: EXIT_ERROR,
+            envelope: CliEnvelope {
+                ok: false,
+                data,
+                error: Some(CliError {
+                    code: "JOURNAL_CHAIN_INVALID".to_string(),
+                    message: msg.clone(),
+                }),
+            },
+            human_text: format!("Error [JOURNAL_CHAIN_INVALID]: {msg}"),
+            json_mode,
+        }
+    }
+}
+
+fn cmd_journal_repair(data_dir: &Path, json_mode: bool) -> CliOutcome {
+    match journal::repair_journal(data_dir) {
+        Ok(report) => {
+            let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            let human = format!(
+                "Journal repair complete: total={} salvaged={} quarantined={} sqlite_rebuilt={}",
+                report.total_lines,
+                report.salvaged_count,
+                report.quarantined_count,
+                report.sqlite_rebuilt
+            );
+            CliOutcome::ok(data, human, json_mode)
+        }
+        Err(e) => CliOutcome::err(EXIT_ERROR, "JOURNAL_REPAIR_FAILED", e, json_mode),
+    }
 }
 
 fn cmd_restore(

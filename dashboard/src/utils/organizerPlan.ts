@@ -49,7 +49,7 @@ export function classifyExtension(filename: string): string {
   const dot = filename.lastIndexOf('.');
   if (dot <= 0) return 'Other';
   const ext = filename.slice(dot + 1).toLowerCase();
-  return Object.hasOwn(CATEGORY_MAP, ext) ? CATEGORY_MAP[ext] : 'Other';
+  return CATEGORY_MAP[ext] || 'Other';
 }
 
 function splitNameAndExt(filename: string): [string, string] {
@@ -68,6 +68,95 @@ function formatYearMonth(mtime?: string): string {
 }
 
 /**
+ * Sanitizes a user-supplied subfolder name to a single safe Windows path segment.
+ * Rejects path traversal (`.`/`..`), drive letters (`:`), path separators, and
+ * control/reserved characters so moves can never escape `targetRoot`.
+ */
+export function sanitizeOrganizerFolderSegment(raw?: string): string {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '')
+    .replace(/\.+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.includes('..')) {
+    return 'Matched';
+  }
+  return cleaned.slice(0, 80);
+}
+
+export function isSafeOrganizerFolderName(raw?: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return true;
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return false;
+  if (/[\x00-\x1f\x7f<>:"/\\|?*]/.test(trimmed)) return false;
+  if (trimmed.endsWith('.')) return false;
+  return true;
+}
+
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Generates a command-injection-proof PowerShell dry-run move script (#UI-01).
+ * File paths are serialized as UTF-8 JSON inside Base64 (strictly `[A-Za-z0-9+/=]`)
+ * and parsed via `ConvertFrom-Json`, eliminating ALL string interpolation and
+ * Unicode smart-quote (`U+2018`-`U+201B`) tokenizer breakout vectors.
+ * Directory creation uses `[System.IO.Directory]::CreateDirectory` (wildcard-safe for
+ * bracketed paths like `[Work]` in PowerShell 5.1) gated behind `$Apply`, `Move-Item`
+ * honors `-WhatIf` by default unless `-Apply` is passed, and runtime
+ * `Test-Path -LiteralPath` prevents overwriting pre-existing files.
+ */
+export function buildSafeOrganizerScript(moves: OrganizerPlannedMove[]): string {
+  const manifest = moves.map((m) => ({
+    source: m.sourcePath,
+    destination: m.destPath,
+    bucket: m.bucket,
+  }));
+  const payloadB64 = encodeUtf8Base64(JSON.stringify(manifest));
+  return [
+    '# ATLAS Smart Folder Organizer — Safe Dry-Run PowerShell Move Script',
+    '# Dry-run by default (no directories created and Move-Item runs with -WhatIf). Pass -Apply to execute.',
+    'param([switch]$Apply)',
+    '',
+    "$ErrorActionPreference = 'Stop'",
+    `$PlanBase64 = '${payloadB64}'`,
+    '$PlanJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($PlanBase64))',
+    '$Moves = @($PlanJson | ConvertFrom-Json)',
+    '',
+    'foreach ($m in $Moves) {',
+    '  $src = [string]$m.source',
+    '  $dest = [string]$m.destination',
+    '  if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }',
+    '  $destDir = [System.IO.Path]::GetDirectoryName($dest)',
+    '  if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {',
+    '    if ($Apply) {',
+    '      [System.IO.Directory]::CreateDirectory($destDir) | Out-Null',
+    '    } else {',
+    '      Write-Host ("What if: Create directory \'{0}\'" -f $destDir)',
+    '    }',
+    '  }',
+    '  $finalDest = $dest',
+    '  if (Test-Path -LiteralPath $finalDest) {',
+    '    $stem = [System.IO.Path]::GetFileNameWithoutExtension($dest)',
+    '    $ext = [System.IO.Path]::GetExtension($dest)',
+    '    $counter = 1',
+    '    do {',
+    '      $finalDest = [System.IO.Path]::Combine($destDir, ("{0} ({1}){2}" -f $stem, $counter, $ext))',
+    '      $counter++',
+    '    } while (Test-Path -LiteralPath $finalDest)',
+    '  }',
+    '  Move-Item -LiteralPath $src -Destination $finalDest -WhatIf:(-not $Apply)',
+    '}',
+  ].join('\r\n');
+}
+
+/**
  * Generates a deterministic dry-run move plan for Smart Folder Organizer (#62).
  * Resolves filename collisions by appending ` (1)`, ` (2)`, ... so an existing
  * destination file is NEVER overwritten.
@@ -77,7 +166,7 @@ export function buildOrganizerMovePlan(
   config: OrganizerRuleConfig,
   existingDestPaths: Iterable<string> = []
 ): OrganizerPlannedMove[] {
-  const root = config.targetRoot.replace(/\//g, '\\').replace(/[\\/]+$/, '');
+  const root = config.targetRoot.replace(/[\\/]+$/, '');
   const occupied = new Set<string>(
     Array.from(existingDestPaths).map((p) => p.replace(/\//g, '\\').toLowerCase())
   );
@@ -88,8 +177,7 @@ export function buildOrganizerMovePlan(
 
   const moves: OrganizerPlannedMove[] = [];
   const kw = (config.keywordPrefix || '').trim().toLowerCase();
-  const kwFolder = (config.keywordFolder ?? 'Matched').trim();
-  if (config.mode === 'keyword' && !validOrganizerBucket(kwFolder)) return [];
+  const kwFolder = sanitizeOrganizerFolderSegment(config.keywordFolder);
 
   files.forEach((f, idx) => {
     let bucket: string;
@@ -130,37 +218,4 @@ export function buildOrganizerMovePlan(
   });
 
   return moves;
-}
-
-
-// A keyword bucket must be one Windows folder name, relative to the inspected folder.
-export function validOrganizerBucket(value: string) {
-  const name = value.trim();
-  return name.length > 0 && name.length <= 255 && !/[<>:"/\\|?*\x00-\x1F]/.test(name) &&
-    !name.endsWith('.') && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$/i.test(name);
-}
-
-export function organizerPreviewScript(moves: OrganizerPlannedMove[]) {
-  // Pass paths as data, including apostrophes, brackets, Unicode and dollar signs.
-  const records = moves.map(({ sourcePath, destPath }) => ({ sourcePath, destPath }));
-  return [
-    '# ATLAS Smart Folder Organizer preview. Both operations use -WhatIf.',
-    '# Existing destinations are skipped. Review every path before applying changes.',
-    "$ErrorActionPreference = 'Stop'",
-    "$plan = @'",
-    JSON.stringify(records, null, 2),
-    "'@",
-    'foreach ($move in ($plan | ConvertFrom-Json)) {',
-    '  if (!(Test-Path -LiteralPath $move.sourcePath -PathType Leaf) -or (Test-Path -LiteralPath $move.destPath)) {',
-    '    Write-Warning ("Skipped missing source or occupied destination: " + $move.destPath)',
-    '    continue',
-    '  }',
-    '  $folder = Split-Path -LiteralPath $move.destPath',
-    '  if (!(Test-Path -LiteralPath $folder -PathType Container)) {',
-    '    New-Item -ItemType Directory -Path $folder -WhatIf | Out-Null',
-    '  }',
-    '  Move-Item -LiteralPath $move.sourcePath -Destination $move.destPath -WhatIf',
-    '}',
-    '',
-  ].join('\n').replace(/\n/g, '\r\n');
 }

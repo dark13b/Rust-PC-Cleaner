@@ -162,6 +162,9 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             excluded_by_rule: false,
             exists_live: false,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -178,6 +181,9 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             excluded_by_rule: false,
             exists_live: false,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -194,6 +200,9 @@ fn validates_path_edge_cases_traversal_empty_and_nonexistent() {
             excluded_by_rule: false,
             exists_live: false,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -513,6 +522,9 @@ fn validates_safe_merged_branch_deletion_rules() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -529,6 +541,9 @@ fn validates_safe_merged_branch_deletion_rules() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -561,6 +576,9 @@ fn run_cache_clean_on_non_allowlisted_dir_is_blocked() {
         excluded_by_rule: false,
         exists_live: true,
         blocked_reason: None,
+        block_code: None,
+        offending_path: None,
+        remediation_hint: None,
         snapshot_size_bytes: None,
         snapshot_mtime_secs: None,
         duplicate_proof: None,
@@ -686,6 +704,9 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: None,
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -703,6 +724,9 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: snap_sz,
             snapshot_mtime_secs: snap_mtime,
             duplicate_proof: None,
@@ -796,4 +820,217 @@ fn plan_echoes_user_exclusions_and_classifies_risk_tiers() {
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn prompt_parser_enforces_word_boundaries_and_negations() {
+    // Substring traps must NOT match AI models, mutation verbs, temp, or branches
+    assert!(!super::prompt_parser::prompt_mentions_ai_models(
+        "clean daily cache"
+    ));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models(
+        "clean email cache"
+    ));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models(
+        "clean container cache"
+    ));
+    assert!(!super::prompt_parser::prompt_mentions_ai_models(
+        "clean failed downloads"
+    ));
+    assert!(super::prompt_parser::prompt_mentions_ai_models(
+        "clean ai models"
+    ));
+    assert!(super::prompt_parser::prompt_mentions_ai_models(
+        "clean ollama cache"
+    ));
+
+    assert!(!prompt_wants_mutation("don't delete files over 100 MB"));
+    assert!(!prompt_wants_mutation("do not clean cache"));
+    assert!(!prompt_wants_mutation("never remove old files"));
+    assert!(!prompt_wants_mutation("keep files over 500 MB"));
+    assert!(!prompt_wants_mutation("show silent logs"));
+    assert!(!prompt_wants_mutation("find silver.zip"));
+    assert!(!prompt_mentions_branches("show modal files"));
+    assert!(!prompt_mentions_temp("show template files"));
+    assert!(super::prompt_parser::parse_thresholds("don't delete files over 100 MB").is_err());
+    assert!(super::prompt_parser::parse_thresholds("keep files > 200 MB").is_err());
+}
+
+#[test]
+fn plan_store_enforces_single_use_take_valid_and_max_capacity() {
+    let mut store = PlanStore::default();
+    let dir = env::temp_dir().join(format!("atlas_plan_cap_{}", crate::journal::new_item_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let ctx = crate::safety::SafetyContext::for_data_dir(Some(&dir));
+
+    for i in 0..(MAX_STORED_PLANS + 10) {
+        let plan = StoredPlan::new(
+            format!("plan_{i:04}"),
+            "recycle".to_string(),
+            "test".to_string(),
+            Vec::new(),
+            &ctx,
+        );
+        store.insert(plan);
+    }
+    let last_id = format!("plan_{:04}", MAX_STORED_PLANS + 9);
+    assert!(store.get_valid(&last_id).is_some());
+    assert!(
+        store.get_valid("plan_0000").is_none(),
+        "oldest plan should be evicted"
+    );
+
+    // Atomic single-use consumption
+    let taken = store.take_valid(&last_id).expect("first take succeeds");
+    assert_eq!(taken.plan_id(), last_id);
+    assert!(store.take_valid(&last_id).is_err(), "second take must fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn danger_mode_plan_requires_setting_random_challenge_and_executes_handle_verified() {
+    let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+    let root = env::temp_dir().join(format!(
+        "atlas_danger_test_{}",
+        crate::journal::new_item_id()
+    ));
+    let data_dir = root.join("data");
+    let target = root.join("ephemeral.tmp");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(&target, b"delete me permanently").unwrap();
+    let target_str = target.to_string_lossy().to_string();
+
+    // 1. Disabled by default -> plan and direct execution both refused
+    assert!(build_danger_delete_plan(std::slice::from_ref(&target_str), &data_dir).is_err());
+    let blocked_direct = permanent_delete_paths_with_journal(
+        std::slice::from_ref(&target_str),
+        &data_dir,
+        None,
+        None,
+    );
+    assert_eq!(blocked_direct["code"], "DANGER_MODE_DISABLED");
+    assert!(target.exists());
+
+    // 2. Enable Danger Mode explicitly in settings.json
+    let settings = crate::settings::AtlasSettings {
+        danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            crate::settings::current_unix_secs()
+                .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+        ),
+        ..Default::default()
+    };
+    crate::settings::save_settings(&data_dir, &settings).unwrap();
+
+    // 3. Build two-step Danger Mode plan with CSPRNG challenge
+    let (stored, body) = build_danger_delete_plan(std::slice::from_ref(&target_str), &data_dir)
+        .expect("danger plan");
+    let challenge = body["challenge_code"]
+        .as_str()
+        .expect("random challenge")
+        .to_string();
+    assert_eq!(body["danger_challenge"].as_str(), Some(challenge.as_str()));
+    assert!(challenge.starts_with("DELETE-"));
+    let item_ids = vec![stored.items[0].id.clone()];
+
+    // Wrong challenge rejected
+    assert_eq!(
+        stored
+            .approve_danger(stored.plan_id(), &item_ids, "DELETE-00000000", &data_dir)
+            .err()
+            .expect("wrong challenge should fail")
+            .code,
+        "INVALID_CONFIRMATION_PHRASE"
+    );
+    // Wrong route rejected
+    assert_eq!(
+        stored
+            .approve(stored.plan_id(), &item_ids, PlanRoute::Recycle, &data_dir)
+            .err()
+            .expect("wrong route should fail")
+            .code,
+        "WRONG_ACTION_KIND"
+    );
+
+    // Correct challenge approves and executes cleanly via handle-based deletion
+    let selection = stored
+        .approve_danger(stored.plan_id(), &item_ids, &challenge, &data_dir)
+        .expect("approve danger");
+    let exec = execute_approved_danger_delete(selection, Some("unit test"));
+    assert_eq!(exec["ok"], true, "{exec}");
+    assert_eq!(exec["deleted_count"], 1);
+    assert!(!target.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_and_concurrent_cleanup_requests_return_recorded_outcome_at_most_once() {
+    let root = env::temp_dir().join(format!(
+        "atlas_replay_e2e_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let canonical_root = crate::safety::canonicalize_with_winapi(&root).unwrap();
+    let file = canonical_root.join("idempotent_target.tmp");
+    fs::write(&file, b"idempotent recycle payload").unwrap();
+    let target_str = file.to_string_lossy().to_string();
+
+    let (plan, _) = build_recycle_plan_for_paths_with_data_dir(
+        std::slice::from_ref(&target_str),
+        Some(&data_dir),
+    );
+    let plan_id = plan.plan_id().to_string();
+    let item_ids = vec![plan.items[0].id.clone()];
+
+    // Simulate two concurrent clients holding the same approved plan
+    let sel1 = plan
+        .approve(&plan_id, &item_ids, PlanRoute::Recycle, &data_dir)
+        .expect("approve client 1");
+    let sel2 = plan
+        .approve(&plan_id, &item_ids, PlanRoute::Recycle, &data_dir)
+        .expect("approve client 2");
+
+    let t1 = std::thread::spawn(move || execute_approved_selection(sel1));
+    let t2 = std::thread::spawn(move || execute_approved_selection(sel2));
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+
+    // Exactly one client performed the real execution (`replayed == false`) and the other replayed
+    let non_replayed = [&r1, &r2].iter().filter(|r| r["replayed"] == false).count();
+    let replayed = [&r1, &r2].iter().filter(|r| r["replayed"] == true).count();
+    assert_eq!(non_replayed, 1, "r1={r1}, r2={r2}");
+    assert_eq!(replayed, 1, "r1={r1}, r2={r2}");
+    assert!(!file.exists(), "target file must be recycled once");
+
+    // Read-only status query reports Completed
+    let status = crate::journal::query_plan_operation_status(&data_dir, &plan_id)
+        .expect("completed operation status");
+    assert_eq!(status.state, OperationState::Completed);
+
+    // Subsequent third request for the same plan returns exact recorded outcome with replayed=true
+    let sel3 = plan
+        .approve(&plan_id, &item_ids, PlanRoute::Recycle, &data_dir)
+        .expect("approve client 3");
+    let r3 = execute_approved_selection(sel3);
+    assert_eq!(r3["replayed"], true, "r3={r3}");
+    assert_eq!(r3["operation_state"], "completed");
+    assert_eq!(r3["operation_id"], plan_id);
+    assert_eq!(r3["succeeded"], 1);
+
+    // Journal must contain at most ONE ok recycle record for this plan_id (at-most-once effect)
+    let ok_records: Vec<_> = crate::journal::read_all_records(&data_dir)
+        .into_iter()
+        .filter(|rec| rec.plan_id.as_deref() == Some(plan_id.as_str()) && rec.result == "ok")
+        .collect();
+    assert_eq!(ok_records.len(), 1, "must record exactly one effect");
+
+    // Restore file so Recycle Bin stays clean, then remove sandbox
+    if let Some(sid) = r3["session_id"].as_str() {
+        let _ = crate::journal::restore_items(&data_dir, Some(sid), None);
+    }
+    let _ = fs::remove_dir_all(&canonical_root);
 }

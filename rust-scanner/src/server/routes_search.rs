@@ -192,6 +192,19 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
         current.live_revision = read.live.revision;
     }
 
+    let fallback = match current.fallback.as_ref() {
+        Some(fb) => Arc::clone(fb),
+        None => {
+            let fb = Arc::new(fallback_from_storage(
+                current.storage.as_deref(),
+                &current.volumes,
+                &read.live,
+            ));
+            current.fallback = Some(Arc::clone(&fb));
+            fb
+        }
+    };
+
     SearchSnapshot {
         generation: current.generation,
         revision: current.revision,
@@ -200,7 +213,7 @@ fn search_snapshot(state: &AppState) -> SearchSnapshot {
             .iter()
             .map(|(root, volume)| (root.clone(), Arc::clone(volume)))
             .collect(),
-        fallback: Arc::clone(current.fallback.as_ref().expect("fallback is initialized")),
+        fallback,
         live: read.live,
     }
 }
@@ -226,7 +239,13 @@ fn overall_status(coverage: &SearchCoverage) -> &'static str {
             .all(|volume| volume.status == "failed")
     {
         "failed"
-    } else if coverage.indexed_roots.is_empty() || !coverage.fallback_roots.is_empty() {
+    } else if coverage.indexed_roots.is_empty()
+        || !coverage.fallback_roots.is_empty()
+        || coverage
+            .volumes
+            .values()
+            .any(|volume| volume.status == "partial")
+    {
         "partial"
     } else if coverage.indexed_roots.iter().all(|root| {
         coverage
@@ -427,7 +446,7 @@ mod tests {
     async fn search_api_paginates_the_full_index_and_invalidates_modified_snapshots() {
         let fixture = Fixture::new();
         let mut index = VolumeIndex {
-            version: 1,
+            version: crate::index::INDEX_VERSION,
             volume_serial: 100,
             journal_id: 200,
             last_usn: 300,
@@ -569,5 +588,34 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(children["source"], "volume_index");
         assert_eq!(children["children"][1]["name"], "final");
+    }
+
+    #[tokio::test]
+    async fn search_api_reports_explicit_partial_coverage_for_non_elevated_scoped_watch() {
+        let fixture = Fixture::new();
+        let watch_root = fixture.data_dir.join("docs_watch");
+        fs::create_dir_all(&watch_root).unwrap();
+        let small = watch_root.join("tiny_note.txt");
+        fs::write(&small, b"hi").unwrap();
+
+        let watcher = super::super::live_index::ScopedWatcher::build_initial(
+            &fixture.data_dir,
+            std::slice::from_ref(&watch_root),
+            1000,
+        )
+        .unwrap();
+        watcher.publish_to(&fixture.state.volume_snapshots);
+
+        let (status, result) = fixture.get("/api/search?q=tiny_note", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["items"][0]["name"], "tiny_note.txt");
+        let drive = crate::search::drive_key(&watch_root.to_string_lossy())
+            .unwrap()
+            .to_ascii_uppercase();
+        let vol_cov = &result["coverage"]["volumes"][&drive];
+        assert_eq!(vol_cov["status"], "partial");
+        assert_eq!(vol_cov["reason"], "non_elevated_scoped_watch");
+        assert!(!vol_cov["watched_roots"].as_array().unwrap().is_empty());
     }
 }

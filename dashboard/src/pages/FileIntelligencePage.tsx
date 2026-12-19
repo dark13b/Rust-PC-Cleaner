@@ -4,6 +4,8 @@ import { usePathVerification } from '../components/usePathVerification';
 import { CommonProps, exportCSV, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, PathActions } from '../components/UiPrimitives';
+import { CloudFootprintCard, ForensicsCard } from '../components/Phase3ScanPanels';
+import { useFileTableRows } from '../components/VirtualList';
 
 export function FileIntelligencePage({
   bundle,
@@ -19,7 +21,6 @@ export function FileIntelligencePage({
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<'size' | 'mtime' | 'name'>('size');
   const { liveExists, verifying, verify, message, failed } = usePathVerification(st.largest_files);
-  const [limit, setLimit] = useState(80);
 
   const files = st.largest_files || [];
   const cats = ['All', ...Array.from(new Set(files.map((f: any) => f.category)))];
@@ -37,6 +38,7 @@ export function FileIntelligencePage({
     });
   }, [files, catFilter, query, sortBy]);
 
+  const v = useFileTableRows(filtered.length);
   return (
     <div className="space-y-5">
       <FreshnessBar
@@ -64,8 +66,8 @@ export function FileIntelligencePage({
         action={
           <div className="flex flex-wrap items-center gap-2">
             <input
-              aria-label={t('files.searchPlaceholder')}
               value={query}
+              aria-label={t('files.searchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('files.searchPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-400"
@@ -110,8 +112,8 @@ export function FileIntelligencePage({
         }
       >
         {message && <p className={failed ? "notice warning" : "text-sm text-slate-600 pb-2"} role={failed ? "alert" : "status"}>{message}</p>}
-        <div className="file-rows">
-          <table className="w-full text-start text-sm">
+        <div ref={v.containerRef} onScroll={v.onScroll} className={v.virtual ? "file-rows virtual-files max-h-[600px] overflow-auto" : "file-rows"}>
+          <table aria-rowcount={filtered.length} className="w-full text-start text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3 font-medium">{t('common.file')}</th>
@@ -122,8 +124,28 @@ export function FileIntelligencePage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.slice(0, limit).map((f: any) => (
-                <tr key={f.path} className="hover:bg-blue-50/40 transition-colors">
+              {v.topSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.topSpacer, padding: 0 }} /></tr>}
+              {v.visibleIndices.map((idx) => {
+                const f = filtered[idx];
+                return (
+                <tr
+                  key={f.path}
+                  aria-rowindex={idx + 1}
+                  data-atlas-row=""
+                  tabIndex={0}
+                  aria-label={`${t('common.liveInspect')}: ${f.name}`}
+                  onClick={e => {
+                    if (!(e.target as Element).closest('button, a, input')) onInspectPath(f.path);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onInspectPath(f.path);
+                    }
+                  }}
+                  className="hover:bg-blue-50/40 focus-visible:bg-blue-50/50 cursor-pointer transition-colors"
+                >
                   <td className="py-2.5 pe-3 max-w-md">
                     <button type="button" className="file-name" onClick={() => onInspectPath(f.path)} title={f.path}>
                       <span className="flex items-center gap-1.5 font-semibold">
@@ -153,13 +175,20 @@ export function FileIntelligencePage({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
+              {v.bottomSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.bottomSpacer, padding: 0 }} /></tr>}
             </tbody>
           </table>
           {!filtered.length && <p role="status" className="py-6 text-center text-sm text-slate-600">{query || catFilter !== 'All' ? t('globalFiles.empty') : t('common.noData')}</p>}
-          {filtered.length > limit && <button type="button" className="show-more" onClick={() => setLimit(n => n + 80)}>{t('globalFiles.more')}</button>}
+          {v.showMore && <button type="button" className="show-more" onClick={v.showMore}>{t('globalFiles.more')}</button>}
         </div>
       </BentoCard>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <CloudFootprintCard />
+        <ForensicsCard onInspectPath={onInspectPath} />
+      </div>
     </div>
   );
 }

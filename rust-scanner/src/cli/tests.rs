@@ -227,6 +227,9 @@ fn dry_run_default_never_deletes_without_apply() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(26),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -298,7 +301,7 @@ fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
     )
     .expect("list reply");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap_or(""))
@@ -312,7 +315,10 @@ fn mcp_tools_list_marks_local_plan_writes_and_rejects_execution() {
             "plan_cleanup",
             "history",
             "cleaners_scan",
-            "what_grew"
+            "what_grew",
+            "compare_snapshots",
+            "explain_blocked_path",
+            "storage_search"
         ]
     );
     for t in tools {
@@ -445,6 +451,9 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(5),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -461,6 +470,9 @@ fn plan_min_age_filters_fresh_files_and_cleaners_plan_is_dry_run() {
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
             snapshot_size_bytes: Some(3),
             snapshot_mtime_secs: None,
             duplicate_proof: None,
@@ -676,4 +688,658 @@ fn mcp_compact_duplicates_keep_totals_and_reduce_bytes() {
         json!(groups)
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn persisted_plan_rejects_tampering_and_is_single_use_on_consume() {
+    let base = make_temp_dir("atlas_plan_tamper_consume");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+
+    let victim = base.join("junk.tmp");
+    fs::write(&victim, b"temp").unwrap();
+    let stored = StoredPlan::new(
+        "plan_aabbccdd1122".to_string(),
+        "storage".to_string(),
+        "test".to_string(),
+        vec![PlannedItem {
+            id: "item_1".to_string(),
+            kind: "recycle_file".to_string(),
+            label: "junk.tmp".to_string(),
+            target: victim.to_string_lossy().to_string(),
+            size_mb: 0.01,
+            reason: "test".to_string(),
+            risk: "safe".to_string(),
+            category: "temp".to_string(),
+            excluded_by_rule: false,
+            exists_live: true,
+            blocked_reason: None,
+            block_code: None,
+            offending_path: None,
+            remediation_hint: None,
+            snapshot_size_bytes: Some(4),
+            snapshot_mtime_secs: None,
+            duplicate_proof: None,
+        }],
+        &crate::safety::SafetyContext::for_data_dir(Some(&data_dir)),
+    );
+    let path = save_persisted_plan(&data_dir, &stored).expect("save signed plan");
+    assert!(load_persisted_plan(&data_dir, "plan_aabbccdd1122").is_ok());
+
+    // Tamper with persisted JSON content -> must be rejected with PLAN_TAMPERED
+    let original = fs::read_to_string(&path).unwrap();
+    let tampered = original.replace("junk.tmp", "important.docx");
+    fs::write(&path, &tampered).unwrap();
+    assert!(matches!(
+        load_persisted_plan(&data_dir, "plan_aabbccdd1122"),
+        Err((EXIT_BLOCKED, "PLAN_TAMPERED", _))
+    ));
+
+    // Restore valid signed content -> consume_persisted_plan succeeds ONCE, second call fails
+    fs::write(&path, &original).unwrap();
+    assert!(consume_persisted_plan(&data_dir, "plan_aabbccdd1122").is_ok());
+    assert!(!path.exists());
+    assert!(matches!(
+        consume_persisted_plan(&data_dir, "plan_aabbccdd1122"),
+        Err((EXIT_NOT_FOUND, "PLAN_NOT_FOUND", _))
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn prune_and_status_never_delete_unrelated_json_in_plans_dir() {
+    let base = make_temp_dir("atlas_plan_safe_prune");
+    let data_dir = base.join("data");
+    let plans = data_dir.join("plans");
+    fs::create_dir_all(&plans).unwrap();
+
+    let unrelated = plans.join("architecture_notes.json");
+    let invalid_non_atlas = plans.join("plan_deadbeef01.json");
+    fs::write(&unrelated, br#"{"title":"do not delete"}"#).unwrap();
+    fs::write(&invalid_non_atlas, br#"{"not":"an atlas plan"}"#).unwrap();
+
+    assert_eq!(count_active_persisted_plans(&data_dir), 0);
+    assert_eq!(prune_expired_persisted_plans(&data_dir), 0);
+    assert!(unrelated.exists(), "unrelated JSON must never be deleted");
+    assert!(
+        invalid_non_atlas.exists(),
+        "non-ATLAS JSON without schema marker must never be deleted"
+    );
+
+    let out = execute_cli_command(&CliCommand::Status, &data_dir, true);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert!(unrelated.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn persisted_plan_store_caps_active_files_at_max() {
+    let base = make_temp_dir("atlas_plan_cap");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).unwrap();
+    let ctx = crate::safety::SafetyContext::for_data_dir(Some(&data_dir));
+
+    for i in 0..(MAX_PERSISTED_PLANS + 8) {
+        let plan_id = format!("plan_{:012x}", i + 1);
+        let stored = StoredPlan::new(
+            plan_id,
+            "storage".to_string(),
+            "cap".to_string(),
+            vec![],
+            &ctx,
+        );
+        save_persisted_plan(&data_dir, &stored).unwrap();
+    }
+    assert!(count_active_persisted_plans(&data_dir) <= MAX_PERSISTED_PLANS);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_parser_rejects_flag_value_for_data_dir_and_mcp_ignores_notifications() {
+    let bad = parse_cli_args(&s(&["--data-dir", "--json", "status"]));
+    assert!(matches!(bad, Err((EXIT_USAGE, "INVALID_ARGS", _, _))));
+
+    let base = make_temp_dir("atlas_mcp_notif");
+    // Any JSON-RPC 2.0 request without an `id` is a notification and must return None
+    assert!(handle_mcp_request(&json!({"jsonrpc": "2.0", "method": "ping"}), &base).is_none());
+    assert!(handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        &base
+    )
+    .is_none());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn unknown_cli_flags_and_typos_route_to_cli_exit_2_and_data_dir_equals_works() {
+    // Unknown typos/flags must route into CLI (exit code 2), never silently launch GUI server
+    assert!(is_cli_invocation(&s(&["scna"])));
+    assert!(is_cli_invocation(&s(&["--foo"])));
+    assert!(is_cli_invocation(&s(&["--port", "8742", "--bogus"])));
+    assert_eq!(run_cli_from_args(&s(&["scna"])), EXIT_USAGE);
+    assert_eq!(run_cli_from_args(&s(&["--foo"])), EXIT_USAGE);
+
+    // Known server/hook flags stay non-CLI
+    assert!(!is_cli_invocation(&s(&[])));
+    assert!(!is_cli_invocation(&s(&["--tray", "--browser"])));
+    assert!(!is_cli_invocation(&s(&[
+        "--gpui",
+        "--focus-path",
+        r"C:\Work"
+    ])));
+    assert!(!is_cli_invocation(&s(&["--register-context-menu"])));
+    assert!(!is_cli_invocation(&s(&["--unregister-context-menu"])));
+    assert!(!is_cli_invocation(&s(&["--adb-devices"])));
+    assert!(!is_cli_invocation(&s(&["--adb-scan", "R58M123"])));
+    assert!(!is_cli_invocation(&s(&["--data-dir=C:\\tmp\\atlas"])));
+
+    // `--data-dir=<path>` works for CLI subcommands too
+    assert!(is_cli_invocation(&s(&[
+        "--data-dir=C:\\tmp\\atlas",
+        "status"
+    ])));
+    let parsed = parse_cli_args(&s(&["--data-dir=C:\\tmp\\atlas", "status", "--json"]))
+        .expect("parse --data-dir=<path>");
+    assert_eq!(parsed.command, CliCommand::Status);
+    assert_eq!(
+        parsed.data_dir_override,
+        Some(PathBuf::from(r"C:\tmp\atlas"))
+    );
+
+    // usage_text documents all server & CLI flags
+    let help = usage_text();
+    for expected in [
+        "--tray",
+        "--browser",
+        "--gpui",
+        "--focus-path",
+        "--register-context-menu",
+        "--unregister-context-menu",
+        "--adb-devices",
+        "--adb-scan",
+        "rules verify",
+        "--simple",
+        "--data-dir=<PATH>",
+    ] {
+        assert!(help.contains(expected), "usage_text missing '{expected}'");
+    }
+}
+
+#[test]
+fn selftest_covers_pr92_security_invariants_in_temp_dir() {
+    let (passed, report) = run_selftest();
+    assert!(passed, "expanded selftest failed: {}", report);
+    assert!(
+        report["total_checks"].as_u64().unwrap_or(0) >= 16,
+        "expected >= 16 checks, got {}",
+        report
+    );
+}
+
+#[test]
+fn project_guard_literal_pathspecs_do_not_glob_match_bracket_siblings() {
+    use std::process::Command;
+
+    let base = make_temp_dir("atlas_literal_pathspec");
+    let bare = base.join("origin.git");
+    let repo = base.join("repo");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&bare, &["init", "--bare", "-q"]);
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    let bracket_dir = repo.join("app").join("[id]");
+    let sibling_dir = repo.join("app").join("i");
+    fs::create_dir_all(&bracket_dir).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+
+    let clean_page = bracket_dir.join("page.tsx");
+    fs::write(
+        &clean_page,
+        "export default function Page() { return 1; }\n",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["--literal-pathspecs", "add", "--", "app/[id]/page.tsx"],
+    );
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=test@atlas.local",
+            "-c",
+            "user.name=ATLAS Test",
+            "commit",
+            "-m",
+            "init bracket route",
+        ],
+    );
+    git(&repo, &["push", "-u", "origin", "HEAD"]);
+
+    // Add an untracked sibling `app/i/page.tsx`. Without `--literal-pathspecs`, Git expands
+    // `[id]` as a character class matching `i` and falsely treats `app/[id]/page.tsx` as dirty.
+    fs::write(sibling_dir.join("page.tsx"), "untracked sibling\n").unwrap();
+
+    let canonical_clean = crate::safety::canonicalize_with_winapi(&clean_page).unwrap();
+    let cfg = crate::project_guard::ProjectGuardConfig::default();
+    assert!(
+        crate::project_guard::check_path_guard(&canonical_clean, &cfg).is_ok(),
+        "Clean pushed app/[id]/page.tsx must be matched literally (not glob-matched to app/i/page.tsx)"
+    );
+
+    // Meanwhile an untracked file inside `app/[id]` MUST still be blocked.
+    let untracked_bracket = bracket_dir.join("draft.tsx");
+    fs::write(&untracked_bracket, "draft\n").unwrap();
+    let canonical_untracked = crate::safety::canonicalize_with_winapi(&untracked_bracket).unwrap();
+    assert!(
+        crate::project_guard::check_path_guard(&canonical_untracked, &cfg).is_err(),
+        "Untracked file inside app/[id] must still be blocked"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bench_json_flag_emits_structured_envelope_in_either_order() {
+    let dir = make_temp_dir("atlas_bench_json");
+    fs::write(dir.join("a.bin"), b"hello world").unwrap();
+    fs::write(dir.join("b.bin"), b"second file").unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+
+    assert!(!is_cli_invocation(&s(&["--bench", &dir_str])));
+    assert!(is_cli_invocation(&s(&["--bench", &dir_str, "--json"])));
+    assert!(is_cli_invocation(&s(&["--json", "--bench", &dir_str])));
+
+    for argv in [
+        s(&["--bench", &dir_str, "--json"]),
+        s(&["--json", "--bench", &dir_str]),
+    ] {
+        let parsed = parse_cli_args(&argv).expect("parse --bench --json");
+        assert!(parsed.json);
+        let outcome = execute_cli_command(&parsed.command, &dir, parsed.json);
+        assert_eq!(outcome.exit_code, 0);
+        let v: serde_json::Value =
+            serde_json::from_str(&outcome.envelope.to_json_pretty()).expect("valid json envelope");
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["data"]["target"], json!(dir_str));
+        assert!(v["data"]["rayon"]["files"].as_u64().unwrap_or(0) >= 2);
+        assert!(v["data"]["mft"]["status"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("skipped"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_backup_detects_identical_mutation_missing_extra_and_size() {
+    let root = make_temp_dir("atlas_verify_backup");
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::create_dir_all(dst.join("nested")).unwrap();
+
+    fs::write(src.join("root.txt"), b"abcdef").unwrap();
+    fs::write(dst.join("root.txt"), b"abcdef").unwrap();
+    fs::write(src.join("nested/data.bin"), b"0123456789").unwrap();
+    fs::write(dst.join("nested/data.bin"), b"0123456789").unwrap();
+
+    let parsed_ok = parse_cli_args(&s(&[
+        "verify-backup",
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let ok_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(ok_out.exit_code, 0);
+    assert_eq!(ok_out.envelope.data["bit_identical"], json!(true));
+    assert_eq!(ok_out.envelope.data["verified_files"], json!(2));
+
+    // 1-byte mutation
+    fs::write(dst.join("nested/data.bin"), b"0123456788").unwrap();
+    let mut_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(mut_out.exit_code, 1);
+    assert!(!mut_out.envelope.ok);
+    assert_eq!(
+        mut_out.envelope.data["hash_mismatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        mut_out.envelope.data["hash_mismatches"][0]["rel_path"],
+        json!("nested/data.bin")
+    );
+
+    // missing, extra, and size mismatch
+    fs::write(src.join("only_src.txt"), b"x").unwrap();
+    fs::write(dst.join("only_dst.txt"), b"y").unwrap();
+    fs::write(dst.join("root.txt"), b"abcdefg").unwrap();
+    let diff_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(diff_out.exit_code, 1);
+    assert_eq!(
+        diff_out.envelope.data["missing_in_dst"],
+        json!(["only_src.txt"])
+    );
+    assert_eq!(
+        diff_out.envelope.data["extra_in_dst"],
+        json!(["only_dst.txt"])
+    );
+    assert_eq!(
+        diff_out.envelope.data["size_mismatches"][0]["rel_path"],
+        json!("root.txt")
+    );
+
+    // Verify junction loop inside tree is skipped safely without hang
+    let loop_dir = src.join("loop_junc");
+    let _ = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &loop_dir.to_string_lossy(),
+            &src.to_string_lossy(),
+        ])
+        .output();
+    let loop_out = execute_cli_command(&parsed_ok.command, &root, true);
+    assert_eq!(loop_out.exit_code, 1);
+    if loop_dir.exists() {
+        assert!(
+            loop_out.envelope.data["skipped_reparse_points"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        let _ = fs::remove_dir(&loop_dir);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn diff_directories_reports_added_removed_modified_and_merkle() {
+    let root = make_temp_dir("atlas_diff_dirs");
+    let a = root.join("dir_a");
+    let b = root.join("dir_b");
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::create_dir_all(b.join("sub")).unwrap();
+
+    fs::write(a.join("same.txt"), b"same").unwrap();
+    fs::write(b.join("same.txt"), b"same").unwrap();
+
+    let parsed = parse_cli_args(&s(&[
+        "diff",
+        &a.to_string_lossy(),
+        &b.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let same_out = execute_cli_command(&parsed.command, &root, true);
+    assert_eq!(same_out.exit_code, 0);
+    assert_eq!(same_out.envelope.data["identical_trees"], json!(true));
+    assert_eq!(
+        same_out.envelope.data["dir_a_merkle"],
+        same_out.envelope.data["dir_b_merkle"]
+    );
+
+    fs::write(a.join("removed.txt"), b"bye").unwrap();
+    fs::write(b.join("added.txt"), b"hi").unwrap();
+    fs::write(a.join("sub/mod.txt"), b"v1").unwrap();
+    fs::write(b.join("sub/mod.txt"), b"v2").unwrap();
+
+    let diff_out = execute_cli_command(&parsed.command, &root, true);
+    assert_eq!(diff_out.exit_code, 0);
+    assert_eq!(diff_out.envelope.data["identical_trees"], json!(false));
+    assert_ne!(
+        diff_out.envelope.data["dir_a_merkle"],
+        diff_out.envelope.data["dir_b_merkle"]
+    );
+    assert_eq!(diff_out.envelope.data["identical_count"], json!(1));
+    assert_eq!(diff_out.envelope.data["added"], json!(["added.txt"]));
+    assert_eq!(diff_out.envelope.data["removed"], json!(["removed.txt"]));
+    assert_eq!(
+        diff_out.envelope.data["modified"][0]["rel_path"],
+        json!("sub/mod.txt")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rules_validate_and_test_authoring_kit() {
+    let root = make_temp_dir("atlas_rules_kit");
+    let bad_pack = root.join("bad.toml");
+    fs::write(
+        &bad_pack,
+        "[pack]\nname = \"BadPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"bad-root-wild\"\napp = \"Demo\"\nsubcategory = \"cache\"\npaths = [\"C:\\\\*\"]\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"bad\"\n\n[[rule]]\nid = \"bad-known-folder\"\napp = \"Demo2\"\nsubcategory = \"cache\"\npaths = [\"%USERPROFILE%\\\\Documents\\\\*\"]\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"bad2\"\n",
+    )
+    .unwrap();
+
+    let parsed_bad = parse_cli_args(&s(&[
+        "rules",
+        "validate",
+        &bad_pack.to_string_lossy(),
+        "--json",
+    ]))
+    .unwrap();
+    let bad_out = execute_cli_command(&parsed_bad.command, &root, true);
+    assert_eq!(bad_out.exit_code, EXIT_BLOCKED);
+    let errs = bad_out.envelope.data["errors"].as_array().unwrap();
+    assert!(errs
+        .iter()
+        .any(|e| e["rule_id"] == "bad-root-wild" && e["line"] == 5));
+    assert!(errs
+        .iter()
+        .any(|e| e["rule_id"] == "bad-known-folder" && e["line"] == 14));
+
+    let fixture = root.join("fixture");
+    let cache_dir = fixture.join("DemoApp").join("Cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let target_file = cache_dir.join("stale.tmp");
+    fs::write(&target_file, b"cache bytes").unwrap();
+
+    let good_pack = root.join("good.toml");
+    fs::write(
+        &good_pack,
+        "[pack]\nname = \"GoodPack\"\ncategory = \"custom\"\n\n[[rule]]\nid = \"demo-cache\"\napp = \"DemoApp\"\nsubcategory = \"cache\"\npaths = [\"%LOCALAPPDATA%\\\\DemoApp\\\\Cache\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"temp cache\"\n",
+    )
+    .unwrap();
+
+    let parsed_test = parse_cli_args(&s(&[
+        "rules",
+        "test",
+        &good_pack.to_string_lossy(),
+        &format!("--dir={}", fixture.to_string_lossy()),
+        "--json",
+    ]))
+    .unwrap();
+    let test_out = execute_cli_command(&parsed_test.command, &root, true);
+    assert_eq!(test_out.exit_code, 0);
+    assert_eq!(test_out.envelope.data["ok"], json!(true));
+    assert!(
+        test_out.envelope.data["dry_run_report"]["item_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        target_file.exists(),
+        "rules test must be strictly read-only"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn journal_verify_and_repair_cli_commands() {
+    let root = make_temp_dir("atlas_journal_cli");
+    let rec = crate::journal::JournalRecord {
+        item_id: "i1".to_string(),
+        session_id: "s1".to_string(),
+        timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        action_kind: "recycle_file".to_string(),
+        original_path: r"C:\Temp\a.txt".to_string(),
+        size: 10,
+        mtime: None,
+        plan_id: None,
+        result: "ok".to_string(),
+        error: None,
+        restored_path: None,
+        restored_item_id: None,
+    };
+    crate::journal::append_record(&root, &rec).unwrap();
+    let mut rec2 = rec.clone();
+    rec2.item_id = "i2".to_string();
+    crate::journal::append_record(&root, &rec2).unwrap();
+
+    let verify_parsed = parse_cli_args(&s(&["journal", "verify", "--json"])).unwrap();
+    let verify_ok = execute_cli_command(&verify_parsed.command, &root, true);
+    assert_eq!(verify_ok.exit_code, 0);
+    assert_eq!(verify_ok.envelope.data["ok"], json!(true));
+    assert_eq!(verify_ok.envelope.data["verified_count"], json!(2));
+
+    // Corrupt line 2 and append a garbage line
+    let jpath = crate::journal::journal_path(&root);
+    let content = fs::read_to_string(&jpath).unwrap();
+    let tampered = content.replace("i2", "i2_tampered") + "{truncated\n";
+    fs::write(&jpath, tampered).unwrap();
+
+    let verify_bad = execute_cli_command(&verify_parsed.command, &root, true);
+    assert_eq!(verify_bad.exit_code, 1);
+    assert_eq!(verify_bad.envelope.data["first_error_line"], json!(2));
+
+    let repair_parsed = parse_cli_args(&s(&["journal", "repair", "--json"])).unwrap();
+    let repair_out = execute_cli_command(&repair_parsed.command, &root, true);
+    assert_eq!(repair_out.exit_code, 0);
+    assert_eq!(repair_out.envelope.data["salvaged_count"], json!(2));
+    assert_eq!(repair_out.envelope.data["quarantined_count"], json!(1));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase4_mcp_new_readonly_tools_and_unc_rejection() {
+    let base = make_temp_dir("atlas_p4_mcp_new");
+    let data_dir = base.join("data");
+    ensure_data_dirs(&data_dir).expect("dirs");
+    fs::write(
+        data_dir.join("storage.json"),
+        serde_json::json!({
+            "generated_at": "2026-12-19T00:00:00Z",
+            "largest_files": [
+                {"path": "C:\\Work\\report.rvt", "name": "report.rvt", "bytes": 5000, "mtime": "2026-12-01T00:00:00Z"},
+                {"path": "C:\\Temp\\big.iso", "name": "big.iso", "bytes": 9000, "mtime": "2026-12-01T00:00:00Z"}
+            ],
+            "largest_dirs": [
+                {"path": "C:\\Work", "bytes": 12000}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cmp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "compare_snapshots", "arguments": {"base": "last_scan", "target": "latest", "limit": 5}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(cmp["result"]["isError"], json!(false));
+    assert_eq!(
+        cmp["result"]["structuredContent"]["baseline"],
+        json!("last_scan")
+    );
+
+    for bad in [
+        r"\\evilserver\share\file.txt",
+        r"\\?\UNC\evilserver\share\file.txt",
+        r"\\.\PhysicalDrive0",
+        "",
+    ] {
+        let err = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "explain_blocked_path", "arguments": {"path": bad}}
+            }),
+            &data_dir,
+        )
+        .unwrap();
+        assert_eq!(err["error"]["code"], json!(-32602), "must reject {bad}");
+    }
+    let blocked_file = base.join("model.rvt");
+    fs::write(&blocked_file, b"revit").unwrap();
+    let expl = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "explain_blocked_path", "arguments": {"path": blocked_file.to_string_lossy()}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(expl["result"]["structuredContent"]["blocked"], json!(true));
+    assert_eq!(
+        expl["result"]["structuredContent"]["block_code"],
+        json!("protected_pro_asset")
+    );
+
+    let srch = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "storage_search", "arguments": {"query": "ext:iso", "limit": 5}}
+        }),
+        &data_dir,
+    )
+    .unwrap();
+    assert_eq!(
+        srch["result"]["structuredContent"]["returned_count"],
+        json!(1)
+    );
+    assert_eq!(
+        srch["result"]["structuredContent"]["matches"][0]["name"],
+        json!("big.iso")
+    );
+
+    let d = parse_cli_args(&s(&["digest", "--format", "html", "--toast"])).unwrap();
+    assert!(
+        matches!(d.command, CliCommand::Digest { ref format, toast: true, .. } if format == "html")
+    );
+    let a = parse_cli_args(&s(&["audit", "--format", "sarif", "--redact-paths"])).unwrap();
+    assert!(
+        matches!(a.command, CliCommand::Audit { ref format, redact_paths: true, .. } if format == "sarif")
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

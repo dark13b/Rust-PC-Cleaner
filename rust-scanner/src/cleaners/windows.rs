@@ -1,8 +1,10 @@
 use crate::cleaners::{
-    age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
-    now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+    age_days_from_unix_secs, bytes_to_mb, decode_child_output, dir_stats_bounded,
+    metadata_age_and_last_used, now_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
+    CleanerScanReport,
 };
 use crate::mft;
+use crate::platform::resolve_system32_exe;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -10,12 +12,15 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub const DEFAULT_WINDOWS_CLEANER_MIN_AGE_DAYS: u64 = 7;
 pub const DISM_COMMAND_PREVIEW: &str = "DISM.exe /Online /Cleanup-Image /StartComponentCleanup";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_WIN_WALK_ENTRIES: usize = 50_000;
+const DISM_TIMEOUT: Duration = Duration::from_secs(1800);
+const PNPUTIL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Targets that ATLAS explicitly refuses to clean (documented in "Honest limits").
 pub const EXPLICITLY_NOT_CLEANED: &[&str] = &[
@@ -157,6 +162,9 @@ fn scan_dir_files_for_windows(
             continue;
         }
         let fname = entry.file_name().to_string_lossy().to_string();
+        // System paths under C:\Windows or C:\ProgramData are recursively protected by safety.rs
+        // (SYS-13), so admin system dumps/WER are reported as info-only with cleanmgr guidance.
+        let system_blocked_info = requires_admin;
         if meta.is_dir() {
             let (sz, newest_mt, file_count) = dir_stats_bounded(&p, MAX_WIN_WALK_ENTRIES);
             if file_count == 0 && sz == 0 {
@@ -178,12 +186,24 @@ fn scan_dir_files_for_windows(
                 last_used: newest_mt.and_then(unix_secs_to_rfc3339),
                 risk: risk.to_string(),
                 preselected: risk == "safe" && !requires_admin,
-                action_kind: "recycle_dir".to_string(),
-                command_preview: None,
+                action_kind: if system_blocked_info {
+                    "info".to_string()
+                } else {
+                    "recycle_dir".to_string()
+                },
+                command_preview: if system_blocked_info {
+                    Some("cleanmgr.exe /sagerun:1".to_string())
+                } else {
+                    None
+                },
                 requires_admin,
-                info_only: false,
+                info_only: system_blocked_info,
                 reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
-                blocked_reason: None,
+                blocked_reason: if system_blocked_info {
+                    Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
+                } else {
+                    None
+                },
                 model_name: None,
                 is_dir: true,
             });
@@ -206,12 +226,24 @@ fn scan_dir_files_for_windows(
                 last_used,
                 risk: risk.to_string(),
                 preselected: risk == "safe" && !requires_admin,
-                action_kind: "recycle_file".to_string(),
-                command_preview: None,
+                action_kind: if system_blocked_info {
+                    "info".to_string()
+                } else {
+                    "recycle_file".to_string()
+                },
+                command_preview: if system_blocked_info {
+                    Some("cleanmgr.exe /sagerun:1".to_string())
+                } else {
+                    None
+                },
                 requires_admin,
-                info_only: false,
+                info_only: system_blocked_info,
                 reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
-                blocked_reason: None,
+                blocked_reason: if system_blocked_info {
+                    Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
+                } else {
+                    None
+                },
                 model_name: None,
                 is_dir: false,
             });
@@ -256,7 +288,7 @@ pub fn scan_windows_cleaners_with_roots(
                             .to_string(),
                     ),
                     requires_admin: true,
-                    info_only: false,
+                    info_only: true,
                     reason: format!(
                         "Windows Update download cache ({} files, {:.2} MB); requires administrator approval",
                         file_count,
@@ -290,10 +322,10 @@ pub fn scan_windows_cleaners_with_roots(
             last_used: None,
             risk: "advanced".to_string(),
             preselected: false,
-            action_kind: "dism_cleanup".to_string(),
+            action_kind: "info".to_string(),
             command_preview: Some(DISM_COMMAND_PREVIEW.to_string()),
             requires_admin: true,
-            info_only: false,
+            info_only: true,
             reason: "Reclaims superseded Windows component updates via official DISM servicing (admin, explicit opt-in)".to_string(),
             blocked_reason: if elevated {
                 None
@@ -328,7 +360,7 @@ pub fn scan_windows_cleaners_with_roots(
                     action_kind: "info".to_string(),
                     command_preview: Some("Delete-DeliveryOptimizationCache -Force".to_string()),
                     requires_admin: true,
-                    info_only: false,
+                    info_only: true,
                     reason: format!(
                         "Windows Delivery Optimization peer cache ({} files)",
                         file_count
@@ -474,18 +506,18 @@ pub fn execute_dism_cleanup() -> Result<String, String> {
         );
     }
 
-    let output = Command::new("DISM.exe")
-        .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch DISM.exe: {}", e))?;
+    let mut cmd = Command::new(resolve_system32_exe("DISM.exe"));
+    cmd.args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = crate::project_guard::run_command_with_timeout(&mut cmd, DISM_TIMEOUT)
+        .ok_or_else(|| "DISM.exe timed out or failed to launch".to_string())?;
 
     if output.status.success() {
         Ok("DISM /Online /Cleanup-Image /StartComponentCleanup completed successfully".to_string())
     } else {
         let code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = decode_child_output(&output.stderr).trim().to_string();
+        let stdout = decode_child_output(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         Err(format!(
             "DISM exited with code {}: {}",
@@ -536,19 +568,52 @@ fn parse_version_tuple(s: &str) -> Option<(u64, u64, u64, u64)> {
     Some((nums[0], nums[1], nums[2], nums[3]))
 }
 
-fn parse_mmddyyyy(s: &str) -> Option<(u32, u32, u32)> {
-    let parts: Vec<&str> = s.trim().split('/').collect();
-    if parts.len() != 3 {
-        return None;
+fn parse_locale_date(s: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = s.trim();
+    // ISO YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD
+    for sep in ['-', '/', '.'] {
+        let parts: Vec<&str> = trimmed.split(sep).collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let Ok(a) = parts[0].parse::<u32>() else {
+            continue;
+        };
+        let Ok(b) = parts[1].parse::<u32>() else {
+            continue;
+        };
+        let Ok(c) = parts[2].parse::<u32>() else {
+            continue;
+        };
+        if a >= 1990 && (1..=12).contains(&b) && (1..=31).contains(&c) {
+            return Some((a, b, c));
+        }
+        if c >= 1990 {
+            if sep == '.' {
+                // European DD.MM.YYYY
+                if (1..=31).contains(&a) && (1..=12).contains(&b) {
+                    return Some((c, b, a));
+                }
+            } else if (1..=12).contains(&a) && (1..=31).contains(&b) {
+                // US MM/DD/YYYY
+                return Some((c, a, b));
+            } else if (1..=31).contains(&a) && (1..=12).contains(&b) {
+                // UK/other DD/MM/YYYY
+                return Some((c, b, a));
+            }
+        }
     }
-    let m: u32 = parts[0].parse().ok()?;
-    let d: u32 = parts[1].parse().ok()?;
-    let y: u32 = parts[2].parse().ok()?;
-    if (1..=12).contains(&m) && (1..=31).contains(&d) && y >= 1990 {
-        Some((y, m, d))
-    } else {
-        None
-    }
+    None
+}
+
+fn oem_inf_number(published_name: &str) -> u64 {
+    published_name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix("oem")
+        .and_then(|s| s.strip_suffix(".inf"))
+        .and_then(|d| d.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Locale-resilient parser for `pnputil /enum-drivers` output.
@@ -584,16 +649,26 @@ pub fn parse_pnputil_enum_drivers(output: &str) -> Vec<DriverPackage> {
                 class_guid = trimmed.to_lowercase();
             } else if driver_version.is_empty() {
                 let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                if tokens.len() >= 2 {
-                    if let (Some(dt), Some(vt)) =
-                        (parse_mmddyyyy(tokens[0]), parse_version_tuple(tokens[1]))
-                    {
-                        driver_date = tokens[0].to_string();
-                        driver_version = tokens[1].to_string();
+                // Parse locale date token FIRST so European `DD.MM.YYYY` dates (e.g. `15.01.2025`)
+                // are never mistaken for a 3-part dotted driver version (SYS-08).
+                let date_tok = tokens
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, t)| parse_locale_date(t).map(|d| (i, *t, d)));
+                let date_idx = date_tok.map(|(i, _, _)| i);
+                let ver_tok = tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != date_idx)
+                    .find_map(|(_, t)| parse_version_tuple(t).map(|vt| (*t, vt)));
+                if let Some((ver_str, vt)) = ver_tok {
+                    driver_version = ver_str.to_string();
+                    version_tuple = vt;
+                    if let Some((_, dt_str, dt)) = date_tok {
+                        driver_date = dt_str.to_string();
                         date_ymd = dt;
-                        version_tuple = vt;
-                        continue;
                     }
+                    continue;
                 }
                 if idx == 2 && provider.is_empty() {
                     provider = trimmed.to_string();
@@ -686,12 +761,14 @@ pub fn audit_driver_store_from_outputs(
         if group.len() < 2 {
             continue;
         }
-        // Sort newest version first
+        // Sort newest version first (numeric OEM tie-break, not lexicographical — SYS-08)
         group.sort_by(|a, b| {
             b.version_tuple
                 .cmp(&a.version_tuple)
                 .then_with(|| b.date_ymd.cmp(&a.date_ymd))
-                .then_with(|| b.published_name.cmp(&a.published_name))
+                .then_with(|| {
+                    oem_inf_number(&b.published_name).cmp(&oem_inf_number(&a.published_name))
+                })
         });
 
         let newest_ver = group[0].driver_version.clone();
@@ -729,10 +806,10 @@ pub fn audit_driver_store_from_outputs(
                 },
                 risk: "advanced".to_string(),
                 preselected: false,
-                action_kind: "pnputil_delete_driver".to_string(),
+                action_kind: "info".to_string(),
                 command_preview: Some(cmd),
                 requires_admin: true,
-                info_only: false,
+                info_only: true,
                 reason: format!(
                     "Superseded inactive driver package '{}' (v{}; newer v{} installed; never deletes DriverStore files directly)",
                     pkg.original_name, pkg.driver_version, newest_ver
@@ -750,7 +827,11 @@ pub fn audit_driver_store_from_outputs(
     }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-    let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let total_cleanable_bytes: u64 = items
+        .iter()
+        .filter(|i| !i.info_only)
+        .map(|i| i.size_bytes)
+        .sum();
 
     CleanerScanReport {
         cleaner: "driver_store".to_string(),
@@ -789,21 +870,29 @@ fn estimate_driver_repo_size(repo_dir: &Path, original_inf: &str) -> u64 {
     best
 }
 
-/// Runs `pnputil /enum-drivers` and `pnputil /enum-devices /connected` to audit superseded drivers.
-pub fn scan_driver_store(_opts: &CleanerOptions) -> CleanerScanReport {
-    let drivers_out = Command::new("pnputil.exe")
-        .args(["/enum-drivers"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let devices_out = Command::new("pnputil.exe")
-        .args(["/enum-devices", "/connected"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+fn run_pnputil(args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(resolve_system32_exe("pnputil.exe"));
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let out = crate::project_guard::run_command_with_timeout(&mut cmd, PNPUTIL_TIMEOUT)
+        .ok_or_else(|| "pnputil.exe timed out or failed to launch".to_string())?;
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = decode_child_output(&out.stderr).trim().to_string();
+        return Err(format!(
+            "pnputil {:?} exited with {}: {}",
+            args, code, stderr
+        ));
+    }
+    let stdout = decode_child_output(&out.stdout);
+    if stdout.trim().is_empty() {
+        return Err(format!("pnputil {:?} returned empty output", args));
+    }
+    Ok(stdout)
+}
 
+/// Runs `pnputil /enum-drivers` and `pnputil /enum-devices` (all installed devices, connected
+/// and disconnected) to audit superseded drivers. Fails closed if either query fails (SYS-08).
+pub fn scan_driver_store(_opts: &CleanerOptions) -> CleanerScanReport {
     let sys_root = env::var("SystemRoot")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -814,6 +903,29 @@ pub fn scan_driver_store(_opts: &CleanerOptions) -> CleanerScanReport {
         .join("DriverStore")
         .join("FileRepository");
 
+    let (drivers_out, devices_out) = match (
+        run_pnputil(&["/enum-drivers"]),
+        run_pnputil(&["/enum-devices"]),
+    ) {
+        (Ok(d), Ok(dev)) => (d, dev),
+        (Err(e), _) | (_, Err(e)) => {
+            return CleanerScanReport {
+                cleaner: "driver_store".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![repo.to_string_lossy().to_string()],
+                total_cleanable_bytes: 0,
+                total_cleanable_mb: 0.0,
+                item_count: 0,
+                info_items: Vec::new(),
+                items: Vec::new(),
+                notes: vec![format!(
+                    "DriverStore audit aborted (fail-closed) because pnputil enumeration failed: {}",
+                    e
+                )],
+            };
+        }
+    };
+
     audit_driver_store_from_outputs(
         &drivers_out,
         &devices_out,
@@ -821,7 +933,8 @@ pub fn scan_driver_store(_opts: &CleanerOptions) -> CleanerScanReport {
     )
 }
 
-/// Safely executes `pnputil.exe /delete-driver <oemXX.inf>` after strict input validation and elevation check.
+/// Safely executes `pnputil.exe /delete-driver <oemXX.inf>` after strict input validation,
+/// elevation check, and live re-verification that the driver is not bound to any device (SYS-08).
 pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
     let clean = oem_inf.trim().to_lowercase();
     if !is_valid_oem_inf(&clean) {
@@ -835,11 +948,26 @@ pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
             "Blocked: pnputil /delete-driver requires Administrator privileges".to_string(),
         );
     }
-    let output = Command::new("pnputil.exe")
-        .args(["/delete-driver", &clean])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch pnputil.exe: {}", e))?;
+    // Fail-closed live active-device re-check before deleting any driver package
+    let devices_out = run_pnputil(&["/enum-devices"]).map_err(|e| {
+        format!(
+            "Blocked (fail-closed): unable to verify active drivers before deleting '{}': {}",
+            clean, e
+        )
+    })?;
+    let active_oems = parse_pnputil_active_drivers(&devices_out);
+    if active_oems.contains(&clean) {
+        return Err(format!(
+            "Blocked: driver package '{}' is currently bound to a Windows device and cannot be deleted",
+            clean
+        ));
+    }
+
+    let mut cmd = Command::new(resolve_system32_exe("pnputil.exe"));
+    cmd.args(["/delete-driver", &clean])
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = crate::project_guard::run_command_with_timeout(&mut cmd, PNPUTIL_TIMEOUT)
+        .ok_or_else(|| "pnputil.exe timed out or failed to launch".to_string())?;
 
     if output.status.success() {
         Ok(format!(
@@ -848,13 +976,286 @@ pub fn execute_pnputil_delete_driver(oem_inf: &str) -> Result<String, String> {
         ))
     } else {
         let code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = decode_child_output(&output.stderr).trim().to_string();
+        let stdout = decode_child_output(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         Err(format!(
             "pnputil exited with code {}: {}",
             code,
             detail.lines().take(3).collect::<Vec<_>>().join(" | ")
         ))
+    }
+}
+
+// ============================================================================
+// #130: Read-only C:\Windows\Installer orphan audit (UserData LocalPackage)
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InstallerOrphanEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InstallerAuditReport {
+    pub installer_dir: String,
+    pub read_only: bool,
+    pub referenced_count: usize,
+    pub referenced_bytes: u64,
+    pub orphaned_count: usize,
+    pub orphaned_bytes: u64,
+    pub orphans: Vec<InstallerOrphanEntry>,
+}
+
+/// Cross-references files in `installer_dir` against `referenced_packages` (case-insensitive filenames).
+pub fn audit_installer_dir(
+    installer_dir: &Path,
+    referenced_packages: &HashSet<String>,
+) -> InstallerAuditReport {
+    let mut referenced_count = 0usize;
+    let mut referenced_bytes = 0u64;
+    let mut orphans = Vec::new();
+    let mut orphaned_bytes = 0u64;
+
+    if let Ok(rd) = fs::read_dir(installer_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "msi" | "msp") {
+                continue;
+            }
+            let sz = meta.len();
+            let fname_l = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let full_l = p.to_string_lossy().to_ascii_lowercase();
+            if referenced_packages.contains(&fname_l) || referenced_packages.contains(&full_l) {
+                referenced_count += 1;
+                referenced_bytes = referenced_bytes.saturating_add(sz);
+            } else {
+                orphaned_bytes = orphaned_bytes.saturating_add(sz);
+                let (_mt, _age, modified) = metadata_age_and_last_used(&meta, now_unix_secs());
+                orphans.push(InstallerOrphanEntry {
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    modified: modified.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    orphans.sort_by_key(|o| std::cmp::Reverse(o.size_bytes));
+    InstallerAuditReport {
+        installer_dir: installer_dir.to_string_lossy().to_string(),
+        read_only: true,
+        referenced_count,
+        referenced_bytes,
+        orphaned_count: orphans.len(),
+        orphaned_bytes,
+        orphans,
+    }
+}
+
+pub fn collect_windows_installer_references() -> HashSet<String> {
+    use crate::platform::registry::{RegKey, HKEY_LOCAL_MACHINE};
+    let mut refs = HashSet::new();
+    let root_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+    let Ok(userdata) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(root_path) else {
+        return refs;
+    };
+    for sid in userdata.enum_keys().flatten() {
+        if let Ok(prods) = userdata.open_subkey(&format!(r"{sid}\Products")) {
+            for prod in prods.enum_keys().flatten() {
+                if let Ok(ip) = prods.open_subkey(&format!(r"{prod}\InstallProperties")) {
+                    if let Ok(lp) = ip.get_value::<String>("LocalPackage") {
+                        let lp_l = lp.trim().to_ascii_lowercase();
+                        if !lp_l.is_empty() {
+                            if let Some(name) = Path::new(&lp_l).file_name() {
+                                refs.insert(name.to_string_lossy().to_string());
+                            }
+                            refs.insert(lp_l);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(patches) = userdata.open_subkey(&format!(r"{sid}\Patches")) {
+            for patch in patches.enum_keys().flatten() {
+                if let Ok(pk) = patches.open_subkey(&patch) {
+                    if let Ok(lp) = pk.get_value::<String>("LocalPackage") {
+                        let lp_l = lp.trim().to_ascii_lowercase();
+                        if !lp_l.is_empty() {
+                            if let Some(name) = Path::new(&lp_l).file_name() {
+                                refs.insert(name.to_string_lossy().to_string());
+                            }
+                            refs.insert(lp_l);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub fn audit_windows_installer_orphans() -> InstallerAuditReport {
+    let sys_root = env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let dir = PathBuf::from(sys_root).join("Installer");
+    let refs = collect_windows_installer_references();
+    audit_installer_dir(&dir, &refs)
+}
+
+// ============================================================================
+// #137: WinSxS / Component Store & system file footprint analyzer
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ComponentStoreReport {
+    pub elevated: bool,
+    pub hiberfil_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub swapfile_bytes: u64,
+    pub winsxs_actual_bytes: Option<u64>,
+    pub winsxs_reclaimable_bytes: Option<u64>,
+    pub cleanup_recommended: Option<bool>,
+    pub dism_note: String,
+    pub guided_commands: Vec<String>,
+}
+
+fn parse_dism_size_bytes(line: &str) -> Option<u64> {
+    let (_, rhs) = line.split_once(':')?;
+    let mut parts = rhs.split_whitespace();
+    let num: f64 = parts.next()?.replace(',', "").parse().ok()?;
+    let unit = parts.next().unwrap_or("B").to_ascii_uppercase();
+    let mul = match unit.as_str() {
+        "B" | "BYTES" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mul).round() as u64)
+}
+
+/// Parses `DISM /Online /Cleanup-Image /AnalyzeComponentStore /English` output.
+pub fn parse_dism_component_store(output: &str) -> (Option<u64>, Option<u64>, Option<bool>) {
+    let mut actual = None;
+    let mut reclaimable = None;
+    let mut recommended = None;
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("actual size of component store") {
+            actual = parse_dism_size_bytes(line);
+        } else if low.contains("back ups and disabled features")
+            || low.contains("backups and disabled features")
+        {
+            reclaimable = parse_dism_size_bytes(line);
+        } else if low.contains("component store cleanup recommended") {
+            recommended = Some(low.contains("yes"));
+        }
+    }
+    (actual, reclaimable, recommended)
+}
+
+pub fn analyze_component_store(run_dism: bool) -> ComponentStoreReport {
+    let elevated = mft::is_elevated();
+    let sys_drive = env::var("SystemDrive")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let root = PathBuf::from(format!("{}\\", sys_drive.trim_end_matches('\\')));
+    let file_len = |name: &str| {
+        fs::symlink_metadata(root.join(name))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+
+    let (mut actual, mut reclaimable, mut rec) = (None, None, None);
+    let dism_note = if !run_dism {
+        "DISM analysis skipped (pass run_dism=true when elevated).".to_string()
+    } else if !elevated {
+        "DISM /AnalyzeComponentStore requires Administrator privileges.".to_string()
+    } else {
+        let mut cmd = Command::new(resolve_system32_exe("DISM.exe"));
+        cmd.args([
+            "/Online",
+            "/Cleanup-Image",
+            "/AnalyzeComponentStore",
+            "/English",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        match crate::project_guard::run_command_with_timeout(&mut cmd, Duration::from_secs(120)) {
+            Some(out) if out.status.success() => {
+                let text = decode_child_output(&out.stdout);
+                let parsed = parse_dism_component_store(&text);
+                actual = parsed.0;
+                reclaimable = parsed.1;
+                rec = parsed.2;
+                "DISM component store analysis completed.".to_string()
+            }
+            Some(out) => format!("DISM exited with code {:?}.", out.status.code()),
+            None => "DISM analysis timed out or unavailable.".to_string(),
+        }
+    };
+
+    ComponentStoreReport {
+        elevated,
+        hiberfil_bytes: file_len("hiberfil.sys"),
+        pagefile_bytes: file_len("pagefile.sys"),
+        swapfile_bytes: file_len("swapfile.sys"),
+        winsxs_actual_bytes: actual,
+        winsxs_reclaimable_bytes: reclaimable,
+        cleanup_recommended: rec,
+        dism_note,
+        guided_commands: vec![
+            "Dism.exe /Online /Cleanup-Image /StartComponentCleanup".to_string(),
+            "powercfg.exe /hibernate off".to_string(),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod phase3_win_tests {
+    use super::*;
+
+    #[test]
+    fn installer_orphan_crossref_and_dism_parser() {
+        let dir = std::env::temp_dir().join(format!("atlas_inst_audit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("referenced.msi"), vec![0u8; 1024]).unwrap();
+        fs::write(dir.join("orphan.msi"), vec![0u8; 2048]).unwrap();
+
+        let mut refs = HashSet::new();
+        refs.insert("referenced.msi".to_string());
+        let rep = audit_installer_dir(&dir, &refs);
+        assert!(rep.read_only);
+        assert_eq!(rep.referenced_count, 1);
+        assert_eq!(rep.referenced_bytes, 1024);
+        assert_eq!(rep.orphaned_count, 1);
+        assert_eq!(rep.orphaned_bytes, 2048);
+        assert!(rep.orphans[0].path.ends_with("orphan.msi"));
+
+        let dism = "\
+Actual Size of Component Store : 8.50 GB
+Back ups and Disabled Features : 2.00 GB
+Component Store Cleanup Recommended : Yes
+";
+        let (a, r, rec) = parse_dism_component_store(dism);
+        assert_eq!(a, Some((8.5 * 1024.0 * 1024.0 * 1024.0) as u64));
+        assert_eq!(r, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(rec, Some(true));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,10 @@ import {
   StartupManagerPanel,
   UninstallLeftoversModal,
 } from '../components/StartupAndUninstallPanel';
+import {
+  AppxPackagesCard, AutorunsAuditCard, BatteryHealthCard, BootTimelineCard, SmartNvmeCard,
+} from '../components/Phase3ScanPanels';
+import { BulkUninstallPanel } from '../components/Phase3ActionPanels';
 
 /* ==================== 10. APPLICATIONS ==================== */
 export function ApplicationsPage({ bundle }: CommonProps) {
@@ -52,7 +56,7 @@ export function ApplicationsPage({ bundle }: CommonProps) {
               <div key={ov.category} className="rounded-xl border border-slate-100 bg-slate-50/60 p-3 text-xs">
                 <div className="font-semibold text-slate-900 mb-1.5">{ov.category} ({ov.count})</div>
                 <div className="flex flex-wrap gap-1">
-                  {ov.apps.map((n: string) => <Badge key={n} tone="neutral">{n}</Badge>)}
+                  {(ov.apps || []).map((n: string) => <Badge key={n} tone="neutral">{n}</Badge>)}
                 </div>
               </div>
             ))}
@@ -154,7 +158,11 @@ export function ApplicationsPage({ bundle }: CommonProps) {
           initialEntries={appsData.startup_run_keys}
           initialBootDuration={appsData.boot_duration}
         />
+        <BootTimelineCard />
+        <BulkUninstallPanel />
       </div>
+
+      <AppxPackagesCard />
 
       <UninstallLeftoversModal
         target={selectedApp}
@@ -272,6 +280,11 @@ export function HardwareHealthPage({ bundle }: CommonProps) {
           </div>
         </BentoCard>
       )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <SmartNvmeCard />
+        <BatteryHealthCard />
+      </div>
 
       <LimitationsBox items={hw.limitations} />
     </div>
@@ -604,6 +617,8 @@ export function SecurityPage({ bundle }: CommonProps) {
           </div>
         </BentoCard>
       </div>
+
+      <AutorunsAuditCard />
 
       <LimitationsBox items={sec.limitations} />
     </div>

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Hardened browser authentication bootstrap: `GET /` leaves `<meta name="atlas-token">` empty; launches exchange a one-time `#atlas-bootstrap=<nonce>` fragment at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie, with automatic `POST /api/auth/session` recovery and a plain-language 401 auth recovery screen.
+- Hardened Danger Mode with two-step `/api/danger/plan` + CSPRNG challenge code, single-use plan consumption, handle-verified deletion, and operation receipts; hardened `rules.d`, descendant `.git` detection, Revit sibling master guards, and unprefixed Windows task protection.
+- Added Win32 DLL search-order lockdown (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `SetDllDirectoryW("")`) in `desktop-gpui`.
+
+### Added
+- **Dashboard Dark Mode & Accessibility**: Added a standard Dark Mode theme (respecting `prefers-color-scheme: dark` with manual Light / Dark / High-Contrast switching), persisted `high_contrast` and `chart_palette` via `/api/settings` (with `localStorage` fallback), added focus traps to `CommandPalette` and `UninstallLeftoversModal`, and made clickable storage/file/forgotten rows keyboard-accessible.
+- **Dashboard Settings & OS Integrations**: Exposed Windows Explorer Context Menu (`/api/platform/context-menu`) and Tray Growth Alerts controls in Settings, added live deep-linking (`?focus=`, `?view=what-grew`, `#storage`), wired drive cards to focus the selected drive in Disk Map, added scan cancellation (`POST /api/scan/cancel`), and added an inline SVG ATLAS favicon.
+- **8-Language Localization Parity**: Translated `UNDO`, `What Grew?`, Startup/Uninstaller, Cleaners, Precision Filter, Duplicate Folders, and modal strings across all 8 supported locales (`en`, `ar`, `de`, `es`, `ja`, `ko`, `tr`, `zh`).
+- **Release Packaging**: Built and staged `atlas-gui-windows-x64.exe` alongside `atlas-windows-x64.exe` in `.github/workflows/release.yml`, switched Authenticode timestamping to HTTPS (`https://timestamp.digicert.com`), and fixed WinGet template sorting to use semantic version comparison.
+
+### Fixed
+- Aligned Quick Clean hero totals and `CleanersPanel` selection rules strictly to executable recycle items (`recycle_file` / `recycle_dir`), rendering `info_only` CLI items as Guided CLI Action rows with Copy Command buttons.
+- Surfaced partial failures, locked/in-use item logs, and estimated vs. measured MB in `CleanersPanel`, checked `res.ok` before parsing plan JSON, and updated `ToastBanner` to differentiate error/warning vs. success states.
+- Updated `desktop-gpui` default window size to `1180x700` to fit `1280x720` / `1366x768` laptop displays, resolved `clippy::question_mark` in `desktop-gpui/src/backend/config.rs`, and moved `desktop-shell/README.md` into `desktop-gpui/README.md`.
+
 ## [1.3.0] - 2026-12-15
 
 ### Security

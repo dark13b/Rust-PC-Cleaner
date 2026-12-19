@@ -22,6 +22,7 @@ use windows::Win32::Storage::FileSystem::{
 
 const DRIVE_FIXED: u32 = 3;
 const MAX_HYGIENE_ENTRIES: usize = 100_000;
+const MAX_HYGIENE_DEPTH: usize = 32;
 
 const EXCLUDED_DIR_NAMES: &[&str] = &[
     ".git",
@@ -105,7 +106,7 @@ fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
 fn read_cstr_ansi(b: &[u8], off: usize) -> Option<String> {
     let rest = b.get(off..)?;
     let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
-    Some(String::from_utf8_lossy(&rest[..end]).to_string())
+    Some(crate::platform::decode_ansi_cp_acp(&rest[..end]))
 }
 
 fn read_cstr_utf16(b: &[u8], off: usize) -> Option<String> {
@@ -160,19 +161,34 @@ pub fn parse_lnk_target_bytes(data: &[u8], shortcut_dir: Option<&Path>) -> Optio
         }
 
         if has_local {
-            let (base, suffix) = if li_header_size >= 0x24 {
+            let mut base = String::new();
+            let mut suffix = String::new();
+            // Per MS-SHLLINK, Unicode offsets at 0x1C / 0x20 are valid only when
+            // li_header_size >= 0x24 AND the offset itself is non-zero (>= li_header_size) (SYS-09).
+            if li_header_size >= 0x24 {
                 let base_off = read_u32_le(data, li_start + 0x1C)? as usize;
                 let suffix_off = read_u32_le(data, li_start + 0x20)? as usize;
-                let b = read_cstr_utf16(data, li_start + base_off).unwrap_or_default();
-                let s = read_cstr_utf16(data, li_start + suffix_off).unwrap_or_default();
-                (b, s)
-            } else {
+                if base_off >= li_header_size {
+                    base =
+                        read_cstr_utf16(data, li_start.checked_add(base_off)?).unwrap_or_default();
+                }
+                if suffix_off >= li_header_size {
+                    suffix = read_cstr_utf16(data, li_start.checked_add(suffix_off)?)
+                        .unwrap_or_default();
+                }
+            }
+            if base.is_empty() {
                 let base_off = read_u32_le(data, li_start + 0x10)? as usize;
                 let suffix_off = read_u32_le(data, li_start + 0x18)? as usize;
-                let b = read_cstr_ansi(data, li_start + base_off).unwrap_or_default();
-                let s = read_cstr_ansi(data, li_start + suffix_off).unwrap_or_default();
-                (b, s)
-            };
+                if base_off >= 0x1C {
+                    base =
+                        read_cstr_ansi(data, li_start.checked_add(base_off)?).unwrap_or_default();
+                }
+                if suffix_off >= 0x1C {
+                    suffix =
+                        read_cstr_ansi(data, li_start.checked_add(suffix_off)?).unwrap_or_default();
+                }
+            }
             let full = if suffix.is_empty() {
                 base
             } else {
@@ -204,7 +220,7 @@ pub fn parse_lnk_target_bytes(data: &[u8], shortcut_dir: Option<&Path>) -> Optio
             } else {
                 let slice = data.get(*p..*p + count)?;
                 *p += count;
-                Some(String::from_utf8_lossy(slice).to_string())
+                Some(crate::platform::decode_ansi_cp_acp(slice))
             }
         };
 
@@ -221,6 +237,26 @@ pub fn parse_lnk_target_bytes(data: &[u8], shortcut_dir: Option<&Path>) -> Optio
     None
 }
 
+fn percent_decode_url_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Extracts a local filesystem target from an Internet Shortcut `.url` file (`URL=file:///...`).
 /// Returns `None` for web URLs (`http://`, `https://`, etc.).
 pub fn parse_url_local_target(content: &str) -> Option<String> {
@@ -235,7 +271,7 @@ pub fn parse_url_local_target(content: &str) -> Option<String> {
                     .map(|_| &val[8..])
                     .or_else(|| lower.strip_prefix("file://").map(|_| &val[7..]))
                 {
-                    let decoded = rest.replace("%20", " ").replace('/', "\\");
+                    let decoded = percent_decode_url_path(rest).replace('/', "\\");
                     return Some(decoded);
                 }
                 // Direct drive path (e.g. URL=C:\foo\bar.exe)
@@ -257,59 +293,88 @@ pub fn parse_url_local_target(content: &str) -> Option<String> {
 // Issue #51: Empty-Folder & Broken-Shortcut Hygiene Scanner
 // ============================================================================
 
-fn collect_empty_dirs_recursive(
-    dir: &Path,
-    is_root: bool,
-    seen: &mut usize,
-    out: &mut Vec<PathBuf>,
-) -> bool {
-    if *seen > MAX_HYGIENE_ENTRIES {
-        return false;
+/// Iterative bottom-up empty-directory collector with bounded depth & entry budget (SYS-09).
+fn collect_empty_dirs_iterative(root: &Path) -> Vec<PathBuf> {
+    struct Node {
+        path: PathBuf,
+        parent_idx: Option<usize>,
+        all_children_empty: bool,
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
 
-    let mut all_children_empty = true;
-    for entry in rd.flatten() {
-        *seen += 1;
-        if *seen > MAX_HYGIENE_ENTRIES {
-            return false;
+    let mut nodes: Vec<Node> = vec![Node {
+        path: root.to_path_buf(),
+        parent_idx: None,
+        all_children_empty: true,
+    }];
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut seen = 0usize;
+
+    while let Some((node_idx, depth)) = stack.pop() {
+        if depth >= MAX_HYGIENE_DEPTH || seen > MAX_HYGIENE_ENTRIES {
+            nodes[node_idx].all_children_empty = false;
+            continue;
         }
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            all_children_empty = false;
+        let dir_path = nodes[node_idx].path.clone();
+        let Ok(rd) = fs::read_dir(&dir_path) else {
+            nodes[node_idx].all_children_empty = false;
             continue;
         };
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-            all_children_empty = false;
-            continue;
-        }
-        if meta.is_dir() {
-            let name_lower = entry.file_name().to_string_lossy().to_lowercase();
-            if is_excluded_dir_name(&name_lower) {
-                all_children_empty = false;
+
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > MAX_HYGIENE_ENTRIES {
+                nodes[node_idx].all_children_empty = false;
+                break;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                nodes[node_idx].all_children_empty = false;
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                nodes[node_idx].all_children_empty = false;
                 continue;
             }
-            let child_empty = collect_empty_dirs_recursive(&p, false, seen, out);
-            if !child_empty {
-                all_children_empty = false;
+            if meta.is_dir() {
+                let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+                if is_excluded_dir_name(&name_lower) {
+                    nodes[node_idx].all_children_empty = false;
+                    continue;
+                }
+                let child_idx = nodes.len();
+                nodes.push(Node {
+                    path: p,
+                    parent_idx: Some(node_idx),
+                    all_children_empty: true,
+                });
+                stack.push((child_idx, depth + 1));
+            } else {
+                nodes[node_idx].all_children_empty = false;
             }
-        } else {
-            all_children_empty = false;
         }
     }
 
-    if all_children_empty && !is_root {
-        out.push(dir.to_path_buf());
+    // Propagate non-empty status bottom-up (children always have higher indices than parents)
+    for idx in (1..nodes.len()).rev() {
+        if !nodes[idx].all_children_empty {
+            if let Some(p_idx) = nodes[idx].parent_idx {
+                nodes[p_idx].all_children_empty = false;
+            }
+        }
     }
-    all_children_empty
+
+    nodes
+        .into_iter()
+        .skip(1)
+        .filter(|n| n.all_children_empty)
+        .map(|n| n.path)
+        .collect()
 }
 
 /// Scans `roots` for empty folders and broken local `.lnk`/`.url` shortcuts (Issue #51).
 pub fn scan_hygiene_with_roots(roots: &[PathBuf], min_age_days: u64) -> CleanerScanReport {
     let now_secs = now_unix_secs();
-    let safety_ctx = SafetyContext::default();
+    let safety_ctx = SafetyContext::for_data_dir(None);
     let mut scanned_roots = Vec::new();
     let mut items = Vec::new();
     let mut next_id = 1usize;
@@ -321,9 +386,7 @@ pub fn scan_hygiene_with_roots(roots: &[PathBuf], min_age_days: u64) -> CleanerS
         scanned_roots.push(root.to_string_lossy().to_string());
 
         // 1. Empty folders (bottom-up; keep top-most empty ancestor only to avoid redundant nested items)
-        let mut seen = 0usize;
-        let mut empty_dirs = Vec::new();
-        let _ = collect_empty_dirs_recursive(root, true, &mut seen, &mut empty_dirs);
+        let empty_dirs = collect_empty_dirs_iterative(root);
 
         // Filter out children whose parent is also in `empty_dirs`
         let empty_set: std::collections::HashSet<PathBuf> = empty_dirs.iter().cloned().collect();
@@ -361,7 +424,7 @@ pub fn scan_hygiene_with_roots(roots: &[PathBuf], min_age_days: u64) -> CleanerS
                 age_days,
                 last_used,
                 risk: "safe".to_string(),
-                preselected: true,
+                preselected: false,
                 action_kind: "recycle_dir".to_string(),
                 command_preview: None,
                 requires_admin: false,
@@ -453,7 +516,7 @@ pub fn scan_hygiene_with_roots(roots: &[PathBuf], min_age_days: u64) -> CleanerS
                     age_days,
                     last_used,
                     risk: "safe".to_string(),
-                    preselected: true,
+                    preselected: false,
                     action_kind: "recycle_file".to_string(),
                     command_preview: None,
                     requires_admin: false,
@@ -512,7 +575,7 @@ pub fn is_zero_byte_sentinel(file_name_lower: &str) -> bool {
 /// cloud placeholders, `.git/`, `node_modules/`, and protected paths (Issue #63).
 pub fn scan_zero_byte_files_with_roots(roots: &[PathBuf], min_age_days: u64) -> CleanerScanReport {
     let now_secs = now_unix_secs();
-    let safety_ctx = SafetyContext::default();
+    let safety_ctx = SafetyContext::for_data_dir(None);
     let mut scanned_roots = Vec::new();
     let mut items = Vec::new();
     let mut next_id = 1usize;
@@ -616,4 +679,148 @@ pub fn scan_zero_byte_files_with_roots(roots: &[PathBuf], min_age_days: u64) -> 
 
 pub fn scan_zero_byte_files(opts: &CleanerOptions) -> CleanerScanReport {
     scan_zero_byte_files_with_roots(&opts.scan_roots, opts.min_age_days.unwrap_or(0))
+}
+
+// ============================================================================
+// #131: Superseded versioned installer grouper (Downloads)
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SupersededInstallerItem {
+    pub path: String,
+    pub version: String,
+    pub size_bytes: u64,
+    pub modified: String,
+    pub recommended_keep: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SupersededInstallerGroup {
+    pub stem: String,
+    pub installed_version: Option<String>,
+    pub items: Vec<SupersededInstallerItem>,
+}
+
+/// Splits an installer filename into `(normalized_stem, version_str)` if it contains a numeric version.
+pub fn split_installer_version(filename: &str) -> Option<(String, String)> {
+    let lower = filename.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".msi"))
+        .or_else(|| lower.strip_suffix(".msix"))?;
+    let bytes = stem.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || matches!(bytes[i - 1], b'-' | b'_' | b' ' | b'.' | b'v'))
+        {
+            let mut end = i;
+            let mut dots = 0usize;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                if bytes[end] == b'.' {
+                    dots += 1;
+                }
+                end += 1;
+            }
+            if dots >= 1 {
+                let ver = stem[i..end].trim_end_matches('.');
+                let mut raw_stem = stem[..i].trim_end_matches(['-', '_', ' ', '.', 'v']);
+                if raw_stem.is_empty() {
+                    raw_stem = stem;
+                }
+                return Some((raw_stem.to_string(), ver.to_string()));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_ver_tuple(v: &str) -> Vec<u64> {
+    v.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
+}
+
+pub fn group_superseded_installers_in_dirs(dirs: &[PathBuf]) -> Vec<SupersededInstallerGroup> {
+    let mut groups: std::collections::HashMap<String, Vec<SupersededInstallerItem>> =
+        std::collections::HashMap::new();
+    let now_secs = now_unix_secs();
+
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() || is_cloud_placeholder(meta.file_attributes()) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some((stem, version)) = split_installer_version(&fname) else {
+                continue;
+            };
+            let (_mt, _age, modified) = metadata_age_and_last_used(&meta, now_secs);
+            groups
+                .entry(stem)
+                .or_default()
+                .push(SupersededInstallerItem {
+                    path: p.to_string_lossy().to_string(),
+                    version,
+                    size_bytes: meta.len(),
+                    modified: modified.unwrap_or_default(),
+                    recommended_keep: false,
+                });
+        }
+    }
+
+    let mut out: Vec<SupersededInstallerGroup> = groups
+        .into_iter()
+        .filter(|(_, items)| items.len() >= 2)
+        .map(|(stem, mut items)| {
+            items.sort_by_key(|a| std::cmp::Reverse(parse_ver_tuple(&a.version)));
+            items[0].recommended_keep = true;
+            SupersededInstallerGroup {
+                stem,
+                installed_version: None,
+                items,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.stem.cmp(&b.stem));
+    out
+}
+
+pub fn scan_superseded_installers() -> Vec<SupersededInstallerGroup> {
+    let mut dirs = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join("Downloads"));
+    }
+    group_superseded_installers_in_dirs(&dirs)
+}
+
+#[cfg(test)]
+mod installer_group_tests {
+    use super::*;
+
+    #[test]
+    fn groups_versioned_installers_and_keeps_newest() {
+        let dir = std::env::temp_dir().join(format!("atlas_superseded_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SetupApp-1.2.0.exe"), b"old").unwrap();
+        fs::write(dir.join("SetupApp-1.10.0.exe"), b"new").unwrap();
+        fs::write(dir.join("SingleTool-2.0.msi"), b"only").unwrap();
+
+        let groups = group_superseded_installers_in_dirs(std::slice::from_ref(&dir));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].stem, "setupapp");
+        assert!(groups[0].items[0].path.contains("1.10.0"));
+        assert!(groups[0].items[0].recommended_keep);
+        assert!(!groups[0].items[1].recommended_keep);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

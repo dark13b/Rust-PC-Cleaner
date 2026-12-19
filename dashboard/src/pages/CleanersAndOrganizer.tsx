@@ -1,43 +1,108 @@
-import { ViewTabs } from '../components/ViewTabs';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Sparkles, RefreshCw, SlidersHorizontal, ChevronDown, Trash2, ShieldCheck, Archive, RotateCcw,
+  Sparkles, RefreshCw, SlidersHorizontal, Trash2, ShieldCheck, Archive, RotateCcw,
   FolderSync, AlertTriangle, CheckCircle2, Play, FolderOpen, Download,
+  Copy, Check, Terminal, ChevronDown, ChevronRight,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import {
-  AllCleanersReport, AtlasBundle, CleanerItem, CleanupPlan, CompressPreview, fmtGB,
-  isEligibleRecycleItem, openLocalFolder, parseCleanupPlan, readActionCounts,
+  AllCleanersReport, AtlasBundle, AtlasSettings, CleanerItem, CleanupPlan, CommonProps, CompressPreview,
+  ToastVariant, readActionCounts, copyToClipboard, fmtGB, isEligibleRecycleItem,
+  isExecutableCleanerItem, isGuidedCliCleanerItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard, RiskBadge } from '../components/UiPrimitives';
+import { WhyProtectedModal, type WhyProtectedTarget } from '../components/InteractiveModals';
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
   filterPrecisionItems,
 } from '../components/PrecisionFilterBar';
 import {
-  OrganizerFileInput, OrganizerMode, buildOrganizerMovePlan, organizerPreviewScript, validOrganizerBucket,
+  OrganizerFileInput, OrganizerMode, buildOrganizerMovePlan,
+  buildSafeOrganizerScript, isSafeOrganizerFolderName,
 } from '../utils/organizerPlan';
+import { ComponentStoreCard, InstallerAuditCard } from '../components/Phase3ScanPanels';
+import { GameCompressPanel } from '../components/Phase3ActionPanels';
+import { Phase4ProPanels } from '../components/Phase4ProPanels';
+import { ViewTabs } from '../components/ViewTabs';
+import { VirtualList } from '../components/VirtualList';
 
-interface CleanersPageProps {
+interface CleanersPageProps extends Pick<CommonProps, 'settings' | 'onSaveSettings'> {
   bundle: AtlasBundle;
   onRefreshBundle?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
 }
 
-type CleanerTab = 'cleaners' | 'compress' | 'organizer';
+type CleanerTab = 'cleaners' | 'compress' | 'games' | 'organizer';
+
+interface CleanerExecLogEntry {
+  id?: string;
+  target: string;
+  ok: boolean;
+  message?: string;
+}
+
+interface CleanerExecSummary {
+  succeeded: number;
+  failed: number;
+  estimatedMb: number | null;
+  measuredMb: number | null;
+  logs: CleanerExecLogEntry[];
+}
 
 function fmtBytesMb(bytes: number): string {
   const mb = bytes / 1_048_576;
   return mb >= 1024 ? fmtGB(mb / 1024) : `${mb.toFixed(1)} MB`;
 }
 
-/* ==================== #23 DEDICATED CLEANERS PANEL ==================== */
-function selectable(item: CleanerItem) {
-  return !item.info_only && !item.blocked_reason &&
-    (item.action_kind === 'recycle_file' || item.action_kind === 'recycle_dir');
+function normalizeExecResult(data: any): CleanerExecSummary {
+  const rawLogs: CleanerExecLogEntry[] = [];
+  if (Array.isArray(data?.logs)) {
+    for (const l of data.logs) {
+      rawLogs.push({
+        id: l.id,
+        target: String(l.target ?? l.path ?? l.id ?? ''),
+        ok: Boolean(l.ok),
+        message: l.message || l.error || undefined,
+      });
+    }
+  } else if (Array.isArray(data?.results)) {
+    for (const r of data.results) {
+      rawLogs.push({
+        target: String(r.path ?? r.target ?? ''),
+        ok: Boolean(r.ok),
+        message: r.error || r.message || undefined,
+      });
+    }
+  }
+
+  const succeeded = Number(data?.moved_count ?? data?.succeeded ?? rawLogs.filter((l) => l.ok).length ?? 0);
+  const failed = Number(data?.failed_count ?? data?.failed ?? rawLogs.filter((l) => !l.ok).length ?? 0);
+  const estimatedMb = typeof data?.freed_mb === 'number' && Number.isFinite(data.freed_mb) ? data.freed_mb : null;
+  const measuredMb =
+    typeof data?.measured_freed_mb === 'number' && Number.isFinite(data.measured_freed_mb)
+      ? data.measured_freed_mb
+      : null;
+
+  return {
+    succeeded,
+    failed,
+    estimatedMb,
+    measuredMb,
+    logs: rawLogs,
+  };
 }
 
+type SavedCleanupProfile = { id: string; name: string; item_ids: string[] };
+
+function readCleanupProfiles(raw: unknown): SavedCleanupProfile[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(p => p && typeof p.id === 'string' && typeof p.name === 'string' && Array.isArray(p.item_ids))
+    .map(p => ({ id: p.id, name: p.name, item_ids: p.item_ids.filter((id: unknown) => typeof id === 'string') }));
+}
+
+/* ==================== #23 DEDICATED CLEANERS PANEL ==================== */
 export function CleanersPanel({
   simpleMode = false,
   firstRun = false,
@@ -45,13 +110,21 @@ export function CleanersPanel({
   onScan,
   onRefreshBundle,
   onToast,
+  onReportChange,
+  previewTrigger = 0,
+  initialSettings,
+  onSaveSettings,
 }: {
-  simpleMode?: boolean;
   firstRun?: boolean;
   scanning?: boolean;
   onScan?: () => void;
+  simpleMode?: boolean;
   onRefreshBundle?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+  onReportChange?: (report: AllCleanersReport | null) => void;
+  previewTrigger?: number;
+  initialSettings?: AtlasSettings | null;
+  onSaveSettings?: CommonProps['onSaveSettings'];
 }) {
   const { t } = useI18n();
   const [report, setReport] = useState<AllCleanersReport | null>(null);
@@ -62,11 +135,12 @@ export function CleanersPanel({
   const [scannedAge, setScannedAge] = useState(7);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(!simpleMode);
   const [planning, setPlanning] = useState(false);
   const [plan, setPlan] = useState<CleanupPlan | null>(null);
   const [executing, setExecuting] = useState(false);
-  const [receipt, setReceipt] = useState<{ message: string; warning: boolean } | null>(null);
+  const [execResult, setExecResult] = useState<CleanerExecSummary | null>(null);
+  const [showExecLogs, setShowExecLogs] = useState(false);
   const reviewRef = useRef<HTMLDivElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
   const pendingPlan = useRef<AbortController | null>(null);
@@ -74,6 +148,82 @@ export function CleanersPanel({
   const submitting = useRef(false);
   const ageValid = age !== '' && Number.isInteger(+age) && +age >= 0 && +age <= 365;
   const rescanRequired = !ageValid || +age !== scannedAge;
+
+  const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
+
+  // #149 Persisted custom cleanup profiles (settings.json saved_cleanup_profiles)
+  const [customProfiles, setCustomProfiles] = useState(() => readCleanupProfiles(initialSettings?.saved_cleanup_profiles));
+  const [profileNameInput, setProfileNameInput] = useState('');
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  useEffect(() => {
+    setCustomProfiles(readCleanupProfiles(initialSettings?.saved_cleanup_profiles));
+  }, [initialSettings?.saved_cleanup_profiles]);
+
+  const persistCustomProfiles = async (next: SavedCleanupProfile[]) => {
+    if (savingProfile) return false;
+    setSavingProfile(true);
+    try {
+      // Keep the shared settings current for subsequent theme and language saves.
+      if (initialSettings && onSaveSettings) {
+        const ok = await onSaveSettings({ ...initialSettings, saved_cleanup_profiles: next });
+        if (ok === false) return false;
+        setCustomProfiles(next);
+        return true;
+      }
+      const cur = await apiFetch('/api/settings');
+      if (!cur.ok) throw new Error();
+      const base = await cur.json();
+      if (!base || typeof base !== 'object' || Array.isArray(base) || base.error) throw new Error();
+      const res = await apiFetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...base, saved_cleanup_profiles: next }),
+      });
+      if (!res.ok) throw new Error();
+      const saved = await res.json();
+      if (!Array.isArray(saved?.saved_cleanup_profiles)) throw new Error();
+      setCustomProfiles(readCleanupProfiles(saved.saved_cleanup_profiles));
+      return true;
+    } catch {
+      setError(t('app.prefsSaveError'));
+      return false;
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const saveCurrentProfile = async () => {
+    const name = profileNameInput.trim().slice(0, 48);
+    if (!name || !selected.length || (!editingProfileId && customProfiles.length >= 64)) return;
+    const item_ids = selected.map(item => item.id);
+    const next = editingProfileId
+      ? customProfiles.map((p) => (p.id === editingProfileId ? { ...p, name, item_ids } : p))
+      : [...customProfiles, { id: `prof_${Date.now()}`, name, item_ids }].slice(0, 64);
+    if (await persistCustomProfiles(next)) {
+      setProfileNameInput('');
+      setEditingProfileId(null);
+      if (!onSaveSettings) onToast?.(t('settings.savedToast'), 'success');
+    }
+  };
+
+  const deleteCustomProfile = async (id: string) => {
+    if (editingProfileId === id) {
+      setEditingProfileId(null);
+      setProfileNameInput('');
+    }
+    await persistCustomProfiles(customProfiles.filter((p) => p.id !== id));
+  };
+
+  const applyCustomProfile = (profile: SavedCleanupProfile) => {
+    const available = matches;
+    const next = new Set(profile.item_ids.filter((id) => available.has(id)));
+    setSelectedIds(next);
+    invalidatePlan();
+    onToast?.(t('p3.profileAppliedToast', { count: next.size }), 'success');
+  };
 
   // A new selection, filter or age must invalidate both a visible plan and any late response.
   function invalidatePlan() {
@@ -100,9 +250,10 @@ export function CleanersPanel({
       if (controller.signal.aborted) return;
       if (!Array.isArray(data?.reports)) throw new Error(t('quickClean.scanError'));
       const rows = data.reports.flatMap(group => group.items || []);
-      const initial = rows.filter(item => selectable(item) && item.risk === 'safe' &&
+      const initial = rows.filter(item => isExecutableCleanerItem(item) && item.risk === 'safe' &&
         item.preselected && !item.requires_admin);
       setReport(data);
+      onReportChange?.(data);
       setScannedAge(Number(age));
       setSelectedIds(new Set(initial.map(item => item.id)));
     } catch (e) {
@@ -131,15 +282,25 @@ export function CleanersPanel({
     return () => window.clearTimeout(timer);
   }, [plan, executing, t]);
 
-  const allItems = useMemo(() => (report?.reports ?? []).flatMap(group => group.items || []), [report]);
-  const precisionItems = useMemo<PrecisionFilterItem[]>(() => allItems.filter(selectable).map(item => ({
+  const allItems: CleanerItem[] = useMemo(
+    () => (report?.reports || []).flatMap((r) => [...(r.items || []), ...(r.info_items || [])]),
+    [report]
+  );
+
+  const executableItems: CleanerItem[] = useMemo(
+    () => allItems.filter(isExecutableCleanerItem),
+    [allItems]
+  );
+
+  const precisionItems = useMemo<PrecisionFilterItem[]>(() => executableItems.map(item => ({
     id: item.id, path: item.path, name: item.label, sizeBytes: item.size_bytes, ageDays: item.age_days ?? null,
-  })), [allItems]);
+  })), [executableItems]);
   const filtered = useMemo(() => filterPrecisionItems(precisionItems, precisionFilter), [precisionItems, precisionFilter]);
   const matches = useMemo(() => new Set(filtered.matched.map(item => item.id)), [filtered]);
   // Keep hidden checks for when the filter is cleared. Only visible matches enter a review.
-  const selected = useMemo(() => allItems.filter(item => selectable(item) &&
-    matches.has(item.id) && selectedIds.has(item.id)), [allItems, matches, selectedIds]);
+  const selected = useMemo(() => executableItems.filter(item =>
+    matches.has(item.id) && selectedIds.has(item.id)), [executableItems, matches, selectedIds]);
+  const hiddenSelectedItems = executableItems.filter(it => selectedIds.has(it.id) && !matches.has(it.id));
   const selectedBytes = selected.reduce((sum, item) => sum + item.size_bytes, 0);
   const matchedBytes = filtered.matched.reduce((n, item) => n + item.sizeBytes, 0);
   const hasFilters = Object.keys(precisionFilter).some(key =>
@@ -160,6 +321,20 @@ export function CleanersPanel({
     });
   }
 
+  const applyCleanupProfile = (preset: 'quick_safe' | 'dev_cache' | 'deep_review') => {
+    const next = new Set<string>();
+    for (const it of executableItems) {
+      if (!matches.has(it.id)) continue;
+      const text = `${it.cleaner} ${it.subcategory} ${it.label} ${it.path}`.toLowerCase();
+      if (preset === 'quick_safe' && it.risk === 'safe') next.add(it.id);
+      else if (preset === 'dev_cache' && /(cache|npm|pip|cargo|node|gradle|maven|docker|temp|build|target)/.test(text)) next.add(it.id);
+      else if (preset === 'deep_review' && (it.risk === 'safe' || it.risk === 'moderate')) next.add(it.id);
+    }
+    setSelectedIds(next);
+    invalidatePlan();
+    onToast?.(t('p3.profileAppliedToast', { count: next.size }), 'success');
+  };
+
   async function buildPlan() {
     if (!canPreview || pendingPlan.current || submitting.current) return;
     const controller = new AbortController();
@@ -168,7 +343,8 @@ export function CleanersPanel({
     setPlanning(true);
     setPlan(null);
     setError(null);
-    setReceipt(null);
+    setExecResult(null);
+    setShowExecLogs(false);
     try {
       const res = await apiFetch('/api/cleaners/plan', {
         method: 'POST',
@@ -176,11 +352,12 @@ export function CleanersPanel({
         signal: controller.signal,
         body: JSON.stringify({ min_age_days: scannedAge, selected_candidate_ids: selected.map(item => item.id) }),
       });
-      const raw = await res.json();
+      const raw = await res.json().catch(() => null);
       if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(raw?.error || 'HTTP ' + res.status);
       const data = parseCleanupPlan(raw, started);
       const wanted = new Map(selected.map(item => [item.id, item]));
-      if (!res.ok || wanted.size !== selected.length || data.items.length !== wanted.size ||
+      if (wanted.size !== selected.length || data.items.length !== wanted.size ||
           data.items.some(item => wanted.get(item.id)?.path !== item.target ||
             wanted.get(item.id)?.action_kind !== item.kind)) {
         throw new Error(t('quickClean.changed'));
@@ -206,7 +383,8 @@ export function CleanersPanel({
     submitting.current = true;
     setExecuting(true);
     setError(null);
-    setReceipt(null);
+    setExecResult(null);
+    setShowExecLogs(false);
     let refresh = false;
     try {
       const res = await apiFetch('/api/recycle', {
@@ -216,14 +394,21 @@ export function CleanersPanel({
       const data = await res.json();
       const counts = readActionCounts(data, eligible.length);
       if (!res.ok || !counts) throw new Error(data?.error || t('quickClean.uncertain'));
-      const { succeeded: moved, failed } = counts;
-      const message = t('quickClean.result', { moved, count: eligible.length });
-      setReceipt({ message, warning: failed > 0 });
-      if (!failed) onToast?.(message);
+      const summary = normalizeExecResult({ ...data, ...counts });
+      setExecResult(summary);
+      setShowExecLogs(summary.failed > 0);
+      setPlan(null);
+      if (summary.succeeded === 0 && summary.failed > 0) {
+        onToast?.(t('cleaners.toastFailed', { failed: summary.failed }), 'error');
+      } else if (summary.failed > 0) {
+        onToast?.(t('cleaners.toastPartial', { succeeded: summary.succeeded, failed: summary.failed }), 'warning');
+      } else {
+        onToast?.(t('cleaners.toastMoved', { count: summary.succeeded }), 'success');
+      }
       refresh = true;
     } catch (e) {
-      setReceipt({ message: t('quickClean.uncertain') + (e instanceof Error &&
-        e.message !== t('quickClean.uncertain') ? ' ' + e.message : ''), warning: true });
+      setError(t('quickClean.uncertain') + (e instanceof Error &&
+        e.message !== t('quickClean.uncertain') ? ' ' + e.message : '') + ' ' + t('quickClean.checkHistory'));
       setSelectedIds(new Set());
     } finally {
       submitting.current = false;
@@ -235,6 +420,29 @@ export function CleanersPanel({
       }
     }
   }
+
+  const handleCopyCommand = async (id: string, cmd: string) => {
+    const ok = await copyToClipboard(cmd);
+    if (ok) {
+      setCopiedCmdId(id);
+      onToast?.(t('cleaners.commandCopied'), 'success');
+      setTimeout(() => setCopiedCmdId((cur) => (cur === id ? null : cur)), 1800);
+    }
+  };
+
+  useEffect(() => {
+    if (previewTrigger > 0 && selected.length > 0 && !planning) {
+      void buildPlan();
+    }
+  }, [previewTrigger]);
+
+  const execBannerTone = execResult
+    ? execResult.succeeded === 0 && execResult.failed > 0
+      ? 'error'
+      : execResult.failed > 0
+      ? 'warning'
+      : 'success'
+    : 'success';
 
   const waiting = loading || !report || rescanRequired;
   const idle = !loading && !report && !error;
@@ -270,7 +478,7 @@ export function CleanersPanel({
             <button aria-busy={planning} ref={previewButton} type="button" className="review-action" disabled={!canPreview}
               onClick={plan ? () => reviewRef.current?.focus() : buildPlan}>
               {planning ? <RefreshCw className="size-5 animate-spin" aria-hidden="true" /> : <ShieldCheck className="size-5 shrink-0" aria-hidden="true" />}
-              {planning ? t('quickClean.planning') : t('quickClean.ctaCleanNow', { count: selected.length })}
+              {planning ? t('quickClean.planning') : t(simpleMode ? 'quickClean.ctaCleanNow' : 'cleaners.previewPlanBtn', { count: selected.length })}
             </button>
           )}
         </div>
@@ -288,12 +496,99 @@ export function CleanersPanel({
         )}
       </section>
 
-      {receipt && (
-        <div role={receipt.warning ? 'alert' : 'status'} className={receipt.warning ? 'notice warning' : 'notice success'}>
-          {receipt.warning ? <AlertTriangle aria-hidden="true" /> : <CheckCircle2 aria-hidden="true" />}
-          <span>{receipt.message} {receipt.warning && t('quickClean.checkHistory')}</span>
-        </div>
-      )}
+        {execResult && (
+          <div
+            role={execBannerTone !== 'success' ? 'alert' : 'status'}
+            aria-live={execBannerTone === 'error' ? 'assertive' : 'polite'}
+            data-result-tone={execBannerTone}
+            className={`mb-3 rounded-xl border p-3 text-xs space-y-2 ${
+              execBannerTone === 'error'
+                ? 'border-rose-300 bg-rose-50 text-rose-900'
+                : execBannerTone === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-blue-200 bg-blue-50/70 text-blue-900'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                {execBannerTone === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle
+                    className={`h-4 w-4 shrink-0 mt-0.5 ${
+                      execBannerTone === 'error' ? 'text-rose-600' : 'text-amber-600'
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    {simpleMode ? t('quickClean.result', { moved: execResult.succeeded, count: execResult.succeeded + execResult.failed }) : execBannerTone === 'error'
+                      ? t('cleaners.resultFailed', { failed: execResult.failed })
+                      : execBannerTone === 'warning'
+                      ? t('cleaners.resultPartial', {
+                          succeeded: execResult.succeeded,
+                          failed: execResult.failed,
+                        })
+                      : t('cleaners.resultSuccess', { succeeded: execResult.succeeded })}
+                  </div>
+                  {(execResult.estimatedMb !== null || execResult.measuredMb !== null) && (
+                    <div className="font-mono text-[11px] opacity-90" dir="ltr">
+                      {t('cleaners.resultMetrics', {
+                        estimated: execResult.estimatedMb ?? 0,
+                        measured: execResult.measuredMb ?? 0,
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {execResult.logs.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={showExecLogs}
+                  onClick={() => setShowExecLogs((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-current/20 bg-white/70 px-2.5 py-1 text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  {showExecLogs ? (
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" />
+                  )}
+                  {showExecLogs
+                    ? t('cleaners.hideDetails')
+                    : t('cleaners.showDetails', { count: execResult.logs.length })}
+                </button>
+              )}
+            </div>
+
+            {showExecLogs && execResult.logs.length > 0 && (
+              <ul className="max-h-48 overflow-y-auto space-y-1 border-t border-current/15 pt-2 text-[11px]">
+                {execResult.logs.map((entry, idx) => (
+                  <li
+                    key={`${entry.id || entry.target}-${idx}`}
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1.5 border border-slate-200/70"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-slate-800 break-all" dir="ltr">
+                        {entry.target}
+                      </div>
+                      {entry.message && (
+                        <div className={entry.ok ? 'text-slate-600' : 'text-rose-700 font-medium'}>
+                          {entry.message}
+                        </div>
+                      )}
+                    </div>
+                    <Badge tone={entry.ok ? 'blue' : 'coral'}>
+                      {entry.ok ? t('cleaners.statusCleaned') : t('cleaners.statusSkipped')}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
       {error && (
         <div role="alert" className="notice warning">
           <AlertTriangle aria-hidden="true" /><span className="flex-1">{error}</span>
@@ -305,7 +600,7 @@ export function CleanersPanel({
         <div role="region" ref={reviewRef} tabIndex={-1} aria-label={t('quickClean.plan')}
           className="clean-review bento-card space-y-3 p-5 scroll-mt-28"
           onKeyDown={event => {
-            if (event.key === 'Escape' && !executing) {
+            if (event.key === 'Escape' && !executing && !explainTarget) {
               invalidatePlan();
               previewButton.current?.focus();
             }
@@ -322,7 +617,29 @@ export function CleanersPanel({
                   <span>{item.label}</span><span dir="ltr">{fmtBytesMb(item.size_mb * 1048576)}</span>
                 </div>
                 <div dir="ltr" className="font-mono text-xs break-all text-slate-600">{item.target}</div>
-                {!isEligibleRecycleItem(item) && <span className="text-rose-700">{item.blocked_reason || t('undo.statusBlocked')}</span>}
+                      {!isEligibleRecycleItem(item) && (
+                        <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1">
+                          <span>· {item.blocked_reason || t('cleaners.unavailable')}</span>
+                          {item.blocked_reason && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExplainTarget({
+                                  path: item.target,
+                                  block_code: item.block_code,
+                                  blocked_reason: item.blocked_reason,
+                                  offending_path: item.offending_path,
+                                  remediation_hint: item.remediation_hint,
+                                })
+                              }
+                              aria-label={t('whyProtected.buttonAria', { path: item.target })}
+                              className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                            >
+                              {t('whyProtected.button')}
+                            </button>
+                          )}
+                        </span>
+                      )}
               </li>
             ))}
           </ul>
@@ -335,15 +652,15 @@ export function CleanersPanel({
             <button type="button" disabled={!canPreview || !eligible.length} onClick={executePlan}
               className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-800 disabled:opacity-60">
               <Trash2 className="size-4 shrink-0" aria-hidden="true" />
-              {executing ? t('modal.moving') : t('modal.moveItemsBtn', { count: eligible.length })}
+              {executing ? t('modal.moving') : simpleMode ? t('modal.moveItemsBtn', { count: eligible.length }) : t('cleaners.confirmMoveBtn')}
             </button>
           </div>
         </div>
       )}
 
       <BentoCard
-        title={t('quickClean.cleanersSimpleTitle')}
-        subtitle={t(idle ? 'quickClean.candidateHelp' : 'quickClean.cleanersSimpleSub')}
+        title={simpleMode ? t('quickClean.cleanersSimpleTitle') : t('cleaners.title')}
+        subtitle={simpleMode ? t('quickClean.cleanersSimpleSub') : t('cleaners.subtitle')}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="cleaner-min-age" className="text-sm text-slate-600">{t('quickClean.age')}</label>
@@ -379,7 +696,82 @@ export function CleanersPanel({
         ) : report && !allItems.length ? (
           <p className="py-5 text-sm text-slate-600">{t('quickClean.empty')}</p>
         ) : report && (
-          <fieldset className="t-acc min-w-0" data-open={filtersOpen} disabled={executing || rescanRequired}>
+          <fieldset className="t-acc min-w-0 space-y-4" data-open={filtersOpen} disabled={executing || rescanRequired}>
+            {/* #149 Saved Cleanup Profiles (always dry-run first, persisted in settings.json) */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs min-w-0">
+              <span className="font-semibold text-slate-600">{t('p3.profilesLabel')}</span>
+              {([
+                { id: 'quick_safe', label: t('p3.profileQuickSafe') },
+                { id: 'dev_cache', label: t('p3.profileDevCache') },
+                { id: 'deep_review', label: t('p3.profileDeepReview') },
+              ] as const).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyCleanupProfile(p.id)}
+                  className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+                >
+                  {p.label}
+                </button>
+              ))}
+              {customProfiles.map((cp) => (
+                <span key={cp.id} className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-white px-2 py-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => applyCustomProfile(cp)}
+                    className="font-semibold text-violet-700 hover:underline cursor-pointer"
+                  >
+                    {cp.name}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Edit ${cp.name}`}
+                    onClick={() => { setEditingProfileId(cp.id); setProfileNameInput(cp.name); }}
+                    className="text-slate-400 hover:text-blue-600 cursor-pointer px-0.5"
+                  >
+                    ✎
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${cp.name}`}
+                    disabled={savingProfile}
+                      onClick={() => { void deleteCustomProfile(cp.id); }}
+                    className="text-slate-400 hover:text-rose-600 cursor-pointer px-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <input
+                  type="text"
+                  value={profileNameInput}
+                  onChange={(e) => setProfileNameInput(e.target.value)}
+                  placeholder="Profile name"
+                  aria-label="Cleanup profile name"
+                  className="w-32 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px]"
+                />
+                <button
+                  type="button"
+                  disabled={savingProfile || !profileNameInput.trim() || !selected.length || (!editingProfileId && customProfiles.length >= 64)}
+                  onClick={() => { void saveCurrentProfile(); }}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {editingProfileId ? 'Update' : 'Save'}
+                </button>
+                {editingProfileId && (
+                  <button
+                    type="button"
+                    onClick={() => { setEditingProfileId(null); setProfileNameInput(''); }}
+                    className="rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {t('cleaners.cancelBtn')}
+                  </button>
+                )}
+              </div>
+              <span className="text-[10px] text-slate-500">{t('p3.profilesDryRunNote')}</span>
+            </div>
+
             <div className="flex items-center flex-wrap justify-between gap-2 pb-3 border-b border-slate-200">
               <button type="button" aria-expanded={filtersOpen} aria-controls="cleaner-filters"
                 onClick={() => setFiltersOpen(open => !open)}
@@ -418,46 +810,351 @@ export function CleanersPanel({
                   onClick={() => { invalidatePlan(); setPrecisionFilter(EMPTY_PRECISION_FILTER); }}>{t('quickClean.reset')}</button>
               </div>
             )}
-            {report.reports.map((group, index) => {
-              const visible = (group.items || []).filter(item => matches.has(item.id) || (!hasFilters && !selectable(item)));
-              if (!visible.length) return null;
-              const size = visible.reduce((total, item) => total + (selectable(item) ? item.size_bytes : 0), 0);
-              return (
-                <section key={group.cleaner + index} className="clean-group">
-                  <h3 className="flex flex-wrap items-center justify-between gap-2 pt-5 pb-2 text-sm font-semibold">
-                    <span className="capitalize text-slate-800">{group.cleaner.replace(/_/g, ' ')} <span className="text-slate-600 font-normal">({visible.length})</span></span>
-                    <span className="text-slate-600 font-medium tabular-nums" dir="ltr">{fmtBytesMb(size)}</span>
-                  </h3>
-                  {visible.map(item => (
-                    <label key={item.id} className="clean-item">
-                      <input type="checkbox" disabled={!selectable(item)} checked={selectedIds.has(item.id)}
-                        onChange={e => select([item.id], e.target.checked)}
-                        aria-label={t('a11y.selectItem', { name: item.label })} />
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-slate-900">{item.label}</span>
-                          <RiskBadge risk={item.risk} />
-                          {item.requires_admin && <Badge tone="amber">Admin</Badge>}
-                          {!selectable(item) && <Badge tone="coral">{t('undo.statusBlocked')}</Badge>}
-                        </div>
-                        <div className="mt-1 text-xs text-slate-600 break-all" dir="ltr">{item.path}</div>
-                        <div className="mt-0.5 text-xs text-slate-600">{item.blocked_reason || item.reason}</div>
+            {hiddenSelectedItems.length > 0 && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+              >
+                <span>{t('cleaners.hiddenSelectedNotice', { count: hiddenSelectedItems.length })}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    invalidatePlan();
+                    const next = new Set(selectedIds);
+                    hiddenSelectedItems.forEach((it) => next.delete(it.id));
+                    setSelectedIds(next);
+                  }}
+                  className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  {t('cleaners.deselectHiddenBtn', { count: hiddenSelectedItems.length })}
+                </button>
+              </div>
+            )}
+            {/* Category Groups */}
+            <div className="space-y-3">
+              {report.reports.map((cat) => {
+                const catAllItems = [...(cat.items || []), ...(cat.info_items || [])];
+                const visibleItems = catAllItems.filter(
+                  (it) => !isExecutableCleanerItem(it) || matches.has(it.id)
+                );
+                if (visibleItems.length === 0) return null;
+                const catExecutableItems = visibleItems.filter(isExecutableCleanerItem);
+                const catExecutableBytes = catExecutableItems.reduce((acc, it) => acc + (it.size_bytes || 0), 0);
+                return (
+                  <div key={cat.cleaner} className="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-slate-900 capitalize">{cat.cleaner.replace(/_/g, ' ')}</span>
+                        <Badge tone="blue">{t('cleaners.itemsCount', { count: visibleItems.length })}</Badge>
                       </div>
-                      <strong className="tabular-nums font-semibold" dir="ltr">{fmtBytesMb(item.size_bytes)}</strong>
-                    </label>
-                  ))}
-                </section>
-              );
-            })}
+                      <span className="font-mono text-xs font-bold text-blue-700" dir="ltr">
+                        {fmtBytesMb(catExecutableBytes)}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {(() => {
+                        const renderCleanerRow = (it: CleanerItem) => {
+                        const isExecutable = isExecutableCleanerItem(it);
+                        const isGuidedCli = isGuidedCliCleanerItem(it) || (!isExecutable && !!it.command_preview && !it.blocked_reason);
+
+                        if (isGuidedCli && it.command_preview) {
+                          const isCopied = copiedCmdId === it.id;
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border border-violet-200/80 bg-violet-50/40 px-3 py-2.5 text-xs"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                <Terminal className="mt-0.5 h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-semibold text-slate-900">{it.label}</span>
+                                    <Badge tone="violet">{t('cleaners.guidedCliBadge')}</Badge>
+                                    <RiskBadge risk={it.risk} />
+                                    {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
+                                    {it.path}
+                                  </div>
+                                  <div className="text-[11px] text-slate-600">{it.reason}</div>
+                                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                                    <code
+                                      className="rounded-lg bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-100 break-all"
+                                      dir="ltr"
+                                    >
+                                      {it.command_preview}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyCommand(it.id, it.command_preview!)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-violet-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-violet-800 hover:bg-violet-50 cursor-pointer shrink-0"
+                                    >
+                                      {isCopied ? (
+                                        <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
+                                      ) : (
+                                        <Copy className="h-3 w-3" aria-hidden="true" />
+                                      )}
+                                      {isCopied ? t('cleaners.commandCopied') : t('cleaners.copyCommand')}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="font-mono font-semibold text-slate-700 shrink-0" dir="ltr">
+                                {fmtBytesMb(it.size_bytes)}
+                              </span>
+                            </div>
+                          );
+                        }
+
+                        if (!isExecutable && !it.blocked_reason && !simpleMode) {
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/40 px-3 py-2 text-xs opacity-80"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900">{it.label}</span>
+                                  <Badge tone="neutral">{t('cleaners.infoOnlyBadge')}</Badge>
+                                  {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">
+                                  {it.path}
+                                </div>
+                                <div className="text-[11px] text-slate-600 mt-0.5">{it.reason}</div>
+                              </div>
+                              <span className="font-mono font-semibold text-slate-700 shrink-0" dir="ltr">
+                                {fmtBytesMb(it.size_bytes)}
+                              </span>
+                            </div>
+                          );
+                        }
+
+                        const disabled = !isExecutable;
+                        const checked = isExecutable && selectedIds.has(it.id);
+                        const Row = disabled ? 'div' : 'label';
+                        return (
+                          <Row
+                            key={it.id}
+                            data-atlas-row=""
+                            tabIndex={0}
+                            className="clean-item"
+                            onKeyDown={event => {
+                              if (!disabled && event.key === ' ' && event.target === event.currentTarget) {
+                                event.preventDefault();
+                                select([it.id], !checked);
+                              }
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={disabled}
+                              checked={checked}
+                              onChange={(e) => select([it.id], e.target.checked)}
+                              aria-label={t('a11y.selectItem', { name: it.label })}
+                              className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-slate-900">{it.label}</span>
+                                <RiskBadge risk={it.risk} />
+                                {it.requires_admin && <Badge tone="amber">{t('cleaners.adminBadge')}</Badge>}
+                                {it.blocked_reason && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setExplainTarget({
+                                        path: it.path,
+                                        blocked_reason: it.blocked_reason,
+                                      });
+                                    }}
+                                    aria-label={t('whyProtected.buttonAria', { path: it.path })}
+                                    className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 hover:bg-rose-100 cursor-pointer"
+                                  >
+                                    {t('cleaners.blockedBadge')} · {t('whyProtected.button')}
+                                  </button>
+                                )}
+                              </div>
+                              <div className="font-mono text-xs text-slate-500 break-all" dir="ltr">
+                                {it.path}
+                              </div>
+                              <div className="text-[11px] text-slate-600 mt-0.5">
+                                {it.blocked_reason ? `${it.reason} — ${it.blocked_reason}` : it.reason}
+                              </div>
+                            </div>
+                            <strong className="font-mono text-slate-800" dir="ltr">
+                              {fmtBytesMb(it.size_bytes)}
+                            </strong>
+                          </Row>
+                        );
+                        };
+                        return visibleItems.length > 80 ? (
+                          <VirtualList
+                            items={visibleItems}
+                            rowHeight={76}
+                            ariaLabel={cat.cleaner}
+                            getKey={(it) => it.id}
+                            renderRow={renderCleanerRow}
+                          />
+                        ) : (
+                          visibleItems.map(renderCleanerRow)
+                        );
+                      })()}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </fieldset>
         )}
       </BentoCard>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </div>
   );
 }
 
+interface RulePackSummary {
+  file_name: string;
+  name: string;
+  rule_count: number;
+  target_summary: string[];
+  signature_status: 'verified_official' | 'verified_trusted' | 'untrusted_key' | 'tampered' | 'unsigned';
+  publisher_pubkey_hex: string | null;
+  fingerprint_blake3: string;
+  trusted: boolean;
+  dry_run_only: boolean;
+}
+
+export function RulePackTrustSection({
+  onChanged,
+  onToast,
+}: {
+  onChanged?: () => void;
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [packs, setPacks] = useState<RulePackSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const loadPacks = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/cleaners/rules-packs');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setPacks(Array.isArray(data?.packs) ? data.packs : []);
+    } catch (e: any) {
+      setError(e?.message || t('cleaners.rulePacksLoadFailed'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadPacks();
+  }, []);
+
+  const updateTrust = async (action: 'trust' | 'revoke', pack: RulePackSummary) => {
+    if (!pack.publisher_pubkey_hex) return;
+    setBusyKey(pack.publisher_pubkey_hex);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/cleaners/rules-trust', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, pubkey_hex: pack.publisher_pubkey_hex, label: pack.name }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await loadPacks();
+      onChanged?.();
+      onToast?.(t(action === 'trust' ? 'cleaners.rulePacksTrustBtn' : 'cleaners.rulePacksRevokeBtn'), 'success');
+    } catch (e: any) {
+      setError(e?.message || t('cleaners.rulePacksLoadFailed'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const toneForStatus = (status: RulePackSummary['signature_status']): 'blue' | 'amber' | 'coral' | 'neutral' => {
+    if (status === 'verified_official' || status === 'verified_trusted') return 'blue';
+    if (status === 'tampered') return 'coral';
+    if (status === 'untrusted_key') return 'amber';
+    return 'neutral';
+  };
+
+  return (
+    <BentoCard title={t('cleaners.rulePacksTitle')} subtitle={t('cleaners.rulePacksSub')}>
+      {error && (
+        <div role="alert" className="mb-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          {error}
+        </div>
+      )}
+      {loading ? (
+        <div className="text-xs text-slate-500">{t('globalFiles.loading')}</div>
+      ) : packs.length === 0 ? (
+        <div className="text-xs text-slate-500">{t('cleaners.rulePacksEmpty')}</div>
+      ) : (
+        <div className="space-y-2.5">
+          {packs.map((pack) => (
+            <div key={pack.file_name} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-semibold text-slate-900">{pack.name}</span>
+                  <span className="font-mono text-[10px] text-slate-500" dir="ltr">{pack.file_name}</span>
+                  <Badge tone={toneForStatus(pack.signature_status)}>
+                    {t(`cleaners.rulePacksStatus.${pack.signature_status}`)}
+                  </Badge>
+                  {pack.dry_run_only && <Badge tone="amber">{t('cleaners.rulePacksDryRunOnly')}</Badge>}
+                </div>
+                {pack.publisher_pubkey_hex && pack.signature_status !== 'verified_official' && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pack.trusted ? (
+                      <button
+                        type="button"
+                        disabled={busyKey === pack.publisher_pubkey_hex}
+                        onClick={() => void updateTrust('revoke', pack)}
+                        className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('cleaners.rulePacksRevokeBtn')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyKey === pack.publisher_pubkey_hex || pack.signature_status === 'tampered'}
+                        onClick={() => void updateTrust('trust', pack)}
+                        className="rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('cleaners.rulePacksTrustBtn')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-600 font-mono break-all" dir="ltr">
+                {t('cleaners.rulePacksFingerprint')}: {pack.fingerprint_blake3}
+              </div>
+              {pack.target_summary.length > 0 && (
+                <div className="text-[11px] text-slate-600 break-all">
+                  <span className="font-semibold">{t('cleaners.rulePacksTargets')}:</span>{' '}
+                  <span className="font-mono" dir="ltr">{pack.target_summary.join(', ')}</span>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
 /* ==================== #24 NTFS LZX FOLDER COMPRESSION PANEL ==================== */
-export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) => void }) {
+export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, variant?: ToastVariant) => void }) {
+  const { t } = useI18n();
   const [folderPath, setFolderPath] = useState('');
   const [minAgeDays, setMinAgeDays] = useState(90);
   const [loading, setLoading] = useState(false);
@@ -528,7 +1225,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         throw new Error(data.error || result?.message || 'Compression failed');
       }
       setExecResult({ savedMb: result.measured_saved_mb });
-      onToast?.('NTFS LZX compression completed');
+      onToast?.(t('compress.toastCompressed'), 'success');
     } catch (e: any) {
       setPreviewData(null);
       setError(e?.message || 'Compression execution failed');
@@ -554,7 +1251,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
       }
       resetPreview();
       setUndoResult(true);
-      onToast?.('Restored folder to uncompressed state (compact /U)');
+      onToast?.(t('compress.toastRestored'), 'success');
     } catch (e: any) {
       setError(e?.message || 'Undo failed');
     } finally {
@@ -565,25 +1262,22 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
   const pv = previewData?.preview;
 
   return (
-    <BentoCard
-      title="NTFS LZX folder compression"
-      subtitle="Preview estimated savings for infrequently used folders. ATLAS uses Windows compact.exe and can decompress files after a successful run."
-    >
+    <BentoCard title={t('compress.title')} subtitle={t('compress.subtitle')}>
       <div className="space-y-4">
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-col sm:flex-row gap-2">
           <input
             type="text"
-            aria-label="Folder path to compress"
+            aria-label={t('compress.pathAria')}
             value={folderPath}
             disabled={busy}
             onChange={(e) => { resetPreview(); setFolderPath(e.target.value); }}
-            placeholder="Enter cold folder path (e.g. D:\Archives\2024)"
-            className="flex-1 basis-64 min-w-0 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-mono text-slate-800"
+            placeholder={t('compress.pathPlaceholder')}
+            className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
           />
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
             <label htmlFor="compress-min-age" className="text-xs text-slate-600 shrink-0">
-              Min age (d):
+              {t('compress.minAgeLabel')}
             </label>
             <input
               id="compress-min-age"
@@ -600,10 +1294,10 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
               type="button"
               disabled={busy || !folderPath.trim()}
               onClick={runPreview}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer shrink-0"
             >
               <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-              {loading ? 'Analyzing...' : 'Preview LZX Savings'}
+              {loading ? t('compress.analyzing') : t('compress.previewBtn')}
             </button>
           </div>
         </div>
@@ -623,29 +1317,33 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                   {pv.canonical_path}
                 </div>
                 <div className="text-[11px] text-slate-600">
-                  Volume: {pv.volume_root} ({pv.filesystem}) · {pv.file_count.toLocaleString()} files
+                  {t('compress.volumeMeta', {
+                    volume: pv.volume_root,
+                    fs: pv.filesystem,
+                    files: pv.file_count.toLocaleString(),
+                  })}
                 </div>
               </div>
               <Badge tone={pv.eligible_by_age ? 'blue' : 'amber'}>
-                {pv.eligible_by_age ? 'Eligible cold folder' : 'Recently modified'}
+                {pv.eligible_by_age ? t('compress.eligibleBadge') : t('compress.recentBadge')}
               </Badge>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="rounded-xl bg-white border border-slate-200/80 p-3">
-                <div className="text-[10px] text-slate-500">Logical Size</div>
+                <div className="text-[10px] text-slate-500">{t('compress.logicalSize')}</div>
                 <div className="font-mono font-bold text-slate-900 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.logical_bytes)}
                 </div>
               </div>
               <div className="rounded-xl bg-white border border-slate-200/80 p-3">
-                <div className="text-[10px] text-slate-500">Allocated On-Disk</div>
+                <div className="text-[10px] text-slate-500">{t('compress.allocatedSize')}</div>
                 <div className="font-mono font-bold text-slate-900 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.allocated_bytes)}
                 </div>
               </div>
               <div className="rounded-xl bg-white border border-blue-200 p-3">
-                <div className="text-[10px] text-blue-700">Estimated LZX Savings</div>
+                <div className="text-[10px] text-blue-700">{t('compress.estimatedSavings')}</div>
                 <div className="font-mono font-bold text-blue-700 mt-0.5" dir="ltr">
                   {fmtBytesMb(pv.estimated_saved_bytes)}
                 </div>
@@ -664,7 +1362,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                {executing ? 'Compressing...' : 'Execute LZX Compression'}
+                {executing ? t('compress.compressing') : t('compress.executeBtn')}
               </button>
               <button
                 type="button"
@@ -673,7 +1371,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                {undoing ? 'Decompressing...' : '1-Click Undo (compact /U)'}
+                {undoing ? t('compress.decompressing') : t('compress.undoBtn')}
               </button>
             </div>
           </div>
@@ -683,10 +1381,10 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
           <div role="status" aria-live="polite" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 space-y-1">
             <div className="font-semibold flex items-center gap-1.5">
               <CheckCircle2 className="h-4 w-4 text-blue-600" aria-hidden="true" />
-              Compression executed cleanly
+              {t('compress.execSuccessTitle')}
             </div>
             <div className="font-mono text-[11px]" dir="ltr">
-              Succeeded: 1 · Actual measured saved: {execResult.savedMb} MB
+              {t('compress.execSuccessMetrics', { succeeded: 1, saved: execResult.savedMb })}
             </div>
           </div>
         )}
@@ -694,7 +1392,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
         {undoResult && (
           <div role="status" aria-live="polite" className="rounded-xl border border-violet-200 bg-violet-50/70 p-3 text-xs text-violet-900 flex items-center gap-2">
             <RotateCcw className="h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
-            <span>Folder restored to uncompressed state cleanly.</span>
+            <span>{t('compress.undoSuccess')}</span>
           </div>
         )}
       </div>
@@ -703,22 +1401,75 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string) =>
 }
 
 /* ==================== #62 SMART FOLDER ORGANIZER PANEL ==================== */
-export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string) => void }) {
+export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string, variant?: ToastVariant) => void }) {
+  const { t } = useI18n();
   const [targetDir, setTargetDir] = useState('');
+  const [inspectedDir, setInspectedDir] = useState('');
   const [mode, setMode] = useState<OrganizerMode>('category');
   const [keywordPrefix, setKeywordPrefix] = useState('');
   const [keywordFolder, setKeywordFolder] = useState('ProjectFiles');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<OrganizerFileInput[]>([]);
-  const [inspected, setInspected] = useState(false);
-  const invalidBucket = mode === 'keyword' && !validOrganizerBucket(keywordFolder);
+  const [existingDestPaths, setExistingDestPaths] = useState<string[]>([]);
+  const [execBusy, setExecBusy] = useState(false);
+  const [execMsg, setExecMsg] = useState<string | null>(null);
+  const [serverPlan, setServerPlan] = useState<{ plan_id: string; moves: { id: string; from: string; to: string; size_bytes: number; blocked_reason?: string | null }[] } | null>(null);
+  const keywordFolderValid = isSafeOrganizerFolderName(keywordFolder);
+
+  const previewNativeOrganizerPlan = async () => {
+    if (!inspectedDir || (mode !== 'category' && mode !== 'date') || execBusy) return;
+    setExecBusy(true); setError(null); setExecMsg(null);
+    try {
+      const planRes = await apiFetch('/api/organizer/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ root: inspectedDir, mode }),
+      });
+      const planData = await planRes.json().catch(() => ({}));
+      if (!planRes.ok || planData.error) throw new Error(planData.error || `HTTP ${planRes.status}`);
+      setServerPlan({ plan_id: planData.plan_id, moves: Array.isArray(planData.moves) ? planData.moves : [] });
+    } catch (e: any) {
+      setError(e?.message || t('p3.unavailable'));
+    } finally {
+      setExecBusy(false);
+    }
+  };
+
+  const confirmNativeOrganizerExecute = async () => {
+    if (!serverPlan || execBusy) return;
+    const eligibleIds = serverPlan.moves.filter((m) => !m.blocked_reason).map((m) => m.id);
+    if (eligibleIds.length === 0) {
+      setExecMsg(t('p3.organizerNoMoves'));
+      setServerPlan(null);
+      return;
+    }
+    setExecBusy(true); setError(null); setExecMsg(null);
+    try {
+      const execRes = await apiFetch('/api/organizer/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan_id: serverPlan.plan_id, item_ids: eligibleIds, confirmed: true }),
+      });
+      const execData = await execRes.json().catch(() => ({}));
+      if (!execRes.ok || execData.error) throw new Error(execData.error || `HTTP ${execRes.status}`);
+      const movedCount = Number(execData.moved_count ?? eligibleIds.length);
+      const msg = t('p3.organizerDone', { count: movedCount });
+      setExecMsg(msg);
+      setServerPlan(null);
+      onToast?.(msg, 'success');
+    } catch (e: any) {
+      setError(e?.message || t('p3.unavailable'));
+    } finally {
+      setExecBusy(false);
+    }
+  };
 
   const inspectFolder = async (dirPath: string) => {
     const trimmed = dirPath.trim();
-    if (!trimmed || loading) return;
-    setInspected(false);
-    setFiles([]);
+    if (!trimmed || loading || execBusy) return;
+    setServerPlan(null);
+    setExecMsg(null);
     setLoading(true);
     setError(null);
     try {
@@ -731,7 +1482,8 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
       if (!res.ok || !data.exists || !data.is_dir) {
         throw new Error(data.error || data.note || 'Folder not found or not a directory');
       }
-      const directFiles: OrganizerFileInput[] = (data.children || [])
+      const children = Array.isArray(data.children) ? data.children : [];
+      const directFiles: OrganizerFileInput[] = children
         .filter((c: any) => !c.is_dir)
         .map((c: any) => ({
           name: c.name,
@@ -739,10 +1491,33 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           sizeBytes: Number(c.size_bytes || 0),
           mtime: c.mtime,
         }));
+      const subdirs = children.filter((c: any) => c.is_dir && c.path).slice(0, 20);
+      const subExisting: string[] = [];
+      await Promise.all(
+        subdirs.map(async (sub: any) => {
+          try {
+            const subRes = await apiFetch('/api/inspect-path', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: sub.path }),
+            });
+            if (!subRes.ok) return;
+            const subData = await subRes.json();
+            for (const entry of subData.children || []) {
+              if (entry?.path) subExisting.push(String(entry.path));
+            }
+          } catch {
+            // best-effort; runtime script also checks Test-Path -LiteralPath
+          }
+        })
+      );
+      setInspectedDir(trimmed);
       setFiles(directFiles);
-      setInspected(true);
+      setExistingDestPaths(subExisting);
     } catch (e: any) {
+      setInspectedDir('');
       setFiles([]);
+      setExistingDestPaths([]);
       setError(e?.message || 'Failed to inspect folder');
     } finally {
       setLoading(false);
@@ -750,77 +1525,87 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
   };
 
   const plannedMoves = useMemo(() => {
-    if (!targetDir.trim() || files.length === 0) return [];
-    return buildOrganizerMovePlan(files, {
-      mode,
-      targetRoot: targetDir.trim(),
-      keywordPrefix,
-      keywordFolder,
-    });
-  }, [files, targetDir, mode, keywordPrefix, keywordFolder]);
+    if (!inspectedDir || files.length === 0) return [];
+    if (mode === 'keyword' && !keywordFolderValid) return [];
+    return buildOrganizerMovePlan(
+      files,
+      {
+        mode,
+        targetRoot: inspectedDir,
+        keywordPrefix,
+        keywordFolder,
+      },
+      existingDestPaths
+    );
+  }, [files, existingDestPaths, inspectedDir, mode, keywordPrefix, keywordFolder, keywordFolderValid]);
 
   const exportMoveScript = () => {
     if (plannedMoves.length === 0) return;
-    const blob = new Blob(['\uFEFF', organizerPreviewScript(plannedMoves)], { type: 'text/plain;charset=utf-8' });
+    const script = buildSafeOrganizerScript(plannedMoves);
+    const blob = new Blob([script], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = 'atlas_organizer_plan.ps1';
     a.click();
     URL.revokeObjectURL(url);
-    onToast?.(`Exported PowerShell dry-run script for ${plannedMoves.length} move(s)`);
+    onToast?.(t('organizer.exportToast', { count: plannedMoves.length }), 'success');
   };
 
   return (
     <BentoCard
-      title="Smart folder organizer"
-      subtitle="Preview up to 50 entries from one folder. The exported script previews changes and skips occupied destinations."
-      action={<Badge tone="amber">Dry-Run Preview Only</Badge>}
+      title={t('organizer.title')}
+      subtitle={t('organizer.subtitle')}
+      action={<Badge tone="amber">{t('organizer.badge')}</Badge>}
     >
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
           <input
             type="text"
-            aria-label="Target folder to organize"
+            aria-label={t('organizer.targetAria')}
             value={targetDir}
-            disabled={loading}
-            onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) void inspectFolder(targetDir); }}
+            disabled={loading || execBusy}
+            onKeyDown={event => { if (event.key === 'Enter') void inspectFolder(targetDir); }}
             onChange={(e) => {
               setTargetDir(e.target.value);
-              setInspected(false);
+              setServerPlan(null);
+              setExecMsg(null);
+              setInspectedDir('');
               setFiles([]);
+              setExistingDestPaths([]);
               setError(null);
             }}
-            placeholder="e.g. C:\Users\You\Downloads or C:\Users\You\Desktop"
-            className="flex-1 basis-56 min-w-0 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
+            placeholder={t('organizer.targetPlaceholder')}
+            className="flex-1 min-w-[220px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
           />
           <button
             type="button"
-            disabled={loading || !targetDir.trim()}
+            disabled={loading || execBusy || !targetDir.trim()}
             onClick={() => inspectFolder(targetDir)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
             <FolderSync className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-            {loading ? 'Inspecting...' : 'Generate Dry-Run Plan'}
+            {loading ? t('organizer.inspecting') : t('organizer.generateBtn')}
           </button>
         </div>
 
         {/* Rule Mode Selector */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-slate-600">Sorting rule:</span>
+          <span className="font-semibold text-slate-600">{t('organizer.ruleLabel')}</span>
           {(
             [
-              { id: 'category', label: 'By Category (Documents/Images/Installers/Archives)' },
-              { id: 'date', label: 'By Date (YYYY/MM)' },
-              { id: 'keyword', label: 'By Project / Keyword' },
+              { id: 'category', label: t('organizer.ruleCategory') },
+              { id: 'date', label: t('organizer.ruleDate') },
+              { id: 'keyword', label: t('organizer.ruleKeyword') },
             ] as const
           ).map((r) => (
             <button
               key={r.id}
               type="button"
               aria-pressed={mode === r.id}
-              onClick={() => setMode(r.id)}
+              disabled={loading || execBusy}
+              onClick={() => { setMode(r.id); setServerPlan(null); setExecMsg(null); }}
               className={`rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer ${
                 mode === r.id
                   ? 'bg-blue-600 text-white'
@@ -836,23 +1621,27 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           <div className="flex flex-wrap gap-2 text-xs">
             <input
               type="text"
-              aria-label="Keyword prefix to match"
+              aria-label={t('organizer.keywordPrefixAria')}
               value={keywordPrefix}
               onChange={(e) => setKeywordPrefix(e.target.value)}
-              placeholder="Filename keyword (e.g. invoice, client-a)"
+              placeholder={t('organizer.keywordPrefixPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono"
               dir="ltr"
             />
             <input
               type="text"
-              aria-label="Destination subfolder name"
-              aria-invalid={invalidBucket}
+              aria-label={t('organizer.destFolderAria')}
               value={keywordFolder}
               onChange={(e) => setKeywordFolder(e.target.value)}
-              placeholder="Target subfolder"
+              placeholder={t('organizer.destFolderPlaceholder')}
               className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono"
               dir="ltr"
             />
+            {!keywordFolderValid && (
+              <span role="alert" className="w-full text-[11px] font-medium text-rose-700">
+                {t('organizer.invalidFolder')}
+              </span>
+            )}
           </div>
         )}
 
@@ -863,46 +1652,89 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
           </div>
         )}
 
-        {invalidBucket && <p role="alert" className="notice warning">Enter a single valid subfolder name.</p>}
-        {inspected && !invalidBucket && !plannedMoves.length && (
-          <p role="status" className="text-sm text-slate-600">{files.length ? 'No filenames match this keyword.' : 'No files to preview in the returned entries.'}</p>
-        )}
         {plannedMoves.length > 0 && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-700">
-                Files in preview · {plannedMoves.length}
+                {t('organizer.previewSummary', { count: plannedMoves.length })}
               </span>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={async () => { if (!await openLocalFolder(targetDir.trim())) setError('Could not open the folder.'); }}
+                  onClick={async () => { if (!await openLocalFolder(inspectedDir)) setError(t('app.openFailed')); }}
                   className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /> Open Folder
+                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /> {t('organizer.openFolder')}
                 </button>
                 <button
                   type="button"
                   onClick={exportMoveScript}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export PowerShell Script ({plannedMoves.length})
+                  {t('organizer.exportScriptBtn', { count: plannedMoves.length })}
                 </button>
+                {(mode === 'category' || mode === 'date') && !serverPlan && (
+                  <button
+                    type="button"
+                    disabled={execBusy}
+                    onClick={previewNativeOrganizerPlan}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    {execBusy ? t('cleaners.generatingPlan') : t('p3.organizerExecBtn')}
+                  </button>
+                )}
               </div>
             </div>
+            {serverPlan && (
+              <div role="region" aria-label={t('cleaners.planRegionAria')} className="rounded-xl border-2 border-blue-300 bg-blue-50/50 p-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  <span className="font-semibold text-blue-900">
+                    {t('cleaners.planReadyTitle', { id: serverPlan.plan_id })} · {serverPlan.moves.filter((m) => !m.blocked_reason).length}/{serverPlan.moves.length}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setServerPlan(null)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {t('cleaners.cancelBtn')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={execBusy || !serverPlan.moves.some((m) => !m.blocked_reason)}
+                      onClick={confirmNativeOrganizerExecute}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      {execBusy ? t('cleaners.movingBtn') : t('p3.organizerExecBtn')}
+                    </button>
+                  </div>
+                </div>
+                <ul className="max-h-40 overflow-y-auto space-y-1 text-[11px]">
+                  {serverPlan.moves.map((m) => (
+                    <li key={m.id} className="flex flex-wrap items-center gap-1.5 rounded bg-white px-2 py-1 border border-slate-100 min-w-0">
+                      <span className="font-mono break-all" dir="ltr">{m.from} → {m.to}</span>
+                      {m.blocked_reason && <Badge tone="coral">{m.blocked_reason}</Badge>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {execMsg && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">{execMsg}</div>}
 
             <div className="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-200">
               <table className="w-full text-start text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                    <th className="py-2 px-3">Source</th>
-                    <th className="py-2 px-3">Destination</th>
-                    <th className="py-2 px-3">Bucket</th>
+                    <th className="py-2 px-3">{t('organizer.colSource')}</th>
+                    <th className="py-2 px-3">{t('organizer.colDest')}</th>
+                    <th className="py-2 px-3">{t('organizer.colBucket')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {plannedMoves.map((m) => (
+                  {plannedMoves.slice(0, 80).map((m) => (
                     <tr key={m.id}>
                       <td className="py-2 px-3 font-mono text-[11px] text-slate-700 break-all" dir="ltr">
                         {m.sourcePath}
@@ -911,7 +1743,7 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
                         {m.destPath}
                         {m.collisionResolved && (
                           <span className="ms-1.5">
-                            <Badge tone="amber">Collision renamed</Badge>
+                            <Badge tone="amber">{t('organizer.collisionRenamed')}</Badge>
                           </span>
                         )}
                       </td>
@@ -931,19 +1763,51 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string)
 }
 
 /* ==================== COMBINED PAGE ==================== */
-export function CleanersAndOrganizerPage({ onRefreshBundle, onToast }: CleanersPageProps) {
+export function CleanersAndOrganizerPage({ onRefreshBundle, onToast, settings, onSaveSettings }: CleanersPageProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<CleanerTab>('cleaners');
+  const [loadedSettings, setLoadedSettings] = useState<AtlasSettings | null>(null);
+
+  useEffect(() => {
+    if (settings) return;
+    let active = true;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/settings');
+        if (!res.ok || !active) return;
+        const json = await res.json();
+        if (active && json && typeof json === 'object') setLoadedSettings(json);
+      } catch { /* graceful fallback */ }
+    })();
+    return () => { active = false; };
+  }, [settings]);
 
   return (
     <div className="space-y-4">
-      <ViewTabs label={t('nav.cleaners')} value={tab} onChange={setTab} items={[
-        { id: 'cleaners', label: t('cleaners.tab'), icon: Sparkles },
-        { id: 'compress', label: t('cleaners.compressTab'), icon: Archive },
-        { id: 'organizer', label: t('cleaners.organizerTab'), icon: FolderSync },
+      <ViewTabs label={t('cleaners.tablistAria')} value={tab} onChange={setTab} items={[
+        { id: 'cleaners', label: t('cleaners.tabCleaners'), icon: Sparkles },
+        { id: 'compress', label: t('cleaners.tabCompress'), icon: Archive },
+        { id: 'games', label: t('p3.tabGames'), icon: Play },
+        { id: 'organizer', label: t('cleaners.tabOrganizer'), icon: FolderSync },
       ]}>
-        {tab === 'cleaners' && <CleanersPanel onRefreshBundle={onRefreshBundle} onToast={onToast} />}
+        {tab === 'cleaners' && (
+          <div className="space-y-4">
+            <CleanersPanel
+              onRefreshBundle={onRefreshBundle}
+              onToast={onToast}
+              initialSettings={settings ?? loadedSettings}
+              onSaveSettings={onSaveSettings}
+            />
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <InstallerAuditCard />
+              <ComponentStoreCard />
+            </div>
+            <Phase4ProPanels />
+            <RulePackTrustSection onChanged={onRefreshBundle} onToast={onToast} />
+          </div>
+        )}
         {tab === 'compress' && <FolderCompressionPanel onToast={onToast} />}
+        {tab === 'games' && <GameCompressPanel onToast={onToast} />}
         {tab === 'organizer' && <SmartFolderOrganizerPanel onToast={onToast} />}
       </ViewTabs>
     </div>

@@ -62,12 +62,50 @@ pub(super) fn pro_tool_name(ext: &str) -> Option<&'static str> {
 }
 
 pub(super) fn is_system_path(plower: &str) -> bool {
-    plower.starts_with("c:\\windows\\")
-        || plower.starts_with("c:\\program files\\")
-        || plower.starts_with("c:\\program files (x86)\\")
-        || plower.starts_with("c:\\programdata\\")
-        || plower.starts_with("c:\\system volume information\\")
-        || plower.starts_with("c:\\recovery\\")
+    static SYS_PREFIXES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let prefixes = SYS_PREFIXES.get_or_init(|| {
+        let mut out = vec![
+            "c:\\windows\\".to_string(),
+            "c:\\program files\\".to_string(),
+            "c:\\program files (x86)\\".to_string(),
+            "c:\\programdata\\".to_string(),
+        ];
+        for var in [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                let mut norm = val.trim().replace('/', "\\").to_lowercase();
+                if !norm.is_empty() {
+                    if !norm.ends_with('\\') {
+                        norm.push('\\');
+                    }
+                    if !out.contains(&norm) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+        out
+    });
+    if prefixes.iter().any(|p| plower.starts_with(p)) {
+        return true;
+    }
+    // Drive-agnostic system directories on any volume (`X:\System Volume Information\`, `X:\Recovery\`, `X:\Boot\`, `X:\EFI\`)
+    let bytes = plower.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let rest = &plower[3..];
+        if rest.starts_with("system volume information\\")
+            || rest.starts_with("recovery\\")
+            || rest.starts_with("boot\\")
+            || rest.starts_with("efi\\")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn is_recycle_bin(plower: &str) -> bool {

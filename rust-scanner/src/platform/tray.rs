@@ -13,6 +13,9 @@ pub const DEFAULT_GROWTH_ALERT_THRESHOLD_GB: u32 = 10;
 pub const MIN_GROWTH_ALERT_THRESHOLD_GB: u32 = 1;
 pub const MAX_GROWTH_ALERT_THRESHOLD_GB: u32 = 500;
 pub const DEFAULT_GROWTH_ALERT_INTERVAL_HOURS: u32 = 24;
+pub const TOAST_AUMID: &str = "ATLAS.StorageGuardian";
+pub const TOAST_AUMID_REG_SUBKEY: &str = r"Software\Classes\AppUserModelId\ATLAS.StorageGuardian";
+pub const TOAST_DISPLAY_NAME: &str = "ATLAS Storage Guardian";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GrowthAlertReport {
@@ -28,6 +31,17 @@ pub struct GrowthAlertReport {
     pub dashboard_url: String,
 }
 
+/// Builds the Toast/dashboard launch URL for the "What Grew" view, attaching a single-use
+/// `#atlas-bootstrap=<nonce>` fragment when a server bootstrap nonce is provided so clicking
+/// a Windows Toast opens an authenticated session instead of hitting HTTP 401.
+pub fn build_growth_dashboard_url(base_url: &str, bootstrap_nonce: Option<&str>) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    match bootstrap_nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nonce) => format!("{trimmed}/?view=what-grew&tab=storage#atlas-bootstrap={nonce}"),
+        None => format!("{trimmed}/?view=what-grew#storage"),
+    }
+}
+
 /// Evaluates read-only snapshot growth against `threshold_gb`.
 /// Never modifies or deletes any files.
 pub fn evaluate_growth_alert(
@@ -35,12 +49,23 @@ pub fn evaluate_growth_alert(
     threshold_gb: f64,
     base_url: &str,
 ) -> GrowthAlertReport {
+    evaluate_growth_alert_with_nonce(data_dir, threshold_gb, base_url, None)
+}
+
+/// Evaluates read-only snapshot growth against `threshold_gb` and attaches an optional
+/// one-time bootstrap nonce to `dashboard_url`. Never modifies or deletes any files.
+pub fn evaluate_growth_alert_with_nonce(
+    data_dir: &Path,
+    threshold_gb: f64,
+    base_url: &str,
+    bootstrap_nonce: Option<&str>,
+) -> GrowthAlertReport {
     let clamped_threshold = threshold_gb.clamp(
         MIN_GROWTH_ALERT_THRESHOLD_GB as f64,
         MAX_GROWTH_ALERT_THRESHOLD_GB as f64,
     );
     let diff = compute_snapshot_diff(data_dir, DiffBaseline::LastWeek);
-    let dashboard_url = format!("{}/?view=what-grew#storage", base_url.trim_end_matches('/'));
+    let dashboard_url = build_growth_dashboard_url(base_url, bootstrap_nonce);
 
     if !diff.available {
         return GrowthAlertReport {
@@ -118,15 +143,49 @@ pub fn xml_escape(input: &str) -> String {
     out
 }
 
+/// Registers `HKCU\Software\Classes\AppUserModelId\ATLAS.StorageGuardian` with
+/// `DisplayName = "ATLAS Storage Guardian"` so Windows 10/11 displays unpackaged Toast notifications.
+#[cfg(target_os = "windows")]
+pub fn register_toast_aumid_under(subkey: &str) -> Result<(), String> {
+    use crate::platform::registry::{RegKey, HKEY_CURRENT_USER};
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(subkey)
+        .map_err(|e| format!("Failed to create HKCU\\{subkey}: {e}"))?;
+    key.set_value("DisplayName", TOAST_DISPLAY_NAME)
+        .map_err(|e| format!("Failed to set DisplayName for HKCU\\{subkey}: {e}"))?;
+    Ok(())
+}
+
+/// Ensures the ATLAS Toast AUMID is registered under HKCU before creating Windows Toasts.
+pub fn ensure_toast_aumid_registered() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        register_toast_aumid_under(TOAST_AUMID_REG_SUBKEY)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+}
+
 /// Dispatches a native Windows Toast notification using WinRT via PowerShell (no extra crates).
 /// Clicking the toast launches the ATLAS "What Grew" dashboard URL.
 pub fn send_growth_toast(alert: &GrowthAlertReport) -> Result<(), String> {
+    // Enforce loopback URL boundary before embedding into Toast protocol launch attribute (SYS-16).
+    crate::platform::desktop::validate_loopback_url(&alert.dashboard_url)?;
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
+        use std::time::Duration;
+
+        ensure_toast_aumid_registered()?;
 
         const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const TOAST_TIMEOUT: Duration = Duration::from_secs(15);
 
         let title = xml_escape(&alert.title);
         let body = xml_escape(&alert.message);
@@ -149,25 +208,20 @@ $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNoti
 $notifier.Show($toast)
 "#;
 
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to spawn PowerShell for Toast notification: {}", e))?;
+        let ps_exe =
+            crate::platform::resolve_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = Command::new(ps_exe);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .creation_flags(CREATE_NO_WINDOW);
 
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(toast_xml.as_bytes());
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Toast notification process failed: {}", e))?;
+        let output = crate::platform::run_command_with_stdin_timeout(
+            &mut cmd,
+            toast_xml.as_bytes(),
+            TOAST_TIMEOUT,
+        )
+        .map_err(|e| format!("Toast notification process failed: {}", e))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = crate::platform::decode_windows_cli_output(&output.stderr);
             return Err(format!(
                 "Windows Toast notification failed: {}",
                 stderr.trim()
@@ -319,13 +373,31 @@ mod win_tray {
         let class_name = wide_null("ATLAS_SystemTray_Window");
 
         unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+            }
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let embedded_icon = if !hinst.is_null() {
+                // Win32 MAKEINTRESOURCEW(1) passes integer resource ID 1 in the low word.
+                let res_id_1 = std::ptr::without_provenance::<u16>(1);
+                LoadIconW(hinst, res_id_1)
+            } else {
+                std::ptr::null_mut()
+            };
+            let app_icon = if !embedded_icon.is_null() {
+                embedded_icon
+            } else {
+                LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+            };
+
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
-                hInstance: std::ptr::null_mut(),
-                hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
+                hInstance: hinst,
+                hIcon: app_icon,
                 hCursor: std::ptr::null_mut(),
                 hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
@@ -344,7 +416,7 @@ mod win_tray {
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                hinst,
                 std::ptr::null(),
             );
             if hwnd.is_null() {
@@ -357,7 +429,7 @@ mod win_tray {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            nid.hIcon = app_icon;
 
             let tip_wide = wide_null(tooltip);
             let max_copy = tip_wide.len().min(nid.szTip.len().saturating_sub(1));
@@ -445,6 +517,39 @@ mod tests {
         let below = evaluate_growth_alert(&dir, 50.0, "http://127.0.0.1:8742");
         assert!(!below.triggered);
 
+        let with_nonce = evaluate_growth_alert_with_nonce(
+            &dir,
+            10.0,
+            "http://127.0.0.1:8742",
+            Some("deadbeef0123"),
+        );
+        assert_eq!(
+            with_nonce.dashboard_url,
+            "http://127.0.0.1:8742/?view=what-grew&tab=storage#atlas-bootstrap=deadbeef0123"
+        );
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn register_toast_aumid_sets_display_name_under_hkcu() {
+        use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, KEY_READ};
+
+        let test_subkey = format!(
+            r"Software\ATLAS_ToastAumid_Test_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        );
+        register_toast_aumid_under(&test_subkey).expect("register toast AUMID");
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(&test_subkey, KEY_READ)
+            .expect("open registered AUMID key");
+        let display: String = key.get_value("DisplayName").expect("DisplayName value");
+        assert_eq!(display, TOAST_DISPLAY_NAME);
+
+        let _ = hkcu.delete_subkey_all(&test_subkey);
     }
 }

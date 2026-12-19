@@ -1,3 +1,6 @@
+#[path = "phase4_pro.rs"]
+pub mod phase4_pro;
+
 use crate::cleaners::{
     age_days_from_unix_secs, bytes_to_mb, dir_stats_bounded, metadata_age_and_last_used,
     now_unix_secs, system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions,
@@ -71,6 +74,21 @@ pub fn default_revit_collab_cache_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Checks whether a regular, non-reparse sibling master Revit file (`<model_stem>.<ext>`)
+/// exists in the same folder alongside `backup_path` (matching `safety.rs`).
+/// Prevents yearly-named master models (e.g. `Tower.2025.rvt`) without a sibling `Tower.rvt`
+/// from ever being flagged as Revit backups.
+fn has_sibling_revit_master(backup_path: &std::path::Path, model_stem: &str, ext: &str) -> bool {
+    let Some(parent) = backup_path.parent() else {
+        return false;
+    };
+    let master = parent.join(format!("{}.{}", model_stem, ext));
+    let Ok(meta) = fs::symlink_metadata(&master) else {
+        return false;
+    };
+    !meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
 }
 
 /// Checks whether a sibling primary model file with any extension in `primary_exts`
@@ -172,6 +190,9 @@ pub fn scan_pro_app_project_roots(
         }
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
+            if seen_entries > MAX_WALK_ENTRIES {
+                break;
+            }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -188,17 +209,23 @@ pub fn scan_pro_app_project_roots(
                     continue;
                 }
                 if meta.is_dir() {
-                    stack.push(path);
+                    let dir_lower = entry.file_name().to_string_lossy().to_lowercase();
+                    if !matches!(dir_lower.as_str(), ".git" | "node_modules" | "target") {
+                        stack.push(path);
+                    }
                     continue;
                 }
 
                 let fname = entry.file_name().to_string_lossy().to_string();
                 let fname_lower = fname.to_lowercase();
 
-                // 1. Revit backups: *.NNNN.rvt / *.NNNN.rfa
+                // 1. Revit backups: *.NNNN.rvt / *.NNNN.rfa (ONLY when sibling master <model>.(rvt|rfa) exists)
                 if let Some((model_stem, backup_num, ext)) =
                     parse_revit_backup_filename(&fname_lower)
                 {
+                    if !has_sibling_revit_master(&path, model_stem, ext) {
+                        continue;
+                    }
                     let parent_norm = path
                         .parent()
                         .map(|p| normalize_path_lower(&p.to_string_lossy()))
@@ -233,8 +260,18 @@ pub fn scan_pro_app_project_roots(
                                         dwg_meta.modified().ok().and_then(system_time_to_unix_secs);
                                     let (bak_mtime, age_days, last_used) =
                                         metadata_age_and_last_used(&meta, now_secs);
+                                    // AutoCAD `.dwl` / `.dwl2` lock files become older than `.dwg`
+                                    // whenever an open drawing is saved — require >= 1 day age so
+                                    // active session locks are never flagged (SYS-12).
+                                    let is_lock_file = fname_lower.ends_with(".dwl")
+                                        || fname_lower.ends_with(".dwl2");
+                                    let effective_min_age = if is_lock_file {
+                                        min_age_days.max(1)
+                                    } else {
+                                        min_age_days
+                                    };
                                     if let (Some(dm), Some(bm)) = (dwg_mtime, bak_mtime) {
-                                        if dm > bm && age_days.unwrap_or(0) >= min_age_days {
+                                        if dm > bm && age_days.unwrap_or(0) >= effective_min_age {
                                             let sz = meta.len();
                                             items.push(CleanerItem {
                                                 id: format!("PRO-CAD-{}", next_id),
@@ -370,8 +407,14 @@ pub fn scan_pro_app_project_roots(
         }
     }
 
-    // Apply keep-newest-N rule per Revit model
+    // Apply keep-newest-N rule per Revit model (re-verifying sibling master presence)
     for ((_parent, model_stem, ext), mut entries) in revit_groups {
+        if entries
+            .first()
+            .is_none_or(|e| !has_sibling_revit_master(&e.path, &model_stem, &ext))
+        {
+            continue;
+        }
         // Sort newest first: highest mtime, then highest backup number, then filename
         entries.sort_by(|a, b| {
             b.mtime_secs
@@ -659,6 +702,15 @@ pub fn scan_pro_app_junk(opts: &CleanerOptions) -> CleanerScanReport {
             scanned_roots.push(d.to_string_lossy().to_string());
         }
         items.extend(scan_revit_collaboration_caches(&cdirs, journal_min_age));
+    }
+    let mut seen_paths: std::collections::HashSet<String> = items
+        .iter()
+        .map(|i| normalize_path_lower(&i.path))
+        .collect();
+    for item in phase4_pro::scan_phase4_pro_items(opts) {
+        if seen_paths.insert(normalize_path_lower(&item.path)) {
+            items.push(item);
+        }
     }
 
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));

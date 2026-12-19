@@ -36,6 +36,8 @@ pub enum CliCommand {
     History {
         limit: Option<usize>,
     },
+    JournalVerify,
+    JournalRepair,
     Restore {
         last: bool,
         session_id: Option<String>,
@@ -45,6 +47,34 @@ pub enum CliCommand {
     Mcp,
     RulesVerify {
         file: PathBuf,
+    },
+    RulesValidate {
+        file: PathBuf,
+    },
+    RulesTest {
+        file: PathBuf,
+        dir: PathBuf,
+    },
+    VerifyBackup {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    Diff {
+        dir_a: PathBuf,
+        dir_b: PathBuf,
+    },
+    Bench {
+        target: String,
+    },
+    Digest {
+        format: String,
+        output: Option<PathBuf>,
+        toast: bool,
+    },
+    Audit {
+        format: String,
+        redact_paths: bool,
+        output: Option<PathBuf>,
     },
     Help,
     Version,
@@ -58,23 +88,55 @@ pub struct ParsedCli {
     pub data_dir_override: Option<PathBuf>,
 }
 
-/// Returns `true` if `args` (excluding `argv[0]`) starts with a CLI subcommand or CLI help/version flag.
-/// Server-mode flags (`--port`, `--no-browser`, `--portable`, `--bench`) return `false`.
+/// Returns `true` if `args` (excluding `argv[0]`) should be dispatched to the CLI parser:
+/// - Empty args or pure server/hook invocations (`--port`, `--no-browser`, `--portable`,
+///   `--data-dir`, `--tray`, `--browser`, `--gpui`, `--focus-path`, `--bench`,
+///   `--register-context-menu`, `--unregister-context-menu`, `--adb-devices`, `--adb-scan`)
+///   return `false`.
+/// - Known CLI subcommands, help/version flags, `--json`, AND unknown flags/typos
+///   (`atlas scna`, `atlas --foo`) return `true` so unknown invocations fail with exit code 2
+///   instead of silently launching the GUI server (#6 item 12).
 pub fn is_cli_invocation(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--portable" | "--json" => {
+            "--no-browser"
+            | "--portable"
+            | "--tray"
+            | "--browser"
+            | "--gpui"
+            | "--register-context-menu"
+            | "--unregister-context-menu"
+            | "--adb-devices" => {
                 i += 1;
             }
-            "--data-dir" => {
+            "--port" | "--data-dir" | "--focus-path" | "--adb-scan" => {
+                if i + 1 >= args.len() {
+                    return true;
+                }
                 i += 2;
             }
-            "scan" | "plan" | "clean" | "cleaners" | "completions" | "history" | "restore"
-            | "status" | "selftest" | "mcp" | "rules" | "help" | "-h" | "--help" | "-V"
-            | "--version" => return true,
-            _ => return false,
+            "--bench" => {
+                // `--bench` accepts an optional drive target (e.g. `atlas --bench C:\`)
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--port=")
+                || s.starts_with("--data-dir=")
+                || s.starts_with("--focus-path=")
+                || s.starts_with("--adb-scan=") =>
+            {
+                i += 1;
+            }
+            // Any CLI subcommand, `--json`, `-h`/`--help`, `-V`/`--version`, or unknown flag/typo
+            _ => return true,
         }
     }
     false
@@ -105,8 +167,31 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                         json_flag,
                     ));
                 };
-                data_dir_override = Some(PathBuf::from(val));
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!("Invalid path value for --data-dir: '{}'", val),
+                        json_flag,
+                    ));
+                }
+                data_dir_override = Some(PathBuf::from(trimmed));
                 i += 2;
+            }
+            other if other.starts_with("--data-dir=") => {
+                let val = &other["--data-dir=".len()..];
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        format!("Invalid path value for --data-dir: '{}'", val),
+                        json_flag,
+                    ));
+                }
+                data_dir_override = Some(PathBuf::from(trimmed));
+                i += 1;
             }
             other => {
                 rest.push(other.to_string());
@@ -547,18 +632,300 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
             }
             CliCommand::Restore { last, session_id }
         }
-        "rules" => {
+        "journal" => {
             let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
-            if sub != "verify" || sub_args.len() < 2 {
+            if sub_args.len() != 1 {
                 return Err((
                     EXIT_USAGE,
                     "INVALID_ARGS",
-                    "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                    "Usage: atlas journal <verify|repair> [--json]".to_string(),
                     json_flag,
                 ));
             }
-            CliCommand::RulesVerify {
-                file: PathBuf::from(&sub_args[1]),
+            match sub {
+                "verify" => CliCommand::JournalVerify,
+                "repair" => CliCommand::JournalRepair,
+                _ => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        "Usage: atlas journal <verify|repair> [--json]".to_string(),
+                        json_flag,
+                    ));
+                }
+            }
+        }
+        "rules" => {
+            let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "verify" => {
+                    if sub_args.len() < 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules verify <file.toml> [--json]".to_string(),
+                            json_flag,
+                        ));
+                    }
+                    CliCommand::RulesVerify {
+                        file: PathBuf::from(&sub_args[1]),
+                    }
+                }
+                "validate" => {
+                    if sub_args.len() != 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules validate <file.toml> [--json]".to_string(),
+                            json_flag,
+                        ));
+                    }
+                    CliCommand::RulesValidate {
+                        file: PathBuf::from(&sub_args[1]),
+                    }
+                }
+                "test" => {
+                    if sub_args.len() < 2 {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules test <file.toml> --dir <fixture> [--json]"
+                                .to_string(),
+                            json_flag,
+                        ));
+                    }
+                    let file = PathBuf::from(&sub_args[1]);
+                    let mut dir: Option<PathBuf> = None;
+                    let mut j = 2usize;
+                    while j < sub_args.len() {
+                        match sub_args[j].as_str() {
+                            "--dir" => {
+                                let Some(val) = sub_args.get(j + 1) else {
+                                    return Err((
+                                        EXIT_USAGE,
+                                        "INVALID_ARGS",
+                                        "Flag --dir requires a fixture directory path".to_string(),
+                                        json_flag,
+                                    ));
+                                };
+                                dir = Some(PathBuf::from(val));
+                                j += 2;
+                            }
+                            other if other.starts_with("--dir=") => {
+                                let val = &other["--dir=".len()..];
+                                if val.trim().is_empty() {
+                                    return Err((
+                                        EXIT_USAGE,
+                                        "INVALID_ARGS",
+                                        "Flag --dir= requires a non-empty directory path"
+                                            .to_string(),
+                                        json_flag,
+                                    ));
+                                }
+                                dir = Some(PathBuf::from(val.trim()));
+                                j += 1;
+                            }
+                            other => {
+                                return Err((
+                                    EXIT_USAGE,
+                                    "INVALID_ARGS",
+                                    format!(
+                                        "Unexpected argument '{}' for `atlas rules test`",
+                                        other
+                                    ),
+                                    json_flag,
+                                ));
+                            }
+                        }
+                    }
+                    let Some(dir) = dir else {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            "Usage: atlas rules test <file.toml> --dir <fixture> [--json]"
+                                .to_string(),
+                            json_flag,
+                        ));
+                    };
+                    CliCommand::RulesTest { file, dir }
+                }
+                _ => {
+                    return Err((
+                        EXIT_USAGE,
+                        "INVALID_ARGS",
+                        "Usage: atlas rules <verify|validate|test> <file.toml> [--dir <fixture>] [--json]"
+                            .to_string(),
+                        json_flag,
+                    ));
+                }
+            }
+        }
+        "verify-backup" => {
+            if sub_args.len() != 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas verify-backup <src> <dst> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::VerifyBackup {
+                src: PathBuf::from(&sub_args[0]),
+                dst: PathBuf::from(&sub_args[1]),
+            }
+        }
+        "diff" => {
+            if sub_args.len() != 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas diff <dirA> <dirB> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::Diff {
+                dir_a: PathBuf::from(&sub_args[0]),
+                dir_b: PathBuf::from(&sub_args[1]),
+            }
+        }
+        "--bench" => {
+            if sub_args.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas --bench [DRIVE] [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            let target = sub_args
+                .first()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "C:\\".to_string());
+            CliCommand::Bench { target }
+        }
+        "digest" => {
+            let mut format = if json_flag { "json" } else { "md" }.to_string();
+            let mut output: Option<PathBuf> = None;
+            let mut toast = false;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--format" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --format requires md, json, or html".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        format = val.trim().to_lowercase();
+                        j += 2;
+                    }
+                    "--output" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --output requires a file path".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        output = Some(PathBuf::from(val));
+                        j += 2;
+                    }
+                    "--toast" => {
+                        toast = true;
+                        j += 1;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas digest`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if !matches!(format.as_str(), "md" | "json" | "html") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported digest format '{}'. Expected: md, json, html",
+                        format
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Digest {
+                format,
+                output,
+                toast,
+            }
+        }
+        "audit" => {
+            let mut format = if json_flag { "json" } else { "sarif" }.to_string();
+            let mut redact_paths = false;
+            let mut output: Option<PathBuf> = None;
+            let mut j = 0usize;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--format" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --format requires sarif, html, or json".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        format = val.trim().to_lowercase();
+                        j += 2;
+                    }
+                    "--redact-paths" => {
+                        redact_paths = true;
+                        j += 1;
+                    }
+                    "--output" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --output requires a file path".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        output = Some(PathBuf::from(val));
+                        j += 2;
+                    }
+                    other => {
+                        return Err((
+                            EXIT_USAGE,
+                            "INVALID_ARGS",
+                            format!("Unexpected argument '{}' for `atlas audit`", other),
+                            json_flag,
+                        ));
+                    }
+                }
+            }
+            if !matches!(format.as_str(), "sarif" | "html" | "json") {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    format!(
+                        "Unsupported audit format '{}'. Expected: sarif, html, json",
+                        format
+                    ),
+                    json_flag,
+                ));
+            }
+            CliCommand::Audit {
+                format,
+                redact_paths,
+                output,
             }
         }
         other => {
@@ -586,18 +953,29 @@ pub fn usage_text() -> String {
     format!(
         "ATLAS v{} — Local-first Windows PC Auditor & Safe Cleaner\n\
 \n\
-SERVER MODE (default when no subcommand is given):\n\
-  atlas [--port <PORT>] [--no-browser] [--portable]\n\
-  atlas --bench <DRIVE>\n\
+SERVER & DESKTOP MODE (default when no subcommand is given):\n\
+  atlas [--port <PORT>] [--no-browser] [--browser] [--gpui] [--tray] [--portable]\n\
+        [--data-dir <PATH> | --data-dir=<PATH>] [--focus-path <PATH>]\n\
+  atlas --bench [DRIVE] [--json]\n\
+  atlas --register-context-menu | --unregister-context-menu\n\
+  atlas --adb-devices | --adb-scan <SERIAL>\n\
 \n\
 CLI SUBCOMMANDS:\n\
-  atlas scan [--category <storage|system|git|software|classify|all>] [--json]\n\
+  atlas scan [--category <storage|system|git|software|classify|all>] [--simple] [--json]\n\
   atlas plan <section> \"<filter>\" [--min-age <days>] [--json]\n\
   atlas clean --plan <id> --items <id1,id2> [--dry-run | --apply] [--json]\n\
       (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
   atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
+  atlas rules verify <file.toml> [--json]\n\
+  atlas rules validate <file.toml> [--json]\n\
+  atlas rules test <file.toml> --dir <fixture> [--json]\n\
+  atlas verify-backup <src> <dst> [--json]\n\
+  atlas diff <dirA> <dirB> [--json]\n\
+  atlas digest [--format md|json|html] [--output <path>] [--toast] [--json]\n\
+  atlas audit [--format sarif|html|json] [--redact-paths] [--output <path>] [--json]\n\
   atlas completions <powershell|bash|zsh|fish>\n\
   atlas history [--limit <N>] [--json]\n\
+  atlas journal <verify|repair> [--json]\n\
   atlas restore (--last | --session <id>) [--json]\n\
   atlas status [--json]\n\
   atlas selftest [--json]\n\
@@ -607,7 +985,7 @@ CLI SUBCOMMANDS:\n\
 GLOBAL FLAGS:\n\
   --json             Emit structured JSON envelope {{ok, data, error}}\n\
   --portable         Use <exe_dir>/atlas-data\n\
-  --data-dir <PATH>  Override ATLAS data directory\n\
+  --data-dir <PATH>  Override ATLAS data directory (also supports --data-dir=<PATH>)\n\
 \n\
 EXIT CODES:\n\
   0  Success\n\

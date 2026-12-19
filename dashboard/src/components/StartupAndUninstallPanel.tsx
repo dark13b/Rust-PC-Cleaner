@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useModalFocusTrap } from './InteractiveModals';
 import { Transition } from './Transition';
 import {
   AlertTriangle,
@@ -18,15 +17,16 @@ import { useI18n } from '../i18n';
 import {
   BootDurationInfo,
   CleanupPlan,
-  isEligibleRecycleItem,
-  parseCleanupPlan,
   readActionCounts,
   LeftoverScanResult,
   RegBackupResult,
   StartupEntry,
   StartupOverview,
+  isEligibleRecycleItem,
+  parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
+import { WhyProtectedModal, type WhyProtectedTarget, useModalFocusTrap } from './InteractiveModals';
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -135,6 +135,7 @@ export function StartupManagerPanel({
           scope: entry.scope,
           name: entry.name,
           enable: nextEnabled,
+          confirmed: true,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -174,7 +175,7 @@ export function StartupManagerPanel({
       const res = await apiFetch('/api/startup/undo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item_id: lastToggle.itemId }),
+        body: JSON.stringify({ item_id: lastToggle.itemId, confirmed: true }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
@@ -400,7 +401,6 @@ function LeftoversDialog({ target, onClose, phase }: {
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   const started = useRef(false);
-  useModalFocusTrap(phase === 'is-open', dialog, onClose);
   const { t } = useI18n();
   const [launching, setLaunching] = useState(false);
   const [launchInfo, setLaunchInfo] = useState<{
@@ -413,6 +413,9 @@ function LeftoversDialog({ target, onClose, phase }: {
   const [buildingPlan, setBuildingPlan] = useState(false);
   const [plan, setPlan] = useState<CleanupPlan | null>(null);
   const [recycling, setRecycling] = useState(false);
+  const launchingRef = useRef(false);
+  const recyclingRef = useRef(false);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
     failed: number;
@@ -423,6 +426,9 @@ function LeftoversDialog({ target, onClose, phase }: {
   const [removingKey, setRemovingKey] = useState<string | null>(null);
   const [removedKeys, setRemovedKeys] = useState<Record<string, string>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const busy = launching || recycling || !!removingKey || !!exportingKey;
+  useModalFocusTrap(phase === 'is-open', dialog, () => { if (!busy) onClose(); });
 
   const runLeftoverScan = useCallback(async (appName: string, publisher?: string) => {
     setScanning(true);
@@ -458,29 +464,7 @@ function LeftoversDialog({ target, onClose, phase }: {
     if (started.current) return;
     started.current = true;
 
-    if (target.mode === 'uninstall' && target.registry_hive && target.registry_subkey) {
-      setLaunching(true);
-      apiFetch('/api/apps/uninstall', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          hive: target.registry_hive,
-          subkey: target.registry_subkey,
-        }),
-      })
-        .then(async (res) => {
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.error) {
-            throw new Error(data.error || `HTTP ${res.status}`);
-          }
-          setLaunchInfo({
-            display_name: data.display_name || target.name,
-            stripped_silent_flags: data.stripped_silent_flags || [],
-          });
-        })
-        .catch((e: any) => setErrorMsg(e?.message || 'Failed to launch uninstaller'))
-        .finally(() => setLaunching(false));
-    } else if (target.mode === 'leftovers') {
+    if (target.mode === 'leftovers') {
       runLeftoverScan(target.name, target.publisher);
     } else if (target.mode === 'orphans') {
       runLeftoverScan('', undefined);
@@ -495,6 +479,46 @@ function LeftoversDialog({ target, onClose, phase }: {
     }, Math.max(0, plan.expiresAt - Date.now()));
     return () => window.clearTimeout(timer);
   }, [plan, recycling, t]);
+
+  const handleConfirmUninstall = async () => {
+    if (
+      !target ||
+      target.mode !== 'uninstall' ||
+      !target.registry_hive ||
+      !target.registry_subkey ||
+      launchingRef.current ||
+      launchInfo
+    ) {
+      return;
+    }
+    launchingRef.current = true;
+    setLaunching(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch('/api/apps/uninstall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hive: target.registry_hive,
+          subkey: target.registry_subkey,
+          confirmed: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setLaunchInfo({
+        display_name: data.display_name || target.name,
+        stripped_silent_flags: data.stripped_silent_flags || [],
+      });
+    } catch (e: any) {
+      setErrorMsg(e?.message || 'Failed to launch uninstaller');
+    } finally {
+      launchingRef.current = false;
+      setLaunching(false);
+    }
+  };
 
   const togglePath = (p: string) => {
     setPlan(null);
@@ -521,13 +545,13 @@ function LeftoversDialog({ target, onClose, phase }: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paths }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.error) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+      const raw = await res.json().catch(() => ({}));
+      if (!res.ok || raw.error) {
+        throw new Error(raw.error || `HTTP ${res.status}`);
       }
-      const next = parseCleanupPlan(data, requestedAt);
+      const next = parseCleanupPlan(raw, requestedAt);
       if (paths.length !== next.items.length || next.items.some((item, i) =>
-          item.target !== paths[i].trim() || !isEligibleRecycleItem(item))) {
+          item.target !== paths[i].trim())) {
         throw new Error(t('quickClean.changed'));
       }
       setPlan(next);
@@ -538,13 +562,16 @@ function LeftoversDialog({ target, onClose, phase }: {
     }
   };
 
+  const eligiblePlanItems = plan ? plan.items.filter(isEligibleRecycleItem) : [];
+
   const handleConfirmRecycle = async () => {
-    if (recycling || buildingPlan || !plan || !plan.items.length) return;
+    if (recyclingRef.current || buildingPlan || !plan || !eligiblePlanItems.length) return;
     if (plan.expiresAt <= Date.now()) {
       setPlan(null);
       setErrorMsg(t('quickClean.expired'));
       return;
     }
+    recyclingRef.current = true;
     setRecycling(true);
     setErrorMsg(null);
     try {
@@ -554,14 +581,14 @@ function LeftoversDialog({ target, onClose, phase }: {
         body: JSON.stringify({
           confirmed: true,
           plan_id: plan.plan_id,
-          item_ids: plan.items.map((it) => it.id),
+          item_ids: eligiblePlanItems.map((it) => it.id),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      const counts = readActionCounts(data, plan.items.length);
+      const counts = readActionCounts(data, eligiblePlanItems.length);
       if (!counts) throw new Error(t('quickClean.uncertain'));
       setRecycleSummary({ moved: counts.succeeded, failed: counts.failed });
       await runLeftoverScan(target.mode === 'orphans' ? '' : target.name, target.publisher);
@@ -569,6 +596,7 @@ function LeftoversDialog({ target, onClose, phase }: {
       setPlan(null);
       setErrorMsg([e?.message || t('quickClean.uncertain'), t('quickClean.checkHistory')].join(' '));
     } finally {
+      recyclingRef.current = false;
       setRecycling(false);
     }
   };
@@ -646,6 +674,7 @@ function LeftoversDialog({ target, onClose, phase }: {
           <button
             type="button"
             onClick={onClose}
+            disabled={busy}
             aria-label={t('ws9.modalClose')}
             className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
           >
@@ -665,10 +694,44 @@ function LeftoversDialog({ target, onClose, phase }: {
             </div>
           )}
 
-          {/* Uninstall launched notice */}
-          {launching && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-blue-900">
-              {t('ws9.scanning')}
+          {/* Explicit Uninstall Confirmation Gate (UI-05) */}
+          {target.mode === 'uninstall' && !launchInfo && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3 text-amber-950">
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <div className="font-bold text-xs">
+                    Confirm launching native uninstaller for &ldquo;{target.name}&rdquo;
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    ATLAS will visibly run this application&apos;s Windows uninstaller (silent flags stripped). Review the registry source below before proceeding.
+                  </p>
+                  {target.registry_hive && target.registry_subkey && (
+                    <div className="font-mono text-[10px] text-amber-900 break-all" dir="ltr">
+                      {target.registry_hive}\...\Uninstall\{target.registry_subkey}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmUninstall}
+                  disabled={launching}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {launching ? t('ws9.scanning') : 'Confirm & Launch Uninstaller'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  disabled={busy}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {t('ws9.cancel')}
+                </button>
+              </div>
             </div>
           )}
 
@@ -728,7 +791,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">
-                        {t('ws9.filesSectionTitle')} ({scanResult.files.length})
+                        {t('ws9.filesSectionTitle')} ({(scanResult.files || []).length})
                       </h3>
                       <p className="text-[11px] text-slate-500">{t('ws9.filesSectionSub')}</p>
                     </div>
@@ -756,13 +819,36 @@ function LeftoversDialog({ target, onClose, phase }: {
                       <p className="text-[11px] text-amber-900">
                         {t('ws9.planReadySub', {
                           id: plan.plan_id,
-                          count: plan.items.length,
+                          count: eligiblePlanItems.length,
                         })}
                       </p>
                       <ul className="max-h-28 overflow-y-auto space-y-1 font-mono text-[10px] text-amber-950">
                         {plan.items.map((it) => (
                           <li key={it.id} dir="ltr" className="break-all rtl:text-right">
                             • {it.target}
+                            {!isEligibleRecycleItem(it) && (
+                              <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1" dir="auto">
+                                <span>· {it.blocked_reason || 'Unavailable'}</span>
+                                {it.blocked_reason && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExplainTarget({
+                                        path: it.target,
+                                        block_code: it.block_code,
+                                        blocked_reason: it.blocked_reason,
+                                        offending_path: it.offending_path,
+                                        remediation_hint: it.remediation_hint,
+                                      })
+                                    }
+                                    aria-label={t('whyProtected.buttonAria', { path: it.target })}
+                                    className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                  >
+                                    {t('whyProtected.button')}
+                                  </button>
+                                )}
+                              </span>
+                            )}
                           </li>
                         ))}
                       </ul>
@@ -770,7 +856,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                         <button
                           type="button"
                           onClick={handleConfirmRecycle}
-                          disabled={recycling}
+                          disabled={recycling || eligiblePlanItems.length === 0}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -788,13 +874,13 @@ function LeftoversDialog({ target, onClose, phase }: {
                     </div>
                   )}
 
-                  {scanResult.files.length === 0 ? (
+                  {(scanResult.files || []).length === 0 ? (
                     <p className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-slate-500">
                       {t('ws9.filesEmpty')}
                     </p>
                   ) : (
                     <div className="space-y-2">
-                      {scanResult.files.map((f) => {
+                      {(scanResult.files || []).map((f) => {
                         const checked = selectedPaths.has(f.path);
                         return (
                           <label
@@ -834,9 +920,24 @@ function LeftoversDialog({ target, onClose, phase }: {
                                 {f.path}
                               </div>
                               {f.block_reason && (
-                                <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-rose-700">
+                                <div className="mt-1 inline-flex flex-wrap items-center gap-1.5 text-[11px] text-rose-700">
                                   <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                  {f.block_reason}
+                                  <span>{f.block_reason}</span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setExplainTarget({
+                                        path: f.path,
+                                        blocked_reason: f.block_reason,
+                                      });
+                                    }}
+                                    aria-label={t('whyProtected.buttonAria', { path: f.path })}
+                                    className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                  >
+                                    {t('whyProtected.button')}
+                                  </button>
                                 </div>
                               )}
                             </div>
@@ -852,18 +953,18 @@ function LeftoversDialog({ target, onClose, phase }: {
               <section className="space-y-2.5 pt-2 border-t border-slate-200">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    {t('ws9.regSectionTitle')} ({scanResult.registry_keys.length})
+                    {t('ws9.regSectionTitle')} ({(scanResult.registry_keys || []).length})
                   </h3>
                   <p className="text-[11px] text-slate-500">{t('ws9.regSectionSub')}</p>
                 </div>
 
-                {scanResult.registry_keys.length === 0 ? (
+                {(scanResult.registry_keys || []).length === 0 ? (
                   <p className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-slate-500">
                     {t('ws9.regEmpty')}
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {scanResult.registry_keys.map((rk) => {
+                    {(scanResult.registry_keys || []).map((rk) => {
                       const keyId = `${rk.hive}:${rk.subkey}`;
                       const backup = regBackups[keyId];
                       const removedBackupPath = removedKeys[keyId];
@@ -929,7 +1030,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                                 onClick={() =>
                                   downloadTextFile(
                                     backup.content,
-                                    `${rk.hive}_${rk.subkey}.reg`
+                                    `${rk.hive}_${rk.subkey}`.replace(/[^a-zA-Z0-9._-]/g, '_') + '.reg'
                                   )
                                 }
                                 className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-800 cursor-pointer"
@@ -985,6 +1086,7 @@ function LeftoversDialog({ target, onClose, phase }: {
           )}
         </div>
       </div>
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </div>
   );
 }

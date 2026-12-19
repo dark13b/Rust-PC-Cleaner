@@ -1,17 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HorizontalBarChart } from '../components/Charts';
-import { Download, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw } from 'lucide-react';
+import { Download, Upload, RefreshCw, ShieldCheck, Plus, Trash2, EyeOff, RotateCcw, Sparkles, Bell, FolderSearch, Sun, Moon, Monitor, AlertTriangle } from 'lucide-react';
+import { apiFetch } from '../api';
 import {
-  AtlasSettings, ChartPaletteId, CommonProps, DEFAULT_ATLAS_SETTINGS, RiskTier,
+  AtlasSettings, ChartPaletteId, CommonProps, DEFAULT_ATLAS_SETTINGS, RiskTier, ThemeMode,
   exportCSV, exportJSON, fmtGB, fmtTime, normalizeRiskTier,
+  sanitizePortablePolicyForExport, validatePortablePolicyBeforeImport,
 } from '../types';
-import { useI18n } from '../i18n';
+import { isValidLang, useI18n } from '../i18n';
 import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
 import { exportAuditReport } from '../utils/exportReport';
 import { LanguageSelector } from '../components/LanguageSelector';
 
 /* ==================== 15. CLEANUP PLANNER ==================== */
-export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
+export function CleanupPlannerPage({ bundle, settings, onRequestRecycle, onNavigate }: CommonProps) {
   const { t } = useI18n();
   const plan = bundle.cleanup_plan || {};
   const actions = plan.actions || [];
@@ -59,6 +61,24 @@ export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
     if (confFilter !== 'All' && a.confidence !== confFilter) return false;
     return true;
   });
+
+  const selectedActions = useMemo(
+    () => actions.filter((a: any) => selected[a.id]),
+    [actions, selected]
+  );
+
+  const selectedActionPaths = useMemo(() => {
+    const out: string[] = [];
+    for (const a of selectedActions) {
+      const list = a.paths || a.target_paths || a.sample_paths || (a.path ? [a.path] : []);
+      if (Array.isArray(list)) {
+        for (const p of list) {
+          if (typeof p === 'string' && p.trim()) out.push(p.trim());
+        }
+      }
+    }
+    return Array.from(new Set(out));
+  }, [selectedActions]);
 
   const selectedGB = useMemo(
     () => actions.reduce((acc: number, a: any) => (selected[a.id] ? acc + (a.recoverable_gb || 0) : acc), 0),
@@ -122,12 +142,29 @@ export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
             </div>
           </div>
           <div className="mt-4 flex flex-wrap gap-2">
+            {selectedActionPaths.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onRequestRecycle(selectedActionPaths)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />{' '}
+                {t('cleanup.previewCleanBtn', { count: selectedActionPaths.length })}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate(settings?.advanced_mode ? 'cleaners' : 'command')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.openCleanersBtn')}
+            </button>
             <button
               type="button"
               onClick={() => {
-                exportCSV(actions.filter((a: any) => selected[a.id]), 'atlas_approved_cleanup_queue.csv');
+                exportCSV(selectedActions, 'atlas_approved_cleanup_queue.csv');
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('cleanup.exportCsv')}
             </button>
@@ -260,7 +297,9 @@ export function CleanupPlannerPage({ bundle, settings }: CommonProps) {
           return (
             <div
               key={a.id}
-              className={`bento-card p-4 transition ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
+              data-atlas-row=""
+              tabIndex={0}
+              className={`bento-card p-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${checked ? 'border-blue-300 bg-blue-50/20' : ''}`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -419,23 +458,176 @@ export function AuditHistoryPage({ bundle, onTriggerRescan, scanStatus }: Common
 }
 
 /* ==================== 18. SETTINGS ==================== */
+const TRUSTED_RELEASE_PREFIX = 'https://github.com/dark13b/Rust-PC-Cleaner/releases/';
+
+interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  published_at?: string;
+  highlights?: string;
+  sha256_sums?: Record<string, string>;
+  authenticode_guidance?: string;
+}
+
 export function SettingsPage({
   bundle,
   favorites,
   onToggleFavorite,
   settings = DEFAULT_ATLAS_SETTINGS,
   onSaveSettings,
+  onSettingsImported,
+  onSetLang,
   onUnignoreDuplicate,
+  onToast,
 }: CommonProps) {
-  const { t } = useI18n();
+  const { setLang, t } = useI18n();
   const [newRule, setNewRule] = useState('');
   const [saving, setSaving] = useState(false);
+  const [confirmClearRule, setConfirmClearRule] = useState<string | null>(null);
+  const [draftFontScale, setDraftFontScale] = useState<number>(settings.font_scale);
+  const [draftProjectAge, setDraftProjectAge] = useState<number>(settings.min_project_age_days);
+  const [draftThresholdGb, setDraftThresholdGb] = useState<number>(settings.tray_alert_threshold_gb ?? 5);
+  const [draftIntervalHours, setDraftIntervalHours] = useState<number>(settings.tray_alert_interval_hours ?? 6);
+  const [contextMenuStatus, setContextMenuStatus] = useState<{ registered?: boolean; supported?: boolean; note?: string } | null>(null);
+  const [contextMenuBusy, setContextMenuBusy] = useState(false);
+  const [growthCheckBusy, setGrowthCheckBusy] = useState(false);
+  const [growthCheckNote, setGrowthCheckNote] = useState<string | null>(null);
+  const [runtimeDataDir, setRuntimeDataDir] = useState<string | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policySuccess, setPolicySuccess] = useState<string | null>(null);
+  const [pendingPolicyImport, setPendingPolicyImport] = useState<Record<string, unknown> | null>(null);
+  const policyFileInputRef = useRef<HTMLInputElement>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
 
-  const commitSettings = async (next: AtlasSettings) => {
+  const handleCheckUpdates = async () => {
+    setUpdateBusy(true);
+    setUpdateError(null);
+    setUpdateResult(null);
+    try {
+      const res = await apiFetch('/api/system/update-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: UpdateCheckResult = await res.json();
+      if (typeof data.release_url === 'string' && !data.release_url.startsWith(TRUSTED_RELEASE_PREFIX)) {
+        setUpdateError(t('settings.updateUntrustedUrl'));
+        return;
+      }
+      setUpdateResult(data);
+    } catch (e: any) {
+      setUpdateError(e?.message || t('settings.updateError'));
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    setDraftFontScale(settings.font_scale);
+  }, [settings.font_scale]);
+
+  useEffect(() => {
+    setDraftProjectAge(settings.min_project_age_days);
+  }, [settings.min_project_age_days]);
+
+  useEffect(() => {
+    setDraftThresholdGb(settings.tray_alert_threshold_gb ?? 5);
+  }, [settings.tray_alert_threshold_gb]);
+
+  useEffect(() => {
+    setDraftIntervalHours(settings.tray_alert_interval_hours ?? 6);
+  }, [settings.tray_alert_interval_hours]);
+
+  useEffect(() => {
+    let active = true;
+    void apiFetch('/api/platform/context-menu')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && typeof data === 'object') {
+          setContextMenuStatus(data);
+        }
+      })
+      .catch(() => {
+        // ignore if unavailable
+      });
+
+    void apiFetch('/api/platform/info')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && typeof data === 'object') {
+          const dir = data.data_dir || data.platform?.data_dir;
+          if (typeof dir === 'string' && dir.trim()) {
+            setRuntimeDataDir(dir.trim());
+          }
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const toggleContextMenu = async (enable: boolean) => {
+    setContextMenuBusy(true);
+    try {
+      const res = await apiFetch('/api/platform/context-menu', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enable, confirmed: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setContextMenuStatus(data);
+      onToast?.(enable ? t('settings.contextMenuToastOn') : t('settings.contextMenuToastOff'), 'success');
+    } catch (e: any) {
+      onToast?.(e?.message || 'Failed to update Explorer context menu', 'error');
+    } finally {
+      setContextMenuBusy(false);
+    }
+  };
+
+  const runGrowthCheck = async () => {
+    setGrowthCheckBusy(true);
+    setGrowthCheckNote(null);
+    try {
+      const res = await apiFetch('/api/platform/growth-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ threshold_gb: draftThresholdGb, notify: false }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const msg = data.message || data.summary || t('settings.growthCheckOk');
+      setGrowthCheckNote(String(msg));
+      onToast?.(t('settings.growthCheckOk'), 'success');
+    } catch (e: any) {
+      onToast?.(e?.message || 'Growth check failed', 'error');
+    } finally {
+      setGrowthCheckBusy(false);
+    }
+  };
+
+  const commitSettings = async (
+    next: AtlasSettings,
+    extra?: { confirm_clear_exclusions?: boolean; confirm_danger_mode?: boolean }
+  ) => {
     if (!onSaveSettings || saving) return false;
     setSaving(true);
     try {
-      return (await onSaveSettings(next)) !== false;
+      return (await onSaveSettings(extra ? ({ ...next, ...extra } as AtlasSettings) : next)) !== false;
     } finally {
       setSaving(false);
     }
@@ -448,15 +640,122 @@ export function SettingsPage({
       setNewRule('');
       return;
     }
+    setConfirmClearRule(null);
     const saved = await commitSettings({ ...settings, exclusions: [...settings.exclusions, trimmed] });
     if (saved) setNewRule(value => value.trim() === trimmed ? '' : value);
   };
 
-  const removeExclusion = async (rule: string) => {
-    await commitSettings({
-      ...settings,
-      exclusions: settings.exclusions.filter((r) => r !== rule),
-    });
+  const removeExclusion = async (rule: string, confirmedClear = false) => {
+    const nextExclusions = settings.exclusions.filter((r) => r !== rule);
+    // API-02: clearing the final non-empty exclusion requires explicit confirmation
+    if (nextExclusions.length === 0 && settings.exclusions.length > 0 && !confirmedClear) {
+      setConfirmClearRule(rule);
+      return;
+    }
+    setConfirmClearRule(null);
+    await commitSettings(
+      {
+        ...settings,
+        exclusions: nextExclusions,
+      },
+      nextExclusions.length === 0 ? { confirm_clear_exclusions: true } : undefined
+    );
+  };
+
+  const handleExportPolicy = async () => {
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicySuccess(null);
+    try {
+      const res = await apiFetch('/api/settings/policy-export');
+      const raw = await res.json().catch(() => null);
+      if (!res.ok || !raw || typeof raw !== 'object') {
+        throw new Error((raw && typeof (raw as any).error === 'string' && (raw as any).error) || `HTTP ${res.status}`);
+      }
+      const safeBundle = sanitizePortablePolicyForExport(raw);
+      exportJSON(safeBundle, 'atlas-policy.json');
+      setPolicySuccess(t('settings.policyExportOk'));
+      onToast?.(t('settings.policyExportOk'), 'success');
+    } catch (e: any) {
+      const msg = e?.message || t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const submitPolicyImport = async (policy: Record<string, unknown>, confirmClearExclusions = false) => {
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicySuccess(null);
+    try {
+      const res = await apiFetch('/api/settings/policy-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          policy,
+          merge_exclusions: false,
+          confirm_clear_exclusions: confirmClearExclusions,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        if (data.code === 'EXCLUSIONS_CLEAR_CONFIRM_REQUIRED' && !confirmClearExclusions) {
+          setPendingPolicyImport(policy);
+          return;
+        }
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setPendingPolicyImport(null);
+      const saved = (data.settings && typeof data.settings === 'object' ? data.settings : null) as AtlasSettings | null;
+      if (saved) {
+        if (isValidLang(saved.language)) {
+          setLang(saved.language);
+        }
+        onSettingsImported?.(saved);
+      }
+      setPolicySuccess(t('settings.policyImportOk'));
+      onToast?.(t('settings.policyImportOk'), 'success');
+    } catch (e: any) {
+      const msg = e?.message || t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handlePolicyFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPolicyError(null);
+    setPolicySuccess(null);
+    setPendingPolicyImport(null);
+    let parsed: unknown;
+    try {
+      const text = await file.text();
+      parsed = JSON.parse(text);
+    } catch {
+      const msg = t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+      return;
+    }
+    const validation = validatePortablePolicyBeforeImport(parsed);
+    if (!validation.ok) {
+      const msg =
+        validation.code === 'FORBIDDEN_POLICY_FIELD'
+          ? t('settings.policyForbiddenField', { field: validation.field || 'secret' })
+          : validation.code === 'UNSUPPORTED_POLICY_SCHEMA'
+          ? t('settings.policyUnsupportedSchema')
+          : t('settings.policyImportError');
+      setPolicyError(msg);
+      onToast?.(msg, 'error');
+      return;
+    }
+    await submitPolicyImport(validation.policy, false);
   };
 
   return (
@@ -523,6 +822,29 @@ export function SettingsPage({
           </button>
         </div>
 
+        {confirmClearRule && (
+          <div role="alert" className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+            <span>{t('settings.confirmClearPrompt', { rule: confirmClearRule })}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => removeExclusion(confirmClearRule, true)}
+                className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 cursor-pointer"
+              >
+                {t('settings.confirmClearBtn')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearRule(null)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                {t('common.cancel')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {settings.exclusions.length === 0 ? (
           <p className="mt-3 text-xs text-slate-500">{t('settings.exclusionsEmpty')}</p>
         ) : (
@@ -557,7 +879,7 @@ export function SettingsPage({
                 <label htmlFor="atlas-font-scale" className="font-semibold text-slate-800">
                   {t('settings.fontScaleLabel')}
                 </label>
-                <span className="font-mono font-bold text-blue-700" dir="ltr">{settings.font_scale}%</span>
+                <span className="font-mono font-bold text-blue-700" dir="ltr">{draftFontScale}%</span>
               </div>
               <input
                 id="atlas-font-scale"
@@ -565,10 +887,23 @@ export function SettingsPage({
                 min={90}
                 max={150}
                 step={5}
-                value={settings.font_scale}
-                onChange={(e) =>
-                  commitSettings({ ...settings, font_scale: Number(e.target.value) })
-                }
+                value={draftFontScale}
+                onChange={(e) => setDraftFontScale(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
+                onKeyUp={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
+                onBlur={() => {
+                  if (draftFontScale !== settings.font_scale) {
+                    void commitSettings({ ...settings, font_scale: draftFontScale });
+                  }
+                }}
                 className="w-full accent-blue-600 cursor-pointer"
               />
               <div className="mt-2 flex flex-wrap gap-1.5">
@@ -607,8 +942,45 @@ export function SettingsPage({
               </label>
             </div>
 
-            {/* #58 WCAG AAA High-Contrast Theme & Color-Blind Palettes */}
+            {/* Theme Mode (System / Warm Light / Dark) + WCAG AAA High-Contrast & Color-Blind Palettes */}
             <div className="pt-2 border-t border-slate-100 space-y-3">
+              <div>
+                <div className="block text-xs font-semibold text-slate-800 mb-1.5">
+                  {t('settings.themeTitle')}
+                </div>
+                <div role="radiogroup" aria-label={t('settings.themeTitle')} className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'system', label: t('settings.themeSystem'), icon: Monitor },
+                      { id: 'light', label: t('settings.themeLight'), icon: Sun },
+                      { id: 'dark', label: t('settings.themeDark'), icon: Moon },
+                    ] as { id: ThemeMode; label: string; icon: React.ComponentType<any> }[]
+                  ).map((opt) => {
+                    const active = (settings.theme_mode || 'system') === opt.id && !settings.high_contrast;
+                    const Icon = opt.icon;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() =>
+                          commitSettings({ ...settings, theme_mode: opt.id, high_contrast: false })
+                        }
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <label className="flex items-start gap-2.5 cursor-pointer text-xs">
                 <input
                   type="checkbox"
@@ -619,21 +991,21 @@ export function SettingsPage({
                   className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
                 />
                 <span>
-                  <span className="font-semibold text-slate-800 block">High-contrast theme</span>
+                  <span className="font-semibold text-slate-800 block">{t('settings.highContrastLabel')}</span>
                   <span className="text-[11px] text-slate-500">
-                    Increase contrast for text, controls, borders and focus indicators.
+                    {t('settings.highContrastHint')}
                   </span>
                 </span>
               </label>
 
               <div>
-                <label htmlFor="atlas-chart-palette" className="block text-xs font-semibold text-slate-800 mb-1.5">
-                  Treemap &amp; Chart Color-Blind Palette
-                </label>
-                <div id="atlas-chart-palette" role="radiogroup" aria-label="Treemap and chart color palette" className="grid grid-cols-2 gap-2">
+                <div className="block text-xs font-semibold text-slate-800 mb-1.5">
+                  {t('settings.chartPaletteLabel')}
+                </div>
+                <div id="atlas-chart-palette" role="radiogroup" aria-label={t('settings.chartPaletteAria')} className="grid grid-cols-2 gap-2">
                   {(
                     [
-                      { id: 'default', label: 'Default' },
+                      { id: 'default', label: t('settings.paletteDefault') },
                       { id: 'okabe-ito', label: 'Okabe-Ito' },
                       { id: 'viridis', label: 'Viridis' },
                       { id: 'cividis', label: 'Cividis' },
@@ -678,10 +1050,15 @@ export function SettingsPage({
               type="number"
               min={1}
               max={365}
-              value={settings.min_project_age_days}
+              value={draftProjectAge}
               onChange={(e) => {
                 const v = Math.max(1, Math.min(365, Number(e.target.value) || 14));
-                commitSettings({ ...settings, min_project_age_days: v });
+                setDraftProjectAge(v);
+              }}
+              onBlur={() => {
+                if (draftProjectAge !== settings.min_project_age_days) {
+                  void commitSettings({ ...settings, min_project_age_days: draftProjectAge });
+                }
               }}
               className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
               dir="ltr"
@@ -689,6 +1066,125 @@ export function SettingsPage({
           </div>
         </BentoCard>
       </div>
+
+      {/* Windows OS Integrations & Tray Growth Alerts (#13) */}
+      <BentoCard title={t('settings.osIntegrationsTitle')} subtitle={t('settings.osIntegrationsSub')}>
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div className="flex items-start gap-2.5">
+              <FolderSearch className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-800">{t('settings.contextMenuLabel')}</span>
+                  {contextMenuStatus && typeof contextMenuStatus.registered === 'boolean' && (
+                    <Badge tone={contextMenuStatus.registered ? 'blue' : 'neutral'}>
+                      {contextMenuStatus.registered
+                        ? t('settings.contextMenuRegistered')
+                        : t('settings.contextMenuNotRegistered')}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">{t('settings.contextMenuHint')}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={contextMenuBusy}
+                onClick={() => toggleContextMenu(!contextMenuStatus?.registered)}
+                className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                  contextMenuStatus?.registered
+                    ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                {contextMenuStatus?.registered
+                  ? t('settings.contextMenuDisable')
+                  : t('settings.contextMenuEnable')}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+              <input
+                type="checkbox"
+                checked={!!settings.tray_alerts_enabled}
+                onChange={(e) =>
+                  commitSettings({ ...settings, tray_alerts_enabled: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
+              />
+              <span>
+                <span className="font-semibold text-slate-800 flex items-center gap-1.5">
+                  <Bell className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+                  {t('settings.trayAlertsLabel')}
+                </span>
+                <span className="text-[11px] text-slate-500 block mt-0.5">
+                  {t('settings.trayAlertsHint')}
+                </span>
+              </span>
+            </label>
+
+            <div className="flex flex-wrap items-end gap-3 ps-6 text-xs">
+              <div>
+                <label htmlFor="atlas-tray-threshold" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {t('settings.trayThresholdLabel')}
+                </label>
+                <input
+                  id="atlas-tray-threshold"
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={draftThresholdGb}
+                  onChange={(e) => setDraftThresholdGb(Math.max(1, Math.min(500, Number(e.target.value) || 5)))}
+                  onBlur={() => {
+                    if (draftThresholdGb !== (settings.tray_alert_threshold_gb ?? 5)) {
+                      void commitSettings({ ...settings, tray_alert_threshold_gb: draftThresholdGb });
+                    }
+                  }}
+                  className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
+                  dir="ltr"
+                />
+              </div>
+              <div>
+                <label htmlFor="atlas-tray-interval" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {t('settings.trayIntervalLabel')}
+                </label>
+                <input
+                  id="atlas-tray-interval"
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={draftIntervalHours}
+                  onChange={(e) => setDraftIntervalHours(Math.max(1, Math.min(168, Number(e.target.value) || 6)))}
+                  onBlur={() => {
+                    if (draftIntervalHours !== (settings.tray_alert_interval_hours ?? 6)) {
+                      void commitSettings({ ...settings, tray_alert_interval_hours: draftIntervalHours });
+                    }
+                  }}
+                  className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
+                  dir="ltr"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={growthCheckBusy}
+                onClick={runGrowthCheck}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${growthCheckBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+                {growthCheckBusy ? t('settings.growthCheckRunning') : t('settings.growthCheckBtn')}
+              </button>
+            </div>
+            {growthCheckNote && (
+              <div role="status" className="ps-6 text-[11px] text-slate-600">
+                {growthCheckNote}
+              </div>
+            )}
+          </div>
+        </div>
+      </BentoCard>
 
       {/* Ignored Duplicate Groups (WS12 #5) */}
       <BentoCard
@@ -723,7 +1219,7 @@ export function SettingsPage({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <BentoCard title={t('settings.langTitle')} subtitle={t('settings.langSub')} className="overflow-visible">
-          <LanguageSelector variant="full" />
+          <LanguageSelector variant="full" onSelectLang={onSetLang} />
         </BentoCard>
 
         <BentoCard title={t('settings.exportTitle')} subtitle={t('settings.exportSub')}>
@@ -747,18 +1243,83 @@ export function SettingsPage({
               onClick={() => exportAuditReport(bundle, 'csv', settings.chart_palette)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" /> WizTree CSV
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.exportWizTreeCsv')}
             </button>
             <button
               type="button"
               onClick={() => exportAuditReport(bundle, 'html', settings.chart_palette)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" /> Standalone HTML Report
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.exportStandaloneHtml')}
             </button>
           </div>
         </BentoCard>
       </div>
+
+      <BentoCard title={t('settings.policyExportTitle')} subtitle={t('settings.policyExportSub')}>
+        <div className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={policyBusy}
+              onClick={handleExportPolicy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.policyExportBtn')}
+            </button>
+            <input
+              ref={policyFileInputRef}
+              type="file"
+              accept="application/json,.json"
+              aria-label={t('settings.policyImportBtn')}
+              onChange={handlePolicyFileChange}
+              className="sr-only"
+            />
+            <button
+              type="button"
+              disabled={policyBusy}
+              onClick={() => policyFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" /> {t('settings.policyImportBtn')}
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500">{t('settings.policySecurityNote')}</p>
+          {pendingPolicyImport && (
+            <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>{t('settings.policyClearConfirmPrompt')}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={policyBusy}
+                  onClick={() => submitPolicyImport(pendingPolicyImport, true)}
+                  className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                >
+                  {t('settings.policyClearConfirmBtn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingPolicyImport(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          )}
+          {policyError && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{policyError}</span>
+            </div>
+          )}
+          {policySuccess && (
+            <div role="status" className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-blue-900">
+              {policySuccess}
+            </div>
+          )}
+        </div>
+      </BentoCard>
 
       <BentoCard title={t('settings.favoritesTitle')} subtitle={t('settings.favoritesSub', { count: favorites.length })}>
         {favorites.length === 0 ? (
@@ -775,10 +1336,78 @@ export function SettingsPage({
         )}
       </BentoCard>
 
+      <BentoCard title={t('settings.updateTitle')} subtitle={t('settings.updateSub')}>
+        <div className="space-y-3 text-xs">
+          <button
+            type="button"
+            disabled={updateBusy}
+            onClick={() => void handleCheckUpdates()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${updateBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {updateBusy ? t('settings.updateChecking') : t('settings.updateCheckBtn')}
+          </button>
+          {updateError && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800">
+              {updateError}
+            </div>
+          )}
+          {updateResult && (
+            <div role="status" className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900">
+                  {updateResult.update_available
+                    ? t('settings.updateAvailable', { latest: updateResult.latest_version, current: updateResult.current_version })
+                    : t('settings.updateUpToDate', { current: updateResult.current_version })}
+                </span>
+                {updateResult.release_url?.startsWith(TRUSTED_RELEASE_PREFIX) && (
+                  <a
+                    href={updateResult.release_url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    className="font-semibold text-blue-700 underline hover:text-blue-800"
+                  >
+                    {t('settings.updateReleaseLink')}
+                  </a>
+                )}
+              </div>
+              {updateResult.highlights && <p className="text-[11px] text-slate-600">{updateResult.highlights}</p>}
+              {updateResult.sha256_sums && Object.keys(updateResult.sha256_sums).length > 0 && (
+                <div className="overflow-x-auto">
+                  <div className="text-[11px] font-semibold text-slate-700 mb-1">{t('settings.updateShaTitle')}</div>
+                  <table className="w-full text-start text-[11px]">
+                    <tbody className="divide-y divide-slate-200">
+                      {Object.entries(updateResult.sha256_sums).map(([file, sha]) => (
+                        <tr key={file}>
+                          <td className="py-1 pe-3 font-mono text-slate-800" dir="ltr">{file}</td>
+                          <td className="py-1 font-mono text-slate-600 break-all" dir="ltr">{sha}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {updateResult.authenticode_guidance && (
+                <p className="text-[11px] text-slate-500">{updateResult.authenticode_guidance}</p>
+              )}
+            </div>
+          )}
+        </div>
+      </BentoCard>
+
       <BentoCard title={t('settings.privacyTitle')} subtitle={t('settings.privacySub')}>
         <div className="flex items-start gap-3 text-xs text-slate-600">
           <ShieldCheck className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
-          <p>{t('settings.privacyBody', { host: '127.0.0.1:8742', db: 'data/settings.json' })}</p>
+          <p>
+            {t('settings.privacyBody', {
+              host: typeof window !== 'undefined' && window.location?.host ? window.location.host : '127.0.0.1:8742',
+              db: runtimeDataDir
+                ? `${runtimeDataDir}\\settings.json`
+                : bundle.summary?.data_dir
+                ? `${bundle.summary.data_dir}\\settings.json`
+                : 'settings.json',
+            })}
+          </p>
         </div>
       </BentoCard>
     </div>

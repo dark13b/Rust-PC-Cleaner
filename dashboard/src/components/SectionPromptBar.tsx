@@ -7,6 +7,7 @@ import { apiFetch } from '../api';
 import { CleanupPlanItem, Lang, PageId, fmtGB, isEligibleRecycleItem, normalizeRiskTier, parseCleanupPlan, readActionCounts } from '../types';
 import { getNavLabel, getSectionPresets, useI18n } from '../i18n';
 import { Badge, RiskBadge } from './UiPrimitives';
+import { WhyProtectedModal, type WhyProtectedTarget } from './InteractiveModals';
 
 function canSelect(item: CleanupPlanItem) {
   // Mirror the server's Section route. Other kinds can be shown for information only.
@@ -39,6 +40,7 @@ export function SectionPromptBar({
   const [plan, setPlan] = useState<any>(null);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [execResult, setExecResult] = useState<any>(null);
+  const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
 
   const pending = useRef<AbortController | null>(null);
   const submitting = useRef(false);
@@ -48,8 +50,9 @@ export function SectionPromptBar({
     setPlanning(false);
     setPrompt(value);
     setPlan(null);
-    setExecResult(null);
     setSelectedIds({});
+    setExecResult(null);
+    setExplainTarget(null);
   };
 
   useEffect(() => {
@@ -76,16 +79,17 @@ export function SectionPromptBar({
     setPlanning(true);
     try {
       const response = await apiFetch('/api/section-prompt/plan', {
-        method: 'POST', signal: controller.signal,
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ section, prompt: q }),
+        signal: controller.signal,
       });
       const data = await response.json();
       if (controller.signal.aborted) return;
       if (!response.ok) throw new Error(data?.error || t('prompt.analyzeError'));
       const preview = parseCleanupPlan(data, started);
       setPlan({ ...data, ...preview });
-      const defaults = data.items.filter((item: any) => isEligibleRecycleItem(item) && normalizeRiskTier(item.risk) === 'safe');
+      const defaults = preview.items.filter((item) => isEligibleRecycleItem(item) && normalizeRiskTier(item.risk) === 'safe');
       setSelectedIds(Object.fromEntries(defaults.map((item: CleanupPlanItem) => [item.id, true])));
       onToast(t('prompt.analyzedToast', { section: getNavLabel(lang, section), ms: data.elapsed_ms ?? 0 }));
     } catch (e) {
@@ -302,8 +306,19 @@ export function SectionPromptBar({
                 </div>
               )}
 
-              {/* Honest UI: Estimated vs Measured disk freed */}
+              {/* Honest UI: Error alert vs Estimated vs Measured disk freed */}
               {execResult && (
+                execResult.error ? (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      <strong>{t('prompt.execError')}:</strong> {execResult.error}
+                    </span>
+                  </div>
+                ) : (
                 <div
                   role={warning ? "alert" : "status"}
                   className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900 space-y-1.5"
@@ -345,6 +360,7 @@ export function SectionPromptBar({
                     </div>
                   )}
                 </div>
+                )
               )}
 
               {(plan.items || []).length > 0 && (
@@ -386,8 +402,26 @@ export function SectionPromptBar({
                             <div className="font-semibold text-slate-900 break-all">{it.label}</div>
                             <div className="font-mono text-xs text-slate-600 break-all" dir="ltr">{it.target}</div>
                             {blocked ? (
-                              <div className="text-[11px] font-medium text-violet-800 mt-0.5">
-                                <strong>{t('prompt.blockReasonLabel')}</strong> {it.blocked_reason || t(!it.exists_live ? 'modal.notFound' : 'prompt.unsupported')}
+                              <div className="text-[11px] font-medium text-violet-800 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                <span>
+                                  <strong>{t('prompt.blockReasonLabel')}</strong> {it.blocked_reason || t(!it.exists_live ? 'modal.notFound' : 'prompt.unsupported')}
+                                </span>
+                                {it.blocked_reason && <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExplainTarget({
+                                      path: it.target,
+                                      block_code: it.block_code,
+                                      blocked_reason: it.blocked_reason,
+                                      offending_path: it.offending_path,
+                                      remediation_hint: it.remediation_hint,
+                                    })
+                                  }
+                                  aria-label={t('whyProtected.buttonAria', { path: it.target })}
+                                  className="rounded-md border border-violet-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                >
+                                  {t('whyProtected.button')}
+                                </button>}
                               </div>
                             ) : (
                               <div className="text-[10px] text-slate-600">{it.reason}</div>
@@ -433,6 +467,7 @@ export function SectionPromptBar({
             </div>
         </div>
       )}
+      <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
     </section>
   );
 }

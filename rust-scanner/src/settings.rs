@@ -5,6 +5,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const MAX_EXCLUSIONS: usize = 500;
+pub const MAX_EXCLUSION_RULE_LEN: usize = 512;
+pub const MAX_SAVED_CLEANUP_PROFILES: usize = 64;
+pub const MAX_SAVED_CLEANUP_PROFILES_BYTES: usize = 64 * 1024;
+pub const PORTABLE_POLICY_SCHEMA: &str = "atlas-portable-policy/v1";
+const VALID_LANG_CODES: &[&str] = &["en", "ar", "de", "es", "ja", "ko", "tr", "zh"];
+const FORBIDDEN_POLICY_KEYS: &[&str] = &[
+    "ai_api_key",
+    "api_key",
+    "ai_key",
+    "ai_endpoint",
+    "ai_config",
+    "danger_mode_enabled",
+    "danger_mode_expires_at_unix",
+];
+
+pub const DANGER_MODE_TTL_SECS: u64 = 600; // 10 minutes (#95)
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DEFAULT_MIN_PROJECT_AGE_DAYS: u64 = 14;
@@ -49,9 +65,12 @@ pub struct AtlasSettings {
     #[serde(default)]
     pub reduced_motion: bool,
     /// Opt-in Danger Mode for permanent deletion (strictly disabled by default; requires
-    /// explicit unlock + per-batch typed confirmation phrase).
+    /// explicit unlock + native OS confirmation + per-batch typed confirmation phrase).
     #[serde(default)]
     pub danger_mode_enabled: bool,
+    /// Optional unix timestamp when Danger Mode automatically expires (10-min TTL, #95).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_mode_expires_at_unix: Option<u64>,
     /// Opt-in Windows System Tray scheduled read-only growth alerts (#54, disabled by default).
     #[serde(default)]
     pub tray_alerts_enabled: bool,
@@ -65,6 +84,21 @@ pub struct AtlasSettings {
     /// (defaults to `false` for calm Simple Mode).
     #[serde(default)]
     pub advanced_mode: bool,
+    /// High-contrast accessibility theme preference (defaults to `false`).
+    #[serde(default)]
+    pub high_contrast: bool,
+    /// Optional chart color palette identifier (e.g. `"default"`, `"colorblind"`, `"high-contrast"`).
+    #[serde(default)]
+    pub chart_palette: Option<String>,
+    /// Synchronized UI language code across dashboard and native desktop (`en|ar|de|es|ja|ko|tr|zh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Preferred UI theme mode (`system|light|dark`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    /// Saved portable cleanup profile definitions (capped at 64 entries / 64 KiB serialized).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_cleanup_profiles: Vec<serde_json::Value>,
 }
 
 impl Default for AtlasSettings {
@@ -76,10 +110,16 @@ impl Default for AtlasSettings {
             font_scale: DEFAULT_FONT_SCALE,
             reduced_motion: false,
             danger_mode_enabled: false,
+            danger_mode_expires_at_unix: None,
             tray_alerts_enabled: false,
             tray_alert_threshold_gb: crate::platform::tray::DEFAULT_GROWTH_ALERT_THRESHOLD_GB,
             tray_alert_interval_hours: crate::platform::tray::DEFAULT_GROWTH_ALERT_INTERVAL_HOURS,
             advanced_mode: false,
+            high_contrast: false,
+            chart_palette: None,
+            language: None,
+            theme_mode: None,
+            saved_cleanup_profiles: Vec::new(),
         }
     }
 }
@@ -100,7 +140,11 @@ impl AtlasSettings {
             .exclusions
             .into_iter()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && seen_ex.insert(s.to_lowercase()))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= MAX_EXCLUSION_RULE_LEN
+                    && seen_ex.insert(s.to_lowercase())
+            })
             .collect();
 
         let mut seen_dup = HashSet::new();
@@ -112,7 +156,37 @@ impl AtlasSettings {
             .take(2000)
             .collect();
 
+        self.chart_palette = self
+            .chart_palette
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 64);
+
+        self.language = self.language.and_then(|s| normalize_language_code(&s));
+        self.theme_mode = self.theme_mode.and_then(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "system" | "light" | "dark" => Some(t),
+                _ => None,
+            }
+        });
+        self.saved_cleanup_profiles
+            .truncate(MAX_SAVED_CLEANUP_PROFILES);
+
         self
+    }
+}
+
+/// Normalizes a language tag to one of the 8 supported ATLAS locales (`None` if unsupported).
+pub fn normalize_language_code(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "zh-cn" | "zh-hans" => "zh",
+        other => other,
+    };
+    if VALID_LANG_CODES.contains(&mapped) {
+        Some(mapped.to_string())
+    } else {
+        None
     }
 }
 
@@ -133,10 +207,217 @@ fn validate_policy_fields(settings: &AtlasSettings) -> Result<(), String> {
             "Settings support up to {MAX_EXCLUSIONS} exclusions"
         ));
     }
+    for rule in &settings.exclusions {
+        if rule.trim().len() > MAX_EXCLUSION_RULE_LEN {
+            return Err(format!(
+                "Exclusion rule exceeds maximum length of {MAX_EXCLUSION_RULE_LEN} bytes"
+            ));
+        }
+        if rule.chars().any(|c| c.is_control()) {
+            return Err("Exclusion rule must not contain control or NUL characters".to_string());
+        }
+    }
     if !(1..=3650).contains(&settings.min_project_age_days) {
         return Err("Project age must be between 1 and 3650 days".to_string());
     }
+    if settings.saved_cleanup_profiles.len() > MAX_SAVED_CLEANUP_PROFILES {
+        return Err(format!(
+            "Settings support up to {MAX_SAVED_CLEANUP_PROFILES} saved cleanup profiles"
+        ));
+    }
+    let profiles_bytes =
+        serde_json::to_vec(&settings.saved_cleanup_profiles).map_err(|e| e.to_string())?;
+    if profiles_bytes.len() > MAX_SAVED_CLEANUP_PROFILES_BYTES {
+        return Err(format!(
+            "Saved cleanup profiles exceed maximum size of {MAX_SAVED_CLEANUP_PROFILES_BYTES} bytes"
+        ));
+    }
     Ok(())
+}
+
+fn default_policy_schema() -> String {
+    PORTABLE_POLICY_SCHEMA.to_string()
+}
+
+fn default_policy_version() -> u32 {
+    1
+}
+
+/// Portable, secret-free policy bundle for `GET /api/settings/policy-export` and
+/// `POST /api/settings/policy-import` (#170).
+/// Never includes `danger_mode_enabled` or AI credentials/endpoints.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortablePolicyBundle {
+    #[serde(default = "default_policy_schema")]
+    pub schema: String,
+    #[serde(default = "default_policy_version")]
+    pub policy_version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    #[serde(default)]
+    pub exclusions: Vec<String>,
+    #[serde(default = "default_min_project_age_days")]
+    pub min_project_age_days: u64,
+    #[serde(default)]
+    pub ignored_duplicate_groups: Vec<String>,
+    #[serde(default)]
+    pub saved_cleanup_profiles: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: u16,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_palette: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub advanced_mode: bool,
+}
+
+fn find_forbidden_policy_key(val: &serde_json::Value) -> Option<&'static str> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if let Some(&bad) = FORBIDDEN_POLICY_KEYS.iter().find(|&&fk| fk == kl) {
+                    return Some(bad);
+                }
+                if let Some(found) = find_forbidden_policy_key(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(find_forbidden_policy_key),
+        _ => None,
+    }
+}
+
+/// Exports non-sensitive portable policy settings from `data_dir` without secrets or Danger Mode.
+pub fn export_portable_policy(data_dir: &Path) -> Result<PortablePolicyBundle, String> {
+    let settings = SafetyPolicy::load(data_dir)?.settings;
+    Ok(PortablePolicyBundle {
+        schema: PORTABLE_POLICY_SCHEMA.to_string(),
+        policy_version: 1,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        exclusions: settings.exclusions,
+        min_project_age_days: settings.min_project_age_days,
+        ignored_duplicate_groups: settings.ignored_duplicate_groups,
+        saved_cleanup_profiles: settings.saved_cleanup_profiles,
+        language: settings.language,
+        font_scale: settings.font_scale,
+        reduced_motion: settings.reduced_motion,
+        high_contrast: settings.high_contrast,
+        chart_palette: settings.chart_palette,
+        theme_mode: settings.theme_mode,
+        advanced_mode: settings.advanced_mode,
+    })
+}
+
+/// Validates and imports a portable policy bundle into `<data_dir>/settings.json`.
+/// Rejects any payload carrying AI credentials/endpoints or `danger_mode_enabled`, and always
+/// leaves `danger_mode_enabled: false`.
+pub fn import_portable_policy(
+    data_dir: &Path,
+    raw: &serde_json::Value,
+    merge_exclusions: bool,
+    confirm_clear_exclusions: bool,
+) -> Result<AtlasSettings, (&'static str, String)> {
+    if let Some(bad_key) = find_forbidden_policy_key(raw) {
+        return Err((
+            "FORBIDDEN_POLICY_FIELD",
+            format!("Portable policy import rejects forbidden field '{bad_key}'"),
+        ));
+    }
+    let policy_val = raw.get("policy").unwrap_or(raw);
+    let obj = policy_val.as_object().ok_or_else(|| {
+        (
+            "INVALID_SETTINGS",
+            "Portable policy must be a JSON object".to_string(),
+        )
+    })?;
+    if let Some(schema) = obj.get("schema").and_then(|v| v.as_str()) {
+        if schema != PORTABLE_POLICY_SCHEMA {
+            return Err((
+                "UNSUPPORTED_POLICY_SCHEMA",
+                format!(
+                    "Unsupported policy schema '{schema}'; expected '{PORTABLE_POLICY_SCHEMA}'"
+                ),
+            ));
+        }
+    }
+    if let Some(ver) = obj.get("policy_version").and_then(|v| v.as_u64()) {
+        if ver != 1 {
+            return Err((
+                "UNSUPPORTED_POLICY_SCHEMA",
+                format!("Unsupported policy_version '{ver}'; expected 1"),
+            ));
+        }
+    }
+
+    let existing = SafetyPolicy::load(data_dir)
+        .map_err(|e| {
+            (
+                "CORRUPT_SETTINGS",
+                format!(
+                    "Refusing to import policy while existing settings.json is unreadable or corrupt: {e}"
+                ),
+            )
+        })?
+        .settings;
+
+    let incoming: PortablePolicyBundle = serde_json::from_value(serde_json::Value::Object(
+        obj.iter()
+            .filter(|(k, _)| *k != "merge_exclusions" && *k != "confirm_clear_exclusions")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    ))
+    .map_err(|e| ("INVALID_SETTINGS", format!("Invalid portable policy: {e}")))?;
+
+    let mut next_exclusions = if merge_exclusions {
+        let mut combined = existing.exclusions.clone();
+        combined.extend(incoming.exclusions);
+        combined
+    } else {
+        incoming.exclusions
+    };
+    if !existing.exclusions.is_empty() && next_exclusions.is_empty() && !confirm_clear_exclusions {
+        return Err((
+            "EXCLUSIONS_CLEAR_CONFIRM_REQUIRED",
+            "Clearing all exclusion rules requires explicit confirm_clear_exclusions: true"
+                .to_string(),
+        ));
+    }
+
+    // Deduplicate merged exclusions while preserving validation on raw rule lengths & control chars.
+    if merge_exclusions {
+        let mut seen = HashSet::new();
+        next_exclusions.retain(|r| seen.insert(r.trim().to_lowercase()));
+    }
+
+    let candidate = AtlasSettings {
+        exclusions: next_exclusions,
+        min_project_age_days: incoming.min_project_age_days,
+        ignored_duplicate_groups: incoming.ignored_duplicate_groups,
+        font_scale: incoming.font_scale,
+        reduced_motion: incoming.reduced_motion,
+        danger_mode_enabled: false,
+        danger_mode_expires_at_unix: None,
+        tray_alerts_enabled: existing.tray_alerts_enabled,
+        tray_alert_threshold_gb: existing.tray_alert_threshold_gb,
+        tray_alert_interval_hours: existing.tray_alert_interval_hours,
+        advanced_mode: incoming.advanced_mode,
+        high_contrast: incoming.high_contrast,
+        chart_palette: incoming.chart_palette,
+        language: incoming.language,
+        theme_mode: incoming.theme_mode,
+        saved_cleanup_profiles: incoming.saved_cleanup_profiles,
+    };
+    save_settings(data_dir, &candidate).map_err(|e| ("INVALID_SETTINGS", e))
 }
 
 /// Validated, immutable safety settings from one data directory.
@@ -146,8 +427,20 @@ pub struct SafetyPolicy {
     pub revision: String,
 }
 
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl SafetyPolicy {
     pub fn load(data_dir: &Path) -> Result<Self, String> {
+        Self::load_at(data_dir, current_unix_secs())
+    }
+
+    /// Loads `settings.json` evaluating Danger Mode TTL expiration at `now_unix`.
+    pub fn load_at(data_dir: &Path, now_unix: u64) -> Result<Self, String> {
         let path = settings_path(data_dir);
         let mut doc: serde_json::Value = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)
@@ -177,7 +470,18 @@ impl SafetyPolicy {
         let settings: AtlasSettings =
             serde_json::from_value(doc).map_err(|err| format!("Invalid settings.json: {err}"))?;
         validate_policy_fields(&settings)?;
-        let settings = settings.sanitize();
+        let mut settings = settings.sanitize();
+        if settings.danger_mode_enabled {
+            match settings.danger_mode_expires_at_unix {
+                Some(exp) if now_unix < exp => {}
+                _ => {
+                    settings.danger_mode_enabled = false;
+                    settings.danger_mode_expires_at_unix = None;
+                }
+            }
+        } else {
+            settings.danger_mode_expires_at_unix = None;
+        }
         let bytes = serde_json::to_vec(&settings).map_err(|err| err.to_string())?;
         Ok(Self {
             settings,
@@ -239,48 +543,70 @@ fn normalize_rule_lower(rule: &str) -> String {
 /// - `**` matches zero or more characters including `\`
 /// - `*` matches zero or more characters except `\`
 /// - `?` matches any single character except `\`
+///
+/// Uses O(n) rolling 1D DP to avoid quadratic memory allocation.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     let (m, n) = (pat.len(), txt.len());
 
-    // Dynamic programming table: dp[i][j] = whether pat[i..] matches txt[j..]
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[m][n] = true;
-
-    // Trailing `*` / `**` can match empty text
-    let mut i = m;
-    while i > 0 {
-        i -= 1;
-        if pat[i] == '*' {
-            dp[i][n] = dp[i + 1][n];
-        } else {
-            break;
-        }
-    }
+    // Rolling DP rows: next1 = dp[i+1], next2 = dp[i+2], curr = dp[i]
+    let mut next2 = vec![false; n + 1];
+    let mut next1 = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    next1[n] = true;
 
     for i in (0..m).rev() {
+        curr.fill(false);
         let is_double_star = pat[i] == '*' && i + 1 < m && pat[i + 1] == '*';
+        if pat[i] == '*' {
+            curr[n] = next1[n];
+        }
         for j in (0..n).rev() {
             if is_double_star {
                 // `**` matches empty (skip both `*`) or consumes any char (including `\`)
-                dp[i][j] = dp[i + 2][j] || dp[i][j + 1];
+                curr[j] = next2[j] || curr[j + 1];
             } else if pat[i] == '*' {
                 // `*` matches empty or any single char except `\`
-                dp[i][j] = dp[i + 1][j] || (txt[j] != '\\' && dp[i][j + 1]);
+                curr[j] = next1[j] || (txt[j] != '\\' && curr[j + 1]);
             } else if pat[i] == '?' {
-                dp[i][j] = txt[j] != '\\' && dp[i + 1][j + 1];
+                curr[j] = txt[j] != '\\' && next1[j + 1];
             } else {
-                dp[i][j] = pat[i] == txt[j] && dp[i + 1][j + 1];
+                curr[j] = pat[i] == txt[j] && next1[j + 1];
             }
         }
+        std::mem::swap(&mut next2, &mut next1);
+        std::mem::swap(&mut next1, &mut curr);
     }
 
-    dp[0][0]
+    next1[0]
+}
+
+/// Resolves a non-wildcard exclusion path to its canonical normalized lowercase path when it exists
+/// on disk (handling junctions, symlinks, and 8.3 short paths — SAFE-05).
+fn canonicalize_exclusion_rule_lower(raw_rule: &str) -> Option<String> {
+    let trimmed = raw_rule.trim();
+    if trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('?') {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    #[cfg(target_os = "windows")]
+    let canon = crate::safety::canonicalize_with_winapi(p)
+        .ok()
+        .or_else(|| std::fs::canonicalize(p).ok())?;
+    #[cfg(not(target_os = "windows"))]
+    let canon = std::fs::canonicalize(p).ok()?;
+    let norm = normalize_path_lower(&canon.to_string_lossy());
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
 }
 
 /// Checks if a normalized Windows path matches a single user exclusion rule.
-/// - Rules with no wildcards (`*`, `?`) match exact paths OR any descendant inside that folder.
+/// - Rules with no wildcards (`*`, `?`) match exact paths OR any descendant inside that folder,
+///   checking both the raw normalized rule and its canonical target if it exists on disk.
 /// - Rules with wildcards match against the full normalized path; if the rule contains no `\`,
 ///   it also matches against the basename/filename (e.g. `*.bak` matches `C:\Temp\foo.bak`).
 pub fn path_matches_exclusion_rule(path_norm: &str, raw_rule: &str) -> bool {
@@ -291,7 +617,17 @@ pub fn path_matches_exclusion_rule(path_norm: &str, raw_rule: &str) -> bool {
 
     let has_wildcard = rule.contains('*') || rule.contains('?');
     if !has_wildcard {
-        return path_norm == rule || path_norm.starts_with(&format!("{}\\", rule));
+        if path_norm == rule || path_norm.starts_with(&format!("{}\\", rule)) {
+            return true;
+        }
+        if let Some(canon_rule) = canonicalize_exclusion_rule_lower(raw_rule) {
+            if canon_rule != rule
+                && (path_norm == canon_rule || path_norm.starts_with(&format!("{}\\", canon_rule)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     if glob_match(&rule, path_norm) {
@@ -338,10 +674,11 @@ pub fn check_exclusions_list(path: &str, exclusions: &[String]) -> Result<(), Bl
     Ok(())
 }
 
-/// Loads `settings.json` from `data_dir` and checks if `path` is excluded by user rules.
+/// Loads `settings.json` from `data_dir` fail-closed and checks if `path` is excluded by user rules.
 pub fn check_user_exclusions(path: &Path, data_dir: &Path) -> Result<(), BlockReason> {
-    let settings = load_settings(data_dir);
-    check_exclusions_list(&path.to_string_lossy(), &settings.exclusions)
+    let policy = SafetyPolicy::load(data_dir)
+        .map_err(|err| BlockReason::new("invalid_safety_policy", err))?;
+    check_exclusions_list(&path.to_string_lossy(), &policy.settings.exclusions)
 }
 
 #[cfg(test)]
@@ -466,6 +803,78 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn high_contrast_and_chart_palette_backward_compatible_and_roundtrip() {
+        let dir = make_temp_dir("a11y_fields");
+        // Legacy JSON omitting high_contrast & chart_palette must load cleanly with defaults
+        fs::write(settings_path(&dir), r#"{"font_scale":115}"#).unwrap();
+        let legacy = load_settings(&dir);
+        assert!(!legacy.high_contrast);
+        assert_eq!(legacy.chart_palette, None);
+        assert_eq!(legacy.font_scale, 115);
+
+        // Saving explicit values persists and sanitizes whitespace/empty
+        let custom = AtlasSettings {
+            high_contrast: true,
+            chart_palette: Some("  okabe-ito  ".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved = save_settings(&dir, &custom).expect("save a11y settings");
+        assert!(saved.high_contrast);
+        assert_eq!(saved.chart_palette.as_deref(), Some("okabe-ito"));
+        assert_eq!(load_settings(&dir), saved);
+
+        // Blank chart_palette normalizes to None
+        let blank = AtlasSettings {
+            chart_palette: Some("   ".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved_blank = save_settings(&dir, &blank).expect("save blank palette");
+        assert_eq!(saved_blank.chart_palette, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danger_mode_ttl_auto_disables_after_600_seconds() {
+        let dir = make_temp_dir("danger_ttl");
+        let base_ts = 1_700_000_000u64;
+        let s = AtlasSettings {
+            danger_mode_enabled: true,
+            danger_mode_expires_at_unix: Some(base_ts + DANGER_MODE_TTL_SECS),
+            ..AtlasSettings::default()
+        };
+        save_settings(&dir, &s).expect("save danger ttl");
+
+        let active = SafetyPolicy::load_at(&dir, base_ts + DANGER_MODE_TTL_SECS - 1)
+            .expect("load before expiry");
+        assert!(active.settings.danger_mode_enabled);
+
+        let expired = SafetyPolicy::load_at(&dir, base_ts + DANGER_MODE_TTL_SECS + 1)
+            .expect("load after expiry");
+        assert!(!expired.settings.danger_mode_enabled);
+        assert_eq!(expired.settings.danger_mode_expires_at_unix, None);
+
+        // Missing expiry must fail closed.
+        let missing_exp = AtlasSettings {
+            danger_mode_enabled: true,
+            danger_mode_expires_at_unix: None,
+            ..AtlasSettings::default()
+        };
+        save_settings(&dir, &missing_exp).expect("save missing expiry");
+        let fail_closed = SafetyPolicy::load_at(&dir, base_ts).expect("load missing expiry");
+        assert!(!fail_closed.settings.danger_mode_enabled);
+        assert_eq!(fail_closed.settings.danger_mode_expires_at_unix, None);
+
+        // Portable policy export must never include danger_mode_expires_at_unix.
+        let exported = export_portable_policy(&dir).expect("export policy");
+        let val = serde_json::to_value(exported).unwrap();
+        assert!(val.get("danger_mode_expires_at_unix").is_none());
+        assert!(val.get("danger_mode_enabled").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +915,71 @@ mod policy_validation_tests {
         assert!(SafetyPolicy::load(&root).is_err());
         std::fs::write(settings_path(&root), "bad settings").unwrap();
         assert!(SafetyPolicy::load(&root).is_err());
+        // SYS-04: check_user_exclusions must fail closed on corrupt settings.json
+        let err = check_user_exclusions(Path::new(r"C:\Temp\file.txt"), &root)
+            .expect_err("corrupt settings must fail closed");
+        assert_eq!(err.code, "invalid_safety_policy");
+
+        // SYS-16: oversized exclusion rule rejected
+        let oversized = AtlasSettings {
+            exclusions: vec!["a".repeat(MAX_EXCLUSION_RULE_LEN + 1)],
+            ..AtlasSettings::default()
+        };
+        assert!(save_settings(&root, &oversized).is_err());
+
+        // SAFE-05: relative/unnormalized exclusion pointing to existing dir matches canonical path
+        let target_dir = root.join("KeepMe");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let dot_rule = format!("{}\\.\\KeepMe", root.to_string_lossy());
+        let child = target_dir.join("notes.txt");
+        assert!(
+            matches_any_exclusion(&child.to_string_lossy(), &[dot_rule]).is_some(),
+            "canonicalized exclusion rule must match child"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn language_theme_mode_and_profiles_roundtrip_and_validation() {
+        let root = std::env::temp_dir().join(crate::action::generate_plan_id());
+        std::fs::create_dir_all(&root).unwrap();
+
+        let s = AtlasSettings {
+            language: Some("ZH-CN".to_string()),
+            theme_mode: Some("DARK".to_string()),
+            saved_cleanup_profiles: vec![serde_json::json!({"name": "p1"})],
+            ..AtlasSettings::default()
+        };
+        let saved = save_settings(&root, &s).unwrap();
+        assert_eq!(saved.language.as_deref(), Some("zh"));
+        assert_eq!(saved.theme_mode.as_deref(), Some("dark"));
+        assert_eq!(saved.saved_cleanup_profiles.len(), 1);
+        assert_eq!(load_settings(&root), saved);
+
+        let invalid_lang = AtlasSettings {
+            language: Some("fr".to_string()),
+            theme_mode: Some("purple".to_string()),
+            ..AtlasSettings::default()
+        };
+        let saved2 = save_settings(&root, &invalid_lang).unwrap();
+        assert_eq!(saved2.language, None);
+        assert_eq!(saved2.theme_mode, None);
+
+        let ctrl_ex = AtlasSettings {
+            exclusions: vec!["D:\\Bad\0Rule".to_string()],
+            ..AtlasSettings::default()
+        };
+        assert!(save_settings(&root, &ctrl_ex).is_err());
+
+        let too_many = AtlasSettings {
+            exclusions: (0..=MAX_EXCLUSIONS).map(|i| format!("r{i}")).collect(),
+            ..AtlasSettings::default()
+        };
+        let bad_payload = serde_json::json!({ "exclusions": too_many.exclusions });
+        let err = import_portable_policy(&root, &bad_payload, false, true).unwrap_err();
+        assert_eq!(err.0, "INVALID_SETTINGS");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

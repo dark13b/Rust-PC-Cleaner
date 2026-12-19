@@ -57,7 +57,7 @@ All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-mo
 - **Fail-Closed Recycle Bin + Append-Only Undo**: Uses COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are refused instead of silently nuked. Check the operation receipt in `<data_dir>/journal.jsonl` for recovery options. Exceptional permanent operations cannot be undone.
 - **Fast MFT + USN Incremental Scanning & Live Treemap**: Uses Windows NTFS MFT + USN journal deltas when elevated (second scan in seconds on NVMe) with a zero-admin `rayon` parallel fallback, hardlink-aware deduplicated totals (WinSxS, pnpm-store), Merkle-tree duplicate folder detection, cloud placeholder protection, and live SSE treemap updates.
 - **Arabic RTL & Accessible UI**: Full English + Arabic (RTL) interface (plus DE, ES, ZH, TR, JA, KO), HiDPI font scaling (`90%–150%`), `prefers-reduced-motion` support, keyboard navigation, table fallbacks for charts, and CI-verified `axe-core` accessibility.
-- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
+- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 
 ---
 
@@ -164,14 +164,14 @@ ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compil
                                 | Same-origin HTTP (127.0.0.1:8742)
                                 | X-Atlas-Token + strict Host/Origin
 +-------------------------------v-----------------------------------+
-|  rust-scanner/src/server.rs   Hardened localhost axum server      |
+|  rust-scanner/src/server/     Hardened localhost axum server      |
 |  32B CSPRNG token · zero CORS · 1 MiB limit · 15-min PlanStore    |
 +-------+-------------------------+-------------------------+-------+
         |                         |                         |
 +-------v--------+     +----------v----------+     +--------v-------+
-| safety.rs +    |     | scanner.rs + mft.rs |     | cleaners/ +    |
-| project_guard  |     | + index.rs + sync   |     | startup.rs +   |
-| + action.rs    |     | MFT/USN, BLAKE3,    |     | journal.rs +   |
+| safety.rs +    |     | scanner/ + mft.rs   |     | cleaners/ +    |
+| project_guard  |     | + index.rs + sync   |     | startup/ +     |
+| + action/      |     | MFT/USN, BLAKE3,    |     | journal.rs +   |
 | IFileOperation |     | Merkle folders, SSE |     | snapshots.rs   |
 +----------------+     +---------------------+     +----------------+
 ```
@@ -181,7 +181,7 @@ ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compil
 | Guarantee | Enforced Mechanism |
 | --- | --- |
 | **Hardened Localhost Server** | Binds exclusively to `127.0.0.1:<port>`. Rejects (`403`) any `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, rejects foreign `Origin` and `Sec-Fetch-Site: cross-site`, enforces a `1 MiB` request body limit, and ships with **zero CORS headers**. |
-| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, injects it into served `index.html` as `<meta name="atlas-token">`, and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
+| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, bootstraps the browser session via a one-time `#atlas-bootstrap=<nonce>` fragment exchanged at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie (leaving `<meta name="atlas-token">` empty on `GET /`), and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
 | **Fail-Closed Deletion Refusals** | Every destructive path calls `safety::check_deletable`: canonicalizes with `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives (`GetDriveTypeW != DRIVE_FIXED`), checks `SHQueryRecycleBinW` (blocks if Recycle Bin is disabled or item exceeds bin quota), dynamically blocks OS/drive/profile/known-folder/ATLAS roots, recursively scans directories (capped at 200k entries / 10s, fail-closed) to protect CAD/BIM/creative masters, protects AI-agent data (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.continue`, `.aider*`, `~/.ollama` config), blocks dirty/unpushed git trees and active projects, and enforces user exclusions from `settings.json`. |
 | **Two-Step Server-Side Plans** | Cleanup builds a server-side `Plan` (`plan_id`, 15-minute TTL). Execution accepts only `{plan_id, item_ids}` (no client-supplied paths/sizes), re-verifies existence, size, mtime, and `check_deletable` before acting, enforces keep-one-copy on duplicates server-side, and isolates per-item failures so one error never aborts a batch. |
 | **COM Recycle Bin + Undo** | Uses `IFileOperation` with `FOFX_RECYCLEONDELETE` and `IFileOperationProgressSink` (aborts if Windows would permanently delete). Records recycling results in `<data_dir>/journal.jsonl`. Restore enumerates `FOLDERID_RecycleBinFolder` and never overwrites existing files. |

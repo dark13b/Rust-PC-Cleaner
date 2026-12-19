@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Filter, CheckSquare, Square, AlertCircle } from 'lucide-react';
 import { fmtGB } from '../types';
+import { useI18n } from '../i18n';
 
 export interface PrecisionFilterItem {
   id: string;
@@ -37,10 +38,116 @@ export const EMPTY_PRECISION_FILTER: PrecisionFilterState = {
 };
 
 const MAX_PATTERN_LEN = 128;
+const MAX_MATCH_INPUT_LEN = 4096;
 
 /**
- * Compiles a safe linear-time matcher (glob or bounded regex) that rejects
- * ReDoS-prone constructs like nested quantifiers `(a+)+` or backreferences (#65).
+ * Structural static analyzer that rejects ReDoS-prone regex constructs at ANY
+ * parenthesis nesting depth:
+ *  - Quantified groups containing inner quantifiers (`(a+)+`, `((a)+)+`, `(a{1,5})+`)
+ *  - Quantified groups containing alternation (`(a|aa)+`, `(a|b)*`)
+ *  - Backreferences (`\1`–`\9`) and lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`)
+ *  - Excessive bounded quantifiers (`{n,m}` > 100) or adjacent wildcards (`.*.*`, `.+.+`)
+ */
+function detectUnsafeRegex(pattern: string): string | null {
+  if (/\\[1-9]/.test(pattern)) {
+    return 'Unsafe regex rejected (backreferences disabled to prevent ReDoS)';
+  }
+  if (/\(\?[=!<]/.test(pattern)) {
+    return 'Unsafe regex rejected (lookarounds disabled to prevent ReDoS)';
+  }
+  if (/(?:\.\*|\.\+){2,}/.test(pattern)) {
+    return 'Unsafe regex rejected (adjacent wildcards disabled to prevent ReDoS)';
+  }
+
+  interface Frame {
+    hasQuantifier: boolean;
+    hasAlternation: boolean;
+  }
+  const stack: Frame[] = [];
+  let inCharClass = false;
+
+  const isQuantifierAt = (idx: number): { isQuant: boolean; end: number; huge: boolean } => {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return { isQuant: true, end: idx, huge: false };
+    if (ch === '?') return { isQuant: true, end: idx, huge: false };
+    if (ch === '{') {
+      const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m) {
+        const min = Number(m[1]);
+        const max = m[2] === undefined ? min : m[2] === '' ? Infinity : Number(m[2]);
+        const huge = min > 100 || (Number.isFinite(max) && max > 100);
+        return { isQuant: true, end: idx + m[0].length - 1, huge };
+      }
+    }
+    return { isQuant: false, end: idx, huge: false };
+  };
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === '|') {
+      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop();
+      if (!frame) continue;
+      const q = isQuantifierAt(i + 1);
+      if (q.huge) {
+        return 'Unsafe regex rejected (excessive quantifier bound disabled to prevent ReDoS)';
+      }
+      if (q.isQuant) {
+        if (frame.hasQuantifier || frame.hasAlternation) {
+          return 'Unsafe regex rejected (nested quantifiers or quantified alternation disabled to prevent ReDoS)';
+        }
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasQuantifier = true;
+        }
+        i = q.end;
+      } else if (stack.length > 0) {
+        if (frame.hasQuantifier) stack[stack.length - 1].hasQuantifier = true;
+        if (frame.hasAlternation) stack[stack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+    const q = isQuantifierAt(i);
+    if (q.huge) {
+      return 'Unsafe regex rejected (excessive quantifier bound disabled to prevent ReDoS)';
+    }
+    if (q.isQuant) {
+      // Check immediately chained quantifiers like a++ or a*+
+      const nextCh = pattern[q.end + 1];
+      if (nextCh === '+' || nextCh === '*' || nextCh === '{') {
+        return 'Unsafe regex rejected (chained quantifiers disabled to prevent ReDoS)';
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      i = q.end;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compiles a safe linear-time matcher (glob or structurally validated regex) that rejects
+ * ReDoS-prone constructs like nested quantifiers (`(a+)+`, `((a)+)+`, `(a{1,5})+`),
+ * quantified alternation (`(a|aa)+`), lookarounds, or backreferences (#65).
  */
 export function compileSafePattern(
   raw: string,
@@ -58,27 +165,20 @@ export function compileSafePattern(
     const regexStr = escaped.replace(/\?/g, '.').replace(/\*+/g, '[^]*?');
     try {
       const re = new RegExp(regexStr, 'i');
-      return { matcher: (s: string) => re.test(s), error: null };
+      return { matcher: (s: string) => re.test(s.slice(0, MAX_MATCH_INPUT_LEN)), error: null };
     } catch {
       return { matcher: null, error: 'Invalid glob pattern' };
     }
   }
 
-  // ReDoS safety check: reject nested quantifiers, lookbehinds, and backreferences
-  if (
-    /(\([^)]*[+*][^)]*\))[+*{]/.test(trimmed) ||
-    /\\[1-9]/.test(trimmed) ||
-    /\(\?</.test(trimmed)
-  ) {
-    return {
-      matcher: null,
-      error: 'Unsafe regex rejected (nested quantifiers/backreferences disabled to prevent ReDoS)',
-    };
+  const unsafeErr = detectUnsafeRegex(trimmed);
+  if (unsafeErr) {
+    return { matcher: null, error: unsafeErr };
   }
 
   try {
     const re = new RegExp(trimmed, 'i');
-    return { matcher: (s: string) => re.test(s), error: null };
+    return { matcher: (s: string) => re.test(s.slice(0, MAX_MATCH_INPUT_LEN)), error: null };
   } catch {
     return { matcher: null, error: 'Invalid regular expression' };
   }
@@ -142,7 +242,7 @@ export function PrecisionFilterBar({
   onChangeFilter,
   onSelectMatching,
   onDeselectMatching,
-  title = 'Precision Filter & Selection Builder',
+  title,
 }: {
   items: PrecisionFilterItem[];
   selectedIds: Set<string>;
@@ -152,6 +252,8 @@ export function PrecisionFilterBar({
   onDeselectMatching: (matchedIds: string[]) => void;
   title?: string;
 }) {
+  const { t } = useI18n();
+  const resolvedTitle = title || t('filter.defaultTitle');
   const { matched, error } = useMemo(() => filterPrecisionItems(items, filter), [items, filter]);
 
   const selectedBytes = useMemo(
@@ -166,20 +268,20 @@ export function PrecisionFilterBar({
 
   return (
     <section
-      aria-label={title}
+      aria-label={resolvedTitle}
       className="precision-filter bento-card p-3.5 space-y-2.5 border-slate-200/90"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
           <Filter className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
-          <span>{title}</span>
+          <span>{resolvedTitle}</span>
           <span className="font-mono text-[11px] font-normal text-slate-500">
-            ({matched.length} matching · {fmtGB(matchedBytes / 1_073_741_824)})
+            {t('filter.matchingMeta', { count: matched.length, size: fmtGB(matchedBytes / 1_073_741_824) })}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="font-mono text-[11px] font-semibold text-blue-700" dir="ltr">
-            Selected: {selectedIds.size} ({fmtGB(selectedBytes / 1_073_741_824)})
+            {t('filter.selectedMeta', { count: selectedIds.size, size: fmtGB(selectedBytes / 1_073_741_824) })}
           </span>
           <button
             type="button"
@@ -187,7 +289,7 @@ export function PrecisionFilterBar({
             onClick={() => onSelectMatching(matched.map((m) => m.id))}
             className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
           >
-            <CheckSquare className="h-3 w-3" aria-hidden="true" /> Select Matching
+            <CheckSquare className="h-3 w-3" aria-hidden="true" /> {t('filter.selectMatching')}
           </button>
           <button
             type="button"
@@ -195,14 +297,14 @@ export function PrecisionFilterBar({
             onClick={() => onDeselectMatching(matched.map((m) => m.id))}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
-            <Square className="h-3 w-3" aria-hidden="true" /> Deselect Matching
+            <Square className="h-3 w-3" aria-hidden="true" /> {t('filter.deselectMatching')}
           </button>
           <button
             type="button"
             onClick={() => onChangeFilter(EMPTY_PRECISION_FILTER)}
             className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
           >
-            Reset
+            {t('filter.reset')}
           </button>
         </div>
       </div>
@@ -210,8 +312,8 @@ export function PrecisionFilterBar({
       <div className="precision-fields grid gap-2 text-xs">
         <input
           type="text"
-          aria-label="Include extensions"
-          placeholder="Include ext (.log, .tmp)"
+          aria-label={t('filter.includeExtAria')}
+          placeholder={t('filter.includeExtPlaceholder')}
           value={filter.includeExts}
           onChange={(e) => onChangeFilter({ ...filter, includeExts: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -219,8 +321,8 @@ export function PrecisionFilterBar({
         />
         <input
           type="text"
-          aria-label="Exclude extensions"
-          placeholder="Exclude ext (.pdf, .docx)"
+          aria-label={t('filter.excludeExtAria')}
+          placeholder={t('filter.excludeExtPlaceholder')}
           value={filter.excludeExts}
           onChange={(e) => onChangeFilter({ ...filter, excludeExts: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -230,8 +332,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Minimum size in MB"
-            placeholder="Min MB"
+            aria-label={t('filter.minSizeAria')}
+            placeholder={t('filter.minSizePlaceholder')}
             value={filter.minSizeMb}
             onChange={(e) => onChangeFilter({ ...filter, minSizeMb: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -240,8 +342,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Maximum size in MB"
-            placeholder="Max MB"
+            aria-label={t('filter.maxSizeAria')}
+            placeholder={t('filter.maxSizePlaceholder')}
             value={filter.maxSizeMb}
             onChange={(e) => onChangeFilter({ ...filter, maxSizeMb: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -252,8 +354,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Minimum age in days"
-            placeholder="Min days"
+            aria-label={t('filter.minAgeAria')}
+            placeholder={t('filter.minAgePlaceholder')}
             value={filter.minAgeDays}
             onChange={(e) => onChangeFilter({ ...filter, minAgeDays: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -262,8 +364,8 @@ export function PrecisionFilterBar({
           <input
             type="number"
             min={0}
-            aria-label="Maximum age in days"
-            placeholder="Max days"
+            aria-label={t('filter.maxAgeAria')}
+            placeholder={t('filter.maxAgePlaceholder')}
             value={filter.maxAgeDays}
             onChange={(e) => onChangeFilter({ ...filter, maxAgeDays: e.target.value })}
             className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
@@ -272,8 +374,8 @@ export function PrecisionFilterBar({
         </div>
         <input
           type="text"
-          aria-label="Parent folder scope"
-          placeholder="Folder scope (e.g. C:\\Users)"
+          aria-label={t('filter.folderScopeAria')}
+          placeholder={t('filter.folderScopePlaceholder')}
           value={filter.folderScope}
           onChange={(e) => onChangeFilter({ ...filter, folderScope: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
@@ -281,20 +383,20 @@ export function PrecisionFilterBar({
         />
         <div className="flex gap-1">
           <select
-            aria-label="Pattern mode"
+            aria-label={t('filter.patternModeAria')}
             value={filter.patternMode}
             onChange={(e) =>
               onChangeFilter({ ...filter, patternMode: e.target.value as 'glob' | 'regex' })
             }
             className="rounded-lg border border-slate-200 bg-white px-1.5 py-1.5 text-[11px] text-slate-700"
           >
-            <option value="glob">Glob</option>
-            <option value="regex">Regex</option>
+            <option value="glob">{t('filter.modeGlob')}</option>
+            <option value="regex">{t('filter.modeRegex')}</option>
           </select>
           <input
             type="text"
-            aria-label="Include pattern"
-            placeholder="Match pattern"
+            aria-label={t('filter.includePatternAria')}
+            placeholder={t('filter.includePatternPlaceholder')}
             value={filter.includePattern}
             onChange={(e) => onChangeFilter({ ...filter, includePattern: e.target.value })}
             className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"

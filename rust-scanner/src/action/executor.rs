@@ -1,19 +1,22 @@
 use super::duplicate_proof::{RecycleLock, RecycleScope, DUPLICATE_ACTION};
 use super::git_safety::{list_safe_merged_branches, validate_safe_branch_delete};
 use super::plan_types::{load_json, PlannedItem};
-use super::recycle::{is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target};
-use super::CREATE_NO_WINDOW;
+use super::receipts::{
+    self, with_receipt_classified_outcome, EffectError, OperationRecord, OperationState,
+};
+use super::recycle::{
+    is_allowlisted_cache_dir, query_volume_free_bytes, recycle_canonical_target,
+    target_still_intact,
+};
 use crate::journal::{self, JournalRecord};
 use crate::safety::{
     check_deletable_with_context, check_path_syntactic, extract_volume_root, normalize_path_lower,
-    SafetyContext,
+    to_win32_path, SafetyContext,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 #[cfg(test)]
@@ -31,20 +34,59 @@ pub(super) fn execute_plan_items_with_journal(
 ) -> Value {
     let t0 = Instant::now();
     let session_id = journal::new_session_id();
+    let mut operation_record: Option<OperationRecord> = None;
     if let (Some(dir), Some(id)) = (data_dir, plan_id) {
-        if let Err(error) = journal::reserve_plan_execution(dir, id) {
-            return json!({
-                "session_id": session_id,
-                "succeeded": 0,
-                "failed": items.len(),
-                "logs": [],
-                "recycled_paths": [],
-                "error": format!("Plan execution reservation failed: {}", error),
-            });
+        match journal::reserve_plan_execution(dir, id) {
+            Ok(()) => match receipts::record_operation_in_flight(dir, id, "cleanup_plan") {
+                Ok(rec) => operation_record = Some(rec),
+                Err(err) => {
+                    return json!({
+                        "session_id": session_id,
+                        "operation_id": receipts::operation_id_for_plan(id),
+                        "operation_state": "aborted_clean",
+                        "replayed": false,
+                        "succeeded": 0,
+                        "failed": items.len(),
+                        "logs": [],
+                        "recycled_paths": [],
+                        "error": format!("Operation state storage unavailable: {}", err),
+                    });
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(recorded) = receipts::lookup_recorded_operation_result(dir, id) {
+                    return recorded;
+                }
+                return json!({
+                    "session_id": session_id,
+                    "operation_id": receipts::operation_id_for_plan(id),
+                    "operation_state": "uncertain",
+                    "replayed": true,
+                    "succeeded": 0,
+                    "failed": items.len(),
+                    "logs": [],
+                    "recycled_paths": [],
+                    "error": format!("Plan execution reservation failed: {}", error),
+                });
+            }
+            Err(error) => {
+                return json!({
+                    "session_id": session_id,
+                    "operation_id": receipts::operation_id_for_plan(id),
+                    "operation_state": "aborted_clean",
+                    "replayed": false,
+                    "succeeded": 0,
+                    "failed": items.len(),
+                    "logs": [],
+                    "recycled_paths": [],
+                    "error": format!("Plan execution reservation failed: {}", error),
+                });
+            }
         }
     }
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut has_uncertain = false;
     let mut freed_mb = 0.0f64;
     let mut estimated_freed_bytes = 0u64;
     let mut logs: Vec<Value> = Vec::new();
@@ -101,14 +143,14 @@ pub(super) fn execute_plan_items_with_journal(
     };
 
     let record_recycle_success =
-        |kind: &str, path: &str, size: u64, mtime: Option<u64>| -> Result<(), String> {
+        |kind: &str, path: &str, size: u64, mtime: Option<u64>, ts: String| -> Result<(), String> {
             let dir = data_dir.ok_or("A data directory is required for the journal")?;
             journal::append_record(
                 dir,
                 &JournalRecord {
                     item_id: journal::new_item_id(),
                     session_id: session_id.clone(),
-                    timestamp: journal::now_rfc3339(),
+                    timestamp: ts,
                     action_kind: kind.to_string(),
                     original_path: path.to_string(),
                     size,
@@ -220,7 +262,7 @@ pub(super) fn execute_plan_items_with_journal(
                     continue;
                 }
                 let path_obj = Path::new(target_trimmed);
-                if !path_obj.exists() {
+                if fs::symlink_metadata(to_win32_path(path_obj)).is_err() {
                     failed += 1;
                     let msg = "Already deleted / not found".to_string();
                     log_journal(
@@ -347,15 +389,29 @@ pub(super) fn execute_plan_items_with_journal(
                 } else {
                     None
                 };
+                let before_ts = journal::now_rfc3339();
                 let recycled =
-                    super::receipts::with_receipt(data_dir, "recycle", &canon_str, || {
-                        recycle_canonical_target(&canonical)?;
+                    with_receipt_classified_outcome(data_dir, "recycle", &canon_str, || {
+                        if data_dir.is_none() {
+                            return Err(EffectError::CleanAbort(
+                                "A data directory is required for the journal".to_string(),
+                            ));
+                        }
+                        if let Err(err) = recycle_canonical_target(&canonical) {
+                            return Err(if target_still_intact(&canonical) {
+                                EffectError::CleanAbort(err)
+                            } else {
+                                EffectError::Uncertain(err)
+                            });
+                        }
                         record_recycle_success(
                             &it.kind,
                             &canon_str,
                             canonical.size_bytes,
                             canonical.mtime_secs,
+                            before_ts.clone(),
                         )
+                        .map_err(EffectError::Uncertain)
                     });
                 // The survivor cannot be opened for a write or delete during the recycle effect.
                 drop(duplicate_guard);
@@ -368,7 +424,11 @@ pub(super) fn execute_plan_items_with_journal(
                         freed_mb += it.size_mb;
                         logs.push(json!({"id": it.id, "target": it.target, "ok": true, "message": format!("Moved to Recycle Bin ({:.2} MB)", it.size_mb)}));
                     }
-                    Err(e) => {
+                    Err(err) => {
+                        if matches!(err, EffectError::Uncertain(_)) {
+                            has_uncertain = true;
+                        }
+                        let e = err.into_message();
                         failed += 1;
                         log_journal(
                             &it.kind,
@@ -403,7 +463,9 @@ pub(super) fn execute_plan_items_with_journal(
                     continue;
                 }
                 let (repo, wt_path) = (parts[0].trim(), parts[1].trim());
-                match crate::project_guard::remove_worktree_safely(repo, wt_path) {
+                match crate::project_guard::remove_worktree_safely_with_data_dir(
+                    repo, wt_path, data_dir,
+                ) {
                     Ok(()) => {
                         succeeded += 1;
                         freed_mb += it.size_mb;
@@ -500,13 +562,13 @@ pub(super) fn execute_plan_items_with_journal(
                     );
                     continue;
                 }
-                // Strictly execute `git branch -d -- <branch>` (NEVER `-D`)
-                let out = Command::new("git")
-                    .args(["-C", repo, "branch", "-d", "--", branch])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                // Strictly execute `git branch -d -- <branch>` (NEVER `-D`) with bounded timeout & non-interactive env.
+                let out = crate::project_guard::run_git_output(
+                    repo_path,
+                    &["branch", "-d", "--", branch],
+                );
                 match out {
-                    Ok(o) if o.status.success() => {
+                    Some(o) if o.status.success() => {
                         succeeded += 1;
                         log_journal(
                             &it.kind,
@@ -518,7 +580,7 @@ pub(super) fn execute_plan_items_with_journal(
                         );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": true, "message": format!("Safely deleted merged local branch '{}' via `git branch -d`", branch)}));
                     }
-                    Ok(o) => {
+                    Some(o) => {
                         failed += 1;
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         log_journal(
@@ -531,9 +593,9 @@ pub(super) fn execute_plan_items_with_journal(
                         );
                         logs.push(json!({"id": it.id, "target": format!("{} ({})", repo, branch), "ok": false, "message": err}));
                     }
-                    Err(e) => {
+                    None => {
                         failed += 1;
-                        let err = e.to_string();
+                        let err = "Failed or timed out executing `git branch -d`".to_string();
                         log_journal(
                             &it.kind,
                             format!("{} ({})", repo, branch),
@@ -587,18 +649,33 @@ pub(super) fn execute_plan_items_with_journal(
                                 if !target.is_dir {
                                     let canon_str =
                                         target.canonical_path.to_string_lossy().to_string();
-                                    match super::receipts::with_receipt(
+                                    let before_ts = journal::now_rfc3339();
+                                    match with_receipt_classified_outcome(
                                         data_dir,
                                         "recycle",
                                         &canon_str,
                                         || {
-                                            recycle_canonical_target(&target)?;
+                                            if data_dir.is_none() {
+                                                return Err(EffectError::CleanAbort(
+                                                    "A data directory is required for the journal"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            if let Err(err) = recycle_canonical_target(&target) {
+                                                return Err(if target_still_intact(&target) {
+                                                    EffectError::CleanAbort(err)
+                                                } else {
+                                                    EffectError::Uncertain(err)
+                                                });
+                                            }
                                             record_recycle_success(
                                                 "run_cache_clean_item",
                                                 &canon_str,
                                                 target.size_bytes,
                                                 target.mtime_secs,
+                                                before_ts.clone(),
                                             )
+                                            .map_err(EffectError::Uncertain)
                                         },
                                     ) {
                                         Ok(()) => {
@@ -607,7 +684,11 @@ pub(super) fn execute_plan_items_with_journal(
                                             cleared_bytes =
                                                 cleared_bytes.saturating_add(target.size_bytes);
                                         }
-                                        Err(e) => {
+                                        Err(err) => {
+                                            if matches!(err, EffectError::Uncertain(_)) {
+                                                has_uncertain = true;
+                                            }
+                                            let e = err.into_message();
                                             child_failed += 1;
                                             log_journal(
                                                 "run_cache_clean_item",
@@ -817,7 +898,7 @@ pub(super) fn execute_plan_items_with_journal(
     let measured_freed_gb =
         ((measured_freed_bytes as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
 
-    json!({
+    let mut response = json!({
         "session_id": session_id,
         "engine": "ATLAS Rust Native Executor (COM IFileOperation Recycle Bin)",
         "elapsed_ms": t0.elapsed().as_millis(),
@@ -831,5 +912,45 @@ pub(super) fn execute_plan_items_with_journal(
         "measured_freed_gb": measured_freed_gb,
         "logs": logs,
         "recycled_paths": recycled_paths,
-    })
+    });
+
+    if let (Some(dir), Some(started)) = (data_dir, operation_record.as_ref()) {
+        let final_state = if has_uncertain {
+            OperationState::Uncertain
+        } else {
+            OperationState::Completed
+        };
+        let state_str = if has_uncertain {
+            "uncertain"
+        } else {
+            "completed"
+        };
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("operation_id".to_string(), json!(started.operation_id));
+            obj.insert("replayed".to_string(), json!(false));
+            obj.insert("operation_state".to_string(), json!(state_str));
+        }
+        let err_note = has_uncertain.then(|| {
+            "One or more items ended in an uncertain state; inspect active receipts".to_string()
+        });
+        if let Err(persist_err) = receipts::record_operation_outcome(
+            dir,
+            started,
+            final_state,
+            Some(response.clone()),
+            err_note,
+        ) {
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("operation_state".to_string(), json!("uncertain"));
+                obj.insert(
+                    "error".to_string(),
+                    json!(format!(
+                        "Execution finished but durable operation result could not be saved: {persist_err}"
+                    )),
+                );
+            }
+        }
+    }
+
+    response
 }

@@ -13,8 +13,12 @@ export function QuickCleanPage({
   onInspectPath,
   onRequestRecycle,
   onTriggerRescan,
+  onCancelRescan,
   onRefreshBundle,
+  onFocusStoragePath,
   scanStatus,
+  settings,
+  onSaveSettings,
   onToast,
 }: CommonProps) {
   const { t } = useI18n();
@@ -31,9 +35,24 @@ export function QuickCleanPage({
         note={[sum.machine_name || 'PC', sum.machine_model, sum.os_caption].filter(Boolean).join(' · ')}
       />
 
+      {isScanning && (
+        <div className="notice flex-wrap">
+          <span role="status" className="min-w-0 flex-1 break-all" dir="auto">
+            {scanStatus?.log_tail?.at(-1) || t('command.runningScanFallback', { category: scanStatus?.category || 'storage' })}
+          </span>
+          {onCancelRescan && (
+            <button type="button" className="min-h-10 rounded-lg border px-3 text-sm font-semibold" onClick={onCancelRescan}>
+              {t('app.cancelScan')}
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="quick-layout">
         <CleanersPanel
           simpleMode
+          initialSettings={settings}
+          onSaveSettings={onSaveSettings}
           firstRun={isFirstRun}
           scanning={isScanning}
           onScan={() => onTriggerRescan?.('storage')}
@@ -52,7 +71,9 @@ export function QuickCleanPage({
                     key={d.drive}
                     drive={d}
                     compact
-                    onClick={() => onNavigate('storage', d.drive)}
+                    onClick={() => onFocusStoragePath && d.drive
+                      ? onFocusStoragePath(String(d.drive))
+                      : onNavigate('storage', d.drive)}
                   />
                 ))}
               </div>

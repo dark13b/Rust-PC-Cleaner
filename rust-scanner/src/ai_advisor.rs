@@ -123,8 +123,98 @@ pub struct AiAnalyzeResponse {
     pub metadata_item_count: usize,
 }
 
+/// Validates an LLM model identifier so it cannot inject path segments, query strings,
+/// fragments, or control characters into provider endpoints (e.g. Gemini URL interpolation).
+pub fn validate_model_name(model: &str) -> Result<String, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Model name must be between 1 and 128 characters".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("Model name must not contain path traversal sequences ('..')".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(
+            "Model name may only contain ASCII letters, digits, '.', '_', ':', and '-'".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_authority_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err("Endpoint URL has an unclosed IPv6 host bracket".to_string());
+        };
+        let host = &authority[..=end_bracket];
+        let after = &authority[end_bracket + 1..];
+        if after.is_empty() {
+            Ok((host, None))
+        } else if let Some(port) = after.strip_prefix(':') {
+            Ok((host, Some(port)))
+        } else {
+            Err("Endpoint URL has an invalid IPv6 authority".to_string())
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if h.is_empty() || p.contains(':') {
+            return Err("Endpoint URL has an invalid host:port authority".to_string());
+        }
+        Ok((h, Some(p)))
+    } else {
+        Ok((authority, None))
+    }
+}
+
+fn is_disallowed_remote_ip(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed == "metadata.google.internal" {
+        return true;
+    }
+    // Reject single-integer / hex IP obfuscations (e.g. 2852039166 or 0xa9fea9fe).
+    if !unbracketed.contains('.')
+        && !unbracketed.contains(':')
+        && (unbracketed.bytes().all(|b| b.is_ascii_digit())
+            || unbracketed
+                .strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        return true;
+    }
+    let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let is_bad_v4 = |v4: std::net::Ipv4Addr| {
+        v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 // CGNAT 100.64.0.0/10
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => is_bad_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_bad_v4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
 /// Validates that an LLM endpoint URL uses `https://` (or `http://` strictly for exact loopback
 /// hosts `127.0.0.1`, `localhost`, `[::1]`), with no userinfo (`@`), whitespace, or control chars.
+/// Enforces official API hosts for Claude and Gemini and blocks private/link-local HTTPS targets.
 pub fn validate_endpoint_url(url: &str, provider: LlmProvider) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -154,32 +244,7 @@ pub fn validate_endpoint_url(url: &str, provider: LlmProvider) -> Result<String,
         return Err("Endpoint URL has an invalid or disallowed authority".to_string());
     }
 
-    if is_https {
-        return Ok(trimmed.to_string());
-    }
-
-    // Plaintext HTTP is restricted strictly to exact loopback hosts (optional valid :port).
-    let (host, port_opt) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
-        if after_v6.is_empty() {
-            ("[::1]", None)
-        } else if let Some(p) = after_v6.strip_prefix(':') {
-            ("[::1]", Some(p))
-        } else {
-            return Err("Invalid IPv6 loopback authority".to_string());
-        }
-    } else if let Some((h, p)) = authority.split_once(':') {
-        (h, Some(p))
-    } else {
-        (authority, None)
-    };
-
-    let is_loopback_host = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-    if !is_loopback_host {
-        return Err(
-            "Plaintext http:// is only allowed for exact loopback hosts (127.0.0.1, localhost, [::1])"
-                .to_string(),
-        );
-    }
+    let (host, port_opt) = parse_authority_host_port(authority)?;
     if let Some(port_str) = port_opt {
         let valid_port = !port_str.is_empty()
             && port_str.bytes().all(|b| b.is_ascii_digit())
@@ -189,15 +254,54 @@ pub fn validate_endpoint_url(url: &str, provider: LlmProvider) -> Result<String,
         }
     }
 
+    if is_https {
+        match provider {
+            LlmProvider::Claude if host != "api.anthropic.com" => {
+                return Err(
+                    "Claude endpoints must use the official host 'api.anthropic.com'".to_string(),
+                );
+            }
+            LlmProvider::Gemini if host != "generativelanguage.googleapis.com" => {
+                return Err(
+                    "Gemini endpoints must use the official host 'generativelanguage.googleapis.com'"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        if is_disallowed_remote_ip(host) {
+            return Err(
+                "Endpoint URL must not target private, link-local, or metadata IP addresses"
+                    .to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    // Plaintext HTTP is never allowed for official hosted providers (Claude/Gemini).
+    if matches!(provider, LlmProvider::Claude | LlmProvider::Gemini) {
+        return Err("Hosted providers (Claude/Gemini) require https:// endpoints".to_string());
+    }
+
+    // Plaintext HTTP is restricted strictly to exact loopback hosts (optional valid :port).
+    let is_loopback_host = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if !is_loopback_host {
+        return Err(
+            "Plaintext http:// is only allowed for exact loopback hosts (127.0.0.1, localhost, [::1])"
+                .to_string(),
+        );
+    }
+
     Ok(trimmed.to_string())
 }
 
 fn mask_key_hint(key: &str) -> Option<String> {
     let trimmed = key.trim();
-    if trimmed.len() < 4 {
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 4 {
         return None;
     }
-    let suffix = &trimmed[trimmed.len() - 4..];
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
     Some(format!("...{}", suffix))
 }
 
@@ -214,6 +318,9 @@ fn key_path(data_dir: &Path) -> PathBuf {
 // ============================================================================
 
 #[cfg(target_os = "windows")]
+const DPAPI_APP_ENTROPY: &[u8] = b"ATLAS-BYO-LLM-KEY-V1";
+
+#[cfg(target_os = "windows")]
 fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -224,6 +331,10 @@ fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         cbData: plaintext.len() as u32,
         pbData: plaintext.as_ptr() as *mut u8,
     };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_APP_ENTROPY.len() as u32,
+        pbData: DPAPI_APP_ENTROPY.as_ptr() as *mut u8,
+    };
     let mut out_blob = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -233,7 +344,7 @@ fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         CryptProtectData(
             &in_blob,
             std::ptr::null(),
-            std::ptr::null(),
+            &entropy_blob,
             std::ptr::null_mut(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -252,7 +363,10 @@ fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+fn unprotect_secret_with_entropy(
+    ciphertext: &[u8],
+    entropy: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -262,6 +376,14 @@ fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         cbData: ciphertext.len() as u32,
         pbData: ciphertext.as_ptr() as *mut u8,
     };
+    let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
+        cbData: e.len() as u32,
+        pbData: e.as_ptr() as *mut u8,
+    });
+    let entropy_ptr = entropy_blob
+        .as_ref()
+        .map(|b| b as *const CRYPT_INTEGER_BLOB)
+        .unwrap_or(std::ptr::null());
     let mut out_blob = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -271,7 +393,7 @@ fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         CryptUnprotectData(
             &in_blob,
             std::ptr::null_mut(),
-            std::ptr::null(),
+            entropy_ptr,
             std::ptr::null_mut(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -287,6 +409,13 @@ fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         LocalFree(out_blob.pbData as *mut core::ffi::c_void);
     }
     Ok(plain)
+}
+
+#[cfg(target_os = "windows")]
+fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    // Prefer app-scoped entropy, falling back to null entropy only for legacy blobs.
+    unprotect_secret_with_entropy(ciphertext, Some(DPAPI_APP_ENTROPY))
+        .or_else(|_| unprotect_secret_with_entropy(ciphertext, None))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -313,13 +442,26 @@ pub fn store_api_key(data_dir: &Path, api_key: &str) -> Result<(), String> {
     }
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
     let protected = protect_secret(trimmed.as_bytes())?;
-    fs::write(&path, &protected)
-        .map_err(|e| format!("Failed to write protected API key: {}", e))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Failed to open protected API key file: {}", e))?;
+        f.write_all(&protected)
+            .map_err(|e| format!("Failed to write protected API key: {}", e))?;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, &protected)
+            .map_err(|e| format!("Failed to write protected API key: {}", e))?;
     }
     Ok(())
 }
@@ -354,13 +496,15 @@ pub fn load_ai_config(data_dir: &Path) -> AiConfig {
 pub fn save_ai_config(data_dir: &Path, update: &AiConfigUpdate) -> Result<AiConfig, String> {
     let endpoint =
         validate_endpoint_url(update.endpoint.as_deref().unwrap_or(""), update.provider)?;
-    let model = update
+    let model = match update
         .model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| update.provider.default_model())
-        .to_string();
+    {
+        Some(m) => validate_model_name(m)?,
+        None => update.provider.default_model().to_string(),
+    };
 
     let existing = load_ai_config(data_dir);
     let mut key_hint = existing.key_hint;
@@ -368,6 +512,11 @@ pub fn save_ai_config(data_dir: &Path, update: &AiConfigUpdate) -> Result<AiConf
     if let Some(ref raw_key) = update.api_key {
         store_api_key(data_dir, raw_key)?;
         key_hint = mask_key_hint(raw_key);
+    } else if existing.endpoint != endpoint || existing.provider != update.provider {
+        // Security (SYS-10): never silently forward a previously stored API key to a
+        // newly changed endpoint or provider; require re-entry when redirecting.
+        store_api_key(data_dir, "")?;
+        key_hint = None;
     }
 
     let has_api_key = key_path(data_dir).exists() || std::env::var("ATLAS_LLM_API_KEY").is_ok();
@@ -496,23 +645,25 @@ pub fn build_provider_request(
     api_key: Option<&str>,
     preview: &MetadataPreview,
 ) -> Result<ProviderRequestParts, String> {
+    let validated_endpoint = validate_endpoint_url(&cfg.endpoint, cfg.provider)?;
+    let validated_model = validate_model_name(&cfg.model)?;
     match cfg.provider {
         LlmProvider::Ollama => {
             let body = json!({
-                "model": cfg.model,
+                "model": validated_model,
                 "stream": false,
                 "messages": [
                     { "role": "system", "content": READONLY_SYSTEM_PROMPT },
                     { "role": "user", "content": preview.prompt_text }
                 ]
             });
-            Ok((cfg.endpoint.clone(), body, None))
+            Ok((validated_endpoint, body, None))
         }
         LlmProvider::OpenaiCompatible => {
             let key = api_key
                 .ok_or_else(|| "API key required for OpenAI-compatible provider".to_string())?;
             let body = json!({
-                "model": cfg.model,
+                "model": validated_model,
                 "temperature": 0.2,
                 "messages": [
                     { "role": "system", "content": READONLY_SYSTEM_PROMPT },
@@ -520,18 +671,18 @@ pub fn build_provider_request(
                 ]
             });
             Ok((
-                cfg.endpoint.clone(),
+                validated_endpoint,
                 body,
                 Some(("Authorization".to_string(), format!("Bearer {}", key))),
             ))
         }
         LlmProvider::Gemini => {
             let key = api_key.ok_or_else(|| "API key required for Gemini provider".to_string())?;
-            let base = cfg.endpoint.trim_end_matches('/');
+            let base = validated_endpoint.trim_end_matches('/');
             let url = if base.contains(":generateContent") {
                 base.to_string()
             } else {
-                format!("{}/{}:generateContent", base, cfg.model)
+                format!("{}/{}:generateContent", base, validated_model)
             };
             let body = json!({
                 "system_instruction": { "parts": [{ "text": READONLY_SYSTEM_PROMPT }] },
@@ -546,7 +697,7 @@ pub fn build_provider_request(
         LlmProvider::Claude => {
             let key = api_key.ok_or_else(|| "API key required for Claude provider".to_string())?;
             let body = json!({
-                "model": cfg.model,
+                "model": validated_model,
                 "max_tokens": 1024,
                 "system": READONLY_SYSTEM_PROMPT,
                 "messages": [
@@ -554,7 +705,7 @@ pub fn build_provider_request(
                 ]
             });
             Ok((
-                cfg.endpoint.clone(),
+                validated_endpoint,
                 body,
                 Some(("x-api-key".to_string(), key.to_string())),
             ))
@@ -737,9 +888,9 @@ fn send_json_post_via_stdin(
 
     #[cfg(target_os = "windows")]
     {
-        use std::io::Write;
         use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
+        use std::time::Duration;
 
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let ps = r#"
@@ -751,21 +902,16 @@ if ($req.anthropic_version) { $headers['anthropic-version'] = $req.anthropic_ver
 $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $req.url -Headers $headers -Body $req.body -TimeoutSec 30
 [Console]::Out.Write($resp.Content)
 "#;
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to launch HTTP client: {}", e))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&stdin_bytes);
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("HTTP request failed: {}", e))?;
+        let ps_exe =
+            crate::platform::resolve_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = Command::new(ps_exe);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW);
+        let output = crate::platform::run_command_with_stdin_timeout(
+            &mut cmd,
+            &stdin_bytes,
+            Duration::from_secs(35),
+        )?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(format!("LLM request failed: {}", err.trim()));
@@ -775,44 +921,35 @@ $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $req.url -Headers $
 
     #[cfg(not(target_os = "windows"))]
     {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
+        use std::time::Duration;
 
+        let escape_curl = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let mut curl_cfg = format!(
             "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nmax-time = 30\n",
-            url.replace('"', "\\\"")
+            escape_curl(url)
         );
         if let Some((k, v)) = auth_header {
             curl_cfg.push_str(&format!(
                 "header = \"{}: {}\"\n",
-                k.replace('"', ""),
-                v.replace('"', "\\\"")
+                k.replace(['"', '\\'], ""),
+                escape_curl(&v)
             ));
         }
         if matches!(provider, LlmProvider::Claude) {
             curl_cfg.push_str("header = \"anthropic-version: 2023-06-01\"\n");
         }
         let body_str = serde_json::to_string(body).map_err(|e| e.to_string())?;
-        curl_cfg.push_str(&format!(
-            "data-raw = \"{}\"\n",
-            body_str.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
+        curl_cfg.push_str(&format!("data-raw = \"{}\"\n", escape_curl(&body_str)));
         let _ = stdin_bytes;
 
-        let mut child = Command::new("curl")
-            .args(["-sS", "--fail-with-body", "-K", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to launch curl: {}", e))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(curl_cfg.as_bytes());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("curl request failed: {}", e))?;
+        let mut cmd = Command::new("curl");
+        cmd.args(["-sS", "--fail-with-body", "-K", "-"]);
+        let output = crate::platform::run_command_with_stdin_timeout(
+            &mut cmd,
+            curl_cfg.as_bytes(),
+            Duration::from_secs(35),
+        )?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(format!("LLM request failed: {}", err.trim()));
@@ -992,6 +1129,83 @@ mod tests {
         assert!(store_api_key(&dir, "sk-valid\ninjected-line").is_err());
         assert!(store_api_key(&dir, "sk-valid\r\nX-Evil: 1").is_err());
         assert!(store_api_key(&dir, "sk-valid\0null").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sys10_endpoint_change_wipes_key_validates_model_hosts_and_utf8_mask() {
+        // Non-ASCII key must never panic in mask_key_hint
+        assert_eq!(mask_key_hint("🔑αβγδ"), Some("...αβγδ".to_string()));
+        assert_eq!(mask_key_hint("🔑αβ"), None);
+
+        // Model name validation rejects path/query/fragment injection
+        assert!(validate_model_name("gemini-2.0-flash").is_ok());
+        assert!(validate_model_name("llama3.2:latest").is_ok());
+        assert!(validate_model_name("../../evil?x=1").is_err());
+        assert!(validate_model_name("model/with/slash").is_err());
+        assert!(validate_model_name("model#frag").is_err());
+        assert!(validate_model_name("model with space").is_err());
+
+        // Official host pinning for Claude/Gemini and private/metadata IP blocking
+        assert!(validate_endpoint_url(
+            "https://api.anthropic.com/v1/messages",
+            LlmProvider::Claude
+        )
+        .is_ok());
+        assert!(
+            validate_endpoint_url("https://evil.example/v1/messages", LlmProvider::Claude).is_err()
+        );
+        assert!(validate_endpoint_url(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            LlmProvider::Gemini
+        )
+        .is_ok());
+        assert!(
+            validate_endpoint_url("https://evil.example/v1beta/models", LlmProvider::Gemini)
+                .is_err()
+        );
+        assert!(validate_endpoint_url(
+            "https://169.254.169.254/latest/meta-data",
+            LlmProvider::OpenaiCompatible
+        )
+        .is_err());
+        assert!(validate_endpoint_url(
+            "https://10.0.0.1/v1/chat/completions",
+            LlmProvider::OpenaiCompatible
+        )
+        .is_err());
+
+        // Redirecting endpoint without re-entering api_key wipes the stored key
+        let dir = make_temp("wipe_on_redirect");
+        let saved = save_ai_config(
+            &dir,
+            &AiConfigUpdate {
+                enabled: true,
+                provider: LlmProvider::OpenaiCompatible,
+                endpoint: Some("https://api.openai.com/v1/chat/completions".to_string()),
+                model: Some("gpt-4o-mini".to_string()),
+                api_key: Some("sk-secret-key-4321".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(saved.has_api_key);
+
+        let redirected = save_ai_config(
+            &dir,
+            &AiConfigUpdate {
+                enabled: true,
+                provider: LlmProvider::OpenaiCompatible,
+                endpoint: Some(
+                    "https://api.other-provider.example/v1/chat/completions".to_string(),
+                ),
+                model: Some("gpt-4o-mini".to_string()),
+                api_key: None,
+            },
+        )
+        .unwrap();
+        assert!(!key_path(&dir).exists());
+        assert_eq!(redirected.key_hint, None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

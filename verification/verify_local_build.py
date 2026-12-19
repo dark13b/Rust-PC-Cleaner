@@ -82,8 +82,16 @@ def check_http(exe: Path, version: str, data: Path, env, assets: Path | None):
         require(status.get("status") == "ok", "Unhealthy ATLAS process")
         require(status.get("version", version) == version, "Unexpected server version")
         page, headers = api(addr, "/")
-        require(b'content="__ATLAS_TOKEN__"' not in page and b'name="atlas-token"' in page,
-                "Missing dashboard session token")
+        # The launcher exchanges a single-use fragment for a session cookie. A new
+        # unauthenticated connection must receive only an empty token placeholder.
+        require(re.findall(rb'<meta name="atlas-token" content="([^"]*)"', page) == [b""],
+                "Anonymous dashboard must have exactly one empty session token")
+        guest = http.client.HTTPConnection(*addr, timeout=4)
+        try:
+            guest.request("GET", "/api/overview")
+            require(guest.getresponse().status == 401, "Anonymous overview must require authentication")
+        finally:
+            guest.close()
         require("content-security-policy" in headers, "No dashboard CSP")
         paths = set(re.findall(r'(?:href|src)="(/assets/[\w.-]+\.(?:js|css))"', page.decode("utf-8")))
         require({Path(path).suffix for path in paths} == {".js", ".css"}, "No embedded JS or CSS entry")
@@ -96,7 +104,7 @@ def check_http(exe: Path, version: str, data: Path, env, assets: Path | None):
             require(payload and "text/html" not in meta.get("Content-Type", ""), f"Not an asset: {path}")
             if assets:
                 require(payload == (assets / path.lstrip("/")).read_bytes(), f"Content mismatch: {path}")
-        print(f"Loopback startup, health, CSP and {len(paths)} embedded assets passed.")
+        print(f"Loopback startup, health, guest access checks, CSP and {len(paths)} embedded assets passed.")
     finally:
         if proc.poll() is None:
             proc.terminate()  # Only this script's private rehearsal process.

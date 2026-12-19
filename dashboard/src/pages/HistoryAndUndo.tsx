@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,6 +12,7 @@ import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import { fmtTime } from '../types';
 import { Badge, BentoCard } from '../components/UiPrimitives';
+import { RecoveryCenterPanel } from '../components/Phase3ActionPanels';
 
 export interface HistoryItemView {
   item_id: string;
@@ -86,12 +87,14 @@ function fileBaseName(path: string): string {
 
 /* ==================== COMMAND CENTER UNDO LAST CLEANUP BAR ==================== */
 interface UndoLastCleanupBarProps {
+  refreshKey?: number;
   onNavigateHistory: () => void;
   onRestored: () => void;
   onToast?: (msg: string) => void;
 }
 
 export function UndoLastCleanupBar({
+  refreshKey = 0,
   onNavigateHistory,
   onRestored,
   onToast,
@@ -99,30 +102,36 @@ export function UndoLastCleanupBar({
   const { t } = useI18n();
   const [history, setHistory] = useState<HistoryResponse | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const restoringRef = useRef(false);
   const [feedback, setFeedback] = useState<{
     tone: 'ok' | 'warn' | 'err';
     message: string;
     renamed?: RestoreItemResult[];
   } | null>(null);
 
-  const loadLatest = useCallback(async () => {
+  const loadLatest = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await apiFetch('/api/history?limit=1');
-      if (!res.ok) return;
+      const res = await apiFetch('/api/history?limit=1', { signal });
+      if (!res.ok || signal?.aborted) return;
       const data: HistoryResponse = await res.json();
-      setHistory(data);
+      if (!signal?.aborted) {
+        setHistory(data);
+      }
     } catch {
       // Degrade quietly on Command Center if history is unavailable
     }
   }, []);
 
   useEffect(() => {
-    loadLatest();
-  }, [loadLatest]);
+    const controller = new AbortController();
+    void loadLatest(controller.signal);
+    return () => controller.abort();
+  }, [loadLatest, refreshKey]);
 
   const handleUndoLast = async () => {
     const sid = history?.last_restorable_session_id;
-    if (!sid || restoring) return;
+    if (!sid || restoring || restoringRef.current) return;
+    restoringRef.current = true;
     setRestoring(true);
     setFeedback(null);
     try {
@@ -138,7 +147,7 @@ export function UndoLastCleanupBar({
         onToast?.(msg);
       } else {
         const summary = data as RestoreSummary;
-        const renamed = summary.results.filter((r) => r.ok && r.renamed_on_conflict);
+        const renamed = (summary.results || []).filter((r) => r.ok && r.renamed_on_conflict);
         const msg =
           summary.failed_count > 0
             ? t('undo.resultPartial', {
@@ -164,12 +173,16 @@ export function UndoLastCleanupBar({
       setFeedback({ tone: 'err', message: msg });
       onToast?.(msg);
     } finally {
+      restoringRef.current = false;
       setRestoring(false);
     }
   };
 
   const hasRestorable =
     !!history?.last_restorable_session_id && history.last_restorable_item_count > 0;
+  const latestSession = (history?.sessions || []).find(
+    (s) => s.session_id === history?.last_restorable_session_id
+  ) ?? history?.sessions?.[0];
 
   if (!hasRestorable && !feedback) {
     return null;
@@ -194,6 +207,12 @@ export function UndoLastCleanupBar({
                   count: history!.last_restorable_item_count,
                   size: formatBytes(history!.last_restorable_bytes),
                 })}
+                {history?.last_restorable_session_id && (
+                  <span className="ms-1.5 font-mono text-[10px] text-slate-500" dir="ltr">
+                    ({history.last_restorable_session_id}
+                    {latestSession?.ended_at ? ` · ${fmtTime(latestSession.ended_at)}` : ''})
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -262,6 +281,7 @@ interface HistoryAndUndoPageProps {
 
 export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPageProps) {
   const { t } = useI18n();
+  const [subTab, setSubTab] = useState<'history' | 'recovery'>('history');
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -357,6 +377,31 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
 
   return (
     <div className="space-y-5" aria-busy={loading || busyKey !== null}>
+      <div role="tablist" aria-label={t('p3.historyTabsAria')} className="flex flex-wrap items-center gap-2 min-w-0">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'history'}
+          onClick={() => setSubTab('history')}
+          className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${subTab === 'history' ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
+        >
+          {t('undo.title')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'recovery'}
+          onClick={() => setSubTab('recovery')}
+          className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${subTab === 'recovery' ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
+        >
+          {t('p3.recoveryTab')}
+        </button>
+      </div>
+
+      {subTab === 'recovery' ? (
+        <RecoveryCenterPanel onToast={onToast} />
+      ) : (
+      <>
       <BentoCard
         title={t('undo.title')}
         subtitle={t('undo.subtitle')}
@@ -576,7 +621,7 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {session.items.map((item) => {
+                      {(session.items || []).map((item) => {
                         const isItemBusy = busyKey === `item:${item.item_id}`;
                         const statusTone = item.already_restored
                           ? 'blue'
@@ -670,6 +715,8 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
           );
         })}
       </div>
+      </>
+      )}
     </div>
   );
 }

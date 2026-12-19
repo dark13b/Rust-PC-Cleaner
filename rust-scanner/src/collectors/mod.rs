@@ -22,12 +22,13 @@ fn round_dp(v: f64, dp: i32) -> f64 {
     (v * f).round() / f
 }
 
-fn run_cmd_quiet(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+fn run_cmd_quiet(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let out = crate::project_guard::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(10),
+    )?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

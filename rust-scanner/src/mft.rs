@@ -4,9 +4,35 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static MFT_HELPER_PIPE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn mft_helper_pipe_slot() -> &'static RwLock<Option<String>> {
+    MFT_HELPER_PIPE.get_or_init(|| RwLock::new(None))
+}
+
+/// Configures an optional elevated read-only MFT/USN Named Pipe helper (#93).
+pub fn set_mft_helper_pipe(pipe: Option<String>) {
+    if let Ok(mut slot) = mft_helper_pipe_slot().write() {
+        *slot = pipe;
+    }
+}
+
+/// Returns the currently configured MFT/USN helper Named Pipe, if any.
+pub fn get_mft_helper_pipe() -> Option<String> {
+    mft_helper_pipe_slot().read().ok().and_then(|s| s.clone())
+}
+
+fn active_helper_pipe_if_unprivileged() -> Option<String> {
+    if is_elevated() {
+        return None;
+    }
+    get_mft_helper_pipe()
+}
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
+    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
     ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
     GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -199,6 +225,22 @@ pub fn is_elevated() -> bool {
 
 /// Queries volume serial number and filesystem name via `GetVolumeInformationW`.
 pub fn query_volume_info(drive: &str) -> Result<VolumeInfo, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::QueryVolume {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::Volume { volume } => Ok(volume.into()),
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    query_volume_info_local(drive)
+}
+
+pub(crate) fn query_volume_info_local(drive: &str) -> Result<VolumeInfo, MftError> {
     let letter = normalize_drive_letter(drive)?;
     let root_path = format!("{}:\\", letter);
     let wide_root = to_wide(OsStr::new(&root_path));
@@ -330,6 +372,24 @@ fn query_usn_journal_handle(handle: HANDLE) -> Result<UsnJournalInfo, MftError> 
 
 /// Queries the active USN journal metadata for a local NTFS drive.
 pub fn query_usn_journal(drive: &str) -> Result<UsnJournalInfo, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::QueryUsnJournal {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::UsnJournal { journal } => {
+                Ok(journal.into())
+            }
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    query_usn_journal_local(drive)
+}
+
+pub(crate) fn query_usn_journal_local(drive: &str) -> Result<UsnJournalInfo, MftError> {
     let vol = query_volume_info(drive)?;
     if !vol.is_ntfs {
         return Err(MftError::NotNtfs(vol.fs_name));
@@ -415,7 +475,7 @@ pub fn reconstruct_paths(root_path: &str, records: &[MftRawRecord]) -> HashMap<u
         let mut cur = rec.frn;
         let mut base_path: Option<String> = None;
 
-        for _ in 0..256 {
+        for _ in 0..1024 {
             if let Some(p) = resolved.get(&cur) {
                 base_path = Some(p.clone());
                 break;
@@ -451,28 +511,73 @@ pub fn reconstruct_paths(root_path: &str, records: &[MftRawRecord]) -> HashMap<u
     resolved
 }
 
+fn long_path_for_win32(path: &Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if s.len() >= 248 && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\") {
+        if let Some(unc) = s.strip_prefix(r"\\") {
+            std::path::PathBuf::from(format!(r"\\?\UNC\{}", unc))
+        } else {
+            std::path::PathBuf::from(format!(r"\\?\{}", s))
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Combines `GetCompressedFileSizeW` `(low, high)` with `GetLastError()` disambiguation
+/// so a valid file whose low 32-bit size is `u32::MAX` (e.g. `0xFFFF_FFFF` or `0x1_FFFF_FFFF`)
+/// is not misclassified as an error.
+pub(crate) fn combine_allocated_size(low: u32, high: u32, last_err: u32, logical_sz: u64) -> u64 {
+    if low == INVALID_FILE_SIZE && last_err != 0 {
+        return logical_sz;
+    }
+    let comp = ((high as u64) << 32) | (low as u64);
+    if comp == 0 && logical_sz > 0 {
+        // Sparse file with 0 allocated clusters
+        0
+    } else {
+        comp.min(logical_sz)
+    }
+}
+
 /// Resolves allocated size (via `GetCompressedFileSizeW`), mtime, and ctime for a file path.
-/// NEVER opens cloud placeholders or reparse points.
+/// NEVER opens cloud placeholders or reparse points. Handles >260-char paths via `\\?\`.
 pub fn resolve_file_metadata(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::ResolveMetadata {
+            path: path.to_string_lossy().to_string(),
+            attrs,
+        };
+        if let Ok(crate::platform::mft_helper::MftHelperResponse::Metadata { meta }) =
+            crate::platform::mft_helper::call_mft_helper(&pipe, &req)
+        {
+            return meta;
+        }
+    }
+    resolve_file_metadata_local(path, attrs)
+}
+
+pub(crate) fn resolve_file_metadata_local(path: &Path, attrs: u32) -> Option<(u64, u64, u64)> {
     if is_cloud_placeholder(attrs) || is_reparse_point(attrs) {
         return None;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+    let long_p = long_path_for_win32(path);
+    let meta = fs::symlink_metadata(&long_p).ok()?;
     let logical_sz = meta.len();
     let alloc_sz = if logical_sz >= 65536 || (attrs & 0x800) != 0 || (attrs & 0x200) != 0 {
-        let wide = to_wide(path.as_os_str());
+        let wide = to_wide(long_p.as_os_str());
         let mut high: u32 = 0;
-        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-        if low == INVALID_FILE_SIZE {
-            logical_sz
-        } else {
-            let comp = ((high as u64) << 32) | (low as u64);
-            if comp == 0 && logical_sz > 0 {
-                0
+        let (low, last_err) = unsafe {
+            SetLastError(0);
+            let lo = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+            let err = if lo == INVALID_FILE_SIZE {
+                GetLastError()
             } else {
-                comp.min(logical_sz)
-            }
-        }
+                0
+            };
+            (lo, err)
+        };
+        combine_allocated_size(low, high, last_err, logical_sz)
     } else {
         logical_sz
     };
@@ -562,6 +667,36 @@ impl JournalMetadata {
 /// Requires elevation and a local NTFS volume; returns `MftError::NotElevated` or `MftError::NotNtfs`
 /// otherwise so callers can seamlessly fall back to the rayon directory walker.
 pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::EnumerateMft {
+            drive: drive.to_string(),
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::MftScan {
+                volume,
+                journal,
+                entries,
+                cloud_skipped,
+                reparse_skipped,
+                elapsed_ms,
+            } => Ok(MftScanResult {
+                volume: volume.into(),
+                journal: journal.into(),
+                entries: entries.into_iter().map(Into::into).collect(),
+                cloud_skipped,
+                reparse_skipped,
+                elapsed_ms,
+            }),
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    enumerate_mft_local(drive)
+}
+
+pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError> {
     let t0 = Instant::now();
     let volume = query_volume_info(drive)?;
     if !volume.is_ntfs {
@@ -694,6 +829,32 @@ pub fn read_usn_deltas(
     start_usn: i64,
     max_deltas: usize,
 ) -> Result<(Vec<UsnDelta>, i64), MftError> {
+    if let Some(pipe) = active_helper_pipe_if_unprivileged() {
+        let req = crate::platform::mft_helper::MftHelperRequest::ReadUsnDeltas {
+            drive: drive.to_string(),
+            journal_id,
+            start_usn,
+            max_deltas,
+        };
+        return match crate::platform::mft_helper::call_mft_helper(&pipe, &req)? {
+            crate::platform::mft_helper::MftHelperResponse::UsnDeltas { deltas, next_usn } => {
+                Ok((deltas.into_iter().map(Into::into).collect(), next_usn))
+            }
+            crate::platform::mft_helper::MftHelperResponse::Error { code, message } => Err(
+                crate::platform::mft_helper::mft_error_from_parts(&code, &message),
+            ),
+            _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
+        };
+    }
+    read_usn_deltas_local(drive, journal_id, start_usn, max_deltas)
+}
+
+pub(crate) fn read_usn_deltas_local(
+    drive: &str,
+    journal_id: u64,
+    start_usn: i64,
+    max_deltas: usize,
+) -> Result<(Vec<UsnDelta>, i64), MftError> {
     let volume = query_volume_info(drive)?;
     if !volume.is_ntfs {
         return Err(MftError::NotNtfs(volume.fs_name));
@@ -758,12 +919,19 @@ pub fn read_usn_deltas(
             )));
         }
         let n = bytes_returned as usize;
-        if n < 8 {
+        if n < 8 || n > buf.len() {
             return Err(MftError::JournalMalformed);
         }
         let next_usn = i64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
+        if n == 8 {
+            if next_usn < cursor_usn {
+                return Err(MftError::JournalMalformed);
+            }
+            cursor_usn = next_usn;
+            break;
+        }
         let parsed = parse_usn_batch(&buf[..n], 8)?;
         if next_usn <= cursor_usn
             || parsed
@@ -968,5 +1136,28 @@ mod tests {
         assert_eq!(normalize_drive_letter("D:\\").unwrap(), 'D');
         assert_eq!(normalize_drive_letter(r"\\?\e:\").unwrap(), 'E');
         assert!(normalize_drive_letter("123").is_err());
+    }
+
+    #[test]
+    fn combine_allocated_size_disambiguates_u32_max_from_win32_errors() {
+        // Valid 8 GiB - 1 file: low == u32::MAX, high == 1, GetLastError() == 0
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 1, 0, 10_000_000_000),
+            0x0000_0001_FFFF_FFFFu64
+        );
+        // Valid 4 GiB - 1 file: low == u32::MAX, high == 0, GetLastError() == 0
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 0, 0, 5_000_000_000),
+            u32::MAX as u64
+        );
+        // Real Win32 error (e.g. ERROR_ACCESS_DENIED = 5) -> fallback to logical size
+        assert_eq!(
+            combine_allocated_size(u32::MAX, 0, 5, 5_000_000_000),
+            5_000_000_000
+        );
+        // Sparse file with 0 allocated clusters
+        assert_eq!(combine_allocated_size(0, 0, 0, 100_000), 0);
+        // Compressed file smaller than logical size
+        assert_eq!(combine_allocated_size(4096, 0, 0, 65_536), 4096);
     }
 }

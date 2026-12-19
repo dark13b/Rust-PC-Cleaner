@@ -1,9 +1,14 @@
+#[path = "game_compress.rs"]
+pub mod game_compress;
+
 use crate::action::query_volume_free_bytes;
 use crate::cleaners::{
-    age_days_from_unix_secs, bytes_to_mb, now_unix_secs, system_time_to_unix_secs,
-    unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
+    age_days_from_unix_secs, bytes_to_mb, decode_child_output, now_unix_secs,
+    system_time_to_unix_secs, unix_secs_to_rfc3339, CleanerItem, CleanerOptions, CleanerScanReport,
 };
 use crate::journal::{self, JournalRecord};
+use crate::paths::resolve_data_dir_path;
+use crate::platform::resolve_system32_exe;
 use crate::safety::{
     canonicalize_with_winapi, check_path_syntactic, extract_volume_root, normalize_path_lower,
     BlockReason,
@@ -16,6 +21,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
 use windows::Win32::Storage::FileSystem::{
@@ -25,7 +31,9 @@ use windows::Win32::Storage::FileSystem::{
 
 const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
-const COMPACT_BATCH_SIZE: usize = 48;
+const COMPACT_MAX_CMDLINE_CHARS: usize = 24_000;
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
+const SKIPPED_VIRTUAL_DISK_EXTS: &[&str] = &["vhdx", "avhdx", "vhd", "vmdk", "vdi"];
 
 pub const DEFAULT_COMPRESS_MIN_AGE_DAYS: u64 = 90;
 const DRIVE_FIXED: u32 = 3;
@@ -255,17 +263,28 @@ struct FolderCompressionStats {
     estimated_saved_bytes: u64,
     newest_mtime: Option<u64>,
     skipped_cloud_placeholders: usize,
+    skipped_virtual_disks: usize,
+    skipped_reparse_points: usize,
     compressible_files: Vec<PathBuf>,
 }
 
-/// Walks a directory (without crossing reparse points or hydrating cloud placeholders)
-/// to measure compression stats and optionally collect eligible non-placeholder files.
+fn is_virtual_disk_file(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|ext| SKIPPED_VIRTUAL_DISK_EXTS.contains(&ext.as_str()))
+}
+
+/// Walks a directory (without crossing reparse points, compressing virtual disks, or hydrating
+/// cloud placeholders) to measure compression stats and optionally collect eligible files.
 fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCompressionStats {
     let mut stack = vec![dir.to_path_buf()];
     let mut stats = FolderCompressionStats::default();
     let mut seen = 0usize;
 
     while let Some(cur) = stack.pop() {
+        if seen > MAX_COMPRESS_WALK_ENTRIES {
+            break;
+        }
         let Ok(rd) = fs::read_dir(&cur) else {
             continue;
         };
@@ -280,6 +299,7 @@ fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCo
             };
             let attrs = meta.file_attributes();
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                stats.skipped_reparse_points += 1;
                 continue;
             }
             if is_cloud_placeholder_attr(attrs) {
@@ -288,6 +308,10 @@ fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCo
             }
             if meta.is_dir() {
                 stack.push(p);
+                continue;
+            }
+            if is_virtual_disk_file(&p) {
+                stats.skipped_virtual_disks += 1;
                 continue;
             }
             if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
@@ -378,40 +402,94 @@ pub fn preview_compress(
     })
 }
 
-/// Runs `compact.exe` either on the whole directory (when no cloud placeholders exist)
-/// or on explicit non-placeholder file batches (so OneDrive/iCloud placeholders are never hydrated).
-fn run_compact_compress(
+/// Partitions file paths into batches whose combined Windows command-line length stays
+/// strictly below `COMPACT_MAX_CMDLINE_CHARS` (well under Win32's 32,767-char limit — SYS-07).
+fn batch_paths_by_cmdline_budget(files: &[PathBuf], budget_chars: usize) -> Vec<&[PathBuf]> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut used = 0usize;
+    for (idx, path) in files.iter().enumerate() {
+        let len = path.as_os_str().encode_wide().count() + 3; // quotes + space
+        if idx > start && used.saturating_add(len) > budget_chars {
+            batches.push(&files[start..idx]);
+            start = idx;
+            used = len;
+        } else {
+            used = used.saturating_add(len);
+        }
+    }
+    if start < files.len() {
+        batches.push(&files[start..]);
+    }
+    batches
+}
+
+enum CompactRunOutcome {
+    NoOp,
+    Output(std::process::Output),
+}
+
+/// Runs `compact.exe` either on the whole directory (when no cloud placeholders, virtual disks,
+/// or nested reparse points exist) or on explicit safe file batches bounded by cmdline length.
+fn run_compact_mode(
     canonical: &Path,
     stats: &FolderCompressionStats,
-) -> Result<std::process::Output, std::io::Error> {
-    if stats.skipped_cloud_placeholders == 0 {
+    compress: bool,
+) -> Result<CompactRunOutcome, std::io::Error> {
+    let compact_exe = resolve_system32_exe("compact.exe");
+    let requires_file_batching = stats.skipped_cloud_placeholders > 0
+        || stats.skipped_virtual_disks > 0
+        || stats.skipped_reparse_points > 0;
+
+    if !requires_file_batching {
         let s_arg = format!("/S:{}", canonical.to_string_lossy());
-        return Command::new("compact.exe")
-            .args(["/C", &s_arg, "/EXE:LZX", "/I", "/Q"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let mut cmd = Command::new(&compact_exe);
+        if compress {
+            cmd.args(["/C", &s_arg, "/EXE:LZX", "/I", "/Q"]);
+        } else {
+            cmd.args(["/U", &s_arg, "/I", "/Q"]);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = crate::project_guard::run_command_with_timeout(&mut cmd, COMPACT_TIMEOUT)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "compact.exe timed out or failed to spawn",
+                )
+            })?;
+        return Ok(CompactRunOutcome::Output(out));
     }
 
     if stats.compressible_files.is_empty() {
-        return Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        return Ok(CompactRunOutcome::NoOp);
     }
 
     let mut last_out = None;
-    for chunk in stats.compressible_files.chunks(COMPACT_BATCH_SIZE) {
-        let mut cmd = Command::new("compact.exe");
-        cmd.args(["/C", "/EXE:LZX", "/I", "/Q"])
-            .args(chunk)
-            .creation_flags(CREATE_NO_WINDOW);
-        let out = cmd.output()?;
+    for chunk in batch_paths_by_cmdline_budget(&stats.compressible_files, COMPACT_MAX_CMDLINE_CHARS)
+    {
+        let mut cmd = Command::new(&compact_exe);
+        if compress {
+            cmd.args(["/C", "/EXE:LZX", "/I", "/Q"]);
+        } else {
+            cmd.args(["/U", "/I", "/Q"]);
+        }
+        cmd.args(chunk).creation_flags(CREATE_NO_WINDOW);
+        let out = crate::project_guard::run_command_with_timeout(&mut cmd, COMPACT_TIMEOUT)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "compact.exe batch timed out or failed to spawn",
+                )
+            })?;
         if !out.status.success() {
-            return Ok(out);
+            return Ok(CompactRunOutcome::Output(out));
         }
         last_out = Some(out);
     }
-    Ok(last_out.expect("non-empty compressible_files"))
+    Ok(match last_out {
+        Some(o) => CompactRunOutcome::Output(o),
+        None => CompactRunOutcome::NoOp,
+    })
 }
 
 /// Executes `compact.exe /C /S:<path> /EXE:LZX /I /Q` after re-validating safety & NTFS,
@@ -430,10 +508,26 @@ pub fn execute_compress(
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
-    let out = run_compact_compress(&canonical, &before_stats);
+    let out = run_compact_mode(&canonical, &before_stats, true);
 
     match out {
-        Ok(o) if o.status.success() => {
+        Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
+            ok: true,
+            session_id,
+            path: canonical.to_string_lossy().to_string(),
+            command: cmd_preview,
+            allocated_before_bytes: allocated_before,
+            allocated_after_bytes: allocated_before,
+            measured_saved_bytes: 0,
+            measured_saved_mb: 0.0,
+            volume_free_delta_bytes: 0,
+            skipped_cloud_placeholders: skipped_cloud,
+            message: format!(
+                "No eligible local non-virtual-disk files to compress (skipped {} cloud placeholder(s), {} virtual disk(s))",
+                skipped_cloud, before_stats.skipped_virtual_disks
+            ),
+        }),
+        Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
             let after_stats = measure_folder_compression_stats(&canonical, false);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
@@ -484,14 +578,14 @@ pub fn execute_compress(
                 ),
             })
         }
-        Ok(o) => {
+        Ok(CompactRunOutcome::Output(o)) => {
             let code = o.status.code().unwrap_or(-1);
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stderr = decode_child_output(&o.stderr).trim().to_string();
             let err_msg = format!(
                 "compact.exe exited with code {}: {}",
                 code,
                 if stderr.is_empty() {
-                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                    decode_child_output(&o.stdout).trim().to_string()
                 } else {
                     stderr
                 }
@@ -545,19 +639,32 @@ pub fn undo_compress(
     let session_id = journal::new_session_id();
     let cmd_preview = format_decompress_command(&canonical);
 
-    let before_stats = measure_folder_compression_stats(&canonical, false);
+    let before_stats = measure_folder_compression_stats(&canonical, true);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
-    let s_arg = format!("/S:{}", canonical.to_string_lossy());
-    let out = Command::new("compact.exe")
-        .args(["/U", &s_arg, "/I", "/Q"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    // Mirror cloud-placeholder / virtual-disk / reparse-point safety on decompress too (SYS-07)
+    let out = run_compact_mode(&canonical, &before_stats, false);
 
     match out {
-        Ok(o) if o.status.success() => {
+        Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
+            ok: true,
+            session_id,
+            path: canonical.to_string_lossy().to_string(),
+            command: cmd_preview,
+            allocated_before_bytes: allocated_before,
+            allocated_after_bytes: allocated_before,
+            measured_saved_bytes: 0,
+            measured_saved_mb: 0.0,
+            volume_free_delta_bytes: 0,
+            skipped_cloud_placeholders: skipped_cloud,
+            message: format!(
+                "No local non-placeholder files required decompression (skipped {} cloud placeholder(s))",
+                skipped_cloud
+            ),
+        }),
+        Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
             let after_stats = measure_folder_compression_stats(&canonical, false);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
@@ -596,10 +703,15 @@ pub fn undo_compress(
                 message: "Decompressed folder via compact.exe /U successfully".to_string(),
             })
         }
-        Ok(o) => {
+        Ok(CompactRunOutcome::Output(o)) => {
             let code = o.status.code().unwrap_or(-1);
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let err_msg = format!("compact.exe /U exited with code {}: {}", code, stderr);
+            let stderr = decode_child_output(&o.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                decode_child_output(&o.stdout).trim().to_string()
+            } else {
+                stderr
+            };
+            let err_msg = format!("compact.exe /U exited with code {}: {}", code, detail);
             if let Some(dir) = data_dir {
                 let _ = journal::append_record(
                     dir,
@@ -679,8 +791,9 @@ pub fn scan_cold_folders(opts: &CleanerOptions) -> CleanerScanReport {
             }
         }
 
+        let effective_data_dir = resolve_data_dir_path(false);
         for (cand, subcat) in candidates {
-            match preview_compress(&cand, min_age_days, None) {
+            match preview_compress(&cand, min_age_days, Some(&effective_data_dir)) {
                 Ok(prev) => {
                     if !prev.eligible_by_age || prev.estimated_saved_bytes == 0 {
                         continue;
@@ -760,6 +873,16 @@ mod tests {
         // Normal file: low < u32::MAX -> combines high and low
         let normal = combine_compressed_file_size(4096, 2, 0, 1);
         assert_eq!(normal, (2u64 << 32) | 4096);
+    }
+
+    #[test]
+    fn compress_skips_all_five_virtual_disk_extensions() {
+        for ext in ["vhdx", "avhdx", "vhd", "vmdk", "vdi", "VDI"] {
+            assert!(is_virtual_disk_file(Path::new(&format!(
+                "C:\\vm\\disk.{ext}"
+            ))));
+        }
+        assert!(!is_virtual_disk_file(Path::new(r"C:\vm\notes.txt")));
     }
 
     #[test]

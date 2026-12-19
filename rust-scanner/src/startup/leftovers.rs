@@ -8,7 +8,9 @@ use crate::safety::{check_deletable_with_context, SafetyContext};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 // ============================================================================
 // Leftover scanner (Temp-dir testable + check_deletable)
 // ============================================================================
@@ -32,6 +34,12 @@ fn extract_significant_tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn count_alpha_words(s: &str) -> usize {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 2 && tok.chars().any(|c| c.is_ascii_alphabetic()))
+        .count()
+}
+
 fn dir_name_matches_app(dir_name: &str, app_name: &str) -> bool {
     let dir_norm = normalize_identifier(dir_name);
     let app_norm = normalize_identifier(app_name);
@@ -45,11 +53,11 @@ fn dir_name_matches_app(dir_name: &str, app_name: &str) -> bool {
     if dir_norm == app_norm {
         return true;
     }
-    // Check if the full app name (normalized, >= 6 chars) is contained in dir_name or vice versa
+    // Only allow forward containment (full app name >= 6 chars contained inside dir_name, e.g.
+    // "AcmeWidget" matching "AcmeWidget-Cache"). NEVER allow reverse containment
+    // (`app_norm.contains(&dir_norm)`), which falsely matches multi-app vendor folders like
+    // `%APPDATA%\Mozilla` when uninstalling "Mozilla Thunderbird" (SYS-02).
     if app_norm.len() >= 6 && dir_norm.contains(&app_norm) {
-        return true;
-    }
-    if dir_norm.len() >= 6 && app_norm.contains(&dir_norm) {
         return true;
     }
     // Check significant multi-token match
@@ -58,8 +66,13 @@ fn dir_name_matches_app(dir_name: &str, app_name: &str) -> bool {
     if app_tokens.is_empty() || dir_tokens.is_empty() {
         return false;
     }
-    // Single-token app name must match an exact significant token in dir_name
+    // Single-token fallback is ONLY allowed when the original app name itself was a single
+    // non-numeric word (prevents "Microsoft Visual Studio 2022" -> ["visual"] from matching
+    // unrelated apps — SYS-02).
     if app_tokens.len() == 1 {
+        if count_alpha_words(app_name) > 1 {
+            return false;
+        }
         let tok = &app_tokens[0];
         return tok.len() >= 5 && dir_tokens.iter().any(|dt| dt == tok);
     }
@@ -69,6 +82,12 @@ fn dir_name_matches_app(dir_name: &str, app_name: &str) -> bool {
         .filter(|at| dir_tokens.iter().any(|dt| dt == *at))
         .count();
     matches >= 2
+}
+
+fn is_non_reparse_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        .unwrap_or(false)
 }
 
 fn dir_name_matches_publisher(dir_name: &str, publisher: &str) -> bool {
@@ -91,6 +110,9 @@ fn measure_path_size_and_count(path: &Path) -> (u64, usize) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
+    if crate::platform::is_reparse_or_symlink(&meta) {
+        return (0, 0);
+    }
     if meta.is_file() {
         return (meta.len(), 1);
     }
@@ -111,9 +133,12 @@ fn measure_path_size_and_count(path: &Path) -> (u64, usize) {
             }
             let p = entry.path();
             if let Ok(m) = fs::symlink_metadata(&p) {
+                if crate::platform::is_reparse_or_symlink(&m) {
+                    continue;
+                }
                 if m.is_file() {
                     total_bytes = total_bytes.saturating_add(m.len());
-                } else if m.is_dir() && !m.file_type().is_symlink() {
+                } else if m.is_dir() {
                     stack.push(p);
                 }
             }
@@ -141,23 +166,40 @@ pub fn scan_leftover_dirs_in_roots(
         };
         for entry in rd.flatten() {
             let p = entry.path();
+            let Ok(entry_meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
 
             let mut candidates: Vec<PathBuf> = Vec::new();
-            if dir_name_matches_app(&name, app_name) {
-                candidates.push(p.clone());
-            } else if let Some(pub_str) = publisher {
-                if p.is_dir() && dir_name_matches_publisher(&name, pub_str) {
-                    // Check children inside the publisher folder (never flag the whole publisher folder!)
-                    if let Ok(sub_rd) = fs::read_dir(&p) {
-                        for sub_entry in sub_rd.flatten() {
-                            let sub_name = sub_entry.file_name().to_string_lossy().to_string();
-                            if dir_name_matches_app(&sub_name, app_name) {
-                                candidates.push(sub_entry.path());
-                            }
+            let matches_pub = publisher
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|pub_str| dir_name_matches_publisher(&name, pub_str));
+
+            // Never flag a publisher parent folder directly — only descend into it to check
+            // child folders matching the uninstalled app (SYS-02).
+            if matches_pub && entry_meta.is_dir() {
+                if let Ok(sub_rd) = fs::read_dir(&p) {
+                    for sub_entry in sub_rd.flatten() {
+                        let sub_path = sub_entry.path();
+                        let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                            continue;
+                        };
+                        if (sub_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            continue;
+                        }
+                        let sub_name = sub_entry.file_name().to_string_lossy().to_string();
+                        if dir_name_matches_app(&sub_name, app_name) {
+                            candidates.push(sub_path);
                         }
                     }
                 }
+            } else if dir_name_matches_app(&name, app_name) {
+                candidates.push(p.clone());
             }
 
             for cand in candidates {
@@ -165,7 +207,7 @@ pub fn scan_leftover_dirs_in_roots(
                 if !seen.insert(key) {
                     continue;
                 }
-                let is_dir = cand.is_dir();
+                let is_dir = is_non_reparse_dir(&cand);
                 let (size_bytes, file_count) = measure_path_size_and_count(&cand);
                 let (deletable, block_reason) =
                     match check_deletable_with_context(&cand, safety_ctx) {

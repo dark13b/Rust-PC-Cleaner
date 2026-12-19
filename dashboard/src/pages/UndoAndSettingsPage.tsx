@@ -20,6 +20,7 @@ export function UndoAndSettingsPage({
   scanStatus,
   settings,
   onSaveSettings,
+  onSettingsImported,
   onUnignoreDuplicate,
   onRestored,
   onToast,
@@ -56,6 +57,7 @@ export function UndoAndSettingsPage({
             scanStatus={scanStatus}
             settings={settings}
             onSaveSettings={onSaveSettings}
+            onSettingsImported={onSettingsImported}
             onUnignoreDuplicate={onUnignoreDuplicate}
             onToast={onToast}
           />

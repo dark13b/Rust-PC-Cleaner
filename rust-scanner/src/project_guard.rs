@@ -63,6 +63,9 @@ pub const MAX_PROJECT_SCAN_DURATION: Duration = Duration::from_secs(5);
 pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Unambiguous build-artifact directory names (matched case-insensitively on Windows).
+/// Note: `.gradle` is intentionally NOT unconditional here because `%USERPROFILE%\.gradle`
+/// is the global Gradle cache home rather than a project build directory; `.gradle` is
+/// matched only when a sibling Gradle project file (`build.gradle*` / `settings.gradle*`) exists.
 const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -71,7 +74,6 @@ const PRIMARY_BUILD_ARTIFACT_DIRS: &[&str] = &[
     "build",
     ".venv",
     "__pycache__",
-    ".gradle",
     "intermediate",
     "deriveddatacache",
 ];
@@ -120,6 +122,7 @@ pub struct GuardBlockReason {
     pub code: &'static str,
     pub message_en: String,
     pub message_ar: String,
+    pub offending_path: Option<PathBuf>,
 }
 
 impl GuardBlockReason {
@@ -132,15 +135,25 @@ impl GuardBlockReason {
             code,
             message_en: message_en.into(),
             message_ar: message_ar.into(),
+            offending_path: None,
         }
+    }
+
+    pub fn with_offending_path(mut self, path: PathBuf) -> Self {
+        self.offending_path = Some(path);
+        self
     }
 
     /// Converts into `safety::BlockReason` carrying both English and Arabic human-readable text.
     pub fn to_block_reason(&self) -> BlockReason {
-        BlockReason::new(
+        let br = BlockReason::new(
             self.code,
             format!("{} | {}", self.message_en, self.message_ar),
-        )
+        );
+        match &self.offending_path {
+            Some(p) => br.with_offending_path(p.to_string_lossy().to_string()),
+            None => br,
+        }
     }
 }
 
@@ -172,13 +185,21 @@ pub fn check_path_guard(
     canonical_path: &Path,
     config: &ProjectGuardConfig,
 ) -> Result<(), GuardBlockReason> {
-    // 1. Always protect `.git` metadata itself or anything inside `.git/`.
-    if is_or_inside_git_dir(canonical_path) {
+    // 1. Always protect `.git` metadata itself, anything inside `.git/`, or a Git repo root itself.
+    if is_or_inside_git_dir(canonical_path)
+        || (canonical_path.is_dir() && canonical_path.join(".git").exists())
+    {
+        let off = if canonical_path.is_dir() && canonical_path.join(".git").exists() {
+            canonical_path.join(".git")
+        } else {
+            canonical_path.to_path_buf()
+        };
         return Err(GuardBlockReason::new(
             "git_metadata_protected",
             "Git repository metadata (.git) is protected and cannot be recycled",
             "بيانات مستودع Git (.git) محمية ولا يمكن نقلها إلى سلة المحذوفات",
-        ));
+        )
+        .with_offending_path(off));
     }
 
     // 2. Check whether this path is (or is inside) a build-artifact directory.
@@ -299,7 +320,18 @@ pub(crate) fn run_command_with_timeout(
 
 pub(crate) fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    // `--literal-pathspecs` prevents `[id]` / `[...slug]` (Next.js/SvelteKit/Astro routes) from
+    // being interpreted as glob character classes in `git status`. `git check-ignore` explicitly
+    // rejects `--literal-pathspecs` (exit 128) and already matches paths literally.
+    if args.first().copied() == Some("status") {
+        cmd.arg("--literal-pathspecs");
+    }
+    // Disable fsmonitor/ssh hooks on untrusted repos.
+    cmd.arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.sshCommand=false")
+        .arg("-C")
         .arg(repo_dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -426,13 +458,14 @@ fn check_git_worktree(
         return Ok(());
     }
 
-    // 1. Check `git status --porcelain --untracked-files=all -- <rel_path>`
+    // 1. Check `git status --porcelain --untracked-files=all --ignored=matching -- <rel_path>`
     let status_out = run_git_output(
         &repo_root,
         &[
             "status",
             "--porcelain",
             "--untracked-files=all",
+            "--ignored=matching",
             "--",
             &rel_path,
         ],
@@ -456,26 +489,45 @@ fn check_git_worktree(
     let status_text = String::from_utf8_lossy(&status_out.stdout);
     let mut has_uncommitted = false;
     let mut has_untracked = false;
+    let mut has_ignored = false;
+    let mut first_uncommitted: Option<PathBuf> = None;
+    let mut first_untracked: Option<PathBuf> = None;
+    let mut first_ignored: Option<PathBuf> = None;
     for line in status_text.lines() {
         if line.len() < 3 {
             continue;
         }
-        if line.starts_with("?? ") {
+        let resolved_rel = parse_porcelain_rel_path(line).map(|rel| repo_root.join(rel));
+        if line.starts_with("!! ") {
+            has_ignored = true;
+            if first_ignored.is_none() {
+                first_ignored = resolved_rel;
+            }
+        } else if line.starts_with("?? ") {
             has_untracked = true;
+            if first_untracked.is_none() {
+                first_untracked = resolved_rel;
+            }
         } else {
             has_uncommitted = true;
+            if first_uncommitted.is_none() {
+                first_uncommitted = resolved_rel;
+            }
         }
     }
 
     if has_uncommitted {
+        let off = first_uncommitted.unwrap_or_else(|| canonical_path.to_path_buf());
         return Err(GuardBlockReason::new(
             "git_uncommitted_changes",
             "Git working tree has uncommitted changes in this path — commit or stash before cleaning",
             "شجرة عمل Git تحتوي على تغييرات غير مُسجَّلة في هذا المسار — احفظها أو قم بعمل commit قبل التنظيف",
-        ));
+        )
+        .with_offending_path(off));
     }
 
     if has_untracked {
+        let off = first_untracked.unwrap_or_else(|| canonical_path.to_path_buf());
         let (en, ar) = if canonical_path.is_dir() {
             (
                 "Directory contains untracked, non-ignored files in a Git repository — commit, ignore, or move them first",
@@ -487,13 +539,38 @@ fn check_git_worktree(
                 "الملف غير متتبع وغير مستثنى في مستودع Git — قم بحفظه أو استثنائه أولاً",
             )
         };
-        return Err(GuardBlockReason::new("git_untracked_file", en, ar));
+        return Err(GuardBlockReason::new("git_untracked_file", en, ar).with_offending_path(off));
+    }
+
+    if has_ignored {
+        let off = first_ignored.unwrap_or_else(|| canonical_path.to_path_buf());
+        return Err(GuardBlockReason::new(
+            "git_ignored_user_file",
+            "Path contains gitignored non-build-artifact file(s) (e.g. .env, secrets, local DB) in a Git repository — back up or move them before cleaning",
+            "المسار يحتوي على ملفات مستثناة في Git ليست من ملفات البناء (مثل .env أو قواعد بيانات محلية) — انسخها أو انقلها قبل التنظيف",
+        )
+        .with_offending_path(off));
     }
 
     // 2. Check unpushed commits (`git rev-list --count @{u}..HEAD` > 0, or no upstream while commits exist)
     check_git_unpushed_commits(&repo_root)?;
 
     Ok(())
+}
+
+fn parse_porcelain_rel_path(line: &str) -> Option<&str> {
+    let raw = line.get(3..).unwrap_or("").trim();
+    let rel = raw
+        .rsplit_once(" -> ")
+        .map(|(_, d)| d)
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches('"');
+    if rel.is_empty() {
+        None
+    } else {
+        Some(rel)
+    }
 }
 
 fn check_git_unpushed_commits(repo_root: &Path) -> Result<(), GuardBlockReason> {
@@ -553,6 +630,43 @@ fn check_git_unpushed_commits(repo_root: &Path) -> Result<(), GuardBlockReason> 
                 ),
             ));
         }
+        return Ok(());
+    }
+
+    // Fail closed if `git rev-list --count HEAD` failed (e.g. corrupt refs, dubious ownership,
+    // permission error) UNLESS we can affirmatively prove this is an empty unborn repository
+    // with zero commits across all refs.
+    let all_out =
+        run_git_output(repo_root, &["rev-list", "--all", "--count"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify local Git commit history (fail-closed)",
+                "تعذر التحقق من سجل التزامات Git المحلية (إيقاف آمن)",
+            )
+        })?;
+    if !all_out.status.success() {
+        return Err(GuardBlockReason::new(
+            "git_status_unavailable",
+            "Git commit history check failed (fail-closed)",
+            "فشل فحص سجل التزامات Git (إيقاف آمن)",
+        ));
+    }
+    let total_commits: u64 = String::from_utf8_lossy(&all_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    if total_commits > 0 {
+        return Err(GuardBlockReason::new(
+            "git_unpushed_commits",
+            format!(
+                "Git repository has {} local commit(s) with no verifiable upstream (fail-closed)",
+                total_commits
+            ),
+            format!(
+                "مستودع Git يحتوي على {} التزام(ات) محلية بدون فرع بعيد موثق (إيقاف آمن)",
+                total_commits
+            ),
+        ));
     }
 
     Ok(())
@@ -578,6 +692,21 @@ fn is_unreal_project_root(dir: &Path) -> bool {
     false
 }
 
+/// Checks if `dir` is a Gradle project root (contains `build.gradle`, `build.gradle.kts`,
+/// `settings.gradle`, or `settings.gradle.kts`). Prevents `%USERPROFILE%\.gradle\caches`
+/// from being misclassified as a project build dir whose `project_root` is `%USERPROFILE%`.
+fn is_gradle_project_root(dir: &Path) -> bool {
+    const GRADLE_MARKERS: &[&str] = &[
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ];
+    GRADLE_MARKERS
+        .iter()
+        .any(|marker| dir.join(marker).is_file())
+}
+
 /// Returns true if `dir` is a recognized build-artifact directory given its parent project root.
 pub fn is_build_artifact_dir(dir: &Path) -> bool {
     let Some(name_os) = dir.file_name() else {
@@ -590,6 +719,9 @@ pub fn is_build_artifact_dir(dir: &Path) -> bool {
     let Some(parent) = dir.parent() else {
         return false;
     };
+    if name == ".gradle" && is_gradle_project_root(parent) {
+        return true;
+    }
     if UNITY_INTERMEDIATE_DIRS.contains(&name.as_str()) && is_unity_project_root(parent) {
         return true;
     }
@@ -660,8 +792,22 @@ pub fn check_project_age(
             ));
         }
 
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
+        let rd = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(_) if cur == project_root => {
+                return Err(GuardBlockReason::new(
+                    "project_age_scan_unreadable",
+                    format!(
+                        "Cannot read project root to verify source age for '{}' (fail-closed)",
+                        artifact_name
+                    ),
+                    format!(
+                        "تعذر قراءة مجلد المشروع للتحقق من عمر '{}' (إيقاف آمن)",
+                        artifact_name
+                    ),
+                ));
+            }
+            Err(_) => continue,
         };
 
         for entry_res in rd {
@@ -732,7 +878,8 @@ pub fn check_project_age(
                                 "مجلد البناء '{}' ينتمي لمشروع نشط (آخر تعديل لملف مصدر قبل {} يوم؛ يجب أن يكون أقدم من {} يومًا)",
                                 artifact_name, age_days, min_age_days
                             ),
-                        ));
+                        )
+                        .with_offending_path(child));
                     }
                 }
             }
@@ -783,6 +930,14 @@ fn canonical_or_normalized_lower(path: &Path) -> String {
 /// Validates that `wt_path` is a safe, absolute, non-flag-prefixed secondary worktree path
 /// explicitly reported by `git -C <repo> worktree list --porcelain`.
 pub fn validate_worktree_removal(repo: &str, wt_path: &str) -> Result<PathBuf, GuardBlockReason> {
+    validate_worktree_removal_with_data_dir(repo, wt_path, None)
+}
+
+pub fn validate_worktree_removal_with_data_dir(
+    repo: &str,
+    wt_path: &str,
+    data_dir: Option<&Path>,
+) -> Result<PathBuf, GuardBlockReason> {
     let repo_t = repo.trim();
     let wt_t = wt_path.trim();
 
@@ -851,23 +1006,148 @@ pub fn validate_worktree_removal(repo: &str, wt_path: &str) -> Result<PathBuf, G
     }
 
     // Target must match one of the secondary worktrees reported by `git worktree list --porcelain`.
-    for wt in listed.iter().skip(1) {
-        if canonical_or_normalized_lower(wt) == target_norm {
-            return Ok(wt.clone());
+    let matched_wt = listed
+        .iter()
+        .skip(1)
+        .find(|wt| canonical_or_normalized_lower(wt) == target_norm)
+        .cloned()
+        .ok_or_else(|| {
+            GuardBlockReason::new(
+                "worktree_not_listed",
+                "Worktree path is not reported by `git worktree list --porcelain` for this repository",
+                "مسار شجرة العمل غير مدرج في مخرجات `git worktree list --porcelain` لهذا المستودع",
+            )
+        })?;
+
+    // Reject if worktree root itself is a reparse point / junction.
+    let wt_meta = fs::symlink_metadata(&matched_wt).map_err(|e| {
+        GuardBlockReason::new(
+            "worktree_inaccessible",
+            format!("Cannot inspect secondary worktree: {}", e),
+            format!("تعذر فحص شجرة العمل الثانوية: {}", e),
+        )
+    })?;
+    if (wt_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(GuardBlockReason::new(
+            "reparse_point",
+            "Worktree path is a reparse point / junction and is blocked for safety",
+            "مسار شجرة العمل عبارة عن وصلة نظام (reparse point) وتم حظره للأمان",
+        ));
+    }
+
+    // Walk worktree tree to block protected assets (.rvt/.psd/.vhdx/.jks/.aider*), user exclusions,
+    // embedded junctions, and nested `.git` submodules before `git worktree remove` permanently deletes it.
+    let ctx = crate::safety::SafetyContext::for_data_dir(data_dir);
+    if let Err(reason) = crate::safety::verify_worktree_tree_safe(&matched_wt, &ctx) {
+        return Err(GuardBlockReason::new(
+            reason.code,
+            format!(
+                "Worktree contains protected or excluded content (permanent removal blocked): {}",
+                reason.message
+            ),
+            format!(
+                "شجرة العمل تحتوي على محتوى محمي أو مستثنى (تم حظر الإزالة الدائمة): {}",
+                reason.message
+            ),
+        ));
+    }
+
+    // Check for gitignored non-build-artifact files (e.g. .env, local DBs, secrets) that
+    // `git worktree remove` would permanently destroy without sending to Recycle Bin.
+    let ignored_out = run_git_output(
+        &matched_wt,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignored=matching",
+        ],
+    )
+    .ok_or_else(|| {
+        GuardBlockReason::new(
+            "git_status_unavailable",
+            "Could not verify gitignored files in worktree (fail-closed)",
+            "تعذر التحقق من الملفات المستثناة داخل شجرة العمل (إيقاف آمن)",
+        )
+    })?;
+    if !ignored_out.status.success() {
+        return Err(GuardBlockReason::new(
+            "git_status_unavailable",
+            "Failed to inspect gitignored files in worktree (fail-closed)",
+            "فشل فحص الملفات المستثناة داخل شجرة العمل (إيقاف آمن)",
+        ));
+    }
+    for line in String::from_utf8_lossy(&ignored_out.stdout).lines() {
+        if let Some(rel) = line.strip_prefix("!! ") {
+            let rel_clean = rel.trim().trim_matches('"').trim_end_matches('/');
+            let full = matched_wt.join(rel_clean.replace('/', "\\"));
+            if find_build_artifact_context(&full).is_none() {
+                return Err(GuardBlockReason::new(
+                    "worktree_has_ignored_files",
+                    format!(
+                        "Worktree contains gitignored user file '{}' that `git worktree remove` would permanently delete — move or back it up first",
+                        rel_clean
+                    ),
+                    format!(
+                        "شجرة العمل تحتوي على ملف مستثنى '{}' سيحذفه Git نهائيًا — انقله أو انسخه أولاً",
+                        rel_clean
+                    ),
+                ));
+            }
         }
     }
 
-    Err(GuardBlockReason::new(
-        "worktree_not_listed",
-        "Worktree path is not reported by `git worktree list --porcelain` for this repository",
-        "مسار شجرة العمل غير مدرج في مخرجات `git worktree list --porcelain` لهذا المستودع",
-    ))
+    // Protect detached-HEAD worktrees whose HEAD commit is not reachable from any branch/remote ref.
+    let sym =
+        run_git_output(&matched_wt, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify worktree HEAD state (fail-closed)",
+                "تعذر التحقق من حالة HEAD في شجرة العمل (إيقاف آمن)",
+            )
+        })?;
+    if !sym.status.success() {
+        let refs_out = run_git_output(
+            &matched_wt,
+            &[
+                "for-each-ref",
+                "--contains=HEAD",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+        .ok_or_else(|| {
+            GuardBlockReason::new(
+                "git_status_unavailable",
+                "Could not verify reachability of detached HEAD commits (fail-closed)",
+                "تعذر التحقق من وصول التزامات HEAD المنفصلة (إيقاف آمن)",
+            )
+        })?;
+        if !refs_out.status.success() || String::from_utf8_lossy(&refs_out.stdout).trim().is_empty()
+        {
+            return Err(GuardBlockReason::new(
+                "worktree_detached_unreferenced_commits",
+                "Detached-HEAD worktree has commits not reachable from any branch or remote — create a branch before removing",
+                "شجرة العمل في وضع detached HEAD وتحتوي على التزامات غير مرتبطة بأي فرع — أنشئ فرعًا قبل الإزالة",
+            ));
+        }
+    }
+
+    Ok(matched_wt)
 }
 
 /// Safely removes a secondary Git worktree via `git worktree remove` strictly WITHOUT `--force`,
 /// after validating against `git worktree list --porcelain`.
 pub fn remove_worktree_safely(repo: &str, wt_path: &str) -> Result<(), GuardBlockReason> {
-    let validated_wt = validate_worktree_removal(repo, wt_path)?;
+    remove_worktree_safely_with_data_dir(repo, wt_path, None)
+}
+
+pub fn remove_worktree_safely_with_data_dir(
+    repo: &str,
+    wt_path: &str,
+    data_dir: Option<&Path>,
+) -> Result<(), GuardBlockReason> {
+    let validated_wt = validate_worktree_removal_with_data_dir(repo, wt_path, data_dir)?;
     let validated_str = validated_wt.to_string_lossy().to_string();
 
     // Strictly NO `--force` / `-f` flag!
@@ -1343,6 +1623,9 @@ mod tests {
                 reason: "test".to_string(),
                 exists_live: true,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 risk: "moderate".to_string(),
                 category: "git".to_string(),
                 excluded_by_rule: false,
@@ -1359,6 +1642,9 @@ mod tests {
                 reason: "test".to_string(),
                 exists_live: true,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 risk: "moderate".to_string(),
                 category: "git".to_string(),
                 excluded_by_rule: false,
@@ -1424,5 +1710,190 @@ mod tests {
         assert_has_en_and_ar(&err.message);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn literal_pathspecs_protect_bracket_routes_and_gitignored_env_files() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let (base, _bare, repo) = init_pushed_repo("bracket_and_env");
+
+        // 1. Next.js / SvelteKit style `[id]` folder with uncommitted untracked code
+        let route_dir = repo.join("src").join("app").join("[id]");
+        fs::create_dir_all(&route_dir).unwrap();
+        let page = route_dir.join("page.tsx");
+        fs::write(&page, "export default function Page() { return null; }\n").unwrap();
+
+        let err_dir = check_path_for_safety(&route_dir, Some(&base), Some(14))
+            .expect_err("Uncommitted/untracked files inside `[id]` folder MUST be blocked");
+        assert_eq!(err_dir.code, "git_untracked_file");
+
+        let err_page = check_path_for_safety(&page, Some(&base), Some(14))
+            .expect_err("Untracked file inside `[id]` folder MUST be blocked");
+        assert_eq!(err_page.code, "git_untracked_file");
+
+        // 2. Gitignored non-build-artifact `.env` file in a clean pushed repo MUST be blocked
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=test@atlas.local",
+                "-c",
+                "user.name=ATLAS Test",
+                "commit",
+                "-m",
+                "ignore env",
+            ],
+        );
+        git(&repo, &["push"]);
+
+        let env_file = repo.join(".env");
+        fs::write(&env_file, "SECRET_KEY=supersecret\n").unwrap();
+        let err_env = check_path_for_safety(&env_file, Some(&base), Some(14))
+            .expect_err("Gitignored non-build-artifact `.env` MUST be blocked");
+        assert_eq!(err_env.code, "git_ignored_user_file");
+
+        // 3. Repo root itself must be blocked even when clean and pushed
+        let err_root = check_path_for_safety(&repo, Some(&base), Some(14))
+            .expect_err("Git repo root itself must be blocked");
+        assert_eq!(err_root.code, "git_metadata_protected");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_head_fails_closed_instead_of_allowing_deletion() {
+        let (base, _bare, repo) = init_pushed_repo("corrupt_head");
+        let tracked = repo.join("src").join("lib.rs");
+        // Remove remotes and corrupt HEAD ref so `git rev-list --count HEAD` fails non-zero
+        let _ = fs::remove_dir_all(repo.join(".git").join("refs").join("remotes"));
+        fs::write(
+            repo.join(".git").join("HEAD"),
+            "ref: refs/heads/missing_branch\n",
+        )
+        .unwrap();
+
+        let err = check_git_unpushed_commits(&repo)
+            .expect_err("Repo with local commits and broken/unborn HEAD must fail closed");
+        assert!(
+            matches!(err.code, "git_unpushed_commits" | "git_status_unavailable"),
+            "unexpected code: {}",
+            err.code
+        );
+        assert!(tracked.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_validation_blocks_gitignored_env_files() {
+        let (base, _bare, repo) = init_pushed_repo("wt_ignored_env");
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=test@atlas.local",
+                "-c",
+                "user.name=ATLAS Test",
+                "commit",
+                "-m",
+                "add gitignore",
+            ],
+        );
+        git(&repo, &["push"]);
+
+        let wt = base.join("wt-env");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feat/env", &wt.to_string_lossy()],
+        );
+        fs::write(wt.join(".env"), "API_TOKEN=keepme\n").unwrap();
+
+        let err = validate_worktree_removal(&repo.to_string_lossy(), &wt.to_string_lossy())
+            .expect_err("Worktree containing gitignored .env MUST be blocked");
+        assert_eq!(err.code, "worktree_has_ignored_files");
+
+        let _ = Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "worktree",
+                "remove",
+                "--force",
+                &wt.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_home_gradle_cache_is_not_treated_as_project_build_artifact() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas_gradle_guard_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let fake_home = base.join("fake_home");
+        let global_gradle_caches = fake_home.join(".gradle").join("caches");
+        fs::create_dir_all(&global_gradle_caches).unwrap();
+        // Simulate a fresh file in fake_home (like Desktop / Documents / NTUSER.DAT)
+        fs::write(fake_home.join("fresh_doc.txt"), b"recent user activity").unwrap();
+        fs::write(global_gradle_caches.join("artifact.bin"), b"cached jar").unwrap();
+
+        assert!(
+            !is_build_artifact_dir(&fake_home.join(".gradle")),
+            "Global ~/.gradle without sibling Gradle project file must NOT be treated as a build artifact dir"
+        );
+        assert!(
+            find_build_artifact_context(&global_gradle_caches).is_none(),
+            "~/.gradle/caches must NOT resolve project_root = %USERPROFILE%"
+        );
+        assert!(
+            check_path_guard(&global_gradle_caches, &ProjectGuardConfig::default()).is_ok(),
+            "~/.gradle/caches must not be blocked by project_too_fresh on %USERPROFILE%"
+        );
+
+        // Contrast: a real Gradle project containing build.gradle.kts MUST still be guarded!
+        let real_proj = base.join("my_gradle_app");
+        let proj_gradle = real_proj.join(".gradle");
+        fs::create_dir_all(&proj_gradle).unwrap();
+        fs::write(real_proj.join("build.gradle.kts"), b"plugins { java }").unwrap();
+        assert!(
+            is_build_artifact_dir(&proj_gradle),
+            "Project .gradle with sibling build.gradle.kts MUST be treated as build artifact dir"
+        );
+        let ctx = find_build_artifact_context(&proj_gradle)
+            .expect("project .gradle must produce BuildArtifactContext");
+        assert_eq!(ctx.project_root, real_proj);
+        let err = check_path_guard(&proj_gradle, &ProjectGuardConfig::default())
+            .expect_err("fresh Gradle project .gradle must be blocked by project_too_fresh");
+        assert_eq!(err.code, "project_too_fresh");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn porcelain_path_parser_handles_renames_empty_paths_and_utf8() {
+        assert_eq!(
+            parse_porcelain_rel_path("R  old.rs -> new.rs"),
+            Some("new.rs")
+        );
+        assert_eq!(
+            parse_porcelain_rel_path(r#"R  "old name.rs" -> "new name.rs""#),
+            Some("new name.rs")
+        );
+        assert_eq!(
+            parse_porcelain_rel_path("M  src/lib.rs"),
+            Some("src/lib.rs")
+        );
+        // 3-byte status-only line yields None so caller falls back fail-closed to canonical_path.
+        assert_eq!(parse_porcelain_rel_path("M  "), None);
+        // Multi-byte UTF-8 crossing byte index 3 must NOT panic.
+        assert_eq!(parse_porcelain_rel_path("é"), None);
+        assert_eq!(parse_porcelain_rel_path("M é"), None);
     }
 }

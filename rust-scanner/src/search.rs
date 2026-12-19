@@ -74,6 +74,7 @@ pub struct SearchQuery {
     drive: Option<String>,
     ext: Option<String>,
     size: Option<(Comparison, u64)>,
+    age: Option<(Comparison, u64, u64)>,
     modified: Option<(u64, u64)>,
     is_dir: Option<bool>,
 }
@@ -149,6 +150,11 @@ impl SearchQuery {
                 set(&mut self.ext, ext)
             }
             "size" => set(&mut self.size, parse_size(value)?),
+            "age" => {
+                let (op, secs) = parse_age(value)?;
+                let now_unix = now.timestamp().max(0) as u64;
+                set(&mut self.age, (op, now_unix, secs))
+            }
             "modified" => {
                 let date = if value.eq_ignore_ascii_case("today") {
                     local_date(now).ok_or_else(|| "Local date is unavailable.".to_string())?
@@ -200,6 +206,20 @@ impl SearchQuery {
                     Comparison::LessEqual => row.size_bytes <= bytes,
                 }
             })
+            && self.age.is_none_or(|(op, now_unix, secs)| {
+                if row.mtime == 0 || row.mtime > now_unix {
+                    return false;
+                }
+                let age_secs = now_unix - row.mtime;
+                match op {
+                    Comparison::Greater | Comparison::GreaterEqual => {
+                        row.mtime <= now_unix.saturating_sub(secs)
+                    }
+                    Comparison::Less => age_secs < secs,
+                    Comparison::LessEqual => age_secs <= secs,
+                    Comparison::Equal => age_secs / 86_400 == secs / 86_400,
+                }
+            })
             && self
                 .modified
                 .is_none_or(|(start, end)| row.mtime != 0 && (start..end).contains(&row.mtime))
@@ -247,6 +267,37 @@ fn tokens(input: &str) -> Result<Vec<(String, bool)>, String> {
         words.push((word, quoted));
     }
     Ok(words)
+}
+
+fn parse_age(input: &str) -> Result<(Comparison, u64), String> {
+    let (op, rest) = [
+        (">=", Comparison::GreaterEqual),
+        ("<=", Comparison::LessEqual),
+        (">", Comparison::Greater),
+        ("<", Comparison::Less),
+        ("=", Comparison::Equal),
+    ]
+    .into_iter()
+    .find_map(|(prefix, op)| input.strip_prefix(prefix).map(|rest| (op, rest)))
+    .unwrap_or((Comparison::GreaterEqual, input));
+    let split = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (num_s, unit) = rest.split_at(split);
+    let num: u64 = num_s
+        .parse()
+        .map_err(|_| "Age filter requires a valid integer duration (e.g. >365d, >1y).")?;
+    let unit_secs: u64 = match unit.to_ascii_lowercase().as_str() {
+        "d" | "day" | "days" => 86_400,
+        "w" | "week" | "weeks" => 7 * 86_400,
+        "m" | "mo" | "month" | "months" => 30 * 86_400,
+        "y" | "yr" | "year" | "years" => 365 * 86_400,
+        _ => return Err("Unsupported age unit; use d or y (e.g. age:>365d).".into()),
+    };
+    let secs = num
+        .checked_mul(unit_secs)
+        .ok_or_else(|| "Age filter value is too large.".to_string())?;
+    Ok((op, secs))
 }
 
 fn parse_size(input: &str) -> Result<(Comparison, u64), String> {
@@ -441,6 +492,7 @@ impl SearchIndex {
             })
             .collect();
         entries.sort_unstable_by(Entry::path_cmp);
+        entries.truncate(u32::MAX as usize);
 
         let mut index = Self {
             entries,
@@ -451,7 +503,9 @@ impl SearchIndex {
         };
         let mut row_grams = Vec::new();
         for (id, entry) in index.entries.iter().enumerate() {
-            let id = u32::try_from(id).expect("search index exceeds u32 row capacity");
+            let Ok(id) = u32::try_from(id) else {
+                break;
+            };
             index.names.push(id);
             row_grams.extend(grams(&entry.name));
             row_grams.extend(grams(&entry.path));
@@ -491,7 +545,7 @@ impl SearchIndex {
         Self::search_many([(self, None)], query, offset, limit)
     }
 
-    pub(crate) fn search_many<'a>(
+    pub fn search_many<'a>(
         indexes: impl IntoIterator<Item = (&'a Self, Option<&'a HashSet<String>>)>,
         query: &SearchQuery,
         offset: usize,
@@ -507,7 +561,9 @@ impl SearchIndex {
             matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path_cmp(b.1)));
         }
         SearchPage {
-            next_offset: (limit != 0 && matches.len() >= wanted).then(|| offset + limit),
+            next_offset: (limit != 0 && matches.len() >= wanted)
+                .then(|| offset.checked_add(limit))
+                .flatten(),
             items: matches
                 .into_iter()
                 .skip(offset)
@@ -568,7 +624,7 @@ impl SearchIndex {
                 let matches_prefix = |entry: &&Entry| {
                     entry.name.len() > query.text.len()
                         && entry.name.starts_with(&query.text)
-                        && query.allows(entry)
+                        && allows(entry)
                 };
                 if let Some(posting) = smallest {
                     ranks[1].extend(
@@ -843,5 +899,72 @@ mod tests {
         ] {
             assert!(SearchQuery::parse(input, "").is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn common_prefix_respects_hidden_ids_and_offset_overflow_does_not_panic() {
+        let rows: Vec<SearchRow> = (0..400)
+            .map(|i| {
+                let name = format!("project-{:04}.txt", i);
+                row(i, &name, format!("E:\\work\\{name}"))
+            })
+            .collect();
+        let index = SearchIndex::new(rows);
+        let hidden: HashSet<String> = (0..10).map(|i| i.to_string()).collect();
+        let query = SearchQuery::parse("project", "").unwrap();
+        let page = SearchIndex::search_many([(&index, Some(&hidden))], &query, 0, 20);
+        assert!(
+            page.items.iter().all(|item| !hidden.contains(&item.id)),
+            "Hidden/deleted IDs must never leak on common-prefix fast path"
+        );
+        // Extreme offset must not panic on `offset + limit`
+        let end_page = index.search(&query, usize::MAX - 5, 20);
+        assert!(end_page.items.is_empty());
+        assert_eq!(end_page.next_offset, None);
+    }
+
+    #[test]
+    fn age_filter_supports_days_and_years() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now_u = now.timestamp() as u64;
+        let mut old = row(1, "old.zip", r"C:\old.zip".into());
+        old.mtime = now_u - 400 * 86_400;
+        let mut exact = row(2, "exact.zip", r"C:\exact.zip".into());
+        exact.mtime = now_u - 365 * 86_400;
+        let mut fresh = row(3, "fresh.zip", r"C:\fresh.zip".into());
+        fresh.mtime = now_u - 10 * 86_400;
+        let mut zero = row(4, "zero.zip", r"C:\zero.zip".into());
+        zero.mtime = 0;
+
+        let index = SearchIndex::new(vec![old.clone(), exact.clone(), fresh.clone(), zero]);
+        let q_days = SearchQuery::parse_at("", "age:>365d", now).unwrap();
+        let ids: Vec<_> = index
+            .search(&q_days, 0, 10)
+            .items
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["2", "1"]);
+
+        let q_years = SearchQuery::parse_at("", "age:>1y", now).unwrap();
+        let ids_y: Vec<_> = index
+            .search(&q_years, 0, 10)
+            .items
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids_y, vec!["2", "1"]);
+
+        let q_recent = SearchQuery::parse_at("", "age:<30d", now).unwrap();
+        let ids_r: Vec<_> = index
+            .search(&q_recent, 0, 10)
+            .items
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids_r, vec!["3"]);
+
+        assert!(SearchQuery::parse("age:>10x", "").is_err());
+        assert!(SearchQuery::parse("age:abc", "").is_err());
     }
 }

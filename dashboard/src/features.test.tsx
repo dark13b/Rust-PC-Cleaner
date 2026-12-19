@@ -123,7 +123,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
         />
       </I18nProvider>
     );
-    fireEvent.click(view.getByRole('button', { name: 'Keep newest' }));
+    fireEvent.click(view.getByRole('button', { name: 'Keep Newest' }));
     fireEvent.click(view.getByText('old.jpg').closest('button')!);
     const checkbox = view.getByRole('checkbox') as HTMLInputElement;
     expect(checkbox.checked).toBe(true);
@@ -299,7 +299,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     );
     await waitFor(() => expect(view.getByText('npm cache')).toBeTruthy());
 
-    fireEvent.click(view.getByRole('button', { name: /Review selection/i }));
+    fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan \(1\)/i }));
     await waitFor(() => expect(view.getByText(/PLAN-CLEAN-1/)).toBeTruthy());
   });
 

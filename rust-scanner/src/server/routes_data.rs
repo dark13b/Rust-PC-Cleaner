@@ -5,7 +5,7 @@ use crate::collectors::{
     collect_system_full, collect_tools_registry,
 };
 use crate::paths::safe_read_json;
-use crate::scanner::run_storage_scan;
+use crate::scanner::run_storage_scan_with_cancel;
 use crate::settings::load_settings;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -500,110 +500,118 @@ pub(super) async fn api_data(
 
     let st = Arc::clone(&state);
     let clean_for_load = clean.clone();
-    let loaded = tokio::task::spawn_blocking(move || load_dataset_cached(&st, &clean_for_load))
-        .await
-        .ok()
-        .flatten();
+    let result = tokio::task::spawn_blocking(move || {
+        let Some(data) = load_dataset_cached(&st, &clean_for_load) else {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Dataset not yet generated"}),
+            );
+        };
 
-    let Some(data) = loaded else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Dataset not yet generated"})),
-        );
-    };
-
-    if !query.has_query_params() {
-        return (StatusCode::OK, Json((*data).clone()));
-    }
-
-    let (section_name, mut items) =
-        resolve_dataset_array_field(&clean, &data, query.section.as_deref());
-
-    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let q_lower = q.to_lowercase();
-        items.retain(|it| item_matches_query(it, &q_lower));
-    }
-
-    if let Some(min_mb) = query.min_mb.filter(|v| v.is_finite() && *v > 0.0) {
-        items.retain(|it| extract_item_size_mb(it) >= min_mb);
-    }
-
-    if let Some(ext) = query
-        .ext
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches('.'))
-        .filter(|s| !s.is_empty())
-    {
-        items.retain(|it| item_matches_ext(it, ext));
-    }
-
-    if let Some(sort) = query
-        .sort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match sort.to_lowercase().as_str() {
-            "size" | "size_desc" => items.sort_by(|a, b| {
-                extract_item_size_mb(b)
-                    .partial_cmp(&extract_item_size_mb(a))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            "size_asc" => items.sort_by(|a, b| {
-                extract_item_size_mb(a)
-                    .partial_cmp(&extract_item_size_mb(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            "name" | "name_asc" => items.sort_by_key(extract_item_name),
-            "name_desc" => items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry))),
-            "age" | "age_desc" => items.sort_by(|a, b| {
-                b.get("age_days")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0)
-                    .cmp(&a.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
-            }),
-            "age_asc" => items.sort_by(|a, b| {
-                a.get("age_days")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0)
-                    .cmp(&b.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
-            }),
-            "mtime_desc" => items.sort_by(|a, b| {
-                b.get("mtime")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .cmp(a.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
-            }),
-            "mtime_asc" => items.sort_by(|a, b| {
-                a.get("mtime")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .cmp(b.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
-            }),
-            _ => {}
+        if !query.has_query_params() {
+            return (StatusCode::OK, (*data).clone());
         }
+
+        let (section_name, mut items) =
+            resolve_dataset_array_field(&clean_for_load, &data, query.section.as_deref());
+
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let q_lower = q.to_lowercase();
+            items.retain(|it| item_matches_query(it, &q_lower));
+        }
+
+        if let Some(min_mb) = query.min_mb.filter(|v| v.is_finite() && *v > 0.0) {
+            items.retain(|it| extract_item_size_mb(it) >= min_mb);
+        }
+
+        if let Some(ext) = query
+            .ext
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('.'))
+            .filter(|s| !s.is_empty())
+        {
+            items.retain(|it| item_matches_ext(it, ext));
+        }
+
+        if let Some(sort) = query
+            .sort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match sort.to_lowercase().as_str() {
+                "size" | "size_desc" => items.sort_by(|a, b| {
+                    extract_item_size_mb(b)
+                        .partial_cmp(&extract_item_size_mb(a))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "size_asc" => items.sort_by(|a, b| {
+                    extract_item_size_mb(a)
+                        .partial_cmp(&extract_item_size_mb(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "name" | "name_asc" => items.sort_by_key(extract_item_name),
+                "name_desc" => {
+                    items.sort_by_key(|entry| std::cmp::Reverse(extract_item_name(entry)))
+                }
+                "age" | "age_desc" => items.sort_by(|a, b| {
+                    b.get("age_days")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .cmp(&a.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+                }),
+                "age_asc" => items.sort_by(|a, b| {
+                    a.get("age_days")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .cmp(&b.get("age_days").and_then(|x| x.as_u64()).unwrap_or(0))
+                }),
+                "mtime_desc" => items.sort_by(|a, b| {
+                    b.get("mtime")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .cmp(a.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+                }),
+                "mtime_asc" => items.sort_by(|a, b| {
+                    a.get("mtime")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .cmp(b.get("mtime").and_then(|x| x.as_str()).unwrap_or(""))
+                }),
+                _ => {}
+            }
+        }
+
+        let total = items.len();
+        let offset = query.offset.unwrap_or(0);
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset.saturating_add(page.len()) < total;
+
+        (
+            StatusCode::OK,
+            json!({
+                "dataset": clean_for_load,
+                "section": section_name,
+                "generated_at": data.get("generated_at").cloned().unwrap_or(Value::Null),
+                "summary": data.get("summary").cloned().unwrap_or(Value::Null),
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "items": page,
+            }),
+        )
+    })
+    .await;
+
+    match result {
+        Ok((status, body)) => (status, Json(body)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to query dataset"})),
+        ),
     }
-
-    let total = items.len();
-    let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
-    let has_more = offset.saturating_add(page.len()) < total;
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dataset": clean,
-            "section": section_name,
-            "generated_at": data.get("generated_at").cloned().unwrap_or(Value::Null),
-            "summary": data.get("summary").cloned().unwrap_or(Value::Null),
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": has_more,
-            "items": page,
-        })),
-    )
 }
 
 #[derive(Deserialize)]
@@ -616,13 +624,12 @@ pub(super) async fn api_index_children(
     State(state): State<Arc<AppState>>,
     Query(query): Query<IndexChildrenQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let target = query.path.trim().to_string();
-    if target.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Missing path query parameter"})),
-        );
-    }
+    let target = match super::validate_local_fs_path(&query.path) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let st = Arc::clone(&state);
 
@@ -665,9 +672,25 @@ pub(super) async fn api_index_children(
             }
         }
 
-        // 2. Fallback to live filesystem directory inspection
+        // 2. Fallback to live filesystem directory inspection (never follow reparse points/junctions)
         let p = Path::new(&target);
-        if !p.exists() || !p.is_dir() {
+        let p_win = crate::safety::to_win32_path(p);
+        let target_meta = match fs::symlink_metadata(&p_win) {
+            Ok(m) => m,
+            Err(_) => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "Directory not found", "path": target}),
+                ));
+            }
+        };
+        if crate::platform::is_reparse_or_symlink(&target_meta) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Refusing to inspect symlink or directory junction reparse point", "path": target}),
+            ));
+        }
+        if !target_meta.is_dir() {
             return Err((
                 StatusCode::NOT_FOUND,
                 json!({"error": "Directory not found", "path": target}),
@@ -675,7 +698,7 @@ pub(super) async fn api_index_children(
         }
 
         let mut raw_children: Vec<(u64, bool, String, Value)> = Vec::new();
-        let rd = match fs::read_dir(p) {
+        let rd = match fs::read_dir(&p_win) {
             Ok(r) => r,
             Err(e) => {
                 return Err((
@@ -686,13 +709,17 @@ pub(super) async fn api_index_children(
         };
 
         for entry in rd.flatten().take(2000) {
-            let Ok(em) = entry.metadata() else {
+            let child_buf = p.join(entry.file_name());
+            let Ok(em) = fs::symlink_metadata(crate::safety::to_win32_path(&child_buf)) else {
                 continue;
             };
+            if crate::platform::is_reparse_or_symlink(&em) {
+                continue;
+            }
             let is_dir = em.is_dir();
             let size_bytes = if is_dir { 0 } else { em.len() };
             let name = entry.file_name().to_string_lossy().to_string();
-            let child_path = entry.path().to_string_lossy().to_string();
+            let child_path = child_buf.to_string_lossy().to_string();
             let mtime = system_time_to_iso(em.modified());
             let name_lower = name.to_lowercase();
             raw_children.push((
@@ -761,6 +788,43 @@ pub(super) fn should_run_full_rescan_all(advanced_mode: bool, full_override: Opt
     full_override.unwrap_or(false) || advanced_mode
 }
 
+pub(super) async fn api_scan_cancel(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<Value>) {
+    state
+        .scan_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (was_running, snapshot) = {
+        let mut st = state.scan_state.lock().unwrap_or_else(|e| e.into_inner());
+        let running = st.running;
+        if running {
+            st.cancelled = true;
+            st.log_tail
+                .push("[CANCEL] Scan cancellation requested by user...".to_string());
+            if st.log_tail.len() > 40 {
+                let drain = st.log_tail.len() - 40;
+                st.log_tail.drain(0..drain);
+            }
+        }
+        (running, st.clone())
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "cancelled": was_running,
+            "running": snapshot.running,
+            "message": if was_running {
+                "Scan cancellation requested"
+            } else {
+                "No scan is currently running"
+            },
+            "state": snapshot,
+        })),
+    )
+}
+
 pub(super) async fn api_rescan_trigger(
     State(state): State<Arc<AppState>>,
     AxumPath(category): AxumPath<String>,
@@ -777,7 +841,10 @@ pub(super) async fn api_rescan_trigger(
         );
     }
 
-    let settings = load_settings(&state.data_dir);
+    let data_dir_for_settings = state.data_dir.clone();
+    let settings = tokio::task::spawn_blocking(move || load_settings(&data_dir_for_settings))
+        .await
+        .unwrap_or_default();
     let run_full_all = should_run_full_rescan_all(settings.advanced_mode, query.full);
     let scope = if cat == "all" && !run_full_all {
         "simple"
@@ -796,20 +863,68 @@ pub(super) async fn api_rescan_trigger(
                 })),
             );
         }
+        state
+            .scan_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         st.running = true;
         st.category = Some(cat.clone());
         st.started_at = Some(unix_now_f64());
         st.finished_at = None;
         st.last_exit_code = None;
+        st.last_error = None;
+        st.cancelled = false;
         st.log_tail = vec![format!(
             "Starting native Rust read-only rescan: {} ({} scope)...",
             cat, scope
         )];
     }
 
+    struct ScanStateGuard {
+        state: Arc<AppState>,
+        disarmed: bool,
+    }
+
+    impl Drop for ScanStateGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let mut st = self
+                    .state
+                    .scan_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.log_tail
+                    .push("[ERROR] Rescan task aborted unexpectedly.".to_string());
+                if st.log_tail.len() > 40 {
+                    let drain = st.log_tail.len() - 40;
+                    st.log_tail.drain(0..drain);
+                }
+                st.running = false;
+                st.finished_at = Some(unix_now_f64());
+                st.last_exit_code = Some(1);
+                st.last_error = Some("Rescan task aborted unexpectedly.".to_string());
+            }
+        }
+    }
+
     let bg_state = Arc::clone(&state);
     let bg_cat = cat.clone();
     tokio::task::spawn_blocking(move || {
+        let mut guard = ScanStateGuard {
+            state: Arc::clone(&bg_state),
+            disarmed: false,
+        };
+        let is_cancelled = || {
+            bg_state
+                .scan_cancel
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let check_cancel = || -> Result<(), String> {
+            if is_cancelled() {
+                Err("Scan cancelled by user".to_string())
+            } else {
+                Ok(())
+            }
+        };
         let push_log = |msg: String| {
             let mut st = bg_state
                 .scan_state
@@ -823,45 +938,75 @@ pub(super) async fn api_rescan_trigger(
         };
 
         let data_dir = bg_state.data_dir.clone();
-        let res: Result<(), String> = match bg_cat.as_str() {
+        let res: Result<(), String> = check_cancel().and_then(|_| match bg_cat.as_str() {
             "tools" => collect_tools_registry(&data_dir, &push_log),
             "system" => collect_system_full(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "storage" => run_storage_scan(&data_dir, push_log)
+            "storage" => run_storage_scan_with_cancel(
+                &data_dir,
+                Some(Arc::clone(&bg_state.scan_cancel)),
+                push_log,
+            )
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "git" => collect_git_and_dev(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "software" => collect_software_and_security(&data_dir, &push_log)
+                .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
             "all" => {
                 if run_full_all {
                     collect_tools_registry(&data_dir, &push_log)
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_system_full(&data_dir, &push_log))
-                        .and_then(|_| run_storage_scan(&data_dir, push_log))
+                        .and_then(|_| check_cancel())
+                        .and_then(|_| {
+                            run_storage_scan_with_cancel(
+                                &data_dir,
+                                Some(Arc::clone(&bg_state.scan_cancel)),
+                                push_log,
+                            )
+                        })
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_software_and_security(&data_dir, &push_log))
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 } else {
                     push_log(
                         "[RUST] Simple Mode rescan: running storage + classification (pass ?full=true or enable Advanced Mode for full telemetry)"
                             .to_string(),
                     );
-                    run_storage_scan(&data_dir, push_log)
+                    run_storage_scan_with_cancel(
+                        &data_dir,
+                        Some(Arc::clone(&bg_state.scan_cancel)),
+                        push_log,
+                    )
+                        .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 }
             }
             _ => Err("Invalid category".to_string()),
-        };
+        });
 
-        let rc = match res {
-            Ok(()) => {
-                push_log(format!("[OK] Rescan '{}' completed cleanly.", bg_cat));
-                0
-            }
-            Err(e) => {
-                push_log(format!("[ERROR] Rescan '{}' failed: {}", bg_cat, e));
-                1
+        let was_cancelled = is_cancelled();
+        let (rc, last_error) = if was_cancelled {
+            push_log(format!("[CANCELLED] Rescan '{}' stopped by user.", bg_cat));
+            (130, Some("Scan cancelled by user".to_string()))
+        } else {
+            match res {
+                Ok(()) => {
+                    push_log(format!("[OK] Rescan '{}' completed cleanly.", bg_cat));
+                    (0, None)
+                }
+                Err(e) => {
+                    push_log(format!("[ERROR] Rescan '{}' failed: {}", bg_cat, e));
+                    (1, Some(e))
+                }
             }
         };
 
@@ -870,8 +1015,11 @@ pub(super) async fn api_rescan_trigger(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.running = false;
+        st.cancelled = was_cancelled;
         st.finished_at = Some(unix_now_f64());
         st.last_exit_code = Some(rc);
+        st.last_error = last_error;
+        guard.disarmed = true;
     });
 
     (

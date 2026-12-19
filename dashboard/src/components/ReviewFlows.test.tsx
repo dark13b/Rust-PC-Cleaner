@@ -159,3 +159,31 @@ it('requires opt-in for Git and excludes unsupported commands from the selection
   expect(screen.getByRole('button', { name: 'Confirm selected actions (1)' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: /Move to Recycle Bin/ })).toBeNull();
 });
+
+it('moves focus to the current page without navigating to the default route', async () => {
+  const { default: App } = await import('../App');
+  const { invalidateDatasetCache } = await import('../api');
+  const original = window.location.href;
+  window.history.replaceState(null, '', '/');
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input === '/api/settings') return Response.json({ advanced_mode: true });
+    if (input === '/api/overview') return Response.json({ summary: {} });
+    return Response.json({ reports: [], packs: [], sessions: [], entries: [] });
+  }));
+  try {
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Cleaners & Compress' }));
+    await screen.findByText('Specialized Pro & App Cleaners');
+    const skip = screen.getByRole('link', { name: 'Skip to main content' });
+    skip.focus();
+    fireEvent.click(skip);
+    expect(document.activeElement).toBe(screen.getByRole('main'));
+    expect(window.location.hash).toBe('');
+    expect(window.history.state.atlasPage).toBe('cleaners');
+    expect(screen.getByText('Specialized Pro & App Cleaners')).toBeTruthy();
+  } finally {
+    window.history.replaceState(null, '', original);
+    localStorage.clear();
+    invalidateDatasetCache();
+  }
+});

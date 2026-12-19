@@ -198,7 +198,9 @@ impl JournalPatch {
             })
             .collect::<Result<_, _>>()?;
         for (frn, path) in paths {
-            let entry = entries.get_mut(&frn).and_then(Option::as_mut).unwrap();
+            let Some(entry) = entries.get_mut(&frn).and_then(Option::as_mut) else {
+                return Err(ApplyGap::Metadata);
+            };
             let is_excluded = excluded(&path);
             if is_excluded && !entry.is_dir {
                 entries.insert(frn, None);
@@ -361,7 +363,7 @@ impl DirectFolderTotals {
         } else if let std::collections::hash_map::Entry::Occupied(mut total) =
             self.0.entry(entry.parent_frn)
         {
-            *total.get_mut() -= bytes;
+            *total.get_mut() = total.get().saturating_sub(bytes);
             if *total.get() == 0 {
                 total.remove();
             }
@@ -579,5 +581,125 @@ pub(crate) mod tests {
         patch.apply(&mut index).unwrap();
         assert!(!index.entries.contains_key(&18));
         assert!(!index.entries.contains_key(&19));
+    }
+
+    #[test]
+    fn move_burst_compaction_matches_fresh_rebuild_totals_and_hash() {
+        let mut index = baseline();
+        let mut expected_root_bytes = 0u64;
+        // Build 40 subdirs × 8 files under Q:\work (320 files).
+        let mut next_frn = 100u64;
+        for d in 0..40u64 {
+            let dir_frn = next_frn;
+            next_frn += 1;
+            index.entries.insert(
+                dir_frn,
+                IndexedEntry {
+                    frn: dir_frn,
+                    parent_frn: 16,
+                    name: format!("sub_{d:02}"),
+                    path: format!(r"Q:\work\sub_{d:02}"),
+                    is_dir: true,
+                    attributes: 0,
+                    allocated_size: 0,
+                    mtime: 1,
+                    ctime: 1,
+                    in_recycle_bin: false,
+                },
+            );
+            for f in 0..8u64 {
+                let file_frn = next_frn;
+                next_frn += 1;
+                let sz = (d + 1) * 100 + f * 7;
+                expected_root_bytes += sz;
+                index.entries.insert(
+                    file_frn,
+                    IndexedEntry {
+                        frn: file_frn,
+                        parent_frn: dir_frn,
+                        name: format!("f_{f}.bin"),
+                        path: format!(r"Q:\work\sub_{d:02}\f_{f}.bin"),
+                        is_dir: false,
+                        attributes: 0,
+                        allocated_size: sz,
+                        mtime: 1,
+                        ctime: 1,
+                        in_recycle_bin: false,
+                    },
+                );
+            }
+        }
+        // Add destination parent Q:\archive
+        index.entries.insert(
+            50,
+            IndexedEntry {
+                frn: 50,
+                parent_frn: 5,
+                name: "archive".into(),
+                path: r"Q:\archive".into(),
+                is_dir: true,
+                attributes: 0,
+                allocated_size: 0,
+                mtime: 1,
+                ctime: 1,
+                in_recycle_bin: false,
+            },
+        );
+
+        let mut totals = DirectFolderTotals::from_index(&index);
+        // Move Q:\work -> Q:\archive\work_moved, then rename back -> Q:\moved_final
+        let patch1 = JournalPatch::prepare(
+            &index,
+            &[
+                event(16, 5, "work", 110, USN_REASON_RENAME_OLD_NAME, true),
+                event(16, 50, "work_moved", 120, USN_REASON_RENAME_NEW_NAME, true),
+            ],
+            150,
+            |_, d| Some((if d.is_dir { 0 } else { 99 }, 2, 2)),
+            |_| false,
+        )
+        .unwrap();
+        let _ = totals.apply(&patch1, &index, true);
+        patch1.apply(&mut index).unwrap();
+
+        let patch2 = JournalPatch::prepare(
+            &index,
+            &[
+                event(16, 50, "work_moved", 160, USN_REASON_RENAME_OLD_NAME, true),
+                event(16, 5, "moved_final", 170, USN_REASON_RENAME_NEW_NAME, true),
+            ],
+            200,
+            |_, d| Some((if d.is_dir { 0 } else { 99 }, 3, 3)),
+            |_| false,
+        )
+        .unwrap();
+        let _ = totals.apply(&patch2, &index, true);
+        patch2.apply(&mut index).unwrap();
+
+        // DirectFolderTotals must equal fresh rebuild.
+        let fresh_totals = DirectFolderTotals::from_index(&index);
+        assert_eq!(totals.0, fresh_totals.0);
+        let moved_sum: u128 = index
+            .entries
+            .values()
+            .filter(|e| !e.is_dir && e.path.starts_with(r"Q:\moved_final\sub_"))
+            .map(|e| u128::from(e.allocated_size))
+            .sum();
+        assert_eq!(moved_sum, u128::from(expected_root_bytes));
+
+        // Roundtrip save/load compaction produces identical content_hash.
+        let tmp = std::env::temp_dir().join(format!(
+            "atlas_move_burst_{}_{}",
+            std::process::id(),
+            index.last_usn
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (_, written) = index.save_with_stats(&tmp).unwrap();
+        assert!(written > 0);
+        let reloaded = VolumeIndex::load(&tmp, index.volume_serial, index.journal_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.content_hash(), index.content_hash());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

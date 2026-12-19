@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HorizontalBarChart, SquarifiedTreemap } from '../components/Charts';
+import { HorizontalBarChart, IcicleChart, SquarifiedTreemap, SunburstChart } from '../components/Charts';
 import {
   FolderTree, ChevronRight, ArrowLeft, Download, Trash2, Eye,
-  Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2,
+  Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2, X,
 } from 'lucide-react';
 import { IndexChildEntry, fetchIndexChildren } from '../api';
 import { CommonProps, StorageDeltaEvent, fmtGB } from '../types';
@@ -13,8 +13,41 @@ import {
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
+import { WhatGrewPanel } from '../components/WhatGrewPanel';
+import {
+  ExternalVolumesCard, ReparseTopologyCard, SpaceOverheadCard, TimeTravelDiffPanel,
+} from '../components/Phase3ScanPanels';
 import { exportAuditReport } from '../utils/exportReport';
 import { StreamConnectionState, subscribeStorageStream } from '../utils/storageStream';
+
+function normalizeWindowsPath(raw: string): string {
+  const s = raw.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  if (/^[a-zA-Z]:$/.test(s)) return `${s.toUpperCase()}\\`;
+  return s;
+}
+
+function findHierarchyTrailForPath(hierarchy: any[], targetPath: string): any[] {
+  const normTarget = normalizeWindowsPath(targetPath).toLowerCase();
+  if (!normTarget) return [];
+
+  const matchNode = (nodes: any[]): any[] => {
+    for (const node of nodes) {
+      const nodePath = normalizeWindowsPath(String(node?.path || node?.name || '')).toLowerCase();
+      if (!nodePath) continue;
+      if (nodePath === normTarget) {
+        return [node];
+      }
+      const prefix = nodePath.endsWith('\\') ? nodePath : `${nodePath}\\`;
+      if (normTarget.startsWith(prefix)) {
+        const sub = Array.isArray(node.children) && node.children.length > 0 ? matchNode(node.children) : [];
+        return [node, ...sub];
+      }
+    }
+    return [];
+  };
+
+  return matchNode(hierarchy);
+}
 
 export function DiskMapPage({
   bundle,
@@ -22,8 +55,13 @@ export function DiskMapPage({
   onToggleFavorite,
   onInspectPath,
   onRequestRecycle,
+  onTriggerRescan,
+  scanStatus,
   settings,
   onToast,
+  focusPath,
+  onClearFocusPath,
+  initialView,
   initialDrive,
 }: CommonProps & { initialDrive?: string }) {
   const { t } = useI18n();
@@ -32,6 +70,7 @@ export function DiskMapPage({
   const st = bundle.storage || {};
   const hierarchy = st.hierarchy || [];
   const largestDirs = (st.largest_dirs || []).slice(0, 10);
+  const whatGrewRef = useRef<HTMLDivElement | null>(null);
 
   const defaultDriveNode = useMemo(() => {
     if (initialDrive) {
@@ -46,7 +85,8 @@ export function DiskMapPage({
   const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
   const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
   const [showFilterExport, setShowFilterExport] = useState(false);
-  const [treemapView, setTreemapView] = useState<'chart' | 'table'>('chart');
+  const [treemapView, setTreemapView] = useState<'treemap' | 'sunburst' | 'icicle' | 'table'>('treemap');
+  const [treemapDeltaMap, setTreemapDeltaMap] = useState<Record<string, { delta_bytes: number; percent_change?: number | null }>>({});
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
   const [refreshRevision, setRefreshRevision] = useState(0);
@@ -57,9 +97,15 @@ export function DiskMapPage({
   const deepChildrenCacheRef = useRef<Map<string, IndexChildEntry[]>>(new Map());
   const drillAbortRef = useRef<AbortController | null>(null);
 
-  // Reset cached deep children when underlying storage snapshot refreshes
+  // Reset cached deep children, stale selections, and reconcile trail when storage snapshot refreshes (UI-06)
   useEffect(() => {
     deepChildrenCacheRef.current.clear();
+    setSelectedStorageFiles(new Set());
+    if (!userNavigatedRoot) {
+      setTrail(defaultDriveNode ? [defaultDriveNode] : []);
+    } else {
+      setTrail([]);
+    }
   }, [st.generated_at]);
 
   useEffect(() => {
@@ -70,10 +116,56 @@ export function DiskMapPage({
 
   // Honor a drive click even when the hierarchy arrives after the overview.
   useEffect(() => {
-    if (!userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
+    if (!focusPath && !userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
       setTrail([defaultDriveNode]);
     }
-  }, [defaultDriveNode, trail.length, userNavigatedRoot]);
+  }, [defaultDriveNode, trail.length, userNavigatedRoot, focusPath]);
+
+  // Deep-link or drive-card focus handling (?focus=<path>#storage or clicking drive card in QuickCleanPage)
+  useEffect(() => {
+    if (!focusPath) return;
+    const normalized = normalizeWindowsPath(focusPath);
+    if (!normalized) return;
+
+    const matchedTrail = findHierarchyTrailForPath(hierarchy, normalized);
+    if (matchedTrail.length > 0) {
+      setUserNavigatedRoot(false);
+      setTrail(matchedTrail);
+      const deepest = matchedTrail[matchedTrail.length - 1];
+      const deepestNorm = normalizeWindowsPath(String(deepest?.path || '')).toLowerCase();
+      if (deepestNorm === normalized.toLowerCase()) {
+        return;
+      }
+    }
+
+    // If focusPath is deeper than in-memory hierarchy, try live index drilldown
+    const controller = new AbortController();
+    void fetchIndexChildren(normalized, 100, controller.signal).then((res) => {
+      if (controller.signal.aborted) return;
+      if (res && res.children.length > 0) {
+        const name = normalized.split('\\').filter(Boolean).pop() || normalized;
+        const focusNode = {
+          name,
+          path: normalized,
+          bytes: res.children.reduce((acc, c) => acc + c.bytes, 0),
+          gb: res.children.reduce((acc, c) => acc + c.gb, 0),
+          files: res.children.reduce((acc, c) => acc + c.files, 0),
+          is_dir: true,
+          children: res.children,
+        };
+        setUserNavigatedRoot(false);
+        setTrail(matchedTrail.length > 0 ? [...matchedTrail, focusNode] : [focusNode]);
+      }
+    });
+    return () => controller.abort();
+  }, [focusPath, hierarchy]);
+
+  // Scroll to What Grew panel when deep-linked via ?view=what-grew#storage
+  useEffect(() => {
+    if (initialView === 'what-grew') {
+      whatGrewRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    }
+  }, [initialView]);
 
   useEffect(() => {
     let pending: ReturnType<typeof setTimeout> | undefined;
@@ -285,11 +377,52 @@ export function DiskMapPage({
         </div>
       </div>
 
+      {focusPath && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-900"
+        >
+          <span className="font-medium break-all">
+            {t('storage.focusedBanner', { path: normalizeWindowsPath(focusPath) })}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onInspectPath(normalizeWindowsPath(focusPath))}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+            >
+              <Eye className="h-3 w-3" aria-hidden="true" /> {t('common.liveInspect')}
+            </button>
+            {onClearFocusPath && (
+              <button
+                type="button"
+                onClick={onClearFocusPath}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <X className="h-3 w-3" aria-hidden="true" /> {t('storage.clearFocus')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {initialView === 'what-grew' && (
+        <div ref={whatGrewRef} id="what-grew-section">
+          <WhatGrewPanel
+            onInspectPath={onInspectPath}
+            onRequestRecycle={onRequestRecycle}
+            onTriggerRescan={onTriggerRescan}
+            isScanning={!!scanStatus?.running}
+            scanTimestamp={st.generated_at}
+          />
+        </div>
+      )}
+
       {/* #65 Precision Filter & Selection Builder for Storage */}
       {storagePrecisionItems.length > 0 && (isAdvanced || showFilterExport) && (
         <div className="space-y-2">
           <PrecisionFilterBar
-            title="Storage Precision Filter & Selection Builder"
+            title={t('storage.precisionTitle')}
             items={storagePrecisionItems}
             selectedIds={selectedStorageFiles}
             filter={precisionFilter}
@@ -306,14 +439,46 @@ export function DiskMapPage({
             }}
           />
           {selectedStorageFiles.size > 0 && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => onRequestRecycle(Array.from(selectedStorageFiles))}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Move {selectedStorageFiles.size} Selected to Recycle Bin
-              </button>
+            <div className="rounded-2xl border border-rose-200/80 bg-rose-50/40 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-rose-900">
+                  {t('storage.selectedLargestTitle', { count: selectedStorageFiles.size })}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStorageFiles(new Set())}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {t('storage.clearSelection')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRequestRecycle(Array.from(selectedStorageFiles))}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('storage.moveSelectedBtn', { count: selectedStorageFiles.size })}
+                  </button>
+                </div>
+              </div>
+              <ul className="max-h-32 overflow-y-auto space-y-1 font-mono text-[11px] text-slate-700">
+                {Array.from(selectedStorageFiles).map((p) => (
+                  <li key={p} className="flex items-center justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1 border border-slate-100">
+                    <span className="truncate" dir="ltr">{p}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = new Set(selectedStorageFiles);
+                        next.delete(p);
+                        setSelectedStorageFiles(next);
+                      }}
+                      className="text-[10px] font-sans font-semibold text-rose-700 hover:underline shrink-0 cursor-pointer"
+                    >
+                      {t('storage.removeItem')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
         </div>
@@ -330,7 +495,24 @@ export function DiskMapPage({
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               </span>
             )}
-            <ChartTableToggle mode={treemapView} onChange={setTreemapView} />
+            <div role="group" aria-label={t('p3.vizModeAria')} className="inline-flex flex-wrap items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px] max-w-full min-w-0">
+              {([
+                { id: 'treemap', label: t('p3.vizTreemap') },
+                { id: 'sunburst', label: t('p3.vizSunburst') },
+                { id: 'icicle', label: t('p3.vizIcicle') },
+                { id: 'table', label: t('a11y.viewTable') },
+              ] as const).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={treemapView === m.id}
+                  onClick={() => setTreemapView(m.id)}
+                  className={`rounded-lg px-2 py-1 font-medium cursor-pointer ${treemapView === m.id ? 'bg-blue-600 text-white' : 'text-slate-600 hover:text-slate-900'}`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
             {trail.length > 0 ? (
               <button
                 type="button"
@@ -417,16 +599,25 @@ export function DiskMapPage({
           ))}
         </nav>
 
-        {treemapView === 'chart' ? (
+        {treemapView === 'treemap' ? (
           <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('storage.treemapTitle')}>
             <SquarifiedTreemap
               data={treemapData}
               colors={palette}
               otherLabel={t('storage.otherTail')}
+              deltaMap={treemapDeltaMap}
               onTileClick={(node: any) => {
                 void drillIntoNode(node);
               }}
             />
+          </div>
+        ) : treemapView === 'sunburst' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizSunburst')}>
+            <SunburstChart data={treemapData} colors={palette} onTileClick={(node: any) => { void drillIntoNode(node); }} />
+          </div>
+        ) : treemapView === 'icicle' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizIcicle')}>
+            <IcicleChart data={treemapData} colors={palette} onTileClick={(node: any) => { void drillIntoNode(node); }} />
           </div>
         ) : (
           <div className="overflow-x-auto max-h-72 overflow-y-auto">
@@ -488,6 +679,7 @@ export function DiskMapPage({
                 className="folder-row rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200"
               >
                 <button type="button" className="min-w-0 text-start hover:text-blue-700" title={n.path}
+                  aria-label={canDrill ? t('storage.drillFolderAria', { name: n.name }) : undefined}
                   onClick={() => canDrill ? void drillIntoNode(n) : onInspectPath(n.path)}>
                   <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
                     <FolderTree className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />
@@ -608,6 +800,27 @@ export function DiskMapPage({
           </div>
         </BentoCard>
       </div>
+
+      {/* Phase 3 Storage Diagnostics (#103, #106, #109, #110) */}
+      <TimeTravelDiffPanel
+        onInspectPath={onInspectPath}
+        onDiffChange={(diff) => {
+          const map: Record<string, { delta_bytes: number; percent_change?: number | null }> = {};
+          for (const e of diff?.entries || []) {
+            if (e.path) {
+              const prev = (e as any).previous_bytes ?? (e as any).base_bytes ?? 0;
+              const pct = prev > 0 ? (e.delta_bytes / prev) * 100 : undefined;
+              map[String(e.path).toLowerCase()] = { delta_bytes: e.delta_bytes, percent_change: pct };
+            }
+          }
+          setTreemapDeltaMap(map);
+        }}
+      />
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <SpaceOverheadCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />
+        <ReparseTopologyCard drive={activeRoot?.name?.endsWith(':') ? activeRoot.name : 'C:'} />
+      </div>
+      <ExternalVolumesCard />
     </div>
   );
 }

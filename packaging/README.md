@@ -1,27 +1,30 @@
 # Packaging, Checksums & Windows Code Signing
 
-This directory contains the Windows package-manager manifests and release integrity instructions for **ATLAS (`atlas-windows-x64.exe`)**.
+This directory contains the Windows package-manager manifests and release integrity instructions for **ATLAS (`atlas-windows-x64.exe`)** and the native GPUI desktop binary **ATLAS Storage Guardian (`atlas-desktop-windows-x64.exe`)**.
 
 ---
 
 ## 1. Release Checksums (`SHA256SUMS.txt`)
 
-The GitHub Actions workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds `atlas-windows-x64.exe` from a tagged release (`v*`), optionally Authenticode-signs the binary, and publishes **`SHA256SUMS.txt`** alongside it.
+The GitHub Actions workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds `atlas-windows-x64.exe`, `atlas-gui-windows-x64.exe`, and `atlas-desktop-windows-x64.exe` from a tagged release (`v*`), optionally Authenticode-signs all three binaries, and publishes **`SHA256SUMS.txt`** alongside them.
 
-Users can verify a downloaded binary in PowerShell:
+Users can verify downloaded binaries in PowerShell:
 
 ```powershell
-$expected = (Get-Content .\SHA256SUMS.txt | Select-String 'atlas-windows-x64\.exe').ToString().Split()[0].ToLower()
-$actual = (Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
-if ($actual -eq $expected) { "OK: $actual" } else { throw "MISMATCH: expected $expected, got $actual" }
+foreach ($bin in @('atlas-windows-x64.exe', 'atlas-desktop-windows-x64.exe')) {
+  $expected = (Get-Content .\SHA256SUMS.txt | Select-String ([regex]::Escape($bin))).ToString().Split()[0].ToLower()
+  $actual = (Get-FileHash .\$bin -Algorithm SHA256).Hash.ToLower()
+  if ($actual -eq $expected) { "OK: $bin ($actual)" } else { throw "MISMATCH for ${bin}: expected $expected, got $actual" }
+}
 ```
 
 ### SLSA Build Provenance Attestation
 
-Tagged releases also generate a cryptographic SLSA build provenance attestation via `actions/attest@v4` bound to the exact workflow run and commit. Verify with the GitHub CLI:
+Tagged releases also generate cryptographic SLSA build provenance attestations via `actions/attest@v4` for all three release executables bound to the exact workflow run and commit. Verify with the GitHub CLI:
 
 ```powershell
 gh attestation verify .\atlas-windows-x64.exe --owner dark13b
+gh attestation verify .\atlas-desktop-windows-x64.exe --owner dark13b
 ```
 
 ---
@@ -42,7 +45,7 @@ Signing `atlas-windows-x64.exe` eliminates Windows SmartScreen "Unknown publishe
    ```powershell
    signtool.exe sign `
      /fd SHA256 `
-     /tr http://timestamp.digicert.com `
+     /tr https://timestamp.digicert.com `
      /td SHA256 `
      /d "ATLAS PC Auditor & Cleaner" `
      /du "https://github.com/dark13b/Rust-PC-Cleaner" `
@@ -77,34 +80,44 @@ Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCe
 
 ---
 
-## 3. WinGet Manifest (`packaging/winget/`)
+## 3. WinGet Manifests (`packaging/winget/`)
 
 Manifests follow the official WinGet 1.6.0 multi-file schema under:
-`packaging/winget/manifests/d/dark13b/ATLAS/<version>/`
+- `packaging/winget/manifests/d/dark13b/ATLAS/<version>/` (`dark13b.ATLAS` — `atlas-windows-x64.exe`, CLI/SPA/MCP)
+- `packaging/winget/manifests/d/dark13b/ATLAS.Desktop/<version>/` (`dark13b.ATLAS.Desktop` — `atlas-desktop-windows-x64.exe`, native GPUI app)
 
-After publishing a GitHub Release, `.github/workflows/release.yml` automatically prepares validated WinGet and Scoop manifests as the `packaging-manifests-<version>` workflow artifact. If `secrets.WINGET_TOKEN` is configured, it submits the WinGet update via `vedantmgoyal9/winget-releaser@v2`; if `secrets.SCOOP_BUCKET_TOKEN` and `vars.SCOOP_BUCKET_REPO` are configured, it pushes the updated `bucket/atlas.json` automatically.
+> **Why two package IDs?** WinGet 1.6.0 rejects duplicate `Architecture: x64` `InstallerType: portable` `.exe` entries within a single `PackageIdentifier`. Keeping `dark13b.ATLAS` and `dark13b.ATLAS.Desktop` as companion manifests satisfies the schema cleanly.
+
+> **Template placeholder hash note:** The initial `atlas-desktop-windows-x64.exe` SHA-256 in the committed `1.3.0` templates uses all zeros (`0000...0000`) until the next tagged release workflow stamps the real signed binary checksum from `SHA256SUMS.txt`.
+
+After publishing a GitHub Release, `.github/workflows/release.yml` automatically prepares and validates both WinGet manifest directories and the Scoop manifest as the `packaging-manifests-<version>` workflow artifact. If `secrets.WINGET_TOKEN` is configured, it submits the `dark13b.ATLAS` WinGet update via `vedantmgoyal9/winget-releaser@v2`; if `secrets.SCOOP_BUCKET_TOKEN` and `vars.SCOOP_BUCKET_REPO` are configured, it pushes the updated `bucket/atlas.json` automatically.
 
 For manual validation or submission:
-1. Copy the SHA-256 hash from the release's `SHA256SUMS.txt` into `dark13b.ATLAS.installer.yaml` (`InstallerSha256`, uppercase or lowercase 64-hex).
-2. Validate locally with WinGet:
+1. Copy the SHA-256 hashes from the release's `SHA256SUMS.txt` into `dark13b.ATLAS.installer.yaml` and `dark13b.ATLAS.Desktop.installer.yaml` (`InstallerSha256`, uppercase or lowercase 64-hex).
+2. Validate both locally with WinGet:
    ```powershell
    winget validate --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.3.0
+   winget validate --manifest .\packaging\winget\manifests\d\dark13b\ATLAS.Desktop\1.3.0
    ```
 3. Test local installation (requires Developer Mode or local manifest policy enabled):
    ```powershell
    winget install --manifest .\packaging\winget\manifests\d\dark13b\ATLAS\1.3.0
+   winget install --manifest .\packaging\winget\manifests\d\dark13b\ATLAS.Desktop\1.3.0
    ```
-4. Submit a pull request to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) with the three manifest files.
+4. Submit a pull request to [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) with each package's three manifest files.
 
 ---
 
 ## 4. Scoop Manifest (`packaging/scoop/atlas.json`)
 
+The Scoop manifest installs **both** `atlas-windows-x64.exe` (`atlas` shim) and `atlas-desktop-windows-x64.exe` (`atlas-desktop` shim + **ATLAS Storage Guardian** shortcut).
+
 After publishing a GitHub Release:
-1. Update `version` and `architecture.64bit.hash` in `packaging/scoop/atlas.json` from `SHA256SUMS.txt` (or run Scoop's `checkver -u` which parses `SHA256SUMS.txt` automatically).
+1. Update `version` and both entries of `architecture.64bit.hash` in `packaging/scoop/atlas.json` from `SHA256SUMS.txt` (or run Scoop's `checkver -u` which parses both checksums from `SHA256SUMS.txt` automatically).
 2. Test locally with Scoop:
    ```powershell
    scoop install .\packaging\scoop\atlas.json
    atlas selftest
+   atlas-desktop
    ```
 3. Publish to a Scoop bucket (or submit to `scoop-extras`).

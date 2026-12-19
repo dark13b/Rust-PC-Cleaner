@@ -10,7 +10,7 @@ Use this skill whenever the user asks to analyze disk space, find large folders 
 ## Strict Rules
 
 1. **Never pass `--apply` on your own.** Agents may only inspect, scan, plan, and run dry-run previews. Only the human may execute `atlas clean --plan <id> --items <ids> --apply` or confirm inside the ATLAS dashboard.
-2. ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
+2. ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
 3. **Never bypass ATLAS safety guards** or suggest `rm -rf` / `Remove-Item` as a workaround for blocked items. If ATLAS blocks an item, report its `blocked_reason` directly to the user.
 
 ## Workflow
@@ -59,3 +59,7 @@ Show the user:
 - `3`: Plan/session not found or expired
 - `4`: Blocked by safety policy or forged item ID
 - `5`: Partial failure (some items succeeded, some failed)
+
+## Bilingual Evaluation Gate
+
+Before changing agent workflows or MCP output shapes, run `python verification/agent_evals.py --selftest` against the 36-case Arabic/English fixture in `verification/fixtures/bilingual_eval_traces.jsonl` (`passed >= 33`, `0` critical failures, `median_token_ratio <= 0.75`).

@@ -49,6 +49,10 @@ impl CachedVolumeIndex {
         })
     }
 
+    pub(super) fn overlay_entries(&self) -> usize {
+        self.search.get().map_or(0, |s| s.changed.len())
+    }
+
     fn advance_search(&self, previous: &Self, history: &VecDeque<PublishedChange>) {
         let Some(derived) = previous.search.get() else {
             return;
@@ -91,7 +95,10 @@ impl CachedVolumeIndex {
                 .filter(|id| visible_entry(volume, **id).is_some())
                 .count()
         };
-        let count = derived.count - count_in(&previous.volume) + count_in(&self.volume);
+        let count = derived
+            .count
+            .saturating_sub(count_in(&previous.volume))
+            .saturating_add(count_in(&self.volume));
         let serial = self.volume.volume_serial;
         let overlay = SearchIndex::new(
             changed
@@ -208,6 +215,18 @@ pub(super) fn read_volumes(state: &AppState) -> ReadVolumes {
         volumes: cache.live_volumes.clone(),
         live,
     }
+}
+
+pub(super) fn overlay_entries_by_volume(state: &AppState) -> BTreeMap<String, usize> {
+    let cache = state
+        .index_cache
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    cache
+        .live_volumes
+        .iter()
+        .map(|(root, vol)| (root.clone(), vol.overlay_entries()))
+        .collect()
 }
 
 fn refresh_persisted_volumes(state: &AppState, cache: &mut PersistedIndexCache) {

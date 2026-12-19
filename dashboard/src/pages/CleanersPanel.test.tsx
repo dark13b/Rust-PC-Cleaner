@@ -51,6 +51,7 @@ it('counts only eligible, low-risk defaults and previews exactly the visible IDs
   fireEvent.click(button(/^Filters/));
   change('Include pattern', '*Browser*');
   expect(screen.getByText('2.00 GB selected')).toBeTruthy();
+  expect(screen.getByText(/The filter hides 1 selected item.*excludes them/)).toBeTruthy();
   fetch.mockResolvedValueOnce(Response.json({ ...plan, items: [plan.items[1]] }));
   fireEvent.click(button(/Review selection/));
   await screen.findByText('Review before moving');
@@ -115,4 +116,65 @@ it.each([
   expect((await screen.findByRole('alert')).textContent).toContain(expected);
   expect(screen.queryByText('Review before moving')).toBeNull();
   expect(fetch.mock.calls.filter(([url]) => url === '/api/recycle')).toHaveLength(1);
+});
+
+it('keeps a saved cleaner profile when the shell changes theme and reloads', async () => {
+  const { default: App } = await import('../App');
+  const { DEFAULT_ATLAS_SETTINGS } = await import('../types');
+  const { invalidateDatasetCache } = await import('../api');
+  let saved = { ...DEFAULT_ATLAS_SETTINGS, advanced_mode: true, theme_mode: 'light' as const };
+  const calls: string[] = [];
+  const api = vi.fn(async (input: string, init?: RequestInit) => {
+    const path = String(input);
+    calls.push(path);
+    if (path === '/api/settings') {
+      if (init?.method === 'PUT') saved = JSON.parse(String(init.body));
+      return Response.json(saved);
+    }
+    if (path === '/api/overview') return Response.json({ summary: {} });
+    if (path.startsWith('/api/cleaners/scan')) return Response.json(report);
+    return Response.json({ reports: [], packs: [], sessions: [], entries: [] });
+  });
+  vi.stubGlobal('fetch', api);
+  const original = window.location.href;
+  window.history.replaceState(null, '', '/?tab=cleaners');
+  try {
+    const view = render(<App />);
+    await screen.findByText('3.00 GB selected');
+    change('Cleanup profile name', 'Design caches');
+    fireEvent.click(button(/^Save$/));
+    await screen.findByRole('button', { name: 'Design caches' });
+    fireEvent.click(button(/^Dark$/));
+    await screen.findByRole('button', { name: 'Warm Light' });
+    expect(saved.theme_mode).toBe('dark');
+    expect(saved.saved_cleanup_profiles).toEqual([
+      expect.objectContaining({ name: 'Design caches', item_ids: ['Editor', 'Browser'] }),
+    ]);
+    view.unmount();
+    render(<App />);
+    await screen.findByRole('button', { name: 'Design caches' });
+    expect(calls).not.toContain('/api/cleaners/plan');
+    expect(calls).not.toContain('/api/recycle');
+  } finally {
+    window.history.replaceState(null, '', original);
+    document.documentElement.classList.remove('dark');
+    localStorage.clear();
+    invalidateDatasetCache();
+  }
+});
+
+it('keeps the draft profile and the previous selection when a save is rejected', async () => {
+  const { DEFAULT_ATLAS_SETTINGS } = await import('../types');
+  const save = vi.fn().mockResolvedValue(false);
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(report));
+  vi.stubGlobal('fetch', fetch);
+  render(<I18nProvider><CleanersPanel simpleMode initialSettings={DEFAULT_ATLAS_SETTINGS} onSaveSettings={save} /></I18nProvider>);
+  await screen.findByText('3.00 GB selected');
+  change('Cleanup profile name', 'Pending review');
+  await act(async () => { fireEvent.click(button(/^Save$/)); });
+  expect(save).toHaveBeenCalledOnce();
+  expect(screen.queryByRole('button', { name: 'Pending review' })).toBeNull();
+  expect((screen.getByLabelText('Cleanup profile name') as HTMLInputElement).value).toBe('Pending review');
+  expect(screen.getByText('3.00 GB selected')).toBeTruthy();
+  expect(fetch).toHaveBeenCalledOnce();
 });

@@ -1,3 +1,4 @@
+mod audit_digest;
 mod commands;
 mod mcp;
 mod parser;
@@ -13,8 +14,8 @@ pub use commands::{execute_cli_command, generate_completions, run_cli_from_args}
 pub use mcp::{handle_mcp_request, mcp_resources_schema, mcp_tools_schema, run_mcp_stdio};
 pub use parser::{is_cli_invocation, parse_cli_args, usage_text, CliCommand, ParsedCli};
 pub use plan_store::{
-    count_active_persisted_plans, is_valid_plan_id, load_persisted_plan,
-    prune_expired_persisted_plans, save_persisted_plan, PersistedPlan,
+    consume_persisted_plan, count_active_persisted_plans, is_valid_plan_id, load_persisted_plan,
+    prune_expired_persisted_plans, save_persisted_plan, PersistedPlan, MAX_PERSISTED_PLANS,
 };
 pub use selftest::run_selftest;
 
@@ -38,6 +39,9 @@ pub const MCP_READONLY_TOOLS: &[&str] = &[
     "history",
     "cleaners_scan",
     "what_grew",
+    "compare_snapshots",
+    "explain_blocked_path",
+    "storage_search",
 ];
 pub const MCP_READONLY_RESOURCES: &[&str] =
     &["atlas://summary", "atlas://storage", "atlas://history"];

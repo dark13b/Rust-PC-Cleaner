@@ -1,10 +1,13 @@
 use super::plan_types::{PlanEvidence, PlannedItem, StoredPlan};
 use super::PLAN_TTL;
-use crate::safety::{check_deletable_with_context, SafetyContext};
+use crate::safety::{
+    check_deletable_for_permanent_delete, check_deletable_with_context, SafetyContext,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use subtle::ConstantTimeEq;
 
 /// The operation permitted by the entry point that presented the preview.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,6 +16,7 @@ pub enum PlanRoute {
     Section,
     Compress,
     Cli,
+    DangerDelete,
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +27,8 @@ enum Action {
     Compress,
     RemoveWorktree,
     DeleteBranch,
+    DangerDeleteFile,
+    DangerDeleteDirectory,
 }
 
 impl Action {
@@ -34,6 +40,8 @@ impl Action {
             "compress_folder" => Some(Self::Compress),
             "git_worktree_remove" if item.target.contains("||") => Some(Self::RemoveWorktree),
             "git_branch_delete" if item.target.contains("||") => Some(Self::DeleteBranch),
+            "danger_delete_file" => Some(Self::DangerDeleteFile),
+            "danger_delete_dir" => Some(Self::DangerDeleteDirectory),
             _ => None,
         }
     }
@@ -49,6 +57,9 @@ impl Action {
             Self::Compress => route == PlanRoute::Compress,
             Self::RemoveWorktree | Self::DeleteBranch => {
                 matches!(route, PlanRoute::Cli | PlanRoute::Section)
+            }
+            Self::DangerDeleteFile | Self::DangerDeleteDirectory => {
+                route == PlanRoute::DangerDelete
             }
         }
     }
@@ -90,6 +101,46 @@ pub struct ApprovedSelection {
 impl StoredPlan {
     pub fn plan_id(&self) -> &str {
         &self.plan_id
+    }
+
+    /// Constant-time verification of the random per-plan Danger Mode confirmation token.
+    pub fn verify_danger_challenge(&self, typed: &str) -> bool {
+        let Some(expected) = self.danger_challenge.as_deref() else {
+            return false;
+        };
+        let t = typed.trim();
+        t.len() == expected.len() && bool::from(t.as_bytes().ct_eq(expected.as_bytes()))
+    }
+
+    /// Approves a Danger Mode permanent-deletion plan after verifying `danger_mode_enabled`,
+    /// the random per-plan CSPRNG challenge, plan TTL, policy revision, and item integrity.
+    pub fn approve_danger(
+        &self,
+        requested_plan_id: &str,
+        item_ids: &[String],
+        challenge: &str,
+        data_dir: &Path,
+    ) -> Result<ApprovedSelection, ApprovalError> {
+        let policy = crate::settings::SafetyPolicy::load(data_dir)
+            .map_err(|message| error("INVALID_SAFETY_POLICY", message))?;
+        if !policy.settings.danger_mode_enabled {
+            return Err(error(
+                "DANGER_MODE_DISABLED",
+                "Danger Mode is disabled. Enable it explicitly in Settings before using permanent delete.",
+            ));
+        }
+        if !self.verify_danger_challenge(challenge) {
+            return Err(error(
+                "INVALID_CONFIRMATION_PHRASE",
+                "Invalid confirmation challenge for this Danger Mode plan.",
+            ));
+        }
+        self.approve(
+            requested_plan_id,
+            item_ids,
+            PlanRoute::DangerDelete,
+            data_dir,
+        )
     }
 
     pub fn approve(
@@ -191,6 +242,43 @@ impl StoredPlan {
 }
 
 impl ApprovedSelection {
+    pub(crate) fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn is_danger_delete(&self) -> bool {
+        !self.rows.is_empty()
+            && self.rows.iter().all(|(_, _, action)| {
+                matches!(
+                    action,
+                    Action::DangerDeleteFile | Action::DangerDeleteDirectory
+                )
+            })
+    }
+
+    pub(crate) fn evidence_and_is_dir(&self, item_id: &str) -> Option<(&PlanEvidence, bool)> {
+        self.rows
+            .iter()
+            .find(|(item, _, _)| item.id == item_id)
+            .map(|(_, proof, action)| {
+                (
+                    proof,
+                    matches!(
+                        action,
+                        Action::RecycleDirectory | Action::Compress | Action::DangerDeleteDirectory
+                    ),
+                )
+            })
+    }
+
     pub(crate) fn revalidate(
         &self,
         ctx: &SafetyContext,
@@ -201,7 +289,12 @@ impl ApprovedSelection {
         let policy = ctx
             .policy
             .as_ref()
-            .expect("operation context loads policy")
+            .ok_or_else(|| {
+                error(
+                    "INVALID_SAFETY_POLICY",
+                    "Safety policy was not loaded in context",
+                )
+            })?
             .as_ref()
             .map_err(|msg| error("INVALID_SAFETY_POLICY", msg.clone()))?;
         if policy.revision != self.policy_revision {
@@ -242,10 +335,23 @@ fn live_block(
         Action::RecycleFile
         | Action::RecycleDirectory
         | Action::RecycleDuplicate
-        | Action::Compress => {
-            let expected_dir = matches!(action, Action::RecycleDirectory | Action::Compress);
+        | Action::Compress
+        | Action::DangerDeleteFile
+        | Action::DangerDeleteDirectory => {
+            let expected_dir = matches!(
+                action,
+                Action::RecycleDirectory | Action::Compress | Action::DangerDeleteDirectory
+            );
             if !proof.matches_live_path(item, expected_dir) {
                 return Some("Target identity, type, size, or modification time changed; build a new preview".to_string());
+            }
+            if matches!(
+                action,
+                Action::DangerDeleteFile | Action::DangerDeleteDirectory
+            ) {
+                return check_deletable_for_permanent_delete(Path::new(&item.target), ctx)
+                    .err()
+                    .map(|reason| reason.message);
             }
             if !matches!(action, Action::Compress) {
                 return check_deletable_with_context(Path::new(&item.target), ctx)
@@ -254,15 +360,14 @@ fn live_block(
             }
         }
         Action::RemoveWorktree | Action::DeleteBranch => {
-            let (repo, target) = item
-                .target
-                .split_once("||")
-                .expect("validated action target");
-            let policy = ctx
-                .policy
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .expect("loaded policy");
+            let Some((repo, target)) = item.target.split_once("||") else {
+                return Some(
+                    "Invalid git action target format (missing '||' separator)".to_string(),
+                );
+            };
+            let Some(policy) = ctx.policy.as_ref().and_then(|result| result.as_ref().ok()) else {
+                return Some("Safety policy could not be verified".to_string());
+            };
             for path in [repo, target]
                 .into_iter()
                 .take(if matches!(action, Action::DeleteBranch) {
@@ -279,9 +384,11 @@ fn live_block(
                 }
             }
             if matches!(action, Action::RemoveWorktree) {
-                if let Err(reason) =
-                    crate::project_guard::validate_worktree_removal(repo.trim(), target.trim())
-                {
+                if let Err(reason) = crate::project_guard::validate_worktree_removal_with_data_dir(
+                    repo.trim(),
+                    target.trim(),
+                    ctx.data_dir.as_deref(),
+                ) {
                     return Some(reason.message_en);
                 }
             }
@@ -298,6 +405,9 @@ fn live_block(
 }
 
 pub fn execute_approved_selection(selection: ApprovedSelection) -> Value {
+    if selection.is_danger_delete() {
+        return super::danger::execute_approved_danger_delete(selection, None);
+    }
     let ctx = SafetyContext::for_data_dir(Some(&selection.data_dir));
     let items = match selection.revalidate(&ctx) {
         Ok(items) => items,
@@ -309,10 +419,16 @@ pub fn execute_approved_selection(selection: ApprovedSelection) -> Value {
         .map(|(item, proof, action)| (item.id.as_str(), (proof, *action)))
         .collect();
     let check_immediate = |item: &PlannedItem| {
-        let (proof, action) = evidence[item.id.as_str()];
+        let Some(&(proof, action)) = evidence.get(item.id.as_str()) else {
+            return Some("Missing approval evidence for plan item".to_string());
+        };
         let directory = match action {
-            Action::RecycleFile | Action::RecycleDuplicate => Some(false),
-            Action::RecycleDirectory | Action::Compress => Some(true),
+            Action::RecycleFile | Action::RecycleDuplicate | Action::DangerDeleteFile => {
+                Some(false)
+            }
+            Action::RecycleDirectory | Action::Compress | Action::DangerDeleteDirectory => {
+                Some(true)
+            }
             Action::RemoveWorktree | Action::DeleteBranch => None,
         };
         if Instant::now() >= selection.deadline {
@@ -427,6 +543,9 @@ mod tests {
                 excluded_by_rule: false,
                 exists_live: true,
                 blocked_reason: None,
+                block_code: None,
+                offending_path: None,
+                remediation_hint: None,
                 snapshot_size_bytes: Some(3),
                 snapshot_mtime_secs: None,
                 duplicate_proof: None,

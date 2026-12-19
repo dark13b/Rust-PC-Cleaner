@@ -9,6 +9,9 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+pub const MAX_STORED_PLANS: usize = 64;
 
 pub(super) fn file_age_days(mtime_iso: Option<&str>, path: &str) -> Option<u64> {
     let now_ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -111,6 +114,12 @@ pub struct PlannedItem {
     pub excluded_by_rule: bool,
     pub exists_live: bool,
     pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_hint: Option<String>,
     /// Server-side TOCTOU snapshot captured at plan creation time.
     #[serde(default, skip_serializing)]
     pub snapshot_size_bytes: Option<u64>,
@@ -129,6 +138,7 @@ pub struct StoredPlan {
     pub items: Vec<PlannedItem>,
     pub(crate) policy_revision: Option<String>,
     pub(crate) evidence: HashMap<String, PlanEvidence>,
+    pub(crate) danger_challenge: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,8 +159,12 @@ struct PathEvidence {
 
 impl PathEvidence {
     fn read(path: &Path) -> Option<Self> {
-        let meta = fs::symlink_metadata(path).ok()?;
-        let (volume, file_id, _) = crate::scanner::query_hardlink_identity(path)?;
+        let win_path = crate::safety::to_win32_path(path);
+        let meta = fs::symlink_metadata(&win_path).ok()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return None;
+        }
+        let (volume, file_id, _) = crate::scanner::query_hardlink_identity(&win_path)?;
         Some(Self {
             volume,
             file_id,
@@ -202,7 +216,12 @@ impl StoredPlan {
         for item in &mut items {
             let needs_path = matches!(
                 item.kind.as_str(),
-                "recycle_file" | "recycle_dir" | "recycle_duplicate" | "compress_folder"
+                "recycle_file"
+                    | "recycle_dir"
+                    | "recycle_duplicate"
+                    | "compress_folder"
+                    | "danger_delete_file"
+                    | "danger_delete_dir"
             );
             let live = if needs_path && item.blocked_reason.is_none() {
                 PathEvidence::read(Path::new(&item.target))
@@ -247,7 +266,17 @@ impl StoredPlan {
             created_at: Instant::now(),
             policy_revision: policy.map(|policy| policy.revision.clone()),
             evidence,
+            danger_challenge: None,
         }
+    }
+
+    pub fn danger_challenge(&self) -> Option<&str> {
+        self.danger_challenge.as_deref()
+    }
+
+    pub(crate) fn with_danger_challenge(mut self, challenge: String) -> Self {
+        self.danger_challenge = Some(challenge);
+        self
     }
 }
 
@@ -263,6 +292,17 @@ impl PlanStore {
 
     pub fn insert(&mut self, plan: StoredPlan) {
         self.prune_expired();
+        while self.plans.len() >= MAX_STORED_PLANS {
+            let Some(oldest_key) = self
+                .plans
+                .iter()
+                .min_by_key(|(_, p)| p.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.plans.remove(&oldest_key);
+        }
         self.plans.insert(plan.plan_id.clone(), plan);
     }
 
@@ -270,6 +310,24 @@ impl PlanStore {
         self.prune_expired();
         self.plans.get(plan_id).cloned()
     }
+
+    /// Atomically consumes a valid plan from the store (single-use execution guarantee).
+    pub fn take_valid(&mut self, plan_id: &str) -> Result<StoredPlan, String> {
+        self.prune_expired();
+        self.plans.remove(plan_id).ok_or_else(|| {
+            "Plan not found, already consumed, or expired; build a new preview".to_string()
+        })
+    }
+}
+
+pub fn generate_danger_challenge() -> String {
+    let mut bytes = [0u8; 4];
+    getrandom::getrandom(&mut bytes)
+        .expect("OS CSPRNG unavailable for danger_challenge generation");
+    format!(
+        "DELETE-{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
 }
 
 pub fn generate_plan_id() -> String {
@@ -285,7 +343,8 @@ pub fn generate_plan_id() -> String {
 }
 
 pub(super) fn capture_live_snapshot(path: &str) -> (Option<u64>, Option<u64>) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let win_path = crate::safety::to_win32_path(Path::new(path));
+    let Ok(meta) = fs::symlink_metadata(&win_path) else {
         return (None, None);
     };
     let size = if meta.is_dir() {

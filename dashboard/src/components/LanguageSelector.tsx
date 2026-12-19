@@ -6,14 +6,16 @@ import { SUPPORTED_LANGUAGES, type Lang, useI18n } from '../i18n';
 
 export function LanguageSelector({
   variant = 'compact',
+  onSelectLang,
 }: {
   variant?: 'compact' | 'full';
+  onSelectLang?: (next: Lang) => void;
 }) {
   const { lang, meta, setLang, t, dir } = useI18n();
   const { open, close, id, wrapper, button } = usePopup();
 
   const handleSelect = (code: Lang) => {
-    setLang(code);
+    (onSelectLang ?? setLang)(code);
     close();
   };
 

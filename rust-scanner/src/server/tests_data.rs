@@ -16,35 +16,70 @@ async fn raw_duplicate_and_repurposed_danger_plans_are_refused() {
     let (app, state) = test_app();
     let mut settings = load_settings(&state.data_dir);
     settings.danger_mode_enabled = true;
+    settings.danger_mode_expires_at_unix = Some(
+        crate::settings::current_unix_secs().saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+    );
     save_settings(&state.data_dir, &settings).unwrap();
 
-    let cases = [
-        (
-            "/api/recycle",
-            json!({"confirmed": true, "group_hash": "fixture", "paths": []}),
-        ),
-        (
-            "/api/danger/delete",
+    // 1. Raw duplicate paths on /api/recycle -> 400
+    let req_dup = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"confirmed": true, "group_hash": "fixture", "paths": []}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_dup).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. Raw paths on /api/danger/delete -> 400 (must use /api/danger/plan)
+    let req_raw_danger = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
             json!({
                 "confirmed": true,
-                "confirmation_phrase": "PERMANENT DELETE 1 FILES",
+                "challenge_code": "DELETE-00000000",
+                "paths": ["C:\\Temp\\x.tmp"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_raw_danger).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. Unknown plan_id on /api/danger/delete -> 404
+    let req_unknown = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "challenge_code": "DELETE-00000000",
                 "plan_id": "plan_00000000",
                 "item_ids": ["REC-1"]
-            }),
-        ),
-    ];
-    for (uri, payload) in cases {
-        let req = HttpRequest::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(header::HOST, "127.0.0.1:8742")
-            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload.to_string()))
-            .unwrap();
-        let response = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
-    }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req_unknown).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
     let _ = fs::remove_dir_all(&state.data_dir);
 }
 
@@ -115,36 +150,57 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
 
     let victim = work_dir.join("oversized_temp.bin");
     fs::write(&victim, b"danger mode test payload").unwrap();
+    let protected = work_dir.join("master.rvt");
+    fs::write(&protected, b"synthetic BIM project").unwrap();
 
     let state = AppState::new_for_test("127.0.0.1".to_string(), 8742, data_dir.clone());
     let app = build_router(Arc::clone(&state));
 
-    // 1. Disabled by default -> 403 FORBIDDEN
-    let disabled_req = HttpRequest::builder()
+    // 1. Disabled by default -> 403 FORBIDDEN on both /api/danger/plan and /api/danger/delete
+    let disabled_plan = HttpRequest::builder()
         .method(Method::POST)
-        .uri("/api/danger/delete")
+        .uri("/api/danger/plan")
         .header(header::HOST, "127.0.0.1:8742")
         .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({
-                "confirmed": true,
-                "confirmation_phrase": "PERMANENT DELETE 1 FILES",
-                "paths": [victim.to_string_lossy().to_string()]
-            })
-            .to_string(),
+            json!({"paths": [victim.to_string_lossy().to_string()]}).to_string(),
         ))
         .unwrap();
-    let resp1 = app.clone().oneshot(disabled_req).await.unwrap();
-    assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(disabled_plan).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     assert!(victim.exists());
 
     // 2. Enable Danger Mode explicitly in Settings
     let mut s = load_settings(&data_dir);
     s.danger_mode_enabled = true;
+    s.danger_mode_expires_at_unix = Some(
+        crate::settings::current_unix_secs().saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+    );
     save_settings(&data_dir, &s).unwrap();
 
-    // 3. Wrong typed phrase -> 400 BAD_REQUEST
+    // 3. Build Danger Plan #1 and test wrong challenge_code -> 400 and NEVER echoes expected code
+    let plan1_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"paths": [victim.to_string_lossy().to_string()]}).to_string(),
+        ))
+        .unwrap();
+    let plan1_resp = app.clone().oneshot(plan1_req).await.unwrap();
+    assert_eq!(plan1_resp.status(), StatusCode::OK);
+    let plan1_json: Value =
+        serde_json::from_slice(&plan1_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let plan1_id = plan1_json["plan_id"].as_str().unwrap().to_string();
+    let plan1_challenge = plan1_json["challenge_code"].as_str().unwrap().to_string();
+    let plan1_item_id = plan1_json["items"][0]["id"].as_str().unwrap().to_string();
+
     let bad_phrase_req = HttpRequest::builder()
         .method(Method::POST)
         .uri("/api/danger/delete")
@@ -154,20 +210,53 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
         .body(Body::from(
             json!({
                 "confirmed": true,
-                "confirmation_phrase": "delete it",
-                "paths": [victim.to_string_lossy().to_string()]
+                "plan_id": plan1_id,
+                "item_ids": [plan1_item_id],
+                "challenge_code": "DELETE-00000000"
             })
             .to_string(),
         ))
         .unwrap();
     let resp2 = app.clone().oneshot(bad_phrase_req).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    let err2_bytes = resp2.into_body().collect().await.unwrap().to_bytes();
+    let err2_text = String::from_utf8_lossy(&err2_bytes);
+    assert!(
+        !err2_text.contains(&plan1_challenge),
+        "400 error must NEVER leak expected challenge code: {err2_text}"
+    );
     assert!(victim.exists());
 
-    // Only disposable fixtures may reach an irreversible route, even in negative tests.
-    // Windows system paths have separate validation-only coverage.
-    let protected = work_dir.join("master.rvt");
-    fs::write(&protected, b"synthetic BIM project").unwrap();
+    // 4. Build Danger Plan #2 with protected master.rvt + disposable victim, execute with valid challenge
+    let plan2_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "paths": [protected.to_string_lossy(), victim.to_string_lossy()],
+                "reason": "Exceeds Recycle Bin quota"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let plan2_resp = app.clone().oneshot(plan2_req).await.unwrap();
+    assert_eq!(plan2_resp.status(), StatusCode::OK);
+    let plan2_json: Value =
+        serde_json::from_slice(&plan2_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let plan2_id = plan2_json["plan_id"].as_str().unwrap().to_string();
+    let plan2_challenge = plan2_json["challenge_code"].as_str().unwrap().to_string();
+    let plan2_item_ids: Vec<String> = plan2_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(plan2_item_ids.len(), 2);
+
     let ok_req = HttpRequest::builder()
         .method(Method::POST)
         .uri("/api/danger/delete")
@@ -177,14 +266,15 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
         .body(Body::from(
             json!({
                 "confirmed": true,
-                "confirmation_phrase": "PERMANENT DELETE 2 FILES",
-                "paths": [protected.to_string_lossy(), victim.to_string_lossy()],
+                "plan_id": plan2_id,
+                "item_ids": plan2_item_ids,
+                "challenge_code": plan2_challenge,
                 "reason": "Exceeds Recycle Bin quota"
             })
             .to_string(),
         ))
         .unwrap();
-    let resp3 = app.oneshot(ok_req).await.unwrap();
+    let resp3 = app.clone().oneshot(ok_req).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
     let bytes3 = resp3.into_body().collect().await.unwrap().to_bytes();
     let json3: Value = serde_json::from_slice(&bytes3).unwrap();
@@ -193,6 +283,28 @@ async fn danger_mode_enforces_opt_in_phrase_protection_and_audit_log() {
     assert_eq!(json3["irreversible"], true);
     assert!(!victim.exists());
     assert_eq!(fs::read(&protected).unwrap(), b"synthetic BIM project");
+
+    // 5. Replaying the same plan_id must return 404 (single-use consumption)
+    let replay_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/danger/delete")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "confirmed": true,
+                "plan_id": plan2_id,
+                "item_ids": plan2_item_ids,
+                "challenge_code": plan2_challenge
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(replay_req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 
     // Verify journal.jsonl contains irreversible audit marker and reason
     let j_raw = fs::read_to_string(data_dir.join("journal.jsonl")).unwrap();
@@ -489,7 +601,7 @@ async fn api_index_children_uses_volume_index_and_falls_back_to_live_fs() {
         },
     );
     let vol = VolumeIndex {
-        version: 1,
+        version: crate::index::INDEX_VERSION,
         volume_serial: 0x1234_5678,
         journal_id: 99,
         last_usn: 500,
@@ -563,5 +675,408 @@ async fn api_bundle_scope_simple_returns_only_simple_datasets() {
         serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(all_json.as_object().unwrap().len(), DATASETS.len());
 
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn safety_explain_and_recycle_plan_expose_offending_path_and_hint() {
+    let (app, state) = test_app();
+    let scratch_root = std::env::temp_dir().join(format!(
+        "atlas_explain_http_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let parent = scratch_root.join("work_parent");
+    fs::create_dir_all(&parent).unwrap();
+    let rvt = parent.join("tower.rvt");
+    fs::write(&rvt, b"bim").unwrap();
+
+    let explain_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/safety/explain")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::from(
+            json!({ "path": parent.to_string_lossy() }).to_string(),
+        ))
+        .unwrap();
+    let explain_resp = app.clone().oneshot(explain_req).await.unwrap();
+    assert_eq!(explain_resp.status(), StatusCode::OK);
+    let ej: Value =
+        serde_json::from_slice(&explain_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ej["blocked"], json!(true));
+    assert_eq!(ej["block_code"], json!("protected_descendant"));
+    assert!(ej["offending_path"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .ends_with("tower.rvt"));
+    assert!(!ej["remediation_hint"].as_str().unwrap().is_empty());
+
+    let plan_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/recycle/plan")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::from(
+            json!({ "paths": [parent.to_string_lossy()] }).to_string(),
+        ))
+        .unwrap();
+    let plan_resp = app.clone().oneshot(plan_req).await.unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let pj: Value =
+        serde_json::from_slice(&plan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let item = &pj["items"][0];
+    assert_eq!(item["block_code"], json!("protected_descendant"));
+    assert!(item["offending_path"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .ends_with("tower.rvt"));
+    assert!(!item["remediation_hint"].as_str().unwrap().is_empty());
+
+    // UNC paths must be rejected with 400
+    let unc_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/safety/explain")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::from(
+            json!({ "path": r"\\server\share\x" }).to_string(),
+        ))
+        .unwrap();
+    let unc_resp = app.oneshot(unc_req).await.unwrap();
+    assert_eq!(unc_resp.status(), StatusCode::BAD_REQUEST);
+
+    let _ = fs::remove_dir_all(&scratch_root);
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn portable_policy_export_import_strips_and_rejects_secrets_and_danger_mode() {
+    let (app, state) = test_app();
+    // Seed settings with danger_mode_enabled = true and ai_config.json with secret key
+    let initial = crate::settings::AtlasSettings {
+        exclusions: vec![r"D:\Keep".to_string()],
+        min_project_age_days: 21,
+        ignored_duplicate_groups: vec!["hash-1".to_string()],
+        font_scale: 120,
+        reduced_motion: true,
+        danger_mode_enabled: true,
+        danger_mode_expires_at_unix: Some(
+            crate::settings::current_unix_secs()
+                .saturating_add(crate::settings::DANGER_MODE_TTL_SECS),
+        ),
+        high_contrast: true,
+        chart_palette: Some("okabe-ito".to_string()),
+        language: Some("ar".to_string()),
+        theme_mode: Some("dark".to_string()),
+        saved_cleanup_profiles: vec![json!({"name": "Weekly Safe", "categories": ["windows"]})],
+        ..Default::default()
+    };
+    crate::settings::save_settings(&state.data_dir, &initial).unwrap();
+    fs::write(
+        state.data_dir.join("ai_config.json"),
+        json!({"ai_api_key": "sk-secret", "ai_endpoint": "https://example.invalid"}).to_string(),
+    )
+    .unwrap();
+
+    let export_req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/settings/policy-export")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let export_resp = app.clone().oneshot(export_req).await.unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let exported: Value =
+        serde_json::from_slice(&export_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(exported["schema"], json!("atlas-portable-policy/v1"));
+    assert_eq!(exported["language"], json!("ar"));
+    assert_eq!(exported["theme_mode"], json!("dark"));
+    assert_eq!(exported["chart_palette"], json!("okabe-ito"));
+    assert!(exported.get("danger_mode_enabled").is_none());
+    assert!(exported.get("ai_api_key").is_none());
+    assert!(exported.get("ai_endpoint").is_none());
+
+    // Reject import containing forbidden fields
+    for bad_body in [
+        json!({ "policy": { "ai_api_key": "sk-bad" } }),
+        json!({ "policy": { "ai_endpoint": "https://evil.invalid" } }),
+        json!({ "policy": { "danger_mode_enabled": true } }),
+        json!({ "danger_mode_enabled": false }),
+    ] {
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/settings/policy-import")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(header::ORIGIN, "http://127.0.0.1:8742")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .body(Body::from(bad_body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["code"], json!("FORBIDDEN_POLICY_FIELD"));
+    }
+
+    // Round-trip import succeeds and strictly forces danger_mode_enabled = false
+    let import_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/settings/policy-import")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(header::ORIGIN, "http://127.0.0.1:8742")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::from(json!({ "policy": exported }).to_string()))
+        .unwrap();
+    let import_resp = app.oneshot(import_req).await.unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let ij: Value =
+        serde_json::from_slice(&import_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ij["ok"], json!(true));
+    assert_eq!(ij["settings"]["danger_mode_enabled"], json!(false));
+    assert_eq!(ij["settings"]["language"], json!("ar"));
+    assert_eq!(ij["settings"]["theme_mode"], json!("dark"));
+    assert_eq!(ij["settings"]["font_scale"], json!(120));
+    assert_eq!(
+        ij["settings"]["saved_cleanup_profiles"][0]["name"],
+        json!("Weekly Safe")
+    );
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn danger_mode_requires_native_os_confirmation_sets_ttl_and_logs_journal() {
+    let (app, state) = test_app();
+
+    // 1. Declined OS prompt keeps danger_mode_enabled == false and logs danger_mode_denied.
+    {
+        let _guard = crate::platform::os_confirm::override_global_for_test(false);
+        let req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "danger_mode_enabled": true, "confirm_danger_mode": true }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["code"], json!("DANGER_MODE_OS_CONFIRM_DENIED"));
+        assert!(!load_settings(&state.data_dir).danger_mode_enabled);
+    }
+
+    // 2. Approved OS prompt sets 600s TTL and logs danger_mode_unlock.
+    {
+        let _guard = crate::platform::os_confirm::override_global_for_test(true);
+        let req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "danger_mode_enabled": true, "confirm_danger_mode": true }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = load_settings(&state.data_dir);
+        assert!(saved.danger_mode_enabled);
+        let exp = saved.danger_mode_expires_at_unix.expect("TTL must be set");
+        let now = crate::settings::current_unix_secs();
+        assert!(exp >= now && exp <= now + crate::settings::DANGER_MODE_TTL_SECS + 5);
+
+        // 3. Subsequent PUT /api/settings with null or forged far-future expiry preserves the active TTL.
+        let req_bypass = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "danger_mode_enabled": true,
+                    "danger_mode_expires_at_unix": u64::MAX,
+                    "font_scale": 110
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_bypass = app.clone().oneshot(req_bypass).await.unwrap();
+        assert_eq!(resp_bypass.status(), StatusCode::OK);
+        let after_bypass = load_settings(&state.data_dir);
+        assert!(after_bypass.danger_mode_enabled);
+        assert_eq!(after_bypass.danger_mode_expires_at_unix, Some(exp));
+
+        let req_null = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8742")
+            .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "danger_mode_enabled": true,
+                    "danger_mode_expires_at_unix": null
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_null = app.clone().oneshot(req_null).await.unwrap();
+        assert_eq!(resp_null.status(), StatusCode::OK);
+        let after_null = load_settings(&state.data_dir);
+        assert_eq!(after_null.danger_mode_expires_at_unix, Some(exp));
+    }
+
+    let journal_txt = fs::read_to_string(state.data_dir.join(crate::journal::JOURNAL_FILENAME))
+        .expect("journal.jsonl written");
+    assert!(journal_txt.contains("danger_mode_denied"));
+    assert!(journal_txt.contains("danger_mode_unlock"));
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn cleaners_rules_packs_and_trust_store_endpoints_work() {
+    let (app, state) = test_app();
+    let req_list = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/cleaners/rules-packs")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req_list).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["packs"].is_array());
+
+    // Reject invalid key hex on /api/cleaners/rules-trust
+    let req_bad = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/cleaners/rules-trust")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "action": "trust", "pubkey_hex": "bad", "label": "X" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_bad).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Ensure scan_cleaners_with_data_dir / GET /api/cleaners/scan reads rules.d from state.data_dir.
+    let rules_dir = state.data_dir.join("rules.d");
+    fs::create_dir_all(&rules_dir).unwrap();
+    let cache_dir = state.data_dir.join("portable_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let sample_pack = format!(
+        "[pack]\nname = \"portable-demo\"\ncategory = \"portable_demo\"\n\n[[rule]]\nid = \"PD-1\"\napp = \"Dummy\"\nsubcategory = \"dummy\"\npaths = [\"{}\"]\nmin_age_days = 0\nrisk = \"safe\"\naction = \"recycle\"\nreason = \"test\"\n",
+        cache_dir.to_string_lossy().replace('\\', "\\\\")
+    );
+    fs::write(rules_dir.join("portable.toml"), sample_pack).unwrap();
+    let req_scan = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/api/cleaners/scan?category=rules")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let scan_resp = app.oneshot(req_scan).await.unwrap();
+    assert_eq!(scan_resp.status(), StatusCode::OK);
+    let scan_body: Value =
+        serde_json::from_slice(&scan_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        scan_body["reports"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected rules scan to load pack from state.data_dir/rules.d, got {scan_body}"
+    );
+
+    let _ = fs::remove_dir_all(&state.data_dir);
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn file_locks_endpoint_and_inspect_path_report_locked_by() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (app, state) = test_app();
+    let locked_file = state.data_dir.join("held_open.tmp");
+    let handle = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(&locked_file)
+        .unwrap();
+    let path_str = locked_file.to_string_lossy().to_string();
+
+    let req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/system/file-locks")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "path": path_str }).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pid = std::process::id() as u64;
+    assert!(
+        body["locked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pid"].as_u64() == Some(pid)),
+        "Expected PID {pid} in /api/system/file-locks response: {body}"
+    );
+
+    let req_inspect = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/api/inspect-path")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header(&ATLAS_TOKEN_HEADER, state.session_token.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "path": path_str }).to_string()))
+        .unwrap();
+    let resp2 = app.oneshot(req_inspect).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body2["locked_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["pid"].as_u64() == Some(pid)));
+
+    drop(handle);
     let _ = fs::remove_dir_all(&state.data_dir);
 }
