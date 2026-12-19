@@ -1,3 +1,6 @@
+#[path = "game_compress.rs"]
+pub mod game_compress;
+
 use crate::action::query_volume_free_bytes;
 use crate::cleaners::{
     age_days_from_unix_secs, bytes_to_mb, decode_child_output, now_unix_secs,

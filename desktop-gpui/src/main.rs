@@ -3,6 +3,7 @@ mod backend;
 mod i18n;
 mod locales;
 mod nav;
+mod single_instance;
 mod theme;
 mod views;
 
@@ -52,7 +53,19 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let config = LaunchConfig::from_args(&args);
 
+    let seed = config.data_dir.to_string_lossy().to_ascii_lowercase();
+    let single_guard = match single_instance::SingleInstanceGuard::acquire(&seed) {
+        single_instance::AcquireOutcome::Primary(g) => g,
+        single_instance::AcquireOutcome::AlreadyRunning => {
+            return;
+        }
+    };
+    let focus_rx = single_guard.spawn_focus_listener();
+    let tray = single_instance::spawn_tray_thread();
+
     Application::new().run(move |cx: &mut App| {
+        let _keep_guard = single_guard;
+        let tray_handle = tray;
         cx.bind_keys([
             KeyBinding::new("ctrl-1", NavOverview, None),
             KeyBinding::new("ctrl-2", NavStorage, None),
@@ -78,7 +91,7 @@ fn main() {
             cx,
         );
         let cfg = config.clone();
-        let _ = cx.open_window(
+        let win_handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -94,6 +107,49 @@ fn main() {
                 view
             },
         );
+        if let Ok(wh) = win_handle {
+            let focus_rx = focus_rx;
+            let tray_handle = tray_handle;
+            cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let mut should_focus = false;
+                if let Some(rx) = focus_rx.as_ref() {
+                    while rx.try_recv().is_ok() {
+                        should_focus = true;
+                    }
+                }
+                let mut should_scan = false;
+                let mut should_quit = false;
+                while let Ok(action) = tray_handle.rx.try_recv() {
+                    match action {
+                        single_instance::TrayAction::Open => should_focus = true,
+                        single_instance::TrayAction::QuickScan => {
+                            should_focus = true;
+                            should_scan = true;
+                        }
+                        single_instance::TrayAction::Exit => should_quit = true,
+                    }
+                }
+                if should_quit {
+                    let _ = cx.update(|cx| cx.quit());
+                    break;
+                }
+                if should_focus || should_scan {
+                    let _ = wh.update(cx, |app, window, cx| {
+                        if should_focus {
+                            window.activate_window();
+                            cx.activate(true);
+                        }
+                        if should_scan {
+                            app.trigger_storage_scan(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.activate(true);
     });
 }
