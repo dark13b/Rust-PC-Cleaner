@@ -13,6 +13,8 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
   const [error, setError] = useState('');
   const controller = useRef<AbortController | null>(null);
   const sequence = useRef(0);
+  const opening = useRef(0);
+  const [outcome, setOutcome] = useState<{ path: string; ok: boolean } | null>(null);
   const snapshot = useRef<{ generation: number; revision: number } | null>(null);
   const load = useCallback(async (cursor?: string, retry = true) => {
     controller.current?.abort();
@@ -28,7 +30,10 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
       if (response.status === 409 && cursor && retry) { setPage(null); await load(undefined, false); return; }
       if (!response.ok) throw new Error(response.status === 400 ? 'invalid' : 'unavailable');
       const result: Page = await response.json();
-      if (abort.signal.aborted || id !== String(sequence.current) || result.request_id !== id) return;
+      if (abort.signal.aborted || id !== String(sequence.current)) return;
+      if (result?.request_id !== id || !Array.isArray(result.items) || !Array.isArray(result.coverage?.fallback_roots)) {
+        throw new Error('unavailable');
+      }
       snapshot.current = { generation: result.live_generation, revision: result.live_revision };
       if (result.status === 'failed') { setPage(null); setError('unavailable'); return; }
       setPage(previous => cursor && previous ? { ...result, items: [...previous.items, ...result.items] } : result);
@@ -43,6 +48,8 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
   }, [query]);
   useEffect(() => {
     setPage(null); setError('');
+    opening.current++;
+    setOutcome(null);
     if (!query.trim()) return;
     const timer = window.setTimeout(() => void load(), 25);
     return () => { window.clearTimeout(timer); controller.current?.abort(); controller.current = null; sequence.current++; };
@@ -76,13 +83,56 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
     return () => { clearTimeout(timer); unsubscribe(); snapshot.current = null; };
   }, [query, load]);
   if (!query.trim()) return null;
-  return <section aria-label={t('globalFiles.title')} className="border-t border-slate-100 p-2">
-    <div className="text-xs font-semibold">{t('globalFiles.title')}</div>
-    <div role="status" className="text-xs text-slate-500">{loading ? t('globalFiles.loading') : error ? t(error === 'invalid' ? 'globalFiles.invalid' : 'globalFiles.unavailable') : page ? `${t('globalFiles.status')} ${t(`globalFiles.status.${page.status}`)} · ${page.coverage.indexed_entries} ${t('globalFiles.indexed')} · ${page.coverage.fallback_roots.length} ${t('globalFiles.fallback')}` : ''}</div>
-    {error === 'unavailable' && fallbackFiles.filter(file => `${file.name} ${file.path}`.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 50).map(file => <button type="button" key={file.path} onClick={() => void openLocalFolder(file.path)} title={t('common.openFolder')} className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50"><div className="text-xs font-semibold break-all">{file.name}</div><div className="text-[10px] font-mono text-slate-500 break-all" dir="ltr">{file.path}</div></button>)}
-    {page?.coverage.fallback_roots.map(root => <div key={root} className="text-xs text-slate-500 break-all" dir="ltr">{root}</div>)}
-    {page?.items.map(item => <button type="button" key={item.id} onClick={() => void openLocalFolder(item.path)} title={t('common.openFolder')} className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50"><div className="text-xs font-semibold break-all">{item.name}</div><div className="text-[10px] font-mono text-slate-500 break-all" dir="ltr">{item.path}</div></button>)}
-    {page && !loading && page.items.length === 0 && <div className="text-xs text-slate-500">{t('globalFiles.empty')}</div>}
-    {page?.next_cursor && <button type="button" disabled={loading} onClick={() => void load(page.next_cursor!)} className="text-xs text-blue-600 p-2">{t('globalFiles.more')}</button>}
-  </section>;
+  const fallback = error === 'unavailable'
+    ? fallbackFiles.filter(file => (file.name + ' ' + file.path).toLowerCase().includes(query.trim().toLowerCase())).slice(0, 50)
+    : [];
+
+  async function openResult(path: string) {
+    const openId = ++opening.current;
+    setOutcome(null);
+    const ok = await openLocalFolder(path);
+    if (openId === opening.current) setOutcome({ path, ok });
+  }
+
+  return (
+    <section aria-label={t('globalFiles.title')} className="p-2">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h2 className="text-sm font-semibold">{t('globalFiles.title')}</h2>
+        {error === 'unavailable' && (
+          <button type="button" className="px-3 text-sm font-semibold text-blue-700" onClick={() => void load()}>
+            {t('app.retry')}
+          </button>
+        )}
+      </div>
+      <div role="status" className="text-xs text-slate-600 mt-1 mb-2">
+        {loading ? t('globalFiles.loading') : error ? t(error === 'invalid' ? 'globalFiles.invalid' : 'globalFiles.unavailable') : page && (
+          <>
+            {t('globalFiles.status')} {t(`globalFiles.status.${page.status}`)} · {page.coverage.indexed_entries.toLocaleString()} {t('globalFiles.indexed')}
+            {page.coverage.fallback_roots.length > 0 && <> · {page.coverage.fallback_roots.length} {t('globalFiles.fallback')}</>}
+          </>
+        )}
+      </div>
+      {page?.coverage.fallback_roots.map(root => <div key={root} className="text-xs text-slate-600 break-all" dir="ltr">{root}</div>)}
+      {(page?.items ?? fallback).map(file => (
+        <div key={file.path}>
+          <button type="button" data-search-result onClick={() => void openResult(file.path)}
+            title={t('common.openFolder')} className="w-full text-start rounded-lg p-2 hover:bg-blue-50">
+            <span className="block text-sm font-semibold text-slate-900 break-all" dir="auto">{file.name}</span>
+            <span className="block text-xs font-mono text-slate-600 break-all" dir="ltr">{file.path}</span>
+          </button>
+          {outcome?.path === file.path && (
+            <p role={outcome.ok ? 'status' : 'alert'} className={outcome.ok ? 'notice success' : 'notice warning'}>
+              {t(outcome.ok ? 'app.searchOpen' : 'app.openFailed')}
+            </p>
+          )}
+        </div>
+      ))}
+      {page && !loading && !page.items.length && <p className="text-sm text-slate-600">{t('globalFiles.empty')}</p>}
+      {page?.next_cursor && (
+        <button type="button" disabled={loading} onClick={() => void load(page.next_cursor!)} className="show-more">
+          {t('globalFiles.more')}
+        </button>
+      )}
+    </section>
+  );
 }

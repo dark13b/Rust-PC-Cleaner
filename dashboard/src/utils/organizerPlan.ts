@@ -49,7 +49,7 @@ export function classifyExtension(filename: string): string {
   const dot = filename.lastIndexOf('.');
   if (dot <= 0) return 'Other';
   const ext = filename.slice(dot + 1).toLowerCase();
-  return CATEGORY_MAP[ext] || 'Other';
+  return Object.hasOwn(CATEGORY_MAP, ext) ? CATEGORY_MAP[ext] : 'Other';
 }
 
 function splitNameAndExt(filename: string): [string, string] {
@@ -77,7 +77,7 @@ export function buildOrganizerMovePlan(
   config: OrganizerRuleConfig,
   existingDestPaths: Iterable<string> = []
 ): OrganizerPlannedMove[] {
-  const root = config.targetRoot.replace(/[\\/]+$/, '');
+  const root = config.targetRoot.replace(/\//g, '\\').replace(/[\\/]+$/, '');
   const occupied = new Set<string>(
     Array.from(existingDestPaths).map((p) => p.replace(/\//g, '\\').toLowerCase())
   );
@@ -88,7 +88,8 @@ export function buildOrganizerMovePlan(
 
   const moves: OrganizerPlannedMove[] = [];
   const kw = (config.keywordPrefix || '').trim().toLowerCase();
-  const kwFolder = (config.keywordFolder || '').trim() || 'Matched';
+  const kwFolder = (config.keywordFolder ?? 'Matched').trim();
+  if (config.mode === 'keyword' && !validOrganizerBucket(kwFolder)) return [];
 
   files.forEach((f, idx) => {
     let bucket: string;
@@ -129,4 +130,37 @@ export function buildOrganizerMovePlan(
   });
 
   return moves;
+}
+
+
+// A keyword bucket must be one Windows folder name, relative to the inspected folder.
+export function validOrganizerBucket(value: string) {
+  const name = value.trim();
+  return name.length > 0 && name.length <= 255 && !/[<>:"/\\|?*\x00-\x1F]/.test(name) &&
+    !name.endsWith('.') && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$/i.test(name);
+}
+
+export function organizerPreviewScript(moves: OrganizerPlannedMove[]) {
+  // Pass paths as data, including apostrophes, brackets, Unicode and dollar signs.
+  const records = moves.map(({ sourcePath, destPath }) => ({ sourcePath, destPath }));
+  return [
+    '# ATLAS Smart Folder Organizer preview. Both operations use -WhatIf.',
+    '# Existing destinations are skipped. Review every path before applying changes.',
+    "$ErrorActionPreference = 'Stop'",
+    "$plan = @'",
+    JSON.stringify(records, null, 2),
+    "'@",
+    'foreach ($move in ($plan | ConvertFrom-Json)) {',
+    '  if (!(Test-Path -LiteralPath $move.sourcePath -PathType Leaf) -or (Test-Path -LiteralPath $move.destPath)) {',
+    '    Write-Warning ("Skipped missing source or occupied destination: " + $move.destPath)',
+    '    continue',
+    '  }',
+    '  $folder = Split-Path -LiteralPath $move.destPath',
+    '  if (!(Test-Path -LiteralPath $folder -PathType Container)) {',
+    '    New-Item -ItemType Directory -Path $folder -WhatIf | Out-Null',
+    '  }',
+    '  Move-Item -LiteralPath $move.sourcePath -Destination $move.destPath -WhatIf',
+    '}',
+    '',
+  ].join('\n').replace(/\n/g, '\r\n');
 }

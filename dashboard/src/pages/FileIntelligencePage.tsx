@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Trash2, CheckCircle2, RefreshCw } from 'lucide-react';
-import { apiFetch } from '../api';
+import { usePathVerification } from '../components/usePathVerification';
 import { CommonProps, exportCSV, fmtGB, fmtTime } from '../types';
 import { useI18n } from '../i18n';
 import { Badge, BentoCard, FreshnessBar, PathActions } from '../components/UiPrimitives';
@@ -18,8 +18,8 @@ export function FileIntelligencePage({
   const [catFilter, setCatFilter] = useState('All');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<'size' | 'mtime' | 'name'>('size');
-  const [liveExists, setLiveExists] = useState<Record<string, boolean>>({});
-  const [verifying, setVerifying] = useState(false);
+  const { liveExists, verifying, verify, message, failed } = usePathVerification(st.largest_files);
+  const [limit, setLimit] = useState(80);
 
   const files = st.largest_files || [];
   const cats = ['All', ...Array.from(new Set(files.map((f: any) => f.category)))];
@@ -27,7 +27,6 @@ export function FileIntelligencePage({
     const q = query.trim().toLowerCase();
     const list = files.filter((f: any) => {
       if (catFilter !== 'All' && f.category !== catFilter) return false;
-      if (liveExists[f.path] === false) return false;
       if (q && !String(f.name || '').toLowerCase().includes(q) && !String(f.path || '').toLowerCase().includes(q)) return false;
       return true;
     });
@@ -36,22 +35,7 @@ export function FileIntelligencePage({
       if (sortBy === 'mtime') return String(b.mtime).localeCompare(String(a.mtime));
       return (b.bytes || 0) - (a.bytes || 0);
     });
-  }, [files, catFilter, query, sortBy, liveExists]);
-
-  const verifyLive = async () => {
-    setVerifying(true);
-    try {
-      const r = await apiFetch('/api/verify-paths', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths: files.slice(0, 150).map((f: any) => f.path) }),
-      });
-      const d = await r.json();
-      setLiveExists(d.exists || {});
-    } finally {
-      setVerifying(false);
-    }
-  };
+  }, [files, catFilter, query, sortBy]);
 
   return (
     <div className="space-y-5">
@@ -80,6 +64,7 @@ export function FileIntelligencePage({
         action={
           <div className="flex flex-wrap items-center gap-2">
             <input
+              aria-label={t('files.searchPlaceholder')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('files.searchPlaceholder')}
@@ -107,14 +92,15 @@ export function FileIntelligencePage({
             </select>
             <button
               type="button"
-              onClick={verifyLive}
-              disabled={verifying}
+              onClick={() => verify(files.map((file: any) => file.path))}
+              disabled={verifying || !files.length}
               className="inline-flex items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLive')}
             </button>
             <button
               type="button"
+              disabled={!filtered.length}
               onClick={() => exportCSV(filtered, 'atlas_largest_files.csv')}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
@@ -123,8 +109,9 @@ export function FileIntelligencePage({
           </div>
         }
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-start text-xs">
+        {message && <p className={failed ? "notice warning" : "text-sm text-slate-600 pb-2"} role={failed ? "alert" : "status"}>{message}</p>}
+        <div className="file-rows">
+          <table className="w-full text-start text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3 font-medium">{t('common.file')}</th>
@@ -135,22 +122,26 @@ export function FileIntelligencePage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.slice(0, 80).map((f: any) => (
-                <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
+              {filtered.slice(0, limit).map((f: any) => (
+                <tr key={f.path} className="hover:bg-blue-50/40 transition-colors">
                   <td className="py-2.5 pe-3 max-w-md">
-                    <div className="font-medium text-slate-900 truncate flex items-center gap-1.5">
-                      {liveExists[f.path] === true && <CheckCircle2 className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />}
-                      <span className="truncate" dir="ltr">{f.name}</span>
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>
+                    <button type="button" className="file-name" onClick={() => onInspectPath(f.path)} title={f.path}>
+                      <span className="flex items-center gap-1.5 font-semibold">
+                        {liveExists[f.path] === true && <CheckCircle2 className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />}
+                        <bdi dir="ltr">{f.name}</bdi>
+                      </span>
+                      {liveExists[f.path] === false && <span className="text-xs text-rose-700">{t('modal.notFound')}</span>}
+                      <span className="font-mono text-xs text-slate-500" dir="ltr">{f.path}</span>
+                    </button>
                   </td>
                   <td className="py-2.5 pe-3"><Badge tone="violet">{f.category}</Badge></td>
                   <td className="py-2.5 pe-3 font-mono font-semibold text-slate-900" dir="ltr">{fmtGB(f.gb)}</td>
                   <td className="py-2.5 pe-3 text-slate-500" dir="ltr">{fmtTime(f.mtime)}</td>
-                  <td className="py-2.5 text-end" onClick={(e) => e.stopPropagation()}>
-                    <div className="inline-flex items-center gap-1">
+                  <td className="py-2.5 text-end">
+                    <div className="inline-flex flex-wrap items-center gap-1">
                       <button
                         type="button"
+                        disabled={liveExists[f.path] === false || verifying}
                         onClick={() => onRequestRecycle([f.path])}
                         title={t('common.moveToRecycleBin')}
                         aria-label={`${t('common.moveToRecycleBin')}: ${f.name}`}
@@ -165,6 +156,8 @@ export function FileIntelligencePage({
               ))}
             </tbody>
           </table>
+          {!filtered.length && <p role="status" className="py-6 text-center text-sm text-slate-600">{query || catFilter !== 'All' ? t('globalFiles.empty') : t('common.noData')}</p>}
+          {filtered.length > limit && <button type="button" className="show-more" onClick={() => setLimit(n => n + 80)}>{t('globalFiles.more')}</button>}
         </div>
       </BentoCard>
     </div>

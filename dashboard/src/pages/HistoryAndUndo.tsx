@@ -541,7 +541,7 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
                       session_id: session.session_id,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:cursor-not-allowed shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:cursor-not-allowed shrink-0"
                 >
                   <RotateCcw
                     className={`h-3.5 w-3.5 ${isRestoringSession ? 'animate-spin' : ''}`}

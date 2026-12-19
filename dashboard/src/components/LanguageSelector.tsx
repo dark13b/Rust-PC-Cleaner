@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, m } from 'framer-motion';
+import React from 'react';
+import { usePopup } from './usePopup';
+import { Transition } from './Transition';
 import { Check, ChevronDown, Globe } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type Lang, useI18n } from '../i18n';
 
@@ -8,44 +9,22 @@ export function LanguageSelector({
 }: {
   variant?: 'compact' | 'full';
 }) {
-  const { lang, meta, setLang, t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
+  const { lang, meta, setLang, t, dir } = useI18n();
+  const { open, close, id, wrapper, button } = usePopup();
 
   const handleSelect = (code: Lang) => {
     setLang(code);
-    setOpen(false);
+    close();
   };
 
   return (
-    <div ref={containerRef} className={`relative ${variant === 'full' ? 'w-full max-w-xs' : 'inline-block'}`}>
+    <div {...wrapper} className={`relative ${variant === 'full' ? 'w-full max-w-xs' : 'inline-block'}`}>
       <button
         type="button"
         aria-haspopup="listbox"
-        aria-expanded={open}
+        {...button}
         aria-label={t('app.selectLanguage')}
         title={t('app.switchLanguage')}
-        onClick={() => {
-          setOpen((v) => !v);
-        }}
         className={`inline-flex items-center justify-between gap-1.5 rounded-xl border border-[#E5E2DC] bg-white text-xs font-semibold text-slate-700 hover:border-blue-300 hover:bg-slate-50 transition cursor-pointer ${
           variant === 'full' ? 'w-full px-3.5 py-2.5' : 'px-2.5 py-2'
         }`}
@@ -60,25 +39,23 @@ export function LanguageSelector({
         <ChevronDown className={`h-3.5 w-3.5 text-slate-400 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
-      <AnimatePresence>
-        {open && (
-          <m.ul
-            role="listbox"
+      <Transition show={open} duration="--dropdown-close-dur">
+        {state => (
+          <ul
+            data-origin={dir === 'rtl' ? 'top-left' : 'top-right'}
+            id={id} role="listbox"
             aria-label={t('app.selectLanguage')}
-            initial={{ opacity: 0, y: -6, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -4, scale: 0.96 }}
-            transition={{ duration: 0.14 }}
-            className={`absolute z-50 mt-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl ${
+            className={`t-dropdown ${state} absolute z-50 mt-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl ${
               variant === 'full' ? 'inset-x-0' : 'end-0 w-52'
             }`}
           >
             {SUPPORTED_LANGUAGES.map((item) => {
               const selected = item.code === lang;
               return (
-                <li key={item.code} role="option" aria-selected={selected}>
+                <li key={item.code} role="none">
                   <button
                     type="button"
+                    role="option" aria-selected={selected} tabIndex={-1}
                     data-lang={item.code}
                     onClick={() => handleSelect(item.code)}
                     className={`w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-start text-xs transition cursor-pointer ${
@@ -88,10 +65,10 @@ export function LanguageSelector({
                     }`}
                   >
                     <div className="flex flex-col min-w-0">
-                      <span className="truncate" dir={item.dir}>
+                      <span lang={item.code} className="truncate" dir={item.dir}>
                         {item.nativeName}
                       </span>
-                      <span className="text-[10px] font-normal text-slate-400 truncate">
+                      <span className="text-xs font-normal text-slate-500 truncate">
                         {item.englishName}
                         {item.dir === 'rtl' ? ' · RTL' : ''}
                       </span>
@@ -101,9 +78,9 @@ export function LanguageSelector({
                 </li>
               );
             })}
-          </m.ul>
+          </ul>
         )}
-      </AnimatePresence>
+      </Transition>
     </div>
   );
 }

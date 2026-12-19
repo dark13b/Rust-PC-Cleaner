@@ -41,12 +41,12 @@ export function BentoCard({
     >
       <div className="relative z-10">
         {(title || action) && (
-          <div className="mb-4 flex items-start justify-between gap-3">
-            <div>
-              {title && <h3 className="text-[15px] font-semibold tracking-tight text-slate-900">{title}</h3>}
-              {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+          <div className="card-heading mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 basis-56">
+              {title && <h2 className="text-base font-semibold tracking-tight text-slate-900">{title}</h2>}
+              {subtitle && <p className="mt-1 text-sm leading-relaxed text-slate-600">{subtitle}</p>}
             </div>
-            {action && <div className="shrink-0">{action}</div>}
+            {action && <div className="card-tools max-w-full min-w-0">{action}</div>}
           </div>
         )}
         {children}
@@ -105,7 +105,7 @@ export function ChartTableToggle({
     <div
       role="group"
       aria-label={t('a11y.chartFallbackToggle')}
-      className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px]"
+      className="chart-switch inline-flex max-w-full items-stretch rounded-xl border border-slate-200 bg-white p-0.5 text-xs"
     >
       <button
         type="button"
@@ -174,7 +174,7 @@ export function ScoreRing({ score, label, size = 96 }: { score: number; label: s
 export function FreshnessBar({ timestamp, note }: { timestamp?: string; note?: string }) {
   const { t } = useI18n();
   return (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/70 bg-white px-3.5 py-2 text-xs text-slate-500">
+    <div className="freshness mb-4 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
       <div className="flex items-center gap-2">
         <Clock className="h-3.5 w-3.5 text-blue-500 shrink-0" />
         <span>{t('common.snapshotMeasured')} <strong className="font-medium text-slate-700" dir="ltr">{fmtTime(timestamp)}</strong></span>
@@ -200,16 +200,18 @@ export function PathActions({
 }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const isFav = favorites.includes(path);
 
   return (
-    <div className="inline-flex items-center gap-1">
+    <div className="path-actions inline-flex flex-wrap items-center gap-1">
       <button
         type="button"
         onClick={async (e) => {
           e.stopPropagation();
-          await copyToClipboard(path);
-          setCopied(true);
+          const ok = await copyToClipboard(path);
+          setError(ok ? null : t('app.copyFailed'));
+          setCopied(ok);
           setTimeout(() => setCopied(false), 1500);
         }}
         title={copied ? t('common.copied') : t('common.copyPath')}
@@ -220,9 +222,9 @@ export function PathActions({
       </button>
       <button
         type="button"
-        onClick={(e) => {
+        onClick={async (e) => {
           e.stopPropagation();
-          openLocalFolder(path);
+          setError(await openLocalFolder(path) ? null : t('app.openFailed'));
         }}
         title={t('common.openFolder')}
         aria-label={t('common.openFolder')}
@@ -245,6 +247,7 @@ export function PathActions({
       >
         <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-400' : ''}`} aria-hidden="true" />
       </button>
+      {error && <span role="alert" className="w-full max-w-48 text-start text-xs text-rose-700">{error}</span>}
     </div>
   );
 }

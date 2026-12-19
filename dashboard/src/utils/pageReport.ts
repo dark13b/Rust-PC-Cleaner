@@ -646,6 +646,7 @@ function triggerFileDownload(content: string, mimeType: string, filename: string
 function triggerPrintToPdf(html: string): void {
   const iframe = document.createElement('iframe');
   iframe.setAttribute('aria-hidden', 'true');
+  iframe.tabIndex = -1;
   iframe.style.position = 'fixed';
   iframe.style.right = '0';
   iframe.style.bottom = '0';
@@ -668,10 +669,13 @@ function triggerPrintToPdf(html: string): void {
   };
 
   setTimeout(() => {
+    const previous = document.activeElement;
     try {
-      iframe.contentWindow?.focus();
       iframe.contentWindow?.print();
     } finally {
+      if (document.activeElement === iframe && previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
       setTimeout(cleanup, 1500);
     }
   }, 150);

@@ -19,6 +19,7 @@ export function ForgottenFilesPage({
   const { t } = useI18n();
   const palette = getChartPalette(settings?.chart_palette);
   const [ageChartView, setAgeChartView] = useState<'chart' | 'table'>('chart');
+  const [limit, setLimit] = useState(80);
   const fg = bundle.forgotten_files || {};
   const buckets = fg.age_buckets || {};
   const chartData = Object.entries(buckets).map(([k, v]: [string, any]) => ({
@@ -72,8 +73,8 @@ export function ForgottenFilesPage({
       </BentoCard>
 
       <BentoCard title={t('forgotten.inactiveTitle')} subtitle={t('forgotten.inactiveSub')}>
-        <div className="overflow-x-auto">
-          <table className="w-full text-start text-xs">
+        <div className="file-rows">
+          <table className="w-full text-start text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3">{t('common.file')}</th>
@@ -84,11 +85,13 @@ export function ForgottenFilesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(fg.large_forgotten_files || []).slice(0, 80).map((f: any) => (
-                <tr key={f.path} onClick={() => onInspectPath(f.path)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
+              {(fg.large_forgotten_files || []).slice(0, limit).map((f: any) => (
+                <tr key={f.path} className="hover:bg-blue-50/40 transition-colors">
                   <td className="py-2.5 pe-3 max-w-md">
-                    <div className="font-medium text-slate-900 truncate" dir="ltr">{f.name}</div>
-                    <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>
+                    <button type="button" className="file-name" onClick={() => onInspectPath(f.path)} title={f.path}>
+                      <bdi dir="ltr" className="font-semibold">{f.name}</bdi>
+                      <span className="font-mono text-xs text-slate-500" dir="ltr">{f.path}</span>
+                    </button>
                   </td>
                   <td className="py-2.5 pe-3 text-slate-600">{t('common.days', { days: f.age_days })}</td>
                   <td className="py-2.5 pe-3 font-mono font-semibold" dir="ltr">
@@ -97,8 +100,8 @@ export function ForgottenFilesPage({
                   <td className="py-2.5 pe-3">
                     <Badge tone={severityTone(f.classification)}>{f.classification}</Badge>
                   </td>
-                  <td className="py-2.5 text-end" onClick={(e) => e.stopPropagation()}>
-                    <div className="inline-flex items-center gap-1">
+                  <td className="py-2.5 text-end">
+                    <div className="inline-flex flex-wrap items-center gap-1">
                       {!String(f.classification).includes('Protected') && (
                         <button
                           type="button"
@@ -117,6 +120,8 @@ export function ForgottenFilesPage({
               ))}
             </tbody>
           </table>
+          {!(fg.large_forgotten_files || []).length && <p role="status" className="py-6 text-center text-sm text-slate-600">{t('common.noData')}</p>}
+          {(fg.large_forgotten_files || []).length > limit && <button type="button" className="show-more" onClick={() => setLimit(n => n + 80)}>{t('globalFiles.more')}</button>}
         </div>
       </BentoCard>
     </div>

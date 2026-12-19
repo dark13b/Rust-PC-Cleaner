@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useModalFocusTrap } from './InteractiveModals';
+import { Transition } from './Transition';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,6 +17,10 @@ import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import {
   BootDurationInfo,
+  CleanupPlan,
+  isEligibleRecycleItem,
+  parseCleanupPlan,
+  readActionCounts,
   LeftoverScanResult,
   RegBackupResult,
   StartupEntry,
@@ -378,6 +384,23 @@ interface UninstallLeftoversModalProps {
 }
 
 export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversModalProps) {
+  return (
+    <Transition show={!!target} duration="--modal-close-dur">
+      {phase => target && (
+        <LeftoversDialog key={JSON.stringify(target)} target={target} onClose={onClose} phase={phase} />
+      )}
+    </Transition>
+  );
+}
+
+function LeftoversDialog({ target, onClose, phase }: {
+  target: SelectedAppForAction;
+  onClose: () => void;
+  phase: 'is-open' | 'is-closing';
+}) {
+  const dialog = useRef<HTMLDivElement>(null);
+  const started = useRef(false);
+  useModalFocusTrap(phase === 'is-open', dialog, onClose);
   const { t } = useI18n();
   const [launching, setLaunching] = useState(false);
   const [launchInfo, setLaunchInfo] = useState<{
@@ -388,10 +411,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   const [scanResult, setScanResult] = useState<LeftoverScanResult | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [buildingPlan, setBuildingPlan] = useState(false);
-  const [plan, setPlan] = useState<{
-    plan_id: string;
-    items: Array<{ id: string; target: string; size_mb?: number }>;
-  } | null>(null);
+  const [plan, setPlan] = useState<CleanupPlan | null>(null);
   const [recycling, setRecycling] = useState(false);
   const [recycleSummary, setRecycleSummary] = useState<{
     moved: number;
@@ -408,7 +428,8 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
     setScanning(true);
     setErrorMsg(null);
     setPlan(null);
-    setRecycleSummary(null);
+    setSelectedPaths(new Set());
+    setScanResult(null);
     try {
       const res = await apiFetch('/api/apps/leftovers/scan', {
         method: 'POST',
@@ -433,16 +454,9 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   }, []);
 
   useEffect(() => {
-    if (!target) return;
-    setErrorMsg(null);
-    setLaunchInfo(null);
-    setScanResult(null);
-    setSelectedPaths(new Set());
-    setPlan(null);
-    setRecycleSummary(null);
-    setRegBackups({});
-    setConfirmRemoveKey(null);
-    setRemovedKeys({});
+    // This keyed dialog owns one request, including under Strict Mode effect replay.
+    if (started.current) return;
+    started.current = true;
 
     if (target.mode === 'uninstall' && target.registry_hive && target.registry_subkey) {
       setLaunching(true);
@@ -474,17 +488,18 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   }, [target, runLeftoverScan]);
 
   useEffect(() => {
-    if (!target) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [target, onClose]);
-
-  if (!target) return null;
+    if (!plan || recycling) return;
+    const timer = window.setTimeout(() => {
+      setPlan(null);
+      setErrorMsg(t('quickClean.expired'));
+    }, Math.max(0, plan.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [plan, recycling, t]);
 
   const togglePath = (p: string) => {
+    setPlan(null);
+    setRecycleSummary(null);
+    setErrorMsg(null);
     setSelectedPaths((prev) => {
       const next = new Set(prev);
       if (next.has(p)) next.delete(p);
@@ -495,7 +510,9 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
 
   const handleBuildPlan = async () => {
     const paths = Array.from(selectedPaths);
-    if (paths.length === 0) return;
+    if (!paths.length || recycling || buildingPlan) return;
+    const requestedAt = Date.now();
+    setPlan(null);
     setBuildingPlan(true);
     setErrorMsg(null);
     try {
@@ -508,10 +525,12 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setPlan({
-        plan_id: data.plan_id,
-        items: data.items || [],
-      });
+      const next = parseCleanupPlan(data, requestedAt);
+      if (paths.length !== next.items.length || next.items.some((item, i) =>
+          item.target !== paths[i].trim() || !isEligibleRecycleItem(item))) {
+        throw new Error(t('quickClean.changed'));
+      }
+      setPlan(next);
     } catch (e: any) {
       setErrorMsg(e?.message || 'Failed to build recycle plan');
     } finally {
@@ -520,7 +539,12 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
   };
 
   const handleConfirmRecycle = async () => {
-    if (!plan || plan.items.length === 0) return;
+    if (recycling || buildingPlan || !plan || !plan.items.length) return;
+    if (plan.expiresAt <= Date.now()) {
+      setPlan(null);
+      setErrorMsg(t('quickClean.expired'));
+      return;
+    }
     setRecycling(true);
     setErrorMsg(null);
     try {
@@ -537,14 +561,13 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setRecycleSummary({
-        moved: Number(data.moved_count ?? data.succeeded ?? 0),
-        failed: Number(data.failed_count ?? data.failed ?? 0),
-      });
-      setPlan(null);
+      const counts = readActionCounts(data, plan.items.length);
+      if (!counts) throw new Error(t('quickClean.uncertain'));
+      setRecycleSummary({ moved: counts.succeeded, failed: counts.failed });
       await runLeftoverScan(target.mode === 'orphans' ? '' : target.name, target.publisher);
     } catch (e: any) {
-      setErrorMsg(e?.message || 'Recycle execution failed');
+      setPlan(null);
+      setErrorMsg([e?.message || t('quickClean.uncertain'), t('quickClean.checkHistory')].join(' '));
     } finally {
       setRecycling(false);
     }
@@ -597,12 +620,14 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+      ref={dialog}
+      tabIndex={-1}
+      className={'atlas-scrim fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs ' + phase}
       role="dialog"
       aria-modal="true"
       aria-labelledby="ws9-leftovers-modal-title"
     >
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+      <div className={'t-modal flex max-h-[88dvh] min-w-0 w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl ' + phase}>
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div>
@@ -664,7 +689,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
               <button
                 type="button"
                 onClick={() => runLeftoverScan(target.name, target.publisher)}
-                disabled={scanning}
+                disabled={scanning || buildingPlan || recycling}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:opacity-50"
               >
                 <FolderSearch className="h-3.5 w-3.5" aria-hidden="true" />
@@ -675,10 +700,13 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
 
           {recycleSummary && (
             <div
-              role="status"
-              className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900"
+              role={recycleSummary.failed ? 'alert' : 'status'}
+              className={'flex items-center gap-2 rounded-xl border p-3 ' + (recycleSummary.failed
+                ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-emerald-200 bg-emerald-50 text-emerald-900')}
             >
-              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
+              {recycleSummary.failed
+                ? <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                : <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />}
               <span>
                 {t('ws9.recycleDone', {
                   moved: recycleSummary.moved,
@@ -708,7 +736,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                       <button
                         type="button"
                         onClick={handleBuildPlan}
-                        disabled={buildingPlan}
+                        disabled={buildingPlan || recycling}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -733,7 +761,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                       </p>
                       <ul className="max-h-28 overflow-y-auto space-y-1 font-mono text-[10px] text-amber-950">
                         {plan.items.map((it) => (
-                          <li key={it.id} dir="ltr" className="truncate rtl:text-right">
+                          <li key={it.id} dir="ltr" className="break-all rtl:text-right">
                             • {it.target}
                           </li>
                         ))}
@@ -750,6 +778,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                         </button>
                         <button
                           type="button"
+                          disabled={recycling}
                           onClick={() => setPlan(null)}
                           className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                         >
@@ -779,7 +808,7 @@ export function UninstallLeftoversModal({ target, onClose }: UninstallLeftoversM
                             <input
                               type="checkbox"
                               checked={checked}
-                              disabled={!f.deletable}
+                              disabled={!f.deletable || buildingPlan || recycling}
                               onChange={() => togglePath(f.path)}
                               className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                             />

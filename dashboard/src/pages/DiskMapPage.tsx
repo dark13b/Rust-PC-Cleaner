@@ -24,7 +24,8 @@ export function DiskMapPage({
   onRequestRecycle,
   settings,
   onToast,
-}: CommonProps) {
+  initialDrive,
+}: CommonProps & { initialDrive?: string }) {
   const { t } = useI18n();
   const palette = getChartPalette(settings?.chart_palette);
   const isAdvanced = !!settings?.advanced_mode;
@@ -33,10 +34,14 @@ export function DiskMapPage({
   const largestDirs = (st.largest_dirs || []).slice(0, 10);
 
   const defaultDriveNode = useMemo(() => {
+    if (initialDrive) {
+      const root = (value: string) => value.replace(/[\\/]+$/, '').toUpperCase();
+      return hierarchy.find((node: any) => root(node.path || node.name || '') === root(initialDrive)) ?? null;
+    }
     const populated = hierarchy.filter((n: any) => Array.isArray(n.children) && n.children.length > 0);
     if (populated.length === 0) return null;
     return [...populated].sort((a: any, b: any) => (Number(b.gb) || 0) - (Number(a.gb) || 0))[0];
-  }, [hierarchy]);
+  }, [hierarchy, initialDrive]);
 
   const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
   const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
@@ -63,7 +68,7 @@ export function DiskMapPage({
     };
   }, []);
 
-  // Auto-drill into largest populated drive once hierarchy loads if user has not navigated
+  // Honor a drive click even when the hierarchy arrives after the overview.
   useEffect(() => {
     if (!userNavigatedRoot && trail.length === 0 && defaultDriveNode) {
       setTrail([defaultDriveNode]);
@@ -480,21 +485,17 @@ export function DiskMapPage({
             return (
               <div
                 key={n.path}
-                onClick={() => {
-                  if (canDrill) void drillIntoNode(n);
-                }}
-                className={`flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 ${
-                  canDrill ? 'cursor-pointer hover:border-blue-200 hover:bg-blue-50/30' : ''
-                }`}
+                className="folder-row rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200"
               >
-                <div className="min-w-0 pe-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
+                <button type="button" className="min-w-0 text-start hover:text-blue-700" title={n.path}
+                  onClick={() => canDrill ? void drillIntoNode(n) : onInspectPath(n.path)}>
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
                     <FolderTree className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />
                     <span className="truncate" dir="ltr">{n.name}</span>
                     {canDrill && <ChevronRight className="h-3.5 w-3.5 text-slate-600 shrink-0 rtl:rotate-180" aria-hidden="true" />}
-                  </div>
-                  <div className="text-[11px] text-slate-600 truncate font-mono" dir="ltr">{n.path}</div>
-                </div>
+                  </span>
+                  <span className="block text-xs text-slate-600 break-all font-mono" dir="ltr">{n.path}</span>
+                </button>
                 <div className="flex items-center gap-2 shrink-0">
                   <div className="text-end">
                     <div className="text-xs font-bold text-slate-900" dir="ltr">{fmtGB(n.gb)}</div>
@@ -502,10 +503,7 @@ export function DiskMapPage({
                   </div>
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onInspectPath(n.path);
-                    }}
+                    onClick={() => onInspectPath(n.path)}
                     title={t('common.liveInspect')}
                     aria-label={`${t('common.liveInspect')}: ${n.name}`}
                     className="rounded-lg p-1.5 text-slate-600 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
@@ -527,14 +525,14 @@ export function DiskMapPage({
             {largestDirs.map((dir: any, idx: number) => (
               <div
                 key={dir.path || `${dir.name}-${idx}`}
-                className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200 transition"
+                className="folder-row rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 hover:border-blue-200 transition"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 truncate">
                     <span className="font-mono text-[10px] text-slate-600" dir="ltr">#{idx + 1}</span>
                     <span className="truncate" dir="ltr">{dir.name}</span>
                   </div>
-                  <div className="text-[11px] font-mono text-slate-600 truncate" dir="ltr">{dir.path}</div>
+                  <div className="text-xs font-mono text-slate-600 break-all" dir="ltr">{dir.path}</div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="text-xs font-bold text-slate-900 font-mono" dir="ltr">{fmtGB(dir.gb)}</span>

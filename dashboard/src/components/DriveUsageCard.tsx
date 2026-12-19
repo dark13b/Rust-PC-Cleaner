@@ -22,16 +22,16 @@ export function DriveUsageCard({
     <button
       type="button"
       onClick={onClick}
-      className={`w-full text-start rounded-2xl border border-slate-200/80 bg-white hover:border-blue-300 transition-colors cursor-pointer shadow-2xs ${
+      className={`drive-meter w-full text-start ${
         compact ? 'p-3' : 'p-3.5'
       }`}
     >
-      <div className="flex items-center justify-between gap-2 text-xs mb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm mb-3">
         <span className="inline-flex items-center gap-1.5 font-bold text-slate-900" dir="ltr">
           <HardDrive className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
           {drive.drive} {drive.fstype ? `(${drive.fstype})` : ''}
         </span>
-        <span className="font-mono text-slate-600" dir="ltr">
+        <span className="tabular-nums text-slate-600 text-xs" dir="ltr">
           {fmtGB(drive.used_gb)} / {fmtGB(drive.total_gb)} ({pct}%)
         </span>
       </div>
@@ -44,11 +44,11 @@ export function DriveUsageCard({
         className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden"
       >
         <div
-          className="h-full rounded-full transition-all duration-300"
+          className="h-full rounded-full transition-[width]"
           style={{ width: `${pct}%`, backgroundColor: barColor }}
         />
       </div>
-      <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+      <div className="mt-2 flex flex-wrap gap-2 items-center justify-between text-xs text-slate-600">
         <span>
           {t('common.free')}{' '}
           <strong className={isCritical ? 'text-rose-600' : 'text-slate-700'} dir="ltr">

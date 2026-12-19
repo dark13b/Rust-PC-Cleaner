@@ -262,7 +262,7 @@ export function CommandCenterPage({
           ) : (
             <div className="space-y-3">
               {drives.map((d: any) => (
-                <DriveUsageCard key={d.drive} drive={d} onClick={() => onNavigate('storage')} />
+                <DriveUsageCard key={d.drive} drive={d} onClick={() => onNavigate('storage', d.drive)} />
               ))}
             </div>
           )}

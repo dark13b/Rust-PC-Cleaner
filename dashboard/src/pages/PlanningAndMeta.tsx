@@ -432,10 +432,10 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
 
   const commitSettings = async (next: AtlasSettings) => {
-    if (!onSaveSettings) return;
+    if (!onSaveSettings || saving) return false;
     setSaving(true);
     try {
-      await onSaveSettings(next);
+      return (await onSaveSettings(next)) !== false;
     } finally {
       setSaving(false);
     }
@@ -448,11 +448,8 @@ export function SettingsPage({
       setNewRule('');
       return;
     }
-    setNewRule('');
-    await commitSettings({
-      ...settings,
-      exclusions: [...settings.exclusions, trimmed],
-    });
+    const saved = await commitSettings({ ...settings, exclusions: [...settings.exclusions, trimmed] });
+    if (saved) setNewRule(value => value.trim() === trimmed ? '' : value);
   };
 
   const removeExclusion = async (rule: string) => {
@@ -622,9 +619,9 @@ export function SettingsPage({
                   className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
                 />
                 <span>
-                  <span className="font-semibold text-slate-800 block">High-Contrast Theme (WCAG AAA ≥ 7:1)</span>
+                  <span className="font-semibold text-slate-800 block">High-contrast theme</span>
                   <span className="text-[11px] text-slate-500">
-                    High-contrast surfaces, borders, and focus rings; respects OS prefers-contrast: more by default.
+                    Increase contrast for text, controls, borders and focus indicators.
                   </span>
                 </span>
               </label>

@@ -123,7 +123,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
         />
       </I18nProvider>
     );
-    fireEvent.click(view.getByRole('button', { name: 'Keep Newest' }));
+    fireEvent.click(view.getByRole('button', { name: 'Keep newest' }));
     fireEvent.click(view.getByText('old.jpg').closest('button')!);
     const checkbox = view.getByRole('checkbox') as HTMLInputElement;
     expect(checkbox.checked).toBe(true);
@@ -299,7 +299,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     );
     await waitFor(() => expect(view.getByText('npm cache')).toBeTruthy());
 
-    fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan/i }));
+    fireEvent.click(view.getByRole('button', { name: /Review selection/i }));
     await waitFor(() => expect(view.getByText(/PLAN-CLEAN-1/)).toBeTruthy());
   });
 
@@ -311,7 +311,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     }));
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ plan_id: 'plan_test', items: rows })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ moved_count: 100 })));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ moved_count: 100, failed_count: 0 })));
     vi.stubGlobal('fetch', fetchMock);
     const view = render(
       <I18nProvider>
@@ -323,7 +323,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     expect(view.getByText(/Excluded by policy/)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).group_hash).toBe('group-test');
-    fireEvent.click(view.getByRole('button', { name: /move 100 item/i }));
+    fireEvent.click(view.getByRole('button', { name: /Move to Recycle Bin \(100\)/i }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       confirmed: true, plan_id: 'plan_test',
@@ -655,7 +655,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     expect(treemap.textContent).toContain('TinyLogs');
   });
 
-  it('Monkey-Brain QuickCleanPage renders 1-Click Safe Clean Hero, 3-step strip, reassurance, and plain LZX title', async () => {
+  it('Quick Clean never offers to move a snapshot estimate before a live review', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(
@@ -701,37 +701,30 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
       </I18nProvider>
     );
 
-    expect(view.getByText('4.50 GB of safe junk ready to clear')).toBeTruthy();
-    expect(view.getByText('1. Scan')).toBeTruthy();
-    expect(view.getByText('2. Safe Junk Only')).toBeTruthy();
-    expect(view.getByText('3. Recycle Bin (1-Click Undo)')).toBeTruthy();
-    expect(view.getByText(/Never touches personal files, photos, or projects/i)).toBeTruthy();
-    expect(view.getByRole('button', { name: /Clean 4\.50 GB Safely/i })).toBeTruthy();
-    expect(view.getByText('Shrink Old Folders — Safe & Reversible')).toBeTruthy();
+    expect(view.getByText('Checking for cleanup candidates…')).toBeTruthy();
+    expect(view.queryByText(/4.50 GB selected/)).toBeNull();
+    expect(view.queryByRole('button', { name: /Review selection/ })).toBeNull();
+    expect(view.getByText('Compress a folder')).toBeTruthy();
+    expect(await view.findByText('No eligible items')).toBeTruthy();
+    expect((view.getByRole('button', { name: /Review selection/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(view.getByText(/Review the paths/)).toBeTruthy();
     cleanup();
 
-    // Clean PC state (0 reclaimable)
-    const cleanBundle: AtlasBundle = {
-      ...reclaimBundle,
-      summary: { ...SAMPLE_BUNDLE.summary, kpis: { low_risk_recoverable_gb: 0 } },
-      cleanup_plan: { totals: { safe_gb: 0 } },
-    };
-    const cleanView = render(
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ reports: [], entries: [] })));
+    const firstRun = render(
       <I18nProvider>
         <QuickCleanPage
-          bundle={cleanBundle}
-          favorites={[]}
-          onToggleFavorite={vi.fn()}
-          onNavigate={vi.fn()}
-          onInspectPath={vi.fn()}
-          onRequestRecycle={vi.fn()}
-          onTriggerRescan={onRescan}
+          bundle={{ ...reclaimBundle, storage: {} }} favorites={[]}
+          onToggleFavorite={vi.fn()} onNavigate={vi.fn()} onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()} onTriggerRescan={onRescan}
         />
       </I18nProvider>
     );
-    expect(cleanView.getByText('Your PC looks clean!')).toBeTruthy();
-    fireEvent.click(cleanView.getByRole('button', { name: /Scan Again/i }));
+    fireEvent.click(firstRun.getByRole('button', { name: /Scan My PC/i }));
     expect(onRescan).toHaveBeenCalledWith('storage');
+    expect(firstRun.queryByText(/Try a different minimum age/)).toBeNull();
+    fireEvent.click(firstRun.getByRole('button', { name: /Check for cleanup candidates/ }));
+    await firstRun.findByText(/Try a different minimum age/);
   });
 
   it('Universal per-page report exporter generates UTF-8 BOM Excel CSV, Markdown, and RTL PDF HTML for all 20 views', () => {
