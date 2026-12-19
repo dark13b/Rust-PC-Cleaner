@@ -18,6 +18,7 @@ pub struct BatteryHealthReport {
 }
 
 /// Computes `(health_pct, wear_pct)` from `(design_mwh, full_charge_mwh)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_battery_health(design_mwh: u32, full_charge_mwh: u32) -> (f64, f64) {
     if design_mwh == 0 {
         return (100.0, 0.0);
