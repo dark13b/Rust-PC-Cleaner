@@ -458,6 +458,19 @@ export function AuditHistoryPage({ bundle, onTriggerRescan, scanStatus }: Common
 }
 
 /* ==================== 18. SETTINGS ==================== */
+const TRUSTED_RELEASE_PREFIX = 'https://github.com/dark13b/Rust-PC-Cleaner/releases/';
+
+interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  published_at?: string;
+  highlights?: string;
+  sha256_sums?: Record<string, string>;
+  authenticode_guidance?: string;
+}
+
 export function SettingsPage({
   bundle,
   favorites,
@@ -487,6 +500,33 @@ export function SettingsPage({
   const [policySuccess, setPolicySuccess] = useState<string | null>(null);
   const [pendingPolicyImport, setPendingPolicyImport] = useState<Record<string, unknown> | null>(null);
   const policyFileInputRef = useRef<HTMLInputElement>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+
+  const handleCheckUpdates = async () => {
+    setUpdateBusy(true);
+    setUpdateError(null);
+    setUpdateResult(null);
+    try {
+      const res = await apiFetch('/api/system/update-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: UpdateCheckResult = await res.json();
+      if (typeof data.release_url === 'string' && !data.release_url.startsWith(TRUSTED_RELEASE_PREFIX)) {
+        setUpdateError(t('settings.updateUntrustedUrl'));
+        return;
+      }
+      setUpdateResult(data);
+    } catch (e: any) {
+      setUpdateError(e?.message || t('settings.updateError'));
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
 
   useEffect(() => {
     setDraftFontScale(settings.font_scale);
@@ -1297,6 +1337,65 @@ export function SettingsPage({
             ))}
           </div>
         )}
+      </BentoCard>
+
+      <BentoCard title={t('settings.updateTitle')} subtitle={t('settings.updateSub')}>
+        <div className="space-y-3 text-xs">
+          <button
+            type="button"
+            disabled={updateBusy}
+            onClick={() => void handleCheckUpdates()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${updateBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {updateBusy ? t('settings.updateChecking') : t('settings.updateCheckBtn')}
+          </button>
+          {updateError && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800">
+              {updateError}
+            </div>
+          )}
+          {updateResult && (
+            <div role="status" className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900">
+                  {updateResult.update_available
+                    ? t('settings.updateAvailable', { latest: updateResult.latest_version, current: updateResult.current_version })
+                    : t('settings.updateUpToDate', { current: updateResult.current_version })}
+                </span>
+                {updateResult.release_url?.startsWith(TRUSTED_RELEASE_PREFIX) && (
+                  <a
+                    href={updateResult.release_url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    className="font-semibold text-blue-700 underline hover:text-blue-800"
+                  >
+                    {t('settings.updateReleaseLink')}
+                  </a>
+                )}
+              </div>
+              {updateResult.highlights && <p className="text-[11px] text-slate-600">{updateResult.highlights}</p>}
+              {updateResult.sha256_sums && Object.keys(updateResult.sha256_sums).length > 0 && (
+                <div className="overflow-x-auto">
+                  <div className="text-[11px] font-semibold text-slate-700 mb-1">{t('settings.updateShaTitle')}</div>
+                  <table className="w-full text-start text-[11px]">
+                    <tbody className="divide-y divide-slate-200">
+                      {Object.entries(updateResult.sha256_sums).map(([file, sha]) => (
+                        <tr key={file}>
+                          <td className="py-1 pe-3 font-mono text-slate-800" dir="ltr">{file}</td>
+                          <td className="py-1 font-mono text-slate-600 break-all" dir="ltr">{sha}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {updateResult.authenticode_guidance && (
+                <p className="text-[11px] text-slate-500">{updateResult.authenticode_guidance}</p>
+              )}
+            </div>
+          )}
+        </div>
       </BentoCard>
 
       <BentoCard title={t('settings.privacyTitle')} subtitle={t('settings.privacySub')}>

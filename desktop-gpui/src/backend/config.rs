@@ -12,7 +12,29 @@ use std::time::Duration;
 pub struct LaunchConfig {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
+    #[allow(dead_code)]
+    pub ipc_pipe: Option<String>,
     pub focus_path: Option<String>,
+}
+
+/// Validates a local Windows Named Pipe path for ATLAS zero-TCP IPC (`#96`).
+/// Accepts only `\\.\pipe\atlas-ipc-<safe-chars>` with no traversal or control bytes.
+pub fn validate_ipc_pipe_path(pipe: &str) -> Option<String> {
+    let trimmed = pipe.trim();
+    const PREFIX: &str = r"\\.\pipe\atlas-ipc-";
+    if trimmed.len() <= PREFIX.len() || !trimmed.starts_with(PREFIX) {
+        return None;
+    }
+    let suffix = &trimmed[PREFIX.len()..];
+    if suffix.len() > 128
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        || suffix.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 impl LaunchConfig {
@@ -36,6 +58,11 @@ impl LaunchConfig {
             .map(|w| w[1].clone())
             .filter(|u| validate_loopback_url(u).is_ok() || parse_loopback_target(u).is_some());
 
+        let ipc_pipe = args
+            .windows(2)
+            .find(|w| w[0] == "--ipc-pipe")
+            .and_then(|w| validate_ipc_pipe_path(&w[1]));
+
         let focus_path = args
             .windows(2)
             .find(|w| w[0] == "--focus-path")
@@ -44,6 +71,7 @@ impl LaunchConfig {
         Self {
             data_dir,
             server_url,
+            ipc_pipe,
             focus_path,
         }
     }
@@ -132,10 +160,202 @@ pub fn probe_loopback_health(server_url: Option<&str>) -> bool {
     is_200 && body.contains("ok")
 }
 
+/// Probes `/api/health` over a local Windows Named Pipe (`#96`, zero TCP sockets).
+#[allow(dead_code)]
+pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
+    let Some(raw) = ipc_pipe else {
+        return false;
+    };
+    let Some(pipe_path) = validate_ipc_pipe_path(raw) else {
+        return false;
+    };
+    let Ok(mut pipe) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe_path)
+    else {
+        return false;
+    };
+    let req = "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    if pipe.write_all(req.as_bytes()).is_err() || pipe.flush().is_err() {
+        return false;
+    }
+    const MAX_HEALTH_BYTES: usize = 8192;
+    let mut response = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while response.len() < MAX_HEALTH_BYTES {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_HEALTH_BYTES - response.len();
+                response.extend_from_slice(&chunk[..n.min(remaining)]);
+                if response.windows(4).any(|w| w == b"\r\n\r\n")
+                    && String::from_utf8_lossy(&response).contains("ok")
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    let first_line = text.lines().next().unwrap_or("");
+    let is_200 = first_line.contains(" 200 ");
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+    is_200 && body.contains("ok")
+}
+
+/// Prefers Named Pipe zero-TCP IPC when configured, falling back to loopback HTTP health check.
+#[allow(dead_code)]
+pub fn probe_backend_health(config: &LaunchConfig) -> bool {
+    if config.ipc_pipe.is_some() {
+        return probe_ipc_pipe_health(config.ipc_pipe.as_deref());
+    }
+    probe_loopback_health(config.server_url.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn launch_config_accepts_valid_ipc_pipe() {
+        let args = vec![
+            "atlas-desktop".to_string(),
+            "--ipc-pipe".to_string(),
+            r"\\.\pipe\atlas-ipc-testuser".to_string(),
+        ];
+        let cfg = LaunchConfig::from_args(&args);
+        assert_eq!(
+            cfg.ipc_pipe.as_deref(),
+            Some(r"\\.\pipe\atlas-ipc-testuser")
+        );
+    }
+
+    #[test]
+    fn launch_config_rejects_invalid_ipc_pipe() {
+        for bad in [
+            r"\\server\pipe\atlas-ipc-foo",
+            r"\\.\pipe\other-pipe",
+            r"\\.\pipe\atlas-ipc-..\escape",
+            r"\\.\pipe\atlas-ipc-",
+        ] {
+            let args = vec![
+                "atlas-desktop".to_string(),
+                "--ipc-pipe".to_string(),
+                bad.to_string(),
+            ];
+            let cfg = LaunchConfig::from_args(&args);
+            assert!(cfg.ipc_pipe.is_none(), "expected rejection for {bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_ipc_pipe_health_roundtrips_local_named_pipe() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+        const PIPE_WAIT: u32 = 0x0000_0000;
+        const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+        const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                lp_name: *const u16,
+                dw_open_mode: u32,
+                dw_pipe_mode: u32,
+                n_max_instances: u32,
+                n_out_buffer_size: u32,
+                n_in_buffer_size: u32,
+                n_default_time_out: u32,
+                lp_security_attributes: *const core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn ConnectNamedPipe(
+                h_named_pipe: *mut core::ffi::c_void,
+                lp_overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+            fn ReadFile(
+                h_file: *mut core::ffi::c_void,
+                lp_buffer: *mut u8,
+                n_number_of_bytes_to_read: u32,
+                lp_number_of_bytes_read: *mut u32,
+                lp_overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+            fn WriteFile(
+                h_file: *mut core::ffi::c_void,
+                lp_buffer: *const u8,
+                n_number_of_bytes_to_write: u32,
+                lp_number_of_bytes_written: *mut u32,
+                lp_overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+            fn FlushFileBuffers(h_file: *mut core::ffi::c_void) -> i32;
+            fn DisconnectNamedPipe(h_named_pipe: *mut core::ffi::c_void) -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+
+        let pipe_name = format!(r"\\.\pipe\atlas-ipc-gpui-test-{}", std::process::id());
+        let wide: Vec<u16> = OsStr::new(&pipe_name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                1000,
+                ptr::null(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+        let handle_addr = handle as usize;
+
+        let server = std::thread::spawn(move || {
+            let handle = handle_addr as *mut core::ffi::c_void;
+            let _ = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+            let mut buf = [0u8; 256];
+            let mut read = 0u32;
+            let _ = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            let req = String::from_utf8_lossy(&buf[..read as usize]);
+            assert!(req.starts_with("GET /api/health HTTP/1.1"));
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            let mut written = 0u32;
+            let _ = unsafe {
+                WriteFile(
+                    handle,
+                    resp.as_ptr(),
+                    resp.len() as u32,
+                    &mut written,
+                    ptr::null_mut(),
+                )
+            };
+            unsafe {
+                FlushFileBuffers(handle);
+                DisconnectNamedPipe(handle);
+                CloseHandle(handle);
+            }
+        });
+
+        assert!(probe_ipc_pipe_health(Some(&pipe_name)));
+        server.join().expect("pipe server thread panicked");
+    }
 
     #[test]
     fn launch_config_rejects_non_loopback_server_url() {

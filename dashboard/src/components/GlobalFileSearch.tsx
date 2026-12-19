@@ -44,13 +44,39 @@ export function GlobalFileSearch({ query, fallbackFiles = [] }: { query: string;
   const loadRef = useRef(load);
   loadRef.current = load;
   const hasQuery = Boolean(query.trim());
+  const markInput = (q: string) => {
+    try {
+      if (q.trim() && typeof performance !== 'undefined' && typeof performance.mark === 'function') {
+        performance.mark('atlas:search:input');
+      }
+    } catch { /* ignore in unsupported environments */ }
+  };
   useEffect(() => {
     setPage(null); setError('');
     snapshot.current = null;
     if (!hasQuery) return;
+    markInput(query);
     const timer = window.setTimeout(() => void load(), 25);
     return () => { window.clearTimeout(timer); controller.current?.abort(); controller.current = null; sequence.current++; };
   }, [query, hasQuery, load]);
+  useEffect(() => {
+    if (!page || loading) return;
+    const recordPaint = () => {
+      try {
+        if (typeof performance !== 'undefined' && typeof performance.mark === 'function') {
+          performance.mark('atlas:search:paint');
+          if (typeof performance.measure === 'function') {
+            performance.measure('atlas:search:input-to-paint', 'atlas:search:input', 'atlas:search:paint');
+          }
+        }
+      } catch { /* ignore missing start mark */ }
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const raf = window.requestAnimationFrame(recordPaint);
+      return () => window.cancelAnimationFrame(raf);
+    }
+    recordPaint();
+  }, [page, loading]);
   useEffect(() => {
     if (!hasQuery) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
