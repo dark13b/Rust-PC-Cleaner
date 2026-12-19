@@ -19,6 +19,9 @@ pub const TOP_LEVELS_MAX_DEPTH: usize = 3;
 /// Maximum number of growth rows returned by `/api/snapshots/diff`.
 pub const TOP_DIFF_LIMIT: usize = 20;
 
+/// Maximum number of folder deltas (including shrinking/removed) returned by `/api/snapshots/compare`.
+pub const COMPARE_DIFF_LIMIT: usize = 200;
+
 const WEEK_SECS: i64 = 7 * 24 * 60 * 60;
 const SNAPSHOT_FILE_PREFIX: &str = "snapshot_";
 const SNAPSHOT_FILE_EXT: &str = ".json";
@@ -349,6 +352,286 @@ pub fn load_snapshots(data_dir: &Path) -> Vec<StorageSnapshot> {
         .into_iter()
         .map(|(_, s)| s)
         .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotSummaryItem {
+    pub id: String,
+    pub created_at: String,
+    pub total_bytes: u64,
+    pub folder_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapshotCompareDelta {
+    pub path: String,
+    pub name: String,
+    pub previous_bytes: u64,
+    pub current_bytes: u64,
+    pub delta_bytes: i64,
+    pub delta_mb: f64,
+    pub delta_gb: f64,
+    pub current_gb: f64,
+    pub previous_gb: f64,
+    pub percent_change: Option<f64>,
+    pub files: u64,
+    pub depth: usize,
+    pub is_new: bool,
+    pub is_removed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotCompareResponse {
+    pub baseline: String,
+    pub target: String,
+    pub available: bool,
+    pub snapshot_count: usize,
+    pub baseline_snapshot_id: Option<String>,
+    pub baseline_timestamp: Option<String>,
+    pub current_snapshot_id: Option<String>,
+    pub current_timestamp: Option<String>,
+    pub total_delta_bytes: i64,
+    pub total_delta_gb: f64,
+    pub total_positive_delta_bytes: u64,
+    pub total_negative_delta_bytes: u64,
+    pub entries: Vec<SnapshotCompareDelta>,
+    pub note: Option<String>,
+}
+
+/// Lists compact summaries for all stored snapshots (oldest-to-newest).
+pub fn list_snapshots(data_dir: &Path) -> Vec<SnapshotSummaryItem> {
+    load_snapshots(data_dir)
+        .into_iter()
+        .map(|s| SnapshotSummaryItem {
+            id: s.id,
+            created_at: s.created_at,
+            total_bytes: s.total_bytes,
+            folder_count: s.folder_count,
+        })
+        .collect()
+}
+
+/// Compares any two snapshots (`base` = `<id|last_scan|last_week>`, `target` = `<id|latest>`),
+/// returning up to 200 folder deltas sorted by absolute change including shrinking & removed folders.
+pub fn compare_snapshots_by_id(
+    data_dir: &Path,
+    base_sel: &str,
+    target_sel: &str,
+) -> SnapshotCompareResponse {
+    let snapshots = load_snapshots(data_dir);
+    let count = snapshots.len();
+    if count < 2 {
+        let current = snapshots.last();
+        return SnapshotCompareResponse {
+            baseline: base_sel.to_string(),
+            target: target_sel.to_string(),
+            available: false,
+            snapshot_count: count,
+            baseline_snapshot_id: None,
+            baseline_timestamp: None,
+            current_snapshot_id: current.map(|s| s.id.clone()),
+            current_timestamp: current.map(|s| s.created_at.clone()),
+            total_delta_bytes: 0,
+            total_delta_gb: 0.0,
+            total_positive_delta_bytes: 0,
+            total_negative_delta_bytes: 0,
+            entries: Vec::new(),
+            note: Some(
+                "At least 2 storage scans are required to compare folder deltas.".to_string(),
+            ),
+        };
+    }
+
+    let target_trim = target_sel.trim();
+    let current = if target_trim.is_empty() || target_trim.eq_ignore_ascii_case("latest") {
+        &snapshots[count - 1]
+    } else if let Some(found) = snapshots.iter().find(|s| s.id == target_trim) {
+        found
+    } else {
+        return SnapshotCompareResponse {
+            baseline: base_sel.to_string(),
+            target: target_sel.to_string(),
+            available: false,
+            snapshot_count: count,
+            baseline_snapshot_id: None,
+            baseline_timestamp: None,
+            current_snapshot_id: None,
+            current_timestamp: None,
+            total_delta_bytes: 0,
+            total_delta_gb: 0.0,
+            total_positive_delta_bytes: 0,
+            total_negative_delta_bytes: 0,
+            entries: Vec::new(),
+            note: Some(format!("Target snapshot '{}' not found.", target_trim)),
+        };
+    };
+
+    let base_trim = base_sel.trim();
+    let (base, note) = if base_trim.is_empty() || base_trim.eq_ignore_ascii_case("last_scan") {
+        let prior = snapshots
+            .iter()
+            .rev()
+            .find(|s| s.id != current.id && s.created_at_unix <= current.created_at_unix)
+            .unwrap_or(&snapshots[0]);
+        (prior, None)
+    } else if base_trim.eq_ignore_ascii_case("last_week") {
+        let want_ts = current.created_at_unix.saturating_sub(WEEK_SECS);
+        let chosen = snapshots
+            .iter()
+            .filter(|s| s.id != current.id)
+            .min_by_key(|s| (s.created_at_unix.abs_diff(want_ts), s.created_at_unix))
+            .unwrap_or(&snapshots[0]);
+        let span_secs = current
+            .created_at_unix
+            .saturating_sub(chosen.created_at_unix);
+        let note = if span_secs < WEEK_SECS - 3600 {
+            Some(
+                "No snapshot is 7 days old yet; comparing against the oldest available snapshot."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        (chosen, note)
+    } else if let Some(found) = snapshots.iter().find(|s| s.id == base_trim) {
+        (found, None)
+    } else {
+        return SnapshotCompareResponse {
+            baseline: base_sel.to_string(),
+            target: target_sel.to_string(),
+            available: false,
+            snapshot_count: count,
+            baseline_snapshot_id: None,
+            baseline_timestamp: None,
+            current_snapshot_id: Some(current.id.clone()),
+            current_timestamp: Some(current.created_at.clone()),
+            total_delta_bytes: 0,
+            total_delta_gb: 0.0,
+            total_positive_delta_bytes: 0,
+            total_negative_delta_bytes: 0,
+            entries: Vec::new(),
+            note: Some(format!("Baseline snapshot '{}' not found.", base_trim)),
+        };
+    };
+
+    let mut base_map: HashMap<String, &SnapshotFolder> = HashMap::with_capacity(base.folders.len());
+    for f in &base.folders {
+        if f.depth == 0 {
+            continue;
+        }
+        let key = norm_win_path(&f.path);
+        if !key.is_empty() {
+            base_map.insert(key, f);
+        }
+    }
+
+    let mut seen_keys = std::collections::HashSet::with_capacity(current.folders.len());
+    let mut entries: Vec<SnapshotCompareDelta> = Vec::new();
+    let folder_name = |path: &str| {
+        Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string())
+    };
+    let signed_mb = |b: i64| round_dp((b as f64) / 1_048_576.0, 2);
+
+    for f in &current.folders {
+        if f.depth == 0 {
+            continue;
+        }
+        let key = norm_win_path(&f.path);
+        if key.is_empty() {
+            continue;
+        }
+        seen_keys.insert(key.clone());
+        let prev_opt = base_map.get(&key).copied();
+        let prev_bytes = prev_opt.map(|p| p.bytes).unwrap_or(0);
+        let delta_bytes = (i128::from(f.bytes) - i128::from(prev_bytes))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        if delta_bytes == 0 {
+            continue;
+        }
+        let percent_change =
+            (prev_bytes > 0).then(|| round_dp((delta_bytes as f64 / prev_bytes as f64) * 100.0, 1));
+        entries.push(SnapshotCompareDelta {
+            path: f.path.clone(),
+            name: folder_name(&f.path),
+            previous_bytes: prev_bytes,
+            current_bytes: f.bytes,
+            delta_bytes,
+            delta_mb: signed_mb(delta_bytes),
+            delta_gb: signed_bytes_to_gb(delta_bytes),
+            current_gb: bytes_to_gb(f.bytes),
+            previous_gb: bytes_to_gb(prev_bytes),
+            percent_change,
+            files: f.files,
+            depth: f.depth,
+            is_new: prev_opt.is_none(),
+            is_removed: false,
+        });
+    }
+
+    for (key, bf) in base_map {
+        if seen_keys.contains(&key) || bf.bytes == 0 {
+            continue;
+        }
+        let delta_bytes = -(bf.bytes.min(i64::MAX as u64) as i64);
+        entries.push(SnapshotCompareDelta {
+            path: bf.path.clone(),
+            name: folder_name(&bf.path),
+            previous_bytes: bf.bytes,
+            current_bytes: 0,
+            delta_bytes,
+            delta_mb: signed_mb(delta_bytes),
+            delta_gb: signed_bytes_to_gb(delta_bytes),
+            current_gb: 0.0,
+            previous_gb: bytes_to_gb(bf.bytes),
+            percent_change: Some(-100.0),
+            files: 0,
+            depth: bf.depth,
+            is_new: false,
+            is_removed: true,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.delta_bytes
+            .unsigned_abs()
+            .cmp(&a.delta_bytes.unsigned_abs())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries.truncate(COMPARE_DIFF_LIMIT);
+
+    let total_delta_bytes = (i128::from(current.total_bytes) - i128::from(base.total_bytes))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let total_positive_delta_bytes = entries
+        .iter()
+        .filter(|e| e.delta_bytes > 0)
+        .map(|e| e.delta_bytes as u64)
+        .fold(0u64, u64::saturating_add);
+    let total_negative_delta_bytes = entries
+        .iter()
+        .filter(|e| e.delta_bytes < 0)
+        .map(|e| e.delta_bytes.unsigned_abs())
+        .fold(0u64, u64::saturating_add);
+
+    SnapshotCompareResponse {
+        baseline: base_sel.to_string(),
+        target: target_sel.to_string(),
+        available: true,
+        snapshot_count: count,
+        baseline_snapshot_id: Some(base.id.clone()),
+        baseline_timestamp: Some(base.created_at.clone()),
+        current_snapshot_id: Some(current.id.clone()),
+        current_timestamp: Some(current.created_at.clone()),
+        total_delta_bytes,
+        total_delta_gb: signed_bytes_to_gb(total_delta_bytes),
+        total_positive_delta_bytes,
+        total_negative_delta_bytes,
+        entries,
+        note,
+    }
 }
 
 /// Computes the top-20 folders by positive size delta between the selected baseline
@@ -717,5 +1000,59 @@ mod tests {
         let diff = compute_diff_between(&base, &current, DiffBaseline::LastWeek, 2, None);
         assert!(diff.available);
         assert_eq!(diff.total_delta_bytes, i64::MIN);
+    }
+
+    #[test]
+    fn list_and_compare_by_id_include_shrinking_and_removed_folders() {
+        let dir = make_temp_data_dir("compare_by_id");
+        let now = Utc::now();
+        let mb = 1024 * 1024;
+        let (s1, _) = save_snapshot_from_entries(
+            &dir,
+            vec![
+                (r"C:\".into(), 1000 * mb, 100),
+                (r"C:\Grow".into(), 100 * mb, 10),
+                (r"C:\Shrink".into(), 400 * mb, 20),
+                (r"C:\Gone".into(), 200 * mb, 5),
+            ],
+            now - Duration::days(2),
+        )
+        .unwrap();
+        let (s2, _) = save_snapshot_from_entries(
+            &dir,
+            vec![
+                (r"C:\".into(), 950 * mb, 90),
+                (r"C:\Grow".into(), 350 * mb, 15),
+                (r"C:\Shrink".into(), 100 * mb, 5),
+                (r"C:\Added".into(), 50 * mb, 2),
+            ],
+            now,
+        )
+        .unwrap();
+
+        let list = list_snapshots(&dir);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, s1.id);
+        assert_eq!(list[1].id, s2.id);
+
+        let cmp = compare_snapshots_by_id(&dir, &s1.id, &s2.id);
+        assert!(cmp.available);
+        assert_eq!(cmp.total_delta_bytes, -50 * (mb as i64));
+        assert!(cmp
+            .entries
+            .iter()
+            .any(|e| e.path == r"C:\Shrink" && e.delta_bytes == -300 * (mb as i64)));
+        assert!(cmp
+            .entries
+            .iter()
+            .any(|e| e.path == r"C:\Gone" && e.is_removed && e.delta_bytes == -200 * (mb as i64)));
+        assert!(cmp
+            .entries
+            .iter()
+            .any(|e| e.path == r"C:\Added" && e.is_new && e.delta_bytes == 50 * (mb as i64)));
+
+        let missing = compare_snapshots_by_id(&dir, "no_such_id", "latest");
+        assert!(!missing.available);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
