@@ -33,7 +33,7 @@ const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
 const COMPACT_MAX_CMDLINE_CHARS: usize = 24_000;
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
-const SKIPPED_VIRTUAL_DISK_EXTS: &[&str] = &["vhdx", "vhd", "vmdk"];
+const SKIPPED_VIRTUAL_DISK_EXTS: &[&str] = &["vhdx", "avhdx", "vhd", "vmdk", "vdi"];
 
 pub const DEFAULT_COMPRESS_MIN_AGE_DAYS: u64 = 90;
 const DRIVE_FIXED: u32 = 3;
@@ -873,6 +873,16 @@ mod tests {
         // Normal file: low < u32::MAX -> combines high and low
         let normal = combine_compressed_file_size(4096, 2, 0, 1);
         assert_eq!(normal, (2u64 << 32) | 4096);
+    }
+
+    #[test]
+    fn compress_skips_all_five_virtual_disk_extensions() {
+        for ext in ["vhdx", "avhdx", "vhd", "vmdk", "vdi", "VDI"] {
+            assert!(is_virtual_disk_file(Path::new(&format!(
+                "C:\\vm\\disk.{ext}"
+            ))));
+        }
+        assert!(!is_virtual_disk_file(Path::new(r"C:\vm\notes.txt")));
     }
 
     #[test]
