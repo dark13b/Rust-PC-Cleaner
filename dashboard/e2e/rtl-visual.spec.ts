@@ -162,10 +162,23 @@ for (const mode of [
         await nav.click();
         await page.waitForTimeout(150);
       }
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
-      );
-      expect(overflow, `${mode.name} horizontal overflow on ${label}`).toBeLessThanOrEqual(1);
+      const overflowInfo = await page.evaluate(() => {
+        const vw = document.documentElement.clientWidth;
+        const overflow = document.documentElement.scrollWidth - vw;
+        if (overflow <= 1) return { overflow, culprits: [] as string[] };
+        const culprits = Array.from(document.querySelectorAll('*'))
+          .filter((el) => el.getBoundingClientRect().right > vw + 1)
+          .slice(0, 6)
+          .map((el) => {
+            const cls = typeof el.className === 'string' ? el.className.slice(0, 60) : '';
+            return `${el.tagName.toLowerCase()}[right=${Math.round(el.getBoundingClientRect().right)}].${cls}`;
+          });
+        return { overflow, culprits };
+      });
+      expect(
+        overflowInfo.overflow,
+        `${mode.name} horizontal overflow on ${label}: ${overflowInfo.culprits.join(' | ')}`
+      ).toBeLessThanOrEqual(1);
     }
 
     await page.screenshot({ path: testInfo.outputPath(`${mode.name}.png`), fullPage: false });

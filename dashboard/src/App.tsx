@@ -980,7 +980,7 @@ function AtlasShell() {
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 start-0 z-40 w-64 shrink-0 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 start-0 z-40 w-64 max-w-[260px] shrink-0 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
           mobileNav ? 'translate-x-0' : 'max-lg:ltr:-translate-x-full max-lg:rtl:translate-x-full'
         }`}
       >
@@ -1099,7 +1099,7 @@ function AtlasShell() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar */}
         <header className="sticky top-0 z-30 border-b border-[#ECEAE4] bg-[#FAF9F6]/90 backdrop-blur px-4 sm:px-6 py-3">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
@@ -1154,7 +1154,7 @@ function AtlasShell() {
             )}
 
             {/* Right controls */}
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <PageExportMenu
                 page={page}
                 title={currentHeading}

@@ -245,7 +245,7 @@ export function CommandCenterPage({
             type="button"
             key={tile.label}
             onClick={() => onNavigate(tile.page)}
-            className="bento-card p-4 text-start hover:border-blue-200 cursor-pointer"
+            className="bento-card p-4 text-start hover:border-blue-200 cursor-pointer min-w-0 overflow-hidden"
           >
             <div className="text-[11px] font-medium text-slate-500">{tile.label}</div>
             <div className={`mt-1 text-2xl font-bold tracking-tight ${tile.color}`} dir="ltr">{tile.value}</div>
