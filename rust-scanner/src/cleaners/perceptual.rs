@@ -6,6 +6,9 @@
 //! - Optional `ffmpeg` keyframe sampling for videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`)
 //! - Strict server-side keep-at-least-one invariant (`validate_perceptual_delete_selection`)
 
+#[path = "near_duplicates.rs"]
+pub mod near_duplicates;
+
 use crate::cleaners::compress::is_cloud_placeholder_attr;
 use crate::cleaners::{
     bytes_to_mb, metadata_age_and_last_used, now_unix_secs, CleanerItem, CleanerOptions,
@@ -697,6 +700,219 @@ pub fn scan_perceptual_similar(opts: &CleanerOptions) -> CleanerScanReport {
     scan_perceptual_similar_with_config(&opts.scan_roots, &PerceptualConfig::default())
 }
 
+// ============================================================================
+// #153: Safe duplicate-allowlisted thumbnails & pure-Rust JPEG EXIF parser
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MediaExifItem {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub mtime: String,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub date_taken: Option<String>,
+}
+
+/// Checks whether `target` exists in `<data_dir>/duplicates.json` or an optional perceptual allowlist.
+pub fn is_path_in_dup_allowlist(data_dir: &Path, target: &str, extra_allowlist: &[String]) -> bool {
+    let want = normalize_path_lower(target);
+    if want.is_empty() {
+        return false;
+    }
+    if extra_allowlist
+        .iter()
+        .any(|p| normalize_path_lower(p) == want)
+    {
+        return true;
+    }
+    let dups_path = data_dir.join("duplicates.json");
+    let Some(val) = crate::paths::safe_read_json(&dups_path) else {
+        return false;
+    };
+    for key in ["verified_groups", "near_duplicates"] {
+        if let Some(groups) = val[key].as_array() {
+            for g in groups {
+                for field in ["files", "items"] {
+                    if let Some(items) = g[field].as_array() {
+                        for item in items {
+                            if let Some(p) = item["path"].as_str() {
+                                if normalize_path_lower(p) == want {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pure-Rust minimal JPEG EXIF APP1 IFD parser for Make (`0x010F`), Model (`0x0110`), DateTimeOriginal (`0x9003`) / DateTime (`0x0132`).
+pub fn parse_jpeg_exif(data: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
+    if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
+        return (None, None, None);
+    }
+    let mut pos = 2usize;
+    let mut tiff: Option<&[u8]> = None;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            break;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+            break;
+        }
+        let seg = &data[pos + 4..pos + 2 + seg_len];
+        if marker == 0xE1 && seg.len() >= 14 && &seg[..6] == b"Exif\0\0" {
+            tiff = Some(&seg[6..]);
+            break;
+        }
+        pos += 2 + seg_len;
+    }
+    let Some(t) = tiff else {
+        return (None, None, None);
+    };
+    let le = match &t[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return (None, None, None),
+    };
+    let u16_at = |off: usize| -> Option<u16> {
+        let s = t.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let s = t.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let read_ascii = |val_off: usize, count: usize| -> Option<String> {
+        let slice = t.get(val_off..val_off.checked_add(count)?)?;
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+
+    let (mut make, mut model, mut date) = (None, None, None);
+    let mut ifds = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    if let Some(ifd0) = u32_at(4) {
+        ifds.push(ifd0 as usize);
+    }
+    while let Some(ifd_off) = ifds.pop() {
+        if visited.len() >= 8 || !visited.insert(ifd_off) {
+            continue;
+        }
+        let Some(entries) = u16_at(ifd_off) else {
+            continue;
+        };
+        for i in 0..(entries as usize).min(128) {
+            let e_off = ifd_off + 2 + i * 12;
+            let (Some(tag), Some(typ), Some(cnt)) =
+                (u16_at(e_off), u16_at(e_off + 2), u32_at(e_off + 4))
+            else {
+                break;
+            };
+            if tag == 0x8769 {
+                if let Some(sub) = u32_at(e_off + 8) {
+                    ifds.push(sub as usize);
+                }
+            } else if typ == 2 && cnt > 0 && cnt <= 256 {
+                let off = if cnt <= 4 {
+                    e_off + 8
+                } else if let Some(p) = u32_at(e_off + 8) {
+                    p as usize
+                } else {
+                    continue;
+                };
+                match tag {
+                    0x010F => make = read_ascii(off, cnt as usize),
+                    0x0110 => model = read_ascii(off, cnt as usize),
+                    0x9003 => date = read_ascii(off, cnt as usize),
+                    0x0132 if date.is_none() => date = read_ascii(off, cnt as usize),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (make, model, date)
+}
+
+/// Generates a PNG thumbnail (`<=256x256`) for a local non-reparse, non-cloud image.
+pub fn generate_png_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "File not found".to_string())?;
+    if meta.file_type().is_symlink() || should_skip_media_attrs(metadata_attrs(&meta)) {
+        return Err("Refusing to thumbnail cloud placeholder or reparse point".to_string());
+    }
+    if meta.len() > MAX_DECODE_FILE_BYTES {
+        return Err("Image exceeds thumbnail size limit".to_string());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "Unsupported image format".to_string())?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|_| "Failed to decode image".to_string())?;
+    let thumb = img.thumbnail(256, 256);
+    let mut out = Vec::new();
+    thumb
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Extracts metadata + EXIF fields for a local non-reparse, non-cloud image.
+pub fn extract_media_exif(path: &Path) -> Result<MediaExifItem, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "File not found".to_string())?;
+    if meta.file_type().is_symlink() || should_skip_media_attrs(metadata_attrs(&meta)) {
+        return Err("Cloud placeholder or reparse point skipped".to_string());
+    }
+    let size_bytes = meta.len();
+    let (_mt, _age, modified) = metadata_age_and_last_used(&meta, now_unix_secs());
+    let head_len = size_bytes.min(256 * 1024) as usize;
+    let bytes = fs::read(path)
+        .map(|b| b.into_iter().take(head_len.max(1)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let (camera_make, camera_model, date_taken) = parse_jpeg_exif(&bytes);
+    let (width, height) = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .unwrap_or((0, 0));
+    Ok(MediaExifItem {
+        path: path.to_string_lossy().to_string(),
+        width,
+        height,
+        size_bytes,
+        mtime: modified.unwrap_or_default(),
+        camera_make,
+        camera_model,
+        date_taken,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,5 +1059,67 @@ mod tests {
             )
         };
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jpeg_exif_ifd_parser_extracts_make_model_and_date() {
+        // Minimal little-endian TIFF inside JPEG APP1 Exif segment
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at offset 8: 2 entries (Make, Model)
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let data_start = 8 + 2 + 24 + 4; // 38
+                                         // Entry 1: Make (0x010F), ASCII (2), len 6 ("Canon\0")
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&6u32.to_le_bytes());
+        tiff.extend_from_slice(&(data_start as u32).to_le_bytes());
+        // Entry 2: DateTime (0x0132), ASCII (2), len 20
+        tiff.extend_from_slice(&0x0132u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&20u32.to_le_bytes());
+        tiff.extend_from_slice(&((data_start + 6) as u32).to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(b"Canon\0");
+        tiff.extend_from_slice(b"2026:01:02 03:04:05\0");
+
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpg.extend_from_slice(&seg_len.to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(&tiff);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let (make, model, date) = parse_jpeg_exif(&jpg);
+        assert_eq!(make.as_deref(), Some("Canon"));
+        assert_eq!(model, None);
+        assert_eq!(date.as_deref(), Some("2026:01:02 03:04:05"));
+    }
+
+    #[test]
+    fn jpeg_exif_cyclic_sub_ifd_terminates() {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at offset 8 with 1 entry pointing 0x8769 back to offset 8 (cycle!).
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpg.extend_from_slice(&seg_len.to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(&tiff);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        assert_eq!(parse_jpeg_exif(&jpg), (None, None, None));
     }
 }

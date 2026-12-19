@@ -12,6 +12,10 @@ import {
 } from '../components/PrecisionFilterBar';
 import { DuplicateFileEntry, SmartDuplicateRule, applySmartDuplicateRule } from '../utils/duplicateRules';
 import { DuplicateFoldersTab } from '../components/DuplicateFoldersTab';
+import { NearDuplicatesTab, PhotoCompareModal } from '../components/Phase3ScanPanels';
+import { useVirtualRows } from '../components/VirtualList';
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 
 function parentFolderOf(p: string): string {
   const normalized = (p || '').replace(/\//g, '\\');
@@ -42,7 +46,8 @@ export function DuplicatesPage({
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
-  const [activeTab, setActiveTab] = useState<'files' | 'folders'>('files');
+  const [activeTab, setActiveTab] = useState<'files' | 'folders' | 'near'>('files');
+  const [comparePaths, setComparePaths] = useState<string[] | null>(null);
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
@@ -87,6 +92,7 @@ export function DuplicatesPage({
     () => visibleGroups.slice(0, visibleLimit),
     [visibleGroups, visibleLimit]
   );
+  const groupVirtual = useVirtualRows({ count: displayedGroups.length, rowHeight: 92 });
 
   // A preset can retain a different copy than the scanner recommended. Every
   // selection path and the final submitted list must use the same live keeper,
@@ -286,9 +292,24 @@ export function DuplicatesPage({
         >
           {t('duplicates.tabFolders', { count: dupFolderGroups.length })}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'near'}
+          onClick={() => setActiveTab('near')}
+          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+            activeTab === 'near'
+              ? 'bg-blue-600 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          {t('p3.nearDupTab')}
+        </button>
       </div>
 
-      {activeTab === 'folders' ? (
+      {activeTab === 'near' ? (
+        <NearDuplicatesTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
+      ) : activeTab === 'folders' ? (
         <DuplicateFoldersTab
           dupFolderGroups={dupFolderGroups}
           onInspectPath={onInspectPath}
@@ -471,10 +492,23 @@ export function DuplicatesPage({
             )}
           </div>
 
-          <div className="space-y-3">
-            {displayedGroups.map((g: any) => {
+          {(() => {
+            const anyExpanded = displayedGroups.some((g: any) => !!expanded[g.hash_sha256]);
+            const useWindowing = displayedGroups.length > 80 && !anyExpanded;
+            const rowsToRender = useWindowing
+              ? groupVirtual.visibleIndices.map((i) => displayedGroups[i]).filter(Boolean)
+              : displayedGroups;
+            return (
+          <div
+            ref={groupVirtual.containerRef}
+            onScroll={groupVirtual.onScroll}
+            className={`space-y-3 ${useWindowing ? 'max-h-[720px] overflow-y-auto pe-1' : ''}`}
+          >
+            {useWindowing && groupVirtual.topSpacer > 0 && <div style={{ height: groupVirtual.topSpacer }} aria-hidden="true" />}
+            {rowsToRender.map((g: any) => {
               const isOpen = !!expanded[g.hash_sha256];
               const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
+              const imagePaths = (g.files || []).map((f: any) => String(f.path || '')).filter((p: string) => IMAGE_EXT_RE.test(p));
               return (
                 <div key={g.hash_sha256} className="bento-card overflow-hidden">
                   <div className="flex items-center justify-between gap-2 p-4 hover:bg-slate-50/70">
@@ -505,6 +539,15 @@ export function DuplicatesPage({
                         <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
                       </div>
                     </button>
+                    {imagePaths.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setComparePaths(imagePaths)}
+                        className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer shrink-0"
+                      >
+                        {t('p3.comparePhotosBtn')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onIgnoreDuplicate?.(g.hash_sha256)}
@@ -586,6 +629,7 @@ export function DuplicatesPage({
                 </div>
               );
             })}
+            {useWindowing && groupVirtual.bottomSpacer > 0 && <div style={{ height: groupVirtual.bottomSpacer }} aria-hidden="true" />}
             {visibleGroups.length > displayedGroups.length && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
                 <span>
@@ -610,8 +654,15 @@ export function DuplicatesPage({
               </div>
             )}
           </div>
+            );
+          })()}
         </>
       )}
+      <PhotoCompareModal
+        paths={comparePaths}
+        onClose={() => setComparePaths(null)}
+        onRequestRecycle={(paths) => { setComparePaths(null); onRequestRecycle(paths, true); }}
+      />
     </div>
   );
 }

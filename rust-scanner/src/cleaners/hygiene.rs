@@ -680,3 +680,147 @@ pub fn scan_zero_byte_files_with_roots(roots: &[PathBuf], min_age_days: u64) -> 
 pub fn scan_zero_byte_files(opts: &CleanerOptions) -> CleanerScanReport {
     scan_zero_byte_files_with_roots(&opts.scan_roots, opts.min_age_days.unwrap_or(0))
 }
+
+// ============================================================================
+// #131: Superseded versioned installer grouper (Downloads)
+// ============================================================================
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SupersededInstallerItem {
+    pub path: String,
+    pub version: String,
+    pub size_bytes: u64,
+    pub modified: String,
+    pub recommended_keep: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SupersededInstallerGroup {
+    pub stem: String,
+    pub installed_version: Option<String>,
+    pub items: Vec<SupersededInstallerItem>,
+}
+
+/// Splits an installer filename into `(normalized_stem, version_str)` if it contains a numeric version.
+pub fn split_installer_version(filename: &str) -> Option<(String, String)> {
+    let lower = filename.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".msi"))
+        .or_else(|| lower.strip_suffix(".msix"))?;
+    let bytes = stem.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || matches!(bytes[i - 1], b'-' | b'_' | b' ' | b'.' | b'v'))
+        {
+            let mut end = i;
+            let mut dots = 0usize;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                if bytes[end] == b'.' {
+                    dots += 1;
+                }
+                end += 1;
+            }
+            if dots >= 1 {
+                let ver = stem[i..end].trim_end_matches('.');
+                let mut raw_stem = stem[..i].trim_end_matches(['-', '_', ' ', '.', 'v']);
+                if raw_stem.is_empty() {
+                    raw_stem = stem;
+                }
+                return Some((raw_stem.to_string(), ver.to_string()));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_ver_tuple(v: &str) -> Vec<u64> {
+    v.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
+}
+
+pub fn group_superseded_installers_in_dirs(dirs: &[PathBuf]) -> Vec<SupersededInstallerGroup> {
+    let mut groups: std::collections::HashMap<String, Vec<SupersededInstallerItem>> =
+        std::collections::HashMap::new();
+    let now_secs = now_unix_secs();
+
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() || is_cloud_placeholder(meta.file_attributes()) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some((stem, version)) = split_installer_version(&fname) else {
+                continue;
+            };
+            let (_mt, _age, modified) = metadata_age_and_last_used(&meta, now_secs);
+            groups
+                .entry(stem)
+                .or_default()
+                .push(SupersededInstallerItem {
+                    path: p.to_string_lossy().to_string(),
+                    version,
+                    size_bytes: meta.len(),
+                    modified: modified.unwrap_or_default(),
+                    recommended_keep: false,
+                });
+        }
+    }
+
+    let mut out: Vec<SupersededInstallerGroup> = groups
+        .into_iter()
+        .filter(|(_, items)| items.len() >= 2)
+        .map(|(stem, mut items)| {
+            items.sort_by_key(|a| std::cmp::Reverse(parse_ver_tuple(&a.version)));
+            items[0].recommended_keep = true;
+            SupersededInstallerGroup {
+                stem,
+                installed_version: None,
+                items,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.stem.cmp(&b.stem));
+    out
+}
+
+pub fn scan_superseded_installers() -> Vec<SupersededInstallerGroup> {
+    let mut dirs = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join("Downloads"));
+    }
+    group_superseded_installers_in_dirs(&dirs)
+}
+
+#[cfg(test)]
+mod installer_group_tests {
+    use super::*;
+
+    #[test]
+    fn groups_versioned_installers_and_keeps_newest() {
+        let dir = std::env::temp_dir().join(format!("atlas_superseded_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SetupApp-1.2.0.exe"), b"old").unwrap();
+        fs::write(dir.join("SetupApp-1.10.0.exe"), b"new").unwrap();
+        fs::write(dir.join("SingleTool-2.0.msi"), b"only").unwrap();
+
+        let groups = group_superseded_installers_in_dirs(std::slice::from_ref(&dir));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].stem, "setupapp");
+        assert!(groups[0].items[0].path.contains("1.10.0"));
+        assert!(groups[0].items[0].recommended_keep);
+        assert!(!groups[0].items[1].recommended_keep);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

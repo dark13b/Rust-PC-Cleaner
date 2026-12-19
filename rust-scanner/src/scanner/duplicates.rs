@@ -64,8 +64,23 @@ pub(super) fn full_blake3(path: &str) -> Option<String> {
 }
 
 pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) -> Option<String> {
+    full_blake3_cancelable_cached(path, cancel, None)
+}
+
+pub(super) fn full_blake3_cancelable_cached(
+    path: &str,
+    cancel: Option<&AtomicBool>,
+    hash_cache: Option<&Mutex<super::hash_cache::HashCache>>,
+) -> Option<String> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
+    }
+    let cache_key = hash_cache.and_then(|_| super::hash_cache::file_cache_key(Path::new(path)));
+    if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
+        let hit = cache.lock().ok().and_then(|c| c.get(&key));
+        if let Some(digest) = hit {
+            return Some(blake3::Hash::from_bytes(digest).to_hex().to_string());
+        }
     }
     let (mut f, _) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -80,18 +95,35 @@ pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) ->
         }
         hasher.update(&buf[..n]);
     }
-    Some(hasher.finalize().to_hex().to_string())
+    let hash = hasher.finalize();
+    if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
+        if let Ok(mut c) = cache.lock() {
+            c.insert(key, *hash.as_bytes());
+        }
+    }
+    Some(hash.to_hex().to_string())
 }
 
+#[cfg(test)]
 pub(super) fn verify_exact_duplicates(
     dup_candidates: DupCandidatesMap,
     cancel: Option<&AtomicBool>,
+    on_log: &impl Fn(String),
+) -> (Vec<serde_json::Value>, u64, u64) {
+    verify_exact_duplicates_with_cache(dup_candidates, cancel, None, on_log)
+}
+
+pub(super) fn verify_exact_duplicates_with_cache(
+    dup_candidates: DupCandidatesMap,
+    cancel: Option<&AtomicBool>,
+    data_dir: Option<&Path>,
     on_log: &impl Fn(String),
 ) -> (Vec<serde_json::Value>, u64, u64) {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
     if is_cancelled() {
         return (Vec::new(), 0, 0);
     }
+    let hash_cache = data_dir.map(|d| Mutex::new(super::hash_cache::HashCache::load(d)));
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
     let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
@@ -142,7 +174,9 @@ pub(super) fn verify_exact_duplicates(
                     if is_cancelled() {
                         return Vec::new();
                     }
-                    if let Some(fh) = full_blake3_cancelable(&item.0, cancel) {
+                    if let Some(fh) =
+                        full_blake3_cancelable_cached(&item.0, cancel, hash_cache.as_ref())
+                    {
                         fmap.entry(fh).or_default().push(item);
                     }
                 }
@@ -215,6 +249,14 @@ pub(super) fn verify_exact_duplicates(
             groups
         })
         .collect();
+
+    if !is_cancelled() {
+        if let (Some(d), Some(cache)) = (data_dir, hash_cache) {
+            if let Ok(mut c) = cache.into_inner() {
+                let _ = c.save(d);
+            }
+        }
+    }
 
     let mut verified_dups = dup_groups_raw;
     verified_dups.sort_by(|a, b| {

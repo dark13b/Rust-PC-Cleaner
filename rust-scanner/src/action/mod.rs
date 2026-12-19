@@ -1,12 +1,15 @@
 mod approval;
+pub mod cold_archive;
 mod danger;
 mod duplicate_proof;
 mod executor;
 mod git_safety;
+pub mod organizer_exec;
 mod plan_types;
 mod planner;
 mod prompt_parser;
 pub(crate) mod receipts;
+pub mod recovery_center;
 mod recycle;
 #[cfg(test)]
 mod tests;
@@ -45,8 +48,9 @@ pub use prompt_parser::{
     prompt_mentions_worktrees, prompt_wants_mutation,
 };
 pub use receipts::{
-    lookup_recorded_operation_result, operation_id_for_plan, query_operation_status,
-    reconcile_stale_receipts, OperationRecord, OperationState,
+    list_active_receipts, lookup_recorded_operation_result, operation_id_for_plan,
+    query_operation_status, reconcile_stale_receipts, ActiveReceiptView, OperationRecord,
+    OperationState,
 };
 pub use recycle::{
     allowlisted_cache_dirs, is_allowlisted_cache_dir, query_volume_free_bytes, recycle_path_native,
