@@ -185,8 +185,8 @@ export function SectionPromptBar({
       aria-label={t('prompt.title')}
       className="mb-5 rounded-2xl border border-blue-200/80 bg-gradient-to-r from-white via-blue-50/30 to-violet-50/30 p-3.5 shadow-xs"
     >
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-        <div className="flex items-center gap-2 shrink-0">
+      <div className="flex flex-col xl:flex-row items-stretch xl:items-center gap-2.5">
+        <div className="flex items-center gap-2 min-w-0">
           <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-white flex items-center justify-center shadow-xs">
             <Filter className="h-4 w-4" aria-hidden="true" />
           </div>
@@ -196,7 +196,7 @@ export function SectionPromptBar({
           </div>
         </div>
 
-        <div className="flex-1 flex items-center gap-2">
+        <div className="flex-1 flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
           <input
             type="text"
             aria-label={t('prompt.title')}
@@ -204,7 +204,7 @@ export function SectionPromptBar({
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && runPlan()}
             placeholder={t('prompt.placeholder')}
-            className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            className="flex-1 min-w-0 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
           />
           <button
             type="button"

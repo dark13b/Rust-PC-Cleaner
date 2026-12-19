@@ -137,8 +137,8 @@ export function WhatGrewPanel({
             </button>
           </div>
         ) : !data || !data.available ? (
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
-            <div className="space-y-1">
+          <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
+            <div className="space-y-1 min-w-0">
               <div className="flex items-center gap-2">
                 <TrendingUp className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
                 <span className="text-xs font-semibold text-slate-900">
