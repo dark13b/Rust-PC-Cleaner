@@ -233,12 +233,17 @@ pub(super) async fn api_storage_stream(State(state): State<Arc<AppState>>) -> Re
 
 pub(super) async fn api_index_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snapshot = state.volume_snapshots.read();
+    let overlay_by_volume = super::volume_cache::overlay_entries_by_volume(&state);
+    let total_overlay_entries: usize = overlay_by_volume.values().sum();
     Json(json!({
         "worker": state.volume_snapshots.worker_status(),
         "generation": snapshot.generation,
         "revision": snapshot.revision,
         "coverage": snapshot.coverage,
         "activity": state.volume_snapshots.activity(),
+        "overlay_entries": overlay_by_volume,
+        "total_overlay_entries": total_overlay_entries,
+        "peak_working_set_bytes": crate::index::process_peak_working_set_bytes(),
     }))
 }
 

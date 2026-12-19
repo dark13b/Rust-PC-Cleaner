@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 const INDEX_MAGIC: &[u8; 4] = b"ATLX";
 const LEGACY_INDEX_VERSION: u32 = 1;
-pub(crate) const INDEX_VERSION: u32 = 2;
+pub const INDEX_VERSION: u32 = 2;
 /// Hard upper bound on decompressed LZ4 index size (512 MiB) to prevent OOM on
 /// corrupted or maliciously crafted index headers.
 pub const MAX_INDEX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
@@ -263,9 +263,21 @@ impl VolumeIndex {
         ))
     }
 
+    /// Computes the exact serialized byte length of `encode_binary()`.
+    pub fn encoded_byte_len(&self) -> usize {
+        let mut len = 4 + 4 + 4 + 8 + 8 + 8 + 4 + self.drive_root.len() + 8;
+        for entry in self.entries.values() {
+            len += 8 + 8 + 1 + 4 + 8 + 8 + 8 + 4 + entry.name.len() + 4 + entry.path.len();
+        }
+        if self.version == INDEX_VERSION {
+            len += 32;
+        }
+        len
+    }
+
     /// Serializes the index into a compact little-endian binary format.
     pub fn encode_binary(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64 + self.entries.len() * 64);
+        let mut buf = Vec::with_capacity(self.encoded_byte_len());
         buf.extend_from_slice(INDEX_MAGIC);
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&self.volume_serial.to_le_bytes());
@@ -292,6 +304,30 @@ impl VolumeIndex {
             buf.extend_from_slice(checksum.as_bytes());
         }
         buf
+    }
+
+    /// Order-independent BLAKE3 digest of all indexed entries (used to verify
+    /// compaction and move-burst equivalence against a fresh rebuild).
+    pub fn content_hash(&self) -> String {
+        let mut entries: Vec<&IndexedEntry> = self.entries.values().collect();
+        entries.sort_unstable_by_key(|e| e.frn);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.drive_root.as_bytes());
+        hasher.update(&self.volume_serial.to_le_bytes());
+        hasher.update(&self.journal_id.to_le_bytes());
+        hasher.update(&self.last_usn.to_le_bytes());
+        hasher.update(&(entries.len() as u64).to_le_bytes());
+        for e in entries {
+            hasher.update(&e.frn.to_le_bytes());
+            hasher.update(&e.parent_frn.to_le_bytes());
+            hasher.update(&[u8::from(e.is_dir), u8::from(e.in_recycle_bin)]);
+            hasher.update(&e.allocated_size.to_le_bytes());
+            hasher.update(&(e.name.len() as u32).to_le_bytes());
+            hasher.update(e.name.as_bytes());
+            hasher.update(&(e.path.len() as u32).to_le_bytes());
+            hasher.update(e.path.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Deserializes from compact little-endian binary bytes.
@@ -384,17 +420,31 @@ impl VolumeIndex {
 
     /// Persists the index atomically as LZ4-compressed binary in `<data_dir>/indexes/`.
     pub fn save(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        self.save_with_stats(data_dir).map(|(path, _)| path)
+    }
+
+    /// Persists the index atomically and returns `(path, compressed_bytes_written)`.
+    /// Drops the raw encoding buffer before flushing chunks to disk to bound peak memory.
+    pub fn save_with_stats(&self, data_dir: &Path) -> Result<(PathBuf, u64), String> {
         let target = Self::index_file_path(data_dir, self.volume_serial, self.journal_id);
+        let bytes = self.save_to_path_with_stats(&target)?;
+        Ok((target, bytes))
+    }
+
+    /// Persists the index atomically to an explicit path, returning compressed bytes written.
+    pub fn save_to_path_with_stats(&self, target: &Path) -> Result<u64, String> {
         let parent = target
             .parent()
             .ok_or_else(|| "index path has no parent directory".to_string())?;
         fs::create_dir_all(parent).map_err(|e| format!("failed to create indexes dir: {}", e))?;
 
-        let raw = self.encode_binary();
-        if raw.len() > MAX_INDEX_DECOMPRESSED_BYTES {
+        let raw_len = self.encoded_byte_len();
+        if raw_len > MAX_INDEX_DECOMPRESSED_BYTES {
             return Err("index exceeds the supported checkpoint size".into());
         }
+        let raw = self.encode_binary();
         let compressed = lz4_flex::compress_prepend_size(&raw);
+        drop(raw);
 
         let seq = IDX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(
@@ -404,24 +454,29 @@ impl VolumeIndex {
             seq
         ));
 
+        let write_bytes = compressed.len() as u64;
         let write_res = (|| -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(&compressed)?;
+            // Stream in 1 MiB chunks to avoid large single kernel write buffers.
+            for chunk in compressed.chunks(1024 * 1024) {
+                f.write_all(chunk)?;
+            }
             f.flush()?;
             f.sync_all()?;
             Ok(())
         })();
+        drop(compressed);
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(format!("failed to write temp index: {}", e));
         }
 
-        if let Err(e) = crate::paths::atomic_replace_file(&tmp, &target) {
+        if let Err(e) = crate::paths::atomic_replace_file(&tmp, target) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("failed to commit index file atomically: {}", e));
         }
 
-        Ok(target)
+        Ok(write_bytes)
     }
 
     /// Loads the LZ4-compressed binary index keyed by `(volume_serial, journal_id)`.
@@ -746,6 +801,52 @@ impl VolumeIndex {
         items.truncate(limit);
         (total, items)
     }
+}
+
+/// Returns the process peak working set size in bytes via `K32GetProcessMemoryInfo`
+/// (0 on non-Windows or if the query fails).
+#[cfg(windows)]
+pub fn process_peak_working_set_bytes() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        counters.peak_working_set_size as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_peak_working_set_bytes() -> u64 {
+    0
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
