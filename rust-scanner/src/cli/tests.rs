@@ -67,6 +67,7 @@ fn cli_subcommand_parsing_all_commands() {
             section: "duplicates".to_string(),
             filter: "older than 30 days".to_string(),
             min_age_days: None,
+            export_ps1: None,
         }
     );
     assert!(plan.json);
@@ -79,6 +80,7 @@ fn cli_subcommand_parsing_all_commands() {
             section: "storage".to_string(),
             filter: "large files".to_string(),
             min_age_days: Some(45),
+            export_ps1: None,
         }
     );
 

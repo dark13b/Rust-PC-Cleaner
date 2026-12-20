@@ -261,7 +261,25 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             section,
             filter,
             min_age_days,
-        } => cmd_plan(data_dir, section, filter, *min_age_days, json_mode),
+            export_ps1,
+        } => cmd_plan(
+            data_dir,
+            section,
+            filter,
+            *min_age_days,
+            export_ps1.as_deref(),
+            json_mode,
+        ),
+        CliCommand::Tui { path } => {
+            let start = path
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| data_dir.to_path_buf());
+            match super::tui::run_tui(&start, data_dir) {
+                Ok(()) => CliOutcome::ok(json!({ "ok": true }), "Exited ATLAS TUI.".to_string(), json_mode),
+                Err(e) => CliOutcome::err(EXIT_ERROR, "TUI_ERROR", e, json_mode),
+            }
+        }
         CliCommand::Clean {
             plan_id,
             item_ids,
@@ -438,11 +456,46 @@ pub(super) fn filter_plan_items_by_min_age(
     });
 }
 
+/// Renders a Recycle-Bin-only PowerShell cleanup script (dry-run by default unless `-Apply` is passed).
+/// Never emits `Remove-Item -Force` or permanent deletes.
+pub fn render_plan_powershell(paths: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("# ATLAS Safe Cleanup Plan (Recycle Bin Only)\r\n");
+    out.push_str("# Dry-run by default. Pass -Apply to move listed items to the Windows Recycle Bin.\r\n");
+    out.push_str("param([switch]$Apply)\r\n");
+    out.push_str("$ErrorActionPreference = 'Stop'\r\n");
+    out.push_str("Add-Type -AssemblyName Microsoft.VisualBasic\r\n\r\n");
+    out.push_str("$Targets = @(\r\n");
+    for p in paths {
+        let escaped = p.replace('\'', "''");
+        out.push_str(&format!("    '{escaped}'\r\n"));
+    }
+    out.push_str(")\r\n\r\n");
+    out.push_str("foreach ($item in $Targets) {\r\n");
+    out.push_str("    if (-not (Test-Path -LiteralPath $item)) {\r\n");
+    out.push_str("        Write-Host \"[SKIP missing] $item\"\r\n");
+    out.push_str("        continue\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    if (-not $Apply) {\r\n");
+    out.push_str("        Write-Host \"[DRY-RUN Recycle] $item\"\r\n");
+    out.push_str("        continue\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    if (Test-Path -LiteralPath $item -PathType Container) {\r\n");
+    out.push_str("        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($item, 'OnlyErrorDialogs', 'SendToRecycleBin')\r\n");
+    out.push_str("    } else {\r\n");
+    out.push_str("        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($item, 'OnlyErrorDialogs', 'SendToRecycleBin')\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    Write-Host \"[RECYCLED] $item\"\r\n");
+    out.push_str("}\r\n");
+    out
+}
+
 fn cmd_plan(
     data_dir: &Path,
     section: &str,
     filter: &str,
     min_age_days: Option<u64>,
+    export_ps1: Option<&Path>,
     json_mode: bool,
 ) -> CliOutcome {
     let effective_filter = filter;
@@ -515,6 +568,22 @@ fn cmd_plan(
         "Apply (human confirm): atlas clean --plan {} --items <id1,id2> --apply",
         stored.plan_id
     ));
+
+    if let Some(ps1_path) = export_ps1 {
+        let actionable_paths: Vec<String> = stored
+            .items
+            .iter()
+            .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+            .map(|i| i.target.clone())
+            .collect();
+        let script = render_plan_powershell(&actionable_paths);
+        if let Err(e) = super::audit_digest::atomic_write_text(ps1_path, &script) {
+            return CliOutcome::err(EXIT_ERROR, "PS1_EXPORT_FAILED", e, json_mode);
+        }
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("exported_ps1".to_string(), json!(ps1_path.to_string_lossy()));
+        }
+    }
 
     CliOutcome::ok(response, lines.join("\n"), json_mode)
 }

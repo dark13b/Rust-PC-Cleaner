@@ -844,4 +844,131 @@ R58M123456A            device product:beyond1 model:SM_G973F device:beyond1 tran
         let _ = fs::remove_dir_all(&bad_receipt_dir);
         let _ = fs::remove_dir_all(&ok_dir);
     }
+
+    #[test]
+    fn corpse_finder_matches_orphaned_packages_only() {
+        let installed = parse_pm_list_packages(
+            "package:com.whatsapp\npackage:com.spotify.music\n",
+        );
+        let dirs = vec![
+            ("/sdcard/Android/data/com.whatsapp".to_string(), 10_000_000),
+            ("/sdcard/Android/data/org.telegram.messenger".to_string(), 50_000_000),
+            ("/sdcard/Android/obb/com.unknown.game".to_string(), 120_000_000),
+        ];
+        let corpses = detect_android_corpses(&dirs, &installed);
+        assert_eq!(corpses.len(), 2);
+        assert_eq!(corpses[0].package_id, "com.unknown.game");
+        assert_eq!(corpses[1].package_id, "org.telegram.messenger");
+        assert_eq!(corpses[1].app_label, "Telegram");
+        assert!(!corpses[0].cleanable);
+    }
+}
+
+// ============================================================================
+// Phase 5: Read-Only Android CorpseFinder (known-package orphan detector)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorpseEntry {
+    pub path: String,
+    pub package_id: String,
+    pub app_label: String,
+    pub size_bytes: u64,
+    pub cleanable: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorpseReport {
+    pub serial: String,
+    pub installed_packages_count: usize,
+    pub corpses: Vec<CorpseEntry>,
+}
+
+/// Curated known package-ID -> friendly app label signatures for CorpseFinder.
+pub fn known_package_label(package_id: &str) -> &'static str {
+    match package_id.to_ascii_lowercase().as_str() {
+        "com.whatsapp" => "WhatsApp",
+        "org.telegram.messenger" => "Telegram",
+        "com.zhiliaoapp.musically" | "com.ss.android.ugc.trill" => "TikTok",
+        "com.instagram.android" => "Instagram",
+        "com.facebook.katana" => "Facebook",
+        "com.facebook.orca" => "Messenger",
+        "com.snapchat.android" => "Snapchat",
+        "com.spotify.music" => "Spotify",
+        "com.netflix.mediaclient" => "Netflix",
+        "com.twitter.android" => "X (Twitter)",
+        "com.discord" => "Discord",
+        "com.tencent.ig" | "com.pubg.imobile" => "PUBG Mobile",
+        "com.supercell.clashofclans" => "Clash of Clans",
+        "com.epicgames.fortnite" => "Fortnite",
+        "com.mihoyo.genshinimpact" => "Genshin Impact",
+        "com.adobe.lrmobile" => "Adobe Lightroom",
+        _ => "Uninstalled App Data",
+    }
+}
+
+/// Parses `pm list packages` stdout into a lowercase set of installed package IDs.
+pub fn parse_pm_list_packages(output: &str) -> std::collections::HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+        .map(|pkg| pkg.trim().to_ascii_lowercase())
+        .filter(|pkg| !pkg.is_empty())
+        .collect()
+}
+
+/// Pure read-only orphan detector comparing `/sdcard/Android/{data,obb}/<pkg>` directories
+/// against installed package IDs. Marks corpses as `cleanable: false` (read-only advisory)
+/// because Android scoped storage requires user review or ADB/file-manager removal.
+pub fn detect_android_corpses(
+    data_dirs: &[(String, u64)],
+    installed_packages: &std::collections::HashSet<String>,
+) -> Vec<CorpseEntry> {
+    let mut corpses = Vec::new();
+    for (path, size_bytes) in data_dirs {
+        let Some(pkg) = path.trim_end_matches('/').rsplit('/').next() else {
+            continue;
+        };
+        let lower = pkg.to_ascii_lowercase();
+        if !lower.contains('.') || installed_packages.contains(&lower) {
+            continue;
+        }
+        let app_label = known_package_label(&lower).to_string();
+        corpses.push(CorpseEntry {
+            path: path.clone(),
+            package_id: pkg.to_string(),
+            app_label,
+            size_bytes: *size_bytes,
+            cleanable: false,
+            reason: "Package is not installed in `pm list packages` (read-only CorpseFinder advisory).".to_string(),
+        });
+    }
+    corpses.sort_by_key(|c| std::cmp::Reverse(c.size_bytes));
+    corpses
+}
+
+/// Runs a read-only CorpseFinder scan over ADB for the specified device serial.
+pub fn scan_android_corpses(serial: &str) -> Result<CorpseReport, String> {
+    let clean_serial = validate_adb_serial(serial)?;
+    let pm_out = run_adb(&["-s", &clean_serial, "shell", "pm", "list", "packages"])?;
+    let installed = parse_pm_list_packages(&pm_out);
+
+    let du_out = run_adb(&[
+        "-s",
+        &clean_serial,
+        "shell",
+        "du -sk /sdcard/Android/data/* /sdcard/Android/obb/* 2>/dev/null || true",
+    ])
+    .unwrap_or_default();
+    let folders: Vec<(String, u64)> = parse_du_sk(&du_out)
+        .into_iter()
+        .map(|f| (f.path, f.size_bytes))
+        .collect();
+    let corpses = detect_android_corpses(&folders, &installed);
+    Ok(CorpseReport {
+        serial: clean_serial,
+        installed_packages_count: installed.len(),
+        corpses,
+    })
 }

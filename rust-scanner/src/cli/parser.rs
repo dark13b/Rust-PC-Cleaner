@@ -15,6 +15,10 @@ pub enum CliCommand {
         section: String,
         filter: String,
         min_age_days: Option<u64>,
+        export_ps1: Option<PathBuf>,
+    },
+    Tui {
+        path: Option<PathBuf>,
     },
     Clean {
         plan_id: String,
@@ -296,6 +300,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
         }
         "plan" => {
             let mut min_age_days: Option<u64> = None;
+            let mut export_ps1: Option<PathBuf> = None;
             let mut positional: Vec<String> = Vec::new();
             let mut j = 0usize;
             while j < sub_args.len() {
@@ -321,6 +326,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                         min_age_days = Some(days);
                         j += 2;
                     }
+                    "--export-ps1" => {
+                        let Some(val) = sub_args.get(j + 1) else {
+                            return Err((
+                                EXIT_USAGE,
+                                "INVALID_ARGS",
+                                "Flag --export-ps1 requires an output .ps1 path".to_string(),
+                                json_flag,
+                            ));
+                        };
+                        export_ps1 = Some(PathBuf::from(val));
+                        j += 2;
+                    }
                     other => {
                         positional.push(other.to_string());
                         j += 1;
@@ -331,7 +348,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                 return Err((
                     EXIT_USAGE,
                     "INVALID_ARGS",
-                    "Usage: atlas plan <section> \"<filter>\" [--min-age <days>] [--json]"
+                    "Usage: atlas plan <section> \"<filter>\" [--min-age <days>] [--export-ps1 <path>] [--json]"
                         .to_string(),
                     json_flag,
                 ));
@@ -350,6 +367,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
                 section,
                 filter,
                 min_age_days,
+                export_ps1,
+            }
+        }
+        "tui" => {
+            if sub_args.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas tui [PATH]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::Tui {
+                path: sub_args.first().map(PathBuf::from),
             }
         }
         "cleaners" => {
@@ -962,7 +993,8 @@ SERVER & DESKTOP MODE (default when no subcommand is given):\n\
 \n\
 CLI SUBCOMMANDS:\n\
   atlas scan [--category <storage|system|git|software|classify|all>] [--simple] [--json]\n\
-  atlas plan <section> \"<filter>\" [--min-age <days>] [--json]\n\
+  atlas plan <section> \"<filter>\" [--min-age <days>] [--export-ps1 <path>] [--json]\n\
+  atlas tui [PATH]\n\
   atlas clean --plan <id> --items <id1,id2> [--dry-run | --apply] [--json]\n\
       (Dry-run is the default; --apply is required to move items to Recycle Bin)\n\
   atlas cleaners <scan|plan> [--category <cat>] [--min-age <days>] [--json]\n\
