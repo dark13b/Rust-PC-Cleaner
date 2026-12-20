@@ -141,6 +141,8 @@ export function GameCompressPanel({
   const [games, setGames] = useState<any[] | null>(null);
   const [busyDir, setBusyDir] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [algo, setAlgo] = useState<'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX'>('LZX');
+  const [entropyByDir, setEntropyByDir] = useState<Record<string, { bits: number; ratio: number; rec: string }>>({});
 
   const load = useCallback(async () => {
     setError(null);
@@ -162,7 +164,7 @@ export function GameCompressPanel({
       const res = await apiFetch('/api/gaming/compress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ install_dir: installDir, undo, confirmed: true }),
+        body: JSON.stringify({ install_dir: installDir, algorithm: algo, undo, confirmed: true }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
@@ -175,15 +177,51 @@ export function GameCompressPanel({
     }
   };
 
+  const checkEntropy = async (installDir: string) => {
+    try {
+      const res = await apiFetch('/api/phase5/compress/entropy-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: installDir, algorithm: algo }),
+      });
+      if (!res.ok) return;
+      const ent = await res.json();
+      if (typeof ent.entropy_bits_per_byte === 'number') {
+        setEntropyByDir((prev) => ({
+          ...prev,
+          [installDir]: {
+            bits: ent.entropy_bits_per_byte,
+            ratio: Number(ent.predicted_ratio || 1),
+            rec: String(ent.recommended_algo || algo),
+          },
+        }));
+      }
+    } catch { /* ignore */ }
+  };
+
   return (
     <BentoCard
       title={t('p3.gamesTitle')}
       subtitle={t('p3.gamesSub')}
       action={
-        <button type="button" onClick={load} className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          {t('p3.refreshBtn')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label={t('p5.algoLabel')}
+            value={algo}
+            onChange={(e) => setAlgo(e.target.value as any)}
+            className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono"
+            dir="ltr"
+          >
+            <option value="XPRESS4K">XPRESS4K</option>
+            <option value="XPRESS8K">XPRESS8K</option>
+            <option value="XPRESS16K">XPRESS16K</option>
+            <option value="LZX">LZX</option>
+          </select>
+          <button type="button" onClick={load} className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('p3.refreshBtn')}
+          </button>
+        </div>
       }
     >
       {error && <div role="alert" className="text-xs text-rose-700 mb-2">{error}</div>}
@@ -197,6 +235,17 @@ export function GameCompressPanel({
                 <span className="font-bold text-slate-900">{g.name}</span>
                 <Badge tone="violet">{g.launcher}</Badge>
                 <Badge tone="blue"><span dir="ltr">{t('p3.gamesEstSave', { size: fmtBytes(g.estimated_lzx_saved_bytes) })}</span></Badge>
+                {entropyByDir[g.install_dir] && (
+                  <Badge tone="neutral">
+                    <span dir="ltr">
+                      {t('p5.entropyBadge', {
+                        bits: entropyByDir[g.install_dir].bits.toFixed(2),
+                        ratio: entropyByDir[g.install_dir].ratio.toFixed(2),
+                        algo: entropyByDir[g.install_dir].rec,
+                      })}
+                    </span>
+                  </Badge>
+                )}
               </div>
               <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{g.install_dir}</div>
               {Array.isArray(g.excluded_anticheat_dirs) && g.excluded_anticheat_dirs.length > 0 && (
@@ -204,6 +253,9 @@ export function GameCompressPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button type="button" onClick={() => void checkEntropy(g.install_dir)} className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+                {t('p5.entropyCheckBtn')}
+              </button>
               <button type="button" disabled={busyDir === g.install_dir} onClick={() => run(g.install_dir, false)} className="rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer">
                 {t('compress.executeBtn')}
               </button>

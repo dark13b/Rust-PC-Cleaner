@@ -13,6 +13,7 @@ import {
 import { DuplicateFileEntry, SmartDuplicateRule, applySmartDuplicateRule } from '../utils/duplicateRules';
 import { DuplicateFoldersTab } from '../components/DuplicateFoldersTab';
 import { NearDuplicatesTab, PhotoCompareModal } from '../components/Phase3ScanPanels';
+import { SimilarAudioTab } from '../components/Phase5CorePanels';
 import { useVirtualRows } from '../components/VirtualList';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
@@ -46,7 +47,11 @@ export function DuplicatesPage({
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
-  const [activeTab, setActiveTab] = useState<'files' | 'folders' | 'near'>('files');
+  const [activeTab, setActiveTab] = useState<'files' | 'folders' | 'near' | 'audio'>('files');
+  const [paranoiaVerify, setParanoiaVerify] = useState(false);
+  const [hardlinkBusy, setHardlinkBusy] = useState(false);
+  const [lastHardlinked, setLastHardlinked] = useState<string[]>([]);
+  const [paranoiaResult, setParanoiaResult] = useState<Record<string, { ok: boolean; digest?: string; mismatches?: string[] }>>({});
   const [comparePaths, setComparePaths] = useState<string[] | null>(null);
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
@@ -203,6 +208,115 @@ export function DuplicatesPage({
 
   const selectedCopiesSet = useMemo(() => new Set(selectedList), [selectedList]);
 
+  const runParanoiaVerify = async (group: any) => {
+    const paths = (group.files || []).map((f: any) => String(f.path || '')).filter(Boolean);
+    if (paths.length < 2) return;
+    try {
+      const res = await apiFetch('/api/phase5/duplicates/verify-bytes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setParanoiaResult((prev) => ({
+        ...prev,
+        [group.hash_sha256]: {
+          ok: Boolean(json.all_identical),
+          digest: json.digest_blake3,
+          mismatches: Array.isArray(json.mismatches) ? json.mismatches : [],
+        },
+      }));
+      onToast?.(
+        json.all_identical ? t('p5.paranoiaMatchToast') : t('p5.paranoiaMismatchToast'),
+        json.all_identical ? 'success' : 'warning'
+      );
+    } catch (e: any) {
+      onToast?.(e?.message || t('p5.unavailable'), 'error');
+    }
+  };
+
+  const runHardlinkDedup = async () => {
+    if (selectedList.length === 0 || hardlinkBusy) return;
+    setHardlinkBusy(true);
+    try {
+      let linkedTotal = 0;
+      let savedTotal = 0;
+      const linkedPaths: string[] = [];
+      const selSet = new Set(selectedList);
+      for (const group of displayedGroups) {
+        const live = (group.files || []).filter((f: DuplicateFileEntry) => f.path && liveExists[f.path] !== false);
+        const dupPaths = live.filter((f: DuplicateFileEntry) => selSet.has(f.path)).map((f: DuplicateFileEntry) => f.path);
+        if (dupPaths.length === 0) continue;
+        const preferred = preferredKeepers[group.hash_sha256];
+        const survivor = live.find((f: DuplicateFileEntry) => f.path === preferred)
+          ?? live.find((f: DuplicateFileEntry) => !selSet.has(f.path))
+          ?? live[0];
+        if (!survivor) continue;
+        const res = await apiFetch('/api/phase5/duplicates/hardlink', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            survivor_path: survivor.path,
+            duplicate_paths: dupPaths,
+            verify_bytes: paranoiaVerify,
+            dry_run: false,
+            confirmed: true,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+        linkedTotal += Number(json.linked_count || 0);
+        savedTotal += Number(json.saved_bytes || 0);
+        if (Array.isArray(json.items)) {
+          for (const it of json.items) {
+            if (it?.status === 'linked' && typeof it.path === 'string') {
+              linkedPaths.push(it.path);
+            }
+          }
+        }
+      }
+      if (linkedPaths.length > 0) setLastHardlinked(linkedPaths);
+      onToast?.(
+        t('p5.hardlinkDoneToast', {
+          count: linkedTotal,
+          size: fmtGB(savedTotal / 1_073_741_824),
+        }),
+        'success'
+      );
+      setSelectedCopies({});
+    } catch (e: any) {
+      onToast?.(e?.message || t('p5.unavailable'), 'error');
+    } finally {
+      setHardlinkBusy(false);
+    }
+  };
+
+  const runHardlinkUndo = async () => {
+    if (lastHardlinked.length === 0 || hardlinkBusy) return;
+    setHardlinkBusy(true);
+    try {
+      let undone = 0;
+      for (const path of lastHardlinked) {
+        const res = await apiFetch('/api/phase5/duplicates/hardlink-undo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, confirmed: true }),
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => ({}));
+          if (json.unlinked) undone += 1;
+        }
+      }
+      setLastHardlinked([]);
+      onToast?.(t('p5.hardlinkUndoToast', { count: undone }), 'success');
+    } catch (e: any) {
+      onToast?.(e?.message || t('p5.unavailable'), 'error');
+    } finally {
+      setHardlinkBusy(false);
+    }
+  };
+
   const verifyAllVisible = async () => {
     setVerifying(true);
     try {
@@ -305,9 +419,24 @@ export function DuplicatesPage({
         >
           {t('p3.nearDupTab')}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'audio'}
+          onClick={() => setActiveTab('audio')}
+          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
+            activeTab === 'audio'
+              ? 'bg-blue-600 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          {t('p5.audioTab')}
+        </button>
       </div>
 
-      {activeTab === 'near' ? (
+      {activeTab === 'audio' ? (
+        <SimilarAudioTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
+      ) : activeTab === 'near' ? (
         <NearDuplicatesTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
       ) : activeTab === 'folders' ? (
         <DuplicateFoldersTab
@@ -346,6 +475,17 @@ export function DuplicatesPage({
                   {preset.label}
                 </button>
               ))}
+              {lastHardlinked.length > 0 && (
+                <button
+                  type="button"
+                  disabled={hardlinkBusy}
+                  onClick={() => void runHardlinkUndo()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {t('p5.hardlinkUndoBtn', { count: lastHardlinked.length })}
+                </button>
+              )}
+
               {selectedList.length > 0 && (
                 <button
                   type="button"
@@ -447,16 +587,49 @@ export function DuplicatesPage({
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLiveDisk')}
                 </button>
-              </div>
-
-              {selectedList.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => onRequestRecycle(selectedList, true)}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer shadow-sm"
+                  aria-pressed={paranoiaVerify}
+                  onClick={() => setParanoiaVerify((v) => !v)}
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
+                    paranoiaVerify
+                      ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
+                  <span>{t('p5.paranoiaToggle')}</span>
                 </button>
+              </div>
+
+              {lastHardlinked.length > 0 && (
+                <button
+                  type="button"
+                  disabled={hardlinkBusy}
+                  onClick={() => void runHardlinkUndo()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {t('p5.hardlinkUndoBtn', { count: lastHardlinked.length })}
+                </button>
+              )}
+
+              {selectedList.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={hardlinkBusy}
+                    onClick={() => void runHardlinkDedup()}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    {hardlinkBusy ? t('p5.loading') : t('p5.hardlinkBtn', { count: selectedList.length })}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRequestRecycle(selectedList, true)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -539,6 +712,19 @@ export function DuplicatesPage({
                         <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
                       </div>
                     </button>
+                    {paranoiaVerify && (
+                      <button
+                        type="button"
+                        onClick={() => void runParanoiaVerify(g)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
+                      >
+                        {paranoiaResult[g.hash_sha256]
+                          ? paranoiaResult[g.hash_sha256].ok
+                            ? t('p5.paranoiaOk')
+                            : t('p5.paranoiaDiff')
+                          : t('p5.paranoiaBtn')}
+                      </button>
+                    )}
                     {imagePaths.length >= 2 && (
                       <button
                         type="button"

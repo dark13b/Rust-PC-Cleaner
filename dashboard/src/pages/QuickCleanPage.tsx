@@ -65,7 +65,7 @@ export function QuickCleanPage({
       {/* Monkey-Brain 1-Click Safe Clean Hero */}
       <section
         aria-label={t('quickClean.heroBadge')}
-        className="rounded-3xl border border-blue-200/90 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 p-6 sm:p-7 text-white shadow-md"
+        className="rounded-2xl bg-blue-700 p-6 sm:p-7 text-white"
       >
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
           <div className="space-y-3 max-w-2xl">
