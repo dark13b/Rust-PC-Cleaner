@@ -5,9 +5,10 @@
 //!   directories, reparse points, cloud placeholders, virtual disks, and `ALREADY_COMPRESSED_EXTS`.
 
 use super::{
-    batch_paths_by_cmdline_budget, file_allocated_bytes, is_cloud_placeholder_attr,
-    is_virtual_disk_file, validate_compress_target, ALREADY_COMPRESSED_EXTS,
-    COMPACT_MAX_CMDLINE_CHARS, COMPACT_TIMEOUT, CREATE_NO_WINDOW,
+    batch_paths_by_cmdline_budget, estimate_folder_entropy, file_allocated_bytes,
+    is_cloud_placeholder_attr, is_virtual_disk_file, validate_compress_target, CompressionAlgo,
+    EntropyEstimate, ALREADY_COMPRESSED_EXTS, COMPACT_MAX_CMDLINE_CHARS, COMPACT_TIMEOUT,
+    CREATE_NO_WINDOW,
 };
 use crate::cleaners::{bytes_to_mb, decode_child_output};
 use crate::journal::{self, JournalRecord};
@@ -34,6 +35,8 @@ pub struct GameLibraryEntry {
     pub allocated_bytes: u64,
     pub estimated_lzx_saved_bytes: u64,
     pub excluded_anticheat_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entropy: Option<EntropyEstimate>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -305,6 +308,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
+                entropy: Some(estimate_folder_entropy(&dir)),
             });
         }
     }
@@ -340,6 +344,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
+                entropy: Some(estimate_folder_entropy(&dir)),
             });
         }
     }
@@ -369,6 +374,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
+                entropy: Some(estimate_folder_entropy(&dir)),
             });
         }
     }
@@ -378,7 +384,15 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
 }
 
 pub fn format_game_compress_command(dir: &Path) -> String {
-    format!("compact.exe /C /S:\"{}\" /EXE:LZX /I /Q", dir.display())
+    format_game_compress_command_with_algo(dir, CompressionAlgo::Lzx)
+}
+
+pub fn format_game_compress_command_with_algo(dir: &Path, algo: CompressionAlgo) -> String {
+    format!(
+        "compact.exe /C /S:\"{}\" /EXE:{} /I /Q",
+        dir.display(),
+        algo.as_cli_flag()
+    )
 }
 
 pub fn format_game_undo_command(dir: &Path) -> String {
@@ -391,6 +405,18 @@ pub fn compress_or_undo_game(
     confirmed: bool,
     data_dir: Option<&Path>,
 ) -> Result<GameCompressResult, BlockReason> {
+    compress_or_undo_game_with_algo(install_dir, undo, confirmed, data_dir, CompressionAlgo::Lzx)
+}
+
+/// Compresses or decompresses a game directory using the requested `CompressionAlgo`
+/// (`XPRESS4K`, `XPRESS8K`, `XPRESS16K`, or `LZX`), preserving all anti-cheat/DirectStorage exclusions.
+pub fn compress_or_undo_game_with_algo(
+    install_dir: &Path,
+    undo: bool,
+    confirmed: bool,
+    data_dir: Option<&Path>,
+    algo: CompressionAlgo,
+) -> Result<GameCompressResult, BlockReason> {
     if !confirmed {
         return Err(BlockReason::new(
             "confirmation_required",
@@ -398,7 +424,7 @@ pub fn compress_or_undo_game(
         ));
     }
     let (canonical, _vol, _fs) = validate_compress_target(install_dir, data_dir)?;
-    let cmd_preview = format_game_compress_command(&canonical);
+    let cmd_preview = format_game_compress_command_with_algo(&canonical, algo);
     let undo_preview = format_game_undo_command(&canonical);
     let session_id = journal::new_session_id();
 
@@ -426,12 +452,13 @@ pub fn compress_or_undo_game(
     }
 
     let compact_exe = resolve_system32_exe("compact.exe");
+    let exe_flag = format!("/EXE:{}", algo.as_cli_flag());
     for chunk in batch_paths_by_cmdline_budget(&before.eligible_files, COMPACT_MAX_CMDLINE_CHARS) {
         let mut cmd = Command::new(&compact_exe);
         if undo {
             cmd.args(["/U", "/I", "/Q"]);
         } else {
-            cmd.args(["/C", "/EXE:LZX", "/I", "/Q"]);
+            cmd.args(["/C", &exe_flag, "/I", "/Q"]);
         }
         cmd.args(chunk).creation_flags(CREATE_NO_WINDOW);
         let out = crate::project_guard::run_command_with_timeout(&mut cmd, COMPACT_TIMEOUT)
@@ -588,6 +615,9 @@ mod tests {
 
         let undo_cmd = format_game_undo_command(&root);
         assert!(undo_cmd.starts_with("compact.exe /U /S:\""));
+
+        let x16 = format_game_compress_command_with_algo(&root, CompressionAlgo::Xpress16k);
+        assert!(x16.contains("/EXE:XPRESS16K"));
 
         let _ = fs::remove_dir_all(&root);
     }

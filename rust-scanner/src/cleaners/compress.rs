@@ -36,9 +36,171 @@ const COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
 const SKIPPED_VIRTUAL_DISK_EXTS: &[&str] = &["vhdx", "avhdx", "vhd", "vmdk", "vdi"];
 
 pub const DEFAULT_COMPRESS_MIN_AGE_DAYS: u64 = 90;
+pub const ENTROPY_SAMPLE_MAX_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB cap
 const DRIVE_FIXED: u32 = 3;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_COMPRESS_WALK_ENTRIES: usize = 200_000;
+
+/// Windows `compact.exe /EXE:<algo>` compression algorithm choices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactAlgo {
+    #[serde(rename = "XPRESS4K")]
+    Xpress4k,
+    #[serde(rename = "XPRESS8K")]
+    Xpress8k,
+    #[serde(rename = "XPRESS16K")]
+    Xpress16k,
+    #[default]
+    #[serde(rename = "LZX")]
+    Lzx,
+}
+
+pub type CompressionAlgo = CompactAlgo;
+
+impl CompactAlgo {
+    pub fn as_cli_flag(self) -> &'static str {
+        match self {
+            Self::Xpress4k => "XPRESS4K",
+            Self::Xpress8k => "XPRESS8K",
+            Self::Xpress16k => "XPRESS16K",
+            Self::Lzx => "LZX",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "XPRESS4K" | "X4K" => Ok(Self::Xpress4k),
+            "XPRESS8K" | "X8K" => Ok(Self::Xpress8k),
+            "XPRESS16K" | "X16K" => Ok(Self::Xpress16k),
+            "LZX" => Ok(Self::Lzx),
+            other => Err(format!(
+                "Invalid compression algorithm '{other}'; expected XPRESS4K, XPRESS8K, XPRESS16K, or LZX"
+            )),
+        }
+    }
+}
+
+/// Shannon entropy & compression-ratio estimate computed over up to 10 MiB of sampled bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EntropyEstimate {
+    pub sampled_bytes: u64,
+    /// Shannon entropy in bits per byte (`0.0` = uniform/highly compressible, `8.0` = random/incompressible).
+    pub entropy_bits_per_byte: f64,
+    /// Predicted output ratio (`0.0..=1.0`, lower means stronger compression savings).
+    pub predicted_ratio: f64,
+    /// Recommended algorithm (`"XPRESS4K"`, `"XPRESS8K"`, `"XPRESS16K"`, `"LZX"`, or `"NONE"`).
+    pub recommended_algo: String,
+    pub compressible: bool,
+}
+
+/// Computes Shannon entropy (`0.0..=8.0` bits/byte) from a 256-bucket histogram.
+pub fn shannon_entropy_from_histogram(counts: &[u64; 256], total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let mut h = 0.0f64;
+    for &c in counts {
+        if c > 0 {
+            let p = c as f64 / total_f;
+            h -= p * p.log2();
+        }
+    }
+    (h * 1000.0).round() / 1000.0
+}
+
+/// Contract-aligned entry point sampling up to 10 MiB across eligible non-placeholder files.
+pub fn estimate_shannon_entropy(path: &Path) -> EntropyEstimate {
+    estimate_folder_entropy(path)
+}
+
+/// Estimates Shannon entropy and predicted NTFS compression ratio by sampling up to 10 MiB
+/// across files inside `dir` (never reading cloud placeholders or virtual disks).
+pub fn estimate_folder_entropy(dir: &Path) -> EntropyEstimate {
+    use std::io::Read;
+    let mut counts = [0u64; 256];
+    let mut sampled = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        if sampled >= ENTROPY_SAMPLE_MAX_BYTES {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || is_cloud_placeholder_attr(attrs) {
+            continue;
+        }
+        if meta.is_file() {
+            if !is_virtual_disk_file(&cur) && meta.len() > 0 {
+                if let Ok(mut f) = fs::File::open(&cur) {
+                    let budget = (ENTROPY_SAMPLE_MAX_BYTES - sampled).min(1024 * 1024);
+                    let mut read_this = 0u64;
+                    while read_this < budget {
+                        let want = (budget - read_this).min(buf.len() as u64) as usize;
+                        let Ok(n) = f.read(&mut buf[..want]) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        for &b in &buf[..n] {
+                            counts[usize::from(b)] += 1;
+                        }
+                        read_this += n as u64;
+                        sampled += n as u64;
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if sampled >= ENTROPY_SAMPLE_MAX_BYTES {
+                break;
+            }
+            let p = entry.path();
+            stack.push(p);
+        }
+    }
+
+    estimate_from_histogram(&counts, sampled)
+}
+
+/// Converts a byte histogram into an `EntropyEstimate` with algorithm guidance.
+pub fn estimate_from_histogram(counts: &[u64; 256], sampled_bytes: u64) -> EntropyEstimate {
+    let h = shannon_entropy_from_histogram(counts, sampled_bytes);
+    let predicted_ratio = if sampled_bytes == 0 {
+        1.0
+    } else {
+        ((h / 8.0) * 1.06).clamp(0.05, 1.0)
+    };
+    let predicted_ratio_rounded = (predicted_ratio * 1000.0).round() / 1000.0;
+    let (compressible, recommended_algo) = if sampled_bytes == 0 || h >= 7.5 {
+        (false, "NONE".to_string())
+    } else if h >= 6.8 {
+        (true, "XPRESS4K".to_string())
+    } else if h >= 5.5 {
+        (true, "XPRESS8K".to_string())
+    } else if h >= 4.0 {
+        (true, "XPRESS16K".to_string())
+    } else {
+        (true, "LZX".to_string())
+    };
+
+    EntropyEstimate {
+        sampled_bytes,
+        entropy_bits_per_byte: h,
+        predicted_ratio: predicted_ratio_rounded,
+        recommended_algo,
+        compressible,
+    }
+}
 
 /// Extensions that are already compressed and will not benefit from NTFS LZX compression.
 const ALREADY_COMPRESSED_EXTS: &[&str] = &[
@@ -66,6 +228,8 @@ pub struct CompressPreview {
     pub eligible_by_age: bool,
     #[serde(default)]
     pub skipped_cloud_placeholders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entropy: Option<EntropyEstimate>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -355,9 +519,14 @@ fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCo
 }
 
 pub fn format_compress_command(canonical_path: &Path) -> String {
+    format_compress_command_with_algo(canonical_path, CompressionAlgo::Lzx)
+}
+
+pub fn format_compress_command_with_algo(canonical_path: &Path, algo: CompressionAlgo) -> String {
     format!(
-        "compact.exe /C /S:\"{}\" /EXE:LZX /I /Q",
-        canonical_path.to_string_lossy()
+        "compact.exe /C /S:\"{}\" /EXE:{} /I /Q",
+        canonical_path.to_string_lossy(),
+        algo.as_cli_flag()
     )
 }
 
@@ -374,8 +543,19 @@ pub fn preview_compress(
     min_age_days: u64,
     data_dir: Option<&Path>,
 ) -> Result<CompressPreview, BlockReason> {
+    preview_compress_with_algo(path, min_age_days, data_dir, CompressionAlgo::Lzx)
+}
+
+/// Builds a read-only preview with explicit `CompressionAlgo` and Shannon entropy estimate.
+pub fn preview_compress_with_algo(
+    path: &Path,
+    min_age_days: u64,
+    data_dir: Option<&Path>,
+    algo: CompressionAlgo,
+) -> Result<CompressPreview, BlockReason> {
     let (canonical, volume_root, filesystem) = validate_compress_target(path, data_dir)?;
     let stats = measure_folder_compression_stats(&canonical, false);
+    let entropy = estimate_folder_entropy(&canonical);
     let now_secs = now_unix_secs();
     let age_days = stats
         .newest_mtime
@@ -395,10 +575,11 @@ pub fn preview_compress(
         allocated_bytes: stats.allocated_bytes,
         estimated_saved_bytes: stats.estimated_saved_bytes,
         estimated_saved_mb: bytes_to_mb(stats.estimated_saved_bytes),
-        command_preview: format_compress_command(&canonical),
+        command_preview: format_compress_command_with_algo(&canonical, algo),
         undo_command_preview: format_decompress_command(&canonical),
         eligible_by_age,
         skipped_cloud_placeholders: stats.skipped_cloud_placeholders,
+        entropy: Some(entropy),
     })
 }
 
@@ -435,8 +616,10 @@ fn run_compact_mode(
     canonical: &Path,
     stats: &FolderCompressionStats,
     compress: bool,
+    algo: CompressionAlgo,
 ) -> Result<CompactRunOutcome, std::io::Error> {
     let compact_exe = resolve_system32_exe("compact.exe");
+    let exe_flag = format!("/EXE:{}", algo.as_cli_flag());
     let requires_file_batching = stats.skipped_cloud_placeholders > 0
         || stats.skipped_virtual_disks > 0
         || stats.skipped_reparse_points > 0;
@@ -445,7 +628,7 @@ fn run_compact_mode(
         let s_arg = format!("/S:{}", canonical.to_string_lossy());
         let mut cmd = Command::new(&compact_exe);
         if compress {
-            cmd.args(["/C", &s_arg, "/EXE:LZX", "/I", "/Q"]);
+            cmd.args(["/C", &s_arg, &exe_flag, "/I", "/Q"]);
         } else {
             cmd.args(["/U", &s_arg, "/I", "/Q"]);
         }
@@ -469,7 +652,7 @@ fn run_compact_mode(
     {
         let mut cmd = Command::new(&compact_exe);
         if compress {
-            cmd.args(["/C", "/EXE:LZX", "/I", "/Q"]);
+            cmd.args(["/C", &exe_flag, "/I", "/Q"]);
         } else {
             cmd.args(["/U", "/I", "/Q"]);
         }
@@ -499,16 +682,26 @@ pub fn execute_compress(
     data_dir: Option<&Path>,
     plan_id: Option<&str>,
 ) -> Result<CompressExecutionResult, BlockReason> {
+    execute_compress_with_algo(path, data_dir, plan_id, CompressionAlgo::Lzx)
+}
+
+/// Executes `compact.exe` with the chosen `CompressionAlgo` (`XPRESS4K`/`XPRESS8K`/`XPRESS16K`/`LZX`).
+pub fn execute_compress_with_algo(
+    path: &Path,
+    data_dir: Option<&Path>,
+    plan_id: Option<&str>,
+    algo: CompressionAlgo,
+) -> Result<CompressExecutionResult, BlockReason> {
     let (canonical, volume_root, _fs) = validate_compress_target(path, data_dir)?;
     let session_id = journal::new_session_id();
-    let cmd_preview = format_compress_command(&canonical);
+    let cmd_preview = format_compress_command_with_algo(&canonical, algo);
 
     let before_stats = measure_folder_compression_stats(&canonical, true);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
-    let out = run_compact_mode(&canonical, &before_stats, true);
+    let out = run_compact_mode(&canonical, &before_stats, true, algo);
 
     match out {
         Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
@@ -645,7 +838,7 @@ pub fn undo_compress(
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
 
     // Mirror cloud-placeholder / virtual-disk / reparse-point safety on decompress too (SYS-07)
-    let out = run_compact_mode(&canonical, &before_stats, false);
+    let out = run_compact_mode(&canonical, &before_stats, false, CompressionAlgo::Lzx);
 
     match out {
         Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
@@ -898,5 +1091,50 @@ mod tests {
         assert!(is_cloud_placeholder_attr(
             0x20 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
         ));
+    }
+
+    #[test]
+    fn shannon_entropy_distinguishes_compressible_vs_random_and_parses_algos() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_entropy_{}_{}",
+            std::process::id(),
+            journal::new_item_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Low-entropy repeating text
+        fs::write(dir.join("zeros.bin"), vec![b'A'; 64 * 1024]).unwrap();
+        let low = estimate_shannon_entropy(&dir);
+        assert_eq!(low.entropy_bits_per_byte, 0.0);
+        assert!(low.compressible);
+        assert_eq!(low.recommended_algo, "LZX");
+        assert!(low.predicted_ratio <= 0.1);
+
+        // High-entropy pseudo-random bytes (uniform distribution across 0..256)
+        let mut counts = [0u64; 256];
+        for c in &mut counts {
+            *c = 1000;
+        }
+        let high = estimate_from_histogram(&counts, 256_000);
+        assert!((high.entropy_bits_per_byte - 8.0).abs() < 0.01);
+        assert!(!high.compressible);
+        assert_eq!(high.recommended_algo, "NONE");
+
+        // Algo parser roundtrip
+        for (raw, expected) in [
+            ("XPRESS4K", CompactAlgo::Xpress4k),
+            ("xpress8k", CompactAlgo::Xpress8k),
+            ("XPRESS16K", CompactAlgo::Xpress16k),
+            ("lzx", CompactAlgo::Lzx),
+        ] {
+            assert_eq!(CompactAlgo::parse(raw).unwrap(), expected);
+        }
+        assert!(CompactAlgo::parse("BOGUS").is_err());
+
+        let cmd = format_compress_command_with_algo(Path::new(r"C:\Games\Test"), CompactAlgo::Xpress8k);
+        assert!(cmd.contains("/EXE:XPRESS8K"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

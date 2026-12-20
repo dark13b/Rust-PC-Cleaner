@@ -1,4 +1,5 @@
 pub mod ai_models;
+pub mod audio_dups;
 pub mod compress;
 pub mod dev_env;
 pub mod hygiene;
@@ -7,7 +8,9 @@ pub mod perceptual;
 pub mod pro_apps;
 pub mod rule_signing;
 pub mod rules_engine;
+pub mod sqlite_vacuum;
 pub mod steam;
+pub mod winapp2_import;
 pub mod windows;
 
 use crate::action::{generate_plan_id, PlannedItem, StoredPlan, PLAN_TTL};
