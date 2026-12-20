@@ -1219,7 +1219,7 @@ export function FlameGraphChart({
         })}
       </svg>
       {hovered && (
-        <div role="tooltip" className="pointer-events-none absolute top-2 right-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[240px]">
+        <div role="tooltip" className="pointer-events-none absolute top-2 end-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[240px]">
           <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
           <div className="font-mono text-slate-200 tabular-nums" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
         </div>

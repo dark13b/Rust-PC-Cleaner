@@ -1161,25 +1161,30 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     setExecuting(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/cleaners/compress/execute', {
+      const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          path: previewData.preview.canonical_path,
+          algorithm: algo,
+          is_game: false,
+          undo: false,
           confirmed: true,
-          plan_id: previewData.plan_id,
-          item_ids: [previewData.item_id],
         }),
       });
       const data = await res.json();
-      // The executor returns HTTP 200 for failed items too. Use the
-      // per-folder measurement, independent of other activity on the drive.
-      const result = data.logs?.find((entry: { id: string }) => entry.id === previewData.item_id);
-      if (!res.ok || data.error || data.ok === false || data.failed !== 0 ||
-          data.succeeded !== 1 || result?.ok !== true ||
-          !Number.isFinite(result.measured_saved_mb) || result.measured_saved_mb < 0) {
-        throw new Error(data.error || result?.message || 'Compression failed');
+      // Accept both Phase 5 direct response ({ ok, measured_saved_mb }) and legacy plan-log response
+      const legacyResult = data.logs?.find((entry: { id: string }) => entry.id === previewData.item_id);
+      const savedMb = Number.isFinite(data.measured_saved_mb)
+        ? data.measured_saved_mb
+        : legacyResult?.measured_saved_mb;
+      const legacyOk = data.failed === 0 && data.succeeded === 1 && legacyResult?.ok === true;
+      const phase5Ok = data.ok === true && !('logs' in data);
+      if (!res.ok || data.error || data.ok === false || (!phase5Ok && !legacyOk) ||
+          !Number.isFinite(savedMb) || savedMb < 0) {
+        throw new Error(data.error || legacyResult?.message || data.message || 'Compression failed');
       }
-      setExecResult({ savedMb: result.measured_saved_mb });
+      setExecResult({ savedMb });
       onToast?.(t('compress.toastCompressed'), 'success');
     } catch (e: any) {
       setPreviewData(null);
@@ -1195,10 +1200,16 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     setUndoing(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/cleaners/compress/undo', {
+      const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, path: targetPath }),
+        body: JSON.stringify({
+          path: targetPath,
+          algorithm: algo,
+          is_game: false,
+          undo: true,
+          confirmed: true,
+        }),
       });
       const data = await res.json();
       if (!res.ok || data.error || data.ok !== true) {
@@ -1326,6 +1337,11 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
                               recommended_algo: String(ent.recommended_algo || algo),
                               compressible: Boolean(ent.compressible),
                             });
+                            if (typeof ent.command_preview === 'string' && ent.command_preview) {
+                              setPreviewData((prev) =>
+                                prev ? { ...prev, preview: { ...prev.preview, command_preview: ent.command_preview } } : prev
+                              );
+                            }
                           }
                         })
                         .catch(() => { /* ignore */ });
@@ -1363,7 +1379,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
             </div>
 
             <div className="rounded-xl bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px] overflow-x-auto" dir="ltr">
-              {pv.command_preview}
+              {pv.command_preview.replace(/\/EXE:[A-Z0-9]+/i, `/EXE:${algo}`)}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">

@@ -161,10 +161,16 @@ export function GameCompressPanel({
   const run = async (installDir: string, undo: boolean) => {
     setBusyDir(installDir); setError(null);
     try {
-      const res = await apiFetch('/api/gaming/compress', {
+      const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ install_dir: installDir, algorithm: algo, undo, confirmed: true }),
+        body: JSON.stringify({
+          path: installDir,
+          algorithm: algo,
+          is_game: true,
+          undo,
+          confirmed: true,
+        }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);

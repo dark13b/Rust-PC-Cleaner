@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import axe from 'axe-core';
 import { I18nProvider, loadLocale } from './i18n';
 import { FlameGraphChart } from './components/Charts';
+import { GameCompressPanel } from './components/Phase3ActionPanels';
+import { FolderCompressionPanel } from './pages/CleanersAndOrganizer';
 import {
   ExportPs1PlanButton,
   OllamaAuditorPanel,
@@ -308,5 +310,98 @@ describe('Phase 5 UI Components (all 15 features + Arabic RTL a11y)', () => {
     });
     const serious = results.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
     expect(serious).toEqual([]);
+  });
+
+  it('FolderCompressionPanel and GameCompressPanel send selected algorithm to /api/phase5/compress/execute', async () => {
+    const calls: { url: string; body: any }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, body });
+      if (url.includes('/api/cleaners/compress/preview')) {
+        return jsonRes({
+          plan_id: 'P5-PLAN',
+          item_id: 'CMP-1',
+          preview: {
+            canonical_path: 'D:\\OldDocs',
+            volume_root: 'D:\\',
+            filesystem: 'NTFS',
+            min_age_days: 90,
+            file_count: 10,
+            logical_bytes: 1_000_000,
+            allocated_bytes: 1_000_000,
+            estimated_saved_bytes: 300_000,
+            estimated_saved_mb: 0.3,
+            command_preview: 'compact /C /S:"D:\\OldDocs" /I /EXE:LZX',
+            undo_command_preview: 'compact /U /S:"D:\\OldDocs" /I',
+            eligible_by_age: true,
+          },
+        });
+      }
+      if (url.includes('/api/gaming/libraries')) {
+        return jsonRes({
+          games: [{
+            id: 'g1',
+            name: 'Example Game',
+            launcher: 'Steam',
+            install_dir: 'D:\\Games\\Example',
+            estimated_lzx_saved_bytes: 500_000_000,
+            excluded_anticheat_dirs: [],
+          }],
+        });
+      }
+      if (url.includes('/api/phase5/compress/execute')) {
+        return jsonRes({
+          ok: true,
+          algorithm: body?.algorithm || 'LZX',
+          path: body?.path || '',
+          measured_saved_bytes: 104_857_600,
+          measured_saved_mb: 100,
+          command: 'compact',
+          session_id: 's1',
+          message: 'ok',
+        });
+      }
+      return jsonRes({ ok: true });
+    }));
+
+    const folderView = render(
+      <I18nProvider>
+        <FolderCompressionPanel />
+      </I18nProvider>
+    );
+    fireEvent.change(folderView.getByLabelText('Folder path to compress'), { target: { value: 'D:\\OldDocs' } });
+    fireEvent.change(folderView.getByLabelText('Algorithm'), { target: { value: 'XPRESS16K' } });
+    fireEvent.click(folderView.getByRole('button', { name: /Preview LZX Savings/i }));
+    expect(await folderView.findByText(/\/EXE:XPRESS16K/)).toBeTruthy();
+    fireEvent.click(folderView.getByRole('button', { name: /Execute LZX Compression/i }));
+    expect(await folderView.findByText(/Actual measured saved: 100 MB/i)).toBeTruthy();
+    const folderExec = calls.find((c) => c.url === '/api/phase5/compress/execute');
+    expect(folderExec?.body).toMatchObject({
+      path: 'D:\\OldDocs',
+      algorithm: 'XPRESS16K',
+      is_game: false,
+      undo: false,
+      confirmed: true,
+    });
+    cleanup();
+
+    const gameView = render(
+      <I18nProvider>
+        <GameCompressPanel />
+      </I18nProvider>
+    );
+    expect(await gameView.findByText('Example Game')).toBeTruthy();
+    fireEvent.change(gameView.getByLabelText('Algorithm'), { target: { value: 'XPRESS8K' } });
+    fireEvent.click(gameView.getByRole('button', { name: /Execute LZX Compression/i }));
+    await waitFor(() => {
+      const gameExec = calls.find((c) => c.url === '/api/phase5/compress/execute' && c.body?.is_game === true);
+      expect(gameExec?.body).toMatchObject({
+        path: 'D:\\Games\\Example',
+        algorithm: 'XPRESS8K',
+        is_game: true,
+        undo: false,
+        confirmed: true,
+      });
+    });
   });
 });

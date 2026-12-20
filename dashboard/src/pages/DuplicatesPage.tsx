@@ -475,17 +475,6 @@ export function DuplicatesPage({
                   {preset.label}
                 </button>
               ))}
-              {lastHardlinked.length > 0 && (
-                <button
-                  type="button"
-                  disabled={hardlinkBusy}
-                  onClick={() => void runHardlinkUndo()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
-                >
-                  {t('p5.hardlinkUndoBtn', { count: lastHardlinked.length })}
-                </button>
-              )}
-
               {selectedList.length > 0 && (
                 <button
                   type="button"

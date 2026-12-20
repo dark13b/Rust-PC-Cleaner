@@ -46,9 +46,11 @@
   --atlas-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-button:not(:disabled):active {
-  transform: scale(0.98);
-  transition: transform 120ms var(--atlas-ease-out);
+@media (prefers-reduced-motion: no-preference) {
+  html:not(.reduce-motion) button:not(:disabled):active {
+    transform: scale(0.98);
+    transition: transform 120ms var(--atlas-ease-out);
+  }
 }
 
 /* Standard Dark Mode (#14): comfortable low-glare slate palette (respects prefers-color-scheme: dark + manual toggle) */
