@@ -59,6 +59,7 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
             | CliCommand::RulesTest { .. }
             | CliCommand::Digest { .. }
             | CliCommand::Audit { .. }
+            | CliCommand::CheckLocks { .. }
     );
 
     let data_dir = match parsed.data_dir_override {
@@ -280,6 +281,7 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
                 Err(e) => CliOutcome::err(EXIT_ERROR, "TUI_ERROR", e, json_mode),
             }
         }
+        CliCommand::CheckLocks { path } => cmd_check_locks(path, json_mode),
         CliCommand::Clean {
             plan_id,
             item_ids,
@@ -327,6 +329,87 @@ fn cmd_bench(target: &str, json_mode: bool) -> CliOutcome {
     let report = crate::scanner::benchmark_drive(target);
     let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     CliOutcome::ok(data, report.format_report(), json_mode)
+}
+
+fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(r"\.");
+    let target = Path::new(trimmed);
+    let Ok(meta) = std::fs::symlink_metadata(crate::safety::to_win32_path(target)) else {
+        return CliOutcome::err(
+            EXIT_NOT_FOUND,
+            "PATH_NOT_FOUND",
+            format!("Path does not exist: '{}'", target.display()),
+            json_mode,
+        );
+    };
+
+    let mut inspected: Vec<(String, Vec<crate::platform::file_locks::LockingProcess>)> = Vec::new();
+    if meta.is_dir() {
+        let mut stack = vec![target.to_path_buf()];
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            if checked >= 64 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(crate::safety::to_win32_path(&dir)) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if checked >= 64 {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
+                    continue;
+                };
+                if crate::platform::is_reparse_or_symlink(&m) {
+                    continue;
+                }
+                if m.is_dir() {
+                    stack.push(p);
+                } else {
+                    checked += 1;
+                    let locks = crate::platform::file_locks::inspect_locking_processes(&p);
+                    if !locks.is_empty() {
+                        inspected.push((p.to_string_lossy().to_string(), locks));
+                    }
+                }
+            }
+        }
+    } else {
+        let locks = crate::platform::file_locks::inspect_locking_processes(target);
+        if !locks.is_empty() {
+            inspected.push((target.to_string_lossy().to_string(), locks));
+        }
+    }
+
+    let items: Vec<Value> = inspected
+        .iter()
+        .map(|(p, procs)| json!({ "path": p, "locked_by": procs }))
+        .collect();
+    let human = if inspected.is_empty() {
+        format!("No active file locks detected for '{}'.", target.display())
+    } else {
+        let mut lines = vec![format!("Active file locks under '{}':", target.display())];
+        for (p, procs) in &inspected {
+            let names: Vec<String> = procs
+                .iter()
+                .map(|pr| format!("{} (PID {})", pr.app_name, pr.pid))
+                .collect();
+            lines.push(format!("  - {} -> {}", p, names.join(", ")));
+        }
+        lines.join("\n")
+    };
+    CliOutcome::ok(
+        json!({
+            "path": target.to_string_lossy(),
+            "locked_count": items.len(),
+            "locks": items,
+        }),
+        human,
+        json_mode,
+    )
 }
 
 fn cmd_verify_backup(src: &Path, dst: &Path, json_mode: bool) -> CliOutcome {

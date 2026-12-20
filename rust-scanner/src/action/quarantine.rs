@@ -231,6 +231,14 @@ fn write_session_manifest(session_dir: &Path, items: &[QuarantineItem]) -> Resul
     atomic_write_json(&manifest_path, &val).map_err(|e| format!("Write manifest: {e}"))
 }
 
+fn is_inside_quarantine_vault(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(QUARANTINE_DIR_NAME))
+    })
+}
+
 /// Atomically quarantines validated paths onto the same volume with a 7/14/30-day TTL.
 /// Pass `vault_root_override` in tests to avoid creating `<drive>:\.atlas-quarantine`.
 pub fn quarantine_paths_with_options(
@@ -266,6 +274,13 @@ pub fn quarantine_paths_with_options(
     let mut index = load_index(data_dir);
 
     for raw_path in paths {
+        if is_inside_quarantine_vault(raw_path) {
+            skipped.push((
+                raw_path.to_string_lossy().to_string(),
+                "Refusing to recursively quarantine items already inside .atlas-quarantine".to_string(),
+            ));
+            continue;
+        }
         // Enforces every safety guard (protected roots, Known Folders, reparse points,
         // git/CAD/AI guards, exclusions, fixed volume) while allowing same-volume
         // quarantine even when Windows Recycle Bin is full or disabled.
@@ -464,15 +479,41 @@ pub fn restore_quarantine_item(
     }
 
     let vault_path = PathBuf::from(&index.items[pos].vault_path);
-    if !vault_path.exists() {
-        return Err(format!(
+    let vault_meta = fs::symlink_metadata(to_win32_path(&vault_path)).map_err(|_| {
+        format!(
             "Quarantined payload missing on disk: '{}'",
+            vault_path.display()
+        )
+    })?;
+    if crate::platform::is_reparse_or_symlink(&vault_meta) {
+        return Err(format!(
+            "Refusing to restore symlink or reparse point from vault: '{}'",
             vault_path.display()
         ));
     }
 
-    let original = PathBuf::from(&index.items[pos].original_path);
+    let orig_raw = &index.items[pos].original_path;
+    let clean_orig = crate::server::validate_local_fs_path(orig_raw)
+        .map_err(|e| format!("Invalid restore target '{orig_raw}': {e}"))?;
+    if let Some(reason) = crate::safety::check_path_syntactic(&clean_orig) {
+        return Err(format!(
+            "Refusing to restore into protected path '{clean_orig}': {}",
+            reason.message
+        ));
+    }
+    let original = PathBuf::from(&clean_orig);
+    if is_inside_quarantine_vault(&original) {
+        return Err("Refusing to restore into .atlas-quarantine".to_string());
+    }
     if let Some(parent) = original.parent() {
+        if let Ok(pm) = fs::symlink_metadata(to_win32_path(parent)) {
+            if crate::platform::is_reparse_or_symlink(&pm) {
+                return Err(format!(
+                    "Refusing to restore into symlink/reparse parent directory: '{}'",
+                    parent.display()
+                ));
+            }
+        }
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to recreate parent directory '{}': {e}", parent.display()))?;
     }

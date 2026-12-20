@@ -20,6 +20,9 @@ pub enum CliCommand {
     Tui {
         path: Option<PathBuf>,
     },
+    CheckLocks {
+        path: PathBuf,
+    },
     Clean {
         plan_id: String,
         item_ids: Vec<String>,
@@ -381,6 +384,33 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCli, (i32, &'static str, 
             }
             CliCommand::Tui {
                 path: sub_args.first().map(PathBuf::from),
+            }
+        }
+        "--check-locks" => {
+            if sub_args.len() != 1 || sub_args[0].trim().is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas --check-locks <PATH> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::CheckLocks {
+                path: PathBuf::from(sub_args[0].trim()),
+            }
+        }
+        s if s.starts_with("--check-locks=") => {
+            let val = s["--check-locks=".len()..].trim();
+            if val.is_empty() || !sub_args.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "INVALID_ARGS",
+                    "Usage: atlas --check-locks=<PATH> [--json]".to_string(),
+                    json_flag,
+                ));
+            }
+            CliCommand::CheckLocks {
+                path: PathBuf::from(val),
             }
         }
         "cleaners" => {

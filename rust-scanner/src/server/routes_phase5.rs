@@ -762,11 +762,11 @@ async fn api_profile_import(
 // Feature 13: Export PowerShell Plan + Delete-on-Reboot + Context Menu Locks
 // ============================================================================
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ExportPs1Req {
     plan_id: Option<String>,
     #[serde(default)]
-    paths: Vec<String>,
+    paths: Option<Vec<String>>,
 }
 
 async fn api_plan_export_ps1(
@@ -789,7 +789,8 @@ async fn api_plan_export_ps1(
         }
     }
     let safety_ctx = crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir));
-    for p in &req.paths {
+    let supplied_paths = req.paths.unwrap_or_default();
+    for p in &supplied_paths {
         match validate_local_fs_path(p) {
             Ok(clean) => {
                 let pb = PathBuf::from(&clean);
@@ -807,6 +808,42 @@ async fn api_plan_export_ps1(
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
         }
     }
+
+    // Fallback when neither plan_id nor paths were supplied (e.g. `{}` from HistoryAndUndo):
+    // collect safe/low-risk actionable paths from `<data_dir>/cleanup_plan.json`.
+    if req.plan_id.is_none() && supplied_paths.is_empty() {
+        if let Some(plan_json) = safe_read_json(&state.data_dir.join("cleanup_plan.json")) {
+            if let Some(actions) = plan_json.get("actions").and_then(Value::as_array) {
+                for act in actions {
+                    let risk = act
+                        .get("risk")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(risk.as_str(), "safe" | "low") {
+                        continue;
+                    }
+                    let Some(raw) = act
+                        .get("path")
+                        .or_else(|| act.get("target"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Ok(clean) = validate_local_fs_path(raw) {
+                        let pb = PathBuf::from(&clean);
+                        if crate::safety::check_deletable_with_context(&pb, &safety_ctx).is_ok() {
+                            if let Ok(m) = std::fs::symlink_metadata(&clean) {
+                                total_bytes = total_bytes.saturating_add(m.len());
+                            }
+                            target_paths.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let script = crate::cli::render_plan_powershell(&target_paths);
     (
         StatusCode::OK,

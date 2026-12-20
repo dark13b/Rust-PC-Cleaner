@@ -15,22 +15,6 @@ use std::path::{Path, PathBuf};
 
 pub const REBOOT_QUEUE_FILENAME: &str = "reboot_queue.json";
 
-const ALLOWED_TEMP_CACHE_MARKERS: &[&str] = &[
-    r"\temp\",
-    r"\tmp\",
-    r"\cache\",
-    r"\caches\",
-    r"\code cache\",
-    r"\gpucache\",
-    r"\shader cache\",
-    r"\crashdumps\",
-    r"\softwaredistribution\download\",
-    "/temp/",
-    "/tmp/",
-    "/cache/",
-    "/caches/",
-];
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScheduledRebootDeletion {
     pub item_id: String,
@@ -76,17 +60,93 @@ fn verify_audit_writable(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks whether a path is strictly inside a temp/cache directory so Delete-on-Reboot
-/// can never be used on user documents, source repositories, or arbitrary locations.
+const USER_LIBRARY_SEGMENTS: &[&str] = &[
+    r"\documents\",
+    r"\desktop\",
+    r"\pictures\",
+    r"\music\",
+    r"\videos\",
+    "/documents/",
+    "/desktop/",
+    "/pictures/",
+    "/music/",
+    "/videos/",
+];
+
+const APPDATA_CACHE_COMPONENTS: &[&str] = &[
+    "temp",
+    "tmp",
+    "cache",
+    "caches",
+    "code cache",
+    "gpucache",
+    "shader cache",
+    "crashdumps",
+    "inetcache",
+];
+
+/// Checks whether a path is strictly inside a real temp/cache root so Delete-on-Reboot
+/// can never target user libraries (`Documents`, `Desktop`, etc.) or arbitrary directories
+/// that merely happen to have a subfolder named `temp` or `cache`.
 pub fn is_temp_or_cache_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if let Ok(tmp) = std::env::var("TEMP") {
-        let tmp_l = tmp.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-        if !tmp_l.is_empty() && lower.starts_with(&format!("{tmp_l}\\")) {
-            return true;
+    let resolved = crate::safety::canonicalize_with_winapi(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    let lower = resolved
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    if USER_LIBRARY_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
+        return false;
+    }
+
+    // 1. Process / OS temp directory (`std::env::temp_dir()`)
+    let env_tmp = std::env::temp_dir();
+    let env_tmp_canon = crate::safety::canonicalize_with_winapi(&env_tmp)
+        .unwrap_or(env_tmp);
+    let tmp_prefix = format!(
+        "{}\\",
+        env_tmp_canon
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    );
+    if tmp_prefix.len() > 3 && lower.starts_with(&tmp_prefix) {
+        return true;
+    }
+
+    // 2. Windows system temp / SoftwareDistribution download caches
+    if lower.starts_with(r"c:\windows\temp\")
+        || lower.starts_with(r"c:\windows\softwaredistribution\download\")
+    {
+        return true;
+    }
+
+    // 3. `%LOCALAPPDATA%` or `%APPDATA%` (or `\appdata\local\` / `\appdata\roaming\`)
+    //    AND must contain a recognized temp/cache component.
+    let mut in_appdata =
+        lower.contains(r"\appdata\local\") || lower.contains(r"\appdata\roaming\");
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            let b = base
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !b.is_empty() && lower.starts_with(&format!("{b}\\")) {
+                in_appdata = true;
+            }
         }
     }
-    ALLOWED_TEMP_CACHE_MARKERS.iter().any(|m| lower.contains(m))
+    if !in_appdata {
+        return false;
+    }
+
+    resolved.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| APPDATA_CACHE_COMPONENTS.contains(&s.to_ascii_lowercase().as_str()))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -247,7 +307,10 @@ mod tests {
         assert!(!is_temp_or_cache_path(Path::new(
             r"C:\Users\alice\Documents\budget.xlsx"
         )));
-        assert!(!is_temp_or_cache_path(Path::new(r"D:\src\main.rs")));
+        assert!(!is_temp_or_cache_path(Path::new(
+            r"C:\Users\alice\Documents\temp\notes.txt"
+        )));
+        assert!(!is_temp_or_cache_path(Path::new(r"D:\src\cache\data.bin")));
     }
 
     #[test]

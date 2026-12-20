@@ -117,7 +117,9 @@ mod win_impl {
         }
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let icon_val = format!("{},0", exe_path.to_string_lossy());
-        for (subkey, placeholder) in [(file_subkey, "%1"), (dir_subkey, "%1")] {
+        for (subkey, placeholder, is_dir) in
+            [(file_subkey, "%1", false), (dir_subkey, "%1", true)]
+        {
             let (key, _) = hkcu
                 .create_subkey(subkey)
                 .map_err(|e| format!("Failed to create HKCU\\{subkey}: {e}"))?;
@@ -128,7 +130,7 @@ mod win_impl {
             let (cmd_key, _) = key
                 .create_subkey("command")
                 .map_err(|e| format!("Failed to create command subkey: {e}"))?;
-            let cmd = format_locks_command(exe_path, placeholder);
+            let cmd = format_locks_command(exe_path, placeholder, is_dir);
             cmd_key
                 .set_value("", &cmd)
                 .map_err(|e| format!("Failed to set locks menu command: {e}"))?;
@@ -142,13 +144,23 @@ mod win_impl {
     }
 }
 
-/// Builds the quoted Explorer command for the "Check File Locks with ATLAS" context menu entry.
-pub fn format_locks_command(exe_path: &Path, placeholder: &str) -> String {
-    format!(
-        "\"{}\" --check-locks \"{}\\.\"",
-        exe_path.to_string_lossy(),
-        placeholder
-    )
+/// Builds the quoted Explorer command for "Check File Locks with ATLAS".
+/// Appends `\.` ONLY for directories (`is_directory == true`) so drive roots like `C:\`
+/// never escape the closing quote, while regular files keep `"%1"` intact.
+pub fn format_locks_command(exe_path: &Path, placeholder: &str, is_directory: bool) -> String {
+    if is_directory {
+        format!(
+            "\"{}\" --check-locks \"{}\\.\"",
+            exe_path.to_string_lossy(),
+            placeholder
+        )
+    } else {
+        format!(
+            "\"{}\" --check-locks \"{}\"",
+            exe_path.to_string_lossy(),
+            placeholder
+        )
+    }
 }
 
 /// Registers the HKCU "Check File Locks with ATLAS" context menu entry on files and folders.
