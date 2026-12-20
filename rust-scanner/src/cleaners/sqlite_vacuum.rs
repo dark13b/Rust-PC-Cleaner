@@ -7,13 +7,19 @@
 //! - Creates an atomic `.atlas-bak` backup before `VACUUM`, verifies `PRAGMA quick_check;`,
 //!   measures exact bytes saved, and automatically restores the backup on any error.
 
+use crate::cleaners::compress::is_cloud_placeholder_attr;
 use crate::journal::{self, JournalRecord};
 use crate::platform::file_locks::inspect_locking_processes;
+use crate::safety::{canonicalize_with_winapi, check_path_syntactic};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const MIN_RECLAIM_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -91,6 +97,49 @@ fn is_forbidden_db_name(path: &Path) -> bool {
 fn has_nonempty_wal(path: &Path) -> bool {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     fs::metadata(wal).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_or_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    let attrs = meta.file_attributes();
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || is_cloud_placeholder_attr(attrs)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_reparse_or_cloud_placeholder(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Validates that a SQLite DB path is outside protected system/AI-agent/traversal roots.
+/// Allows `.sqlite` / `.sqlite3` / `.db` extensions even though `check_path_syntactic`
+/// classifies them as `protected_pro_asset` for deletion (VACUUM never deletes the DB).
+fn validate_sqlite_vacuum_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    let allow_pro_db = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "sqlite" | "sqlite3" | "db"));
+    if let Some(reason) = check_path_syntactic(&raw) {
+        if !(allow_pro_db && reason.code == "protected_pro_asset") {
+            return Err(format!("Blocked by safety gate: {}", reason.message));
+        }
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() || is_reparse_or_cloud_placeholder(&meta) {
+        return Err(
+            "Target must be a regular local non-reparse, non-cloud-placeholder file".to_string(),
+        );
+    }
+    let canonical = canonicalize_with_winapi(path)
+        .map_err(|r| format!("Cannot canonicalize '{}': {}", path.display(), r.message))?;
+    let canon_str = canonical.to_string_lossy();
+    if let Some(reason) = check_path_syntactic(&canon_str) {
+        if !(allow_pro_db && reason.code == "protected_pro_asset") {
+            return Err(format!("Blocked by safety gate: {}", reason.message));
+        }
+    }
+    Ok(canonical)
 }
 
 #[cfg(windows)]
@@ -257,29 +306,30 @@ pub fn inspect_sqlite_db(app: &str, path: &Path) -> Option<SqliteVacuumCandidate
     if is_forbidden_db_name(path) || !path.is_file() {
         return None;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !has_sqlite_magic(path) {
+    let canonical = validate_sqlite_vacuum_path(path).ok()?;
+    let meta = fs::symlink_metadata(&canonical).ok()?;
+    if !has_sqlite_magic(&canonical) {
         return None;
     }
-    let conn = sqlite_ffi::Conn::open(path, true).ok()?;
+    let conn = sqlite_ffi::Conn::open(&canonical, true).ok()?;
     let page_size = conn.query_i64("PRAGMA page_size;").ok()?;
     let freelist_count = conn.query_i64("PRAGMA freelist_count;").ok()?;
     drop(conn);
 
     let size_bytes = meta.len();
     let freelist_bytes = freelist_count.saturating_mul(page_size);
-    let locks = inspect_locking_processes(path);
+    let locks = inspect_locking_processes(&canonical);
     let locked_by: Vec<String> = locks
         .into_iter()
         .map(|l| format!("{} (PID {})", l.app_name, l.pid))
         .collect();
-    let name = path
+    let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
     Some(SqliteVacuumCandidate {
-        path: path.to_string_lossy().to_string(),
+        path: canonical.to_string_lossy().to_string(),
         app: app.to_string(),
         name,
         size_bytes,
@@ -451,7 +501,21 @@ fn vacuum_one_db(
             error: Some("Refusing to VACUUM protected credential/session database".to_string()),
         };
     }
-    let meta = match fs::symlink_metadata(path) {
+    let canonical = match validate_sqlite_vacuum_path(path) {
+        Ok(p) => p,
+        Err(reason) => {
+            return SqliteVacuumExecItem {
+                path: raw_path,
+                ok: false,
+                before_bytes: 0,
+                after_bytes: 0,
+                saved_bytes: 0,
+                error: Some(reason),
+            };
+        }
+    };
+    let raw_path = canonical.to_string_lossy().to_string();
+    let meta = match fs::symlink_metadata(&canonical) {
         Ok(m) => m,
         Err(e) => {
             return SqliteVacuumExecItem {
@@ -464,19 +528,9 @@ fn vacuum_one_db(
             };
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return SqliteVacuumExecItem {
-            path: raw_path,
-            ok: false,
-            before_bytes: meta.len(),
-            after_bytes: meta.len(),
-            saved_bytes: 0,
-            error: Some("Target is not a valid local file".to_string()),
-        };
-    }
     let before_bytes = meta.len();
     // Check locks FIRST — an exclusively locked DB cannot be opened to read its magic header.
-    let locks = inspect_locking_processes(path);
+    let locks = inspect_locking_processes(&canonical);
     if !locks.is_empty() {
         let names = locks
             .iter()
@@ -492,7 +546,7 @@ fn vacuum_one_db(
             error: Some(format!("Database is locked by: {names}")),
         };
     }
-    if !has_sqlite_magic(path) {
+    if !has_sqlite_magic(&canonical) {
         return SqliteVacuumExecItem {
             path: raw_path,
             ok: false,
@@ -502,7 +556,7 @@ fn vacuum_one_db(
             error: Some("Target is not a valid local SQLite 3 database".to_string()),
         };
     }
-    if has_nonempty_wal(path) {
+    if has_nonempty_wal(&canonical) {
         return SqliteVacuumExecItem {
             path: raw_path,
             ok: false,
@@ -514,7 +568,7 @@ fn vacuum_one_db(
     }
 
     if dry_run {
-        let est = inspect_sqlite_db("Custom", path)
+        let est = inspect_sqlite_db("Custom", &canonical)
             .map(|c| c.freelist_bytes)
             .unwrap_or(0);
         return SqliteVacuumExecItem {
@@ -527,8 +581,8 @@ fn vacuum_one_db(
         };
     }
 
-    let backup_path = PathBuf::from(format!("{}.atlas-bak", path.display()));
-    if let Err(e) = fs::copy(path, &backup_path) {
+    let backup_path = PathBuf::from(format!("{}.atlas-bak", canonical.display()));
+    if let Err(e) = fs::copy(&canonical, &backup_path) {
         return SqliteVacuumExecItem {
             path: raw_path,
             ok: false,
@@ -543,7 +597,7 @@ fn vacuum_one_db(
     }
 
     let attempt = (|| -> Result<(), String> {
-        let conn = sqlite_ffi::Conn::open(path, false)?;
+        let conn = sqlite_ffi::Conn::open(&canonical, false)?;
         let pre = conn.query_text("PRAGMA quick_check;")?;
         if !pre.eq_ignore_ascii_case("ok") {
             return Err(format!("Pre-VACUUM quick_check failed: {pre}"));
@@ -557,19 +611,29 @@ fn vacuum_one_db(
     })();
 
     if let Err(err) = attempt {
-        let restored = fs::copy(&backup_path, path).is_ok();
-        let _ = fs::remove_file(&backup_path);
+        let restored = fs::copy(&backup_path, &canonical).is_ok();
+        let msg = if restored {
+            let _ = fs::remove_file(&backup_path);
+            format!("VACUUM failed ({err}); original database restored from backup")
+        } else {
+            format!(
+                "VACUUM failed ({err}); restore failed — backup preserved at '{}'",
+                backup_path.display()
+            )
+        };
         return SqliteVacuumExecItem {
             path: raw_path,
             ok: false,
             before_bytes,
             after_bytes: before_bytes,
             saved_bytes: 0,
-            error: Some(format!("VACUUM failed ({err}); backup restored={restored}")),
+            error: Some(msg),
         };
     }
 
-    let after_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(before_bytes);
+    let after_bytes = fs::metadata(&canonical)
+        .map(|m| m.len())
+        .unwrap_or(before_bytes);
     let saved_bytes = before_bytes.saturating_sub(after_bytes);
     let _ = fs::remove_file(&backup_path);
 
@@ -726,5 +790,14 @@ mod tests {
 
         drop(_lock);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_protected_system_and_ai_agent_sqlite_paths() {
+        assert!(validate_sqlite_vacuum_path(Path::new(r"C:\Windows\System32\test.sqlite")).is_err());
+        if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            assert!(validate_sqlite_vacuum_path(&home.join(".claude").join("data.sqlite")).is_err());
+            assert!(validate_sqlite_vacuum_path(&home.join(".codex").join("data.sqlite")).is_err());
+        }
     }
 }

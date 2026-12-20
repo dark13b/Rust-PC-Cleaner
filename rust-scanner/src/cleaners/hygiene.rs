@@ -981,32 +981,27 @@ pub fn inspect_file_magic_header(path: &Path, safety_ctx: &SafetyContext) -> Opt
 
     match sniff_magic_format(header) {
         Some(detected) if detected == expected => {
-            // Lightweight trailer sanity check for PDF (%%EOF) and JPEG (0xFF 0xD9) on larger files.
-            if size >= 64 && matches!(detected, "pdf" | "jpeg") {
-                let tail_len = (size.min(64)) as usize;
+            // Lightweight PDF trailer sanity check (up to 1024 B trailing whitespace/comments per spec).
+            if size >= 64 && detected == "pdf" {
+                let tail_len = size.min(1024) as usize;
                 if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
                     let mut tail = vec![0u8; tail_len];
-                    if f.read_exact(&mut tail).is_ok() {
-                        let missing_eof = match detected {
-                            "pdf" => !tail.windows(5).any(|w| w == b"%%EOF"),
-                            "jpeg" => !tail.windows(2).any(|w| w == [0xFF, 0xD9]),
-                            _ => false,
-                        };
-                        if missing_eof {
-                            return Some(CorruptFileItem {
-                                path: path.to_string_lossy().to_string(),
-                                name,
-                                size_bytes: size,
-                                issue_kind: "truncated".to_string(),
-                                claimed_ext,
-                                detected_format: Some(detected.to_string()),
-                                suggested_ext: None,
-                                reason: format!(
-                                    "Valid {detected} header, but expected end-of-file marker is missing (likely truncated)"
-                                ),
-                                deletable,
-                            });
-                        }
+                    if f.read_exact(&mut tail).is_ok()
+                        && !tail.windows(5).any(|w| w == b"%%EOF")
+                    {
+                        return Some(CorruptFileItem {
+                            path: path.to_string_lossy().to_string(),
+                            name,
+                            size_bytes: size,
+                            issue_kind: "truncated".to_string(),
+                            claimed_ext,
+                            detected_format: Some(detected.to_string()),
+                            suggested_ext: None,
+                            reason:
+                                "Valid pdf header, but expected %%EOF trailer is missing within last 1024 bytes (likely truncated)"
+                                    .to_string(),
+                            deletable,
+                        });
                     }
                 }
             }

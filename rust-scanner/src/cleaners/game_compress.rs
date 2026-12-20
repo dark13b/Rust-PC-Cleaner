@@ -5,10 +5,9 @@
 //!   directories, reparse points, cloud placeholders, virtual disks, and `ALREADY_COMPRESSED_EXTS`.
 
 use super::{
-    batch_paths_by_cmdline_budget, estimate_folder_entropy, file_allocated_bytes,
-    is_cloud_placeholder_attr, is_virtual_disk_file, validate_compress_target, CompressionAlgo,
-    EntropyEstimate, ALREADY_COMPRESSED_EXTS, COMPACT_MAX_CMDLINE_CHARS, COMPACT_TIMEOUT,
-    CREATE_NO_WINDOW,
+    batch_paths_by_cmdline_budget, file_allocated_bytes, is_cloud_placeholder_attr,
+    is_virtual_disk_file, validate_compress_target, CompressionAlgo, EntropyEstimate,
+    ALREADY_COMPRESSED_EXTS, COMPACT_MAX_CMDLINE_CHARS, COMPACT_TIMEOUT, CREATE_NO_WINDOW,
 };
 use crate::cleaners::{bytes_to_mb, decode_child_output};
 use crate::journal::{self, JournalRecord};
@@ -308,7 +307,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
-                entropy: Some(estimate_folder_entropy(&dir)),
+                entropy: None,
             });
         }
     }
@@ -344,7 +343,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
-                entropy: Some(estimate_folder_entropy(&dir)),
+                entropy: None,
             });
         }
     }
@@ -374,7 +373,7 @@ pub fn discover_game_libraries() -> Vec<GameLibraryEntry> {
                 allocated_bytes: stats.allocated_bytes,
                 estimated_lzx_saved_bytes: stats.estimated_saved_bytes,
                 excluded_anticheat_dirs: stats.excluded_anticheat_dirs,
-                entropy: Some(estimate_folder_entropy(&dir)),
+                entropy: None,
             });
         }
     }

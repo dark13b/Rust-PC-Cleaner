@@ -7,8 +7,8 @@
 use crate::cleaners::compress::query_volume_filesystem;
 use crate::journal::{self, JournalRecord};
 use crate::safety::{
-    check_deletable_with_context, check_drive_is_fixed, extract_volume_root, normalize_path_lower,
-    SafetyContext,
+    canonicalize_with_winapi, check_deletable_with_context, check_drive_is_fixed,
+    check_path_syntactic, extract_volume_root, normalize_path_lower, SafetyContext,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -191,8 +191,8 @@ fn verify_survivor(survivor: &Path) -> Result<VerifiedSurvivor, String> {
             survivor.display()
         ));
     }
-    let canon = fs::canonicalize(survivor)
-        .map_err(|e| format!("Cannot canonicalize survivor '{}': {}", survivor.display(), e))?;
+    let canon = canonicalize_with_winapi(survivor)
+        .map_err(|r| format!("Cannot canonicalize survivor '{}': {}", survivor.display(), r.message))?;
     let vol_root = require_ntfs_fixed_volume(&canon)?;
     ensure_no_named_streams(&canon)
         .map_err(|e| format!("Survivor '{}' rejected: {}", canon.display(), e))?;
@@ -539,6 +539,10 @@ pub fn undo_hardlink_dedup(
     target: &Path,
     data_dir: Option<&Path>,
 ) -> Result<HardlinkUndoResult, String> {
+    let raw_str = target.to_string_lossy();
+    if let Some(reason) = check_path_syntactic(&raw_str) {
+        return Err(format!("Blocked by safety gate: {}", reason.message));
+    }
     let meta = fs::symlink_metadata(target)
         .map_err(|e| format!("Cannot inspect '{}': {}", target.display(), e))?;
     if !is_regular_local_file(&meta) {
@@ -547,8 +551,15 @@ pub fn undo_hardlink_dedup(
             target.display()
         ));
     }
-    let canonical = fs::canonicalize(target)
-        .map_err(|e| format!("Cannot canonicalize '{}': {}", target.display(), e))?;
+    let canonical = canonicalize_with_winapi(target)
+        .map_err(|r| format!("Cannot canonicalize '{}': {}", target.display(), r.message))?;
+    let canon_str = canonical.to_string_lossy();
+    if let Some(reason) = check_path_syntactic(&canon_str) {
+        return Err(format!("Blocked by safety gate: {}", reason.message));
+    }
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
+    check_deletable_with_context(&canonical, &safety_ctx)
+        .map_err(|r| format!("Blocked by safety gate: {}", r.message))?;
     let _vol = require_ntfs_fixed_volume(&canonical)?;
 
     let mut src = OpenOptions::new()
@@ -727,5 +738,15 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"BBBB1111");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_hardlink_dedup_refuses_protected_system_path() {
+        let err = undo_hardlink_dedup(Path::new(r"C:\Windows\System32\notepad.exe"), None)
+            .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("blocked"),
+            "expected safety gate block, got: {err}"
+        );
     }
 }
