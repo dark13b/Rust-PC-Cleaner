@@ -80,6 +80,11 @@ jobs:
         working-directory: rust-scanner
         shell: pwsh
         run: |
+          # Match CI's native Windows test environment. The default TEMP may use an 8.3 alias.
+          $scratch = Join-Path $env:RUNNER_TEMP ("atlas-native-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
           cargo test --locked
           if ($LASTEXITCODE) { throw 'Scanner tests failed' }
           cargo build --locked --release --bin atlas --bin atlas-gui
