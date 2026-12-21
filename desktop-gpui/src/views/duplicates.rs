@@ -1,8 +1,8 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, mono_path_text, mono_text, pill_badge, primary_button,
-    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button, static_kpi_tile,
-    subtle_button, switch_toggle, tab_bar_container, tab_pill, text_input, truncate_str, BadgeTone,
-    ToastVariant,
+    bento_card, card_header, core_p5, danger_button, ltr_isolate, mono_path_text, mono_text,
+    pill_badge, primary_button, render_freshness_bar, render_precision_filter_bar, rtl_row,
+    secondary_button, static_kpi_tile, subtle_button, switch_toggle, tab_bar_container, tab_pill,
+    tabular_num, text_input, toggle_audio_selection, truncate_str, BadgeTone, ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::thumbnails::is_supported_image_ext;
@@ -10,9 +10,14 @@ use crate::backend::{can_select_duplicate_copy, DuplicateFileEntry, DuplicateGro
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
 use crate::theme::{format_bytes, ThemePalette};
+use atlas_scanner::action::duplicate_proof::verify_duplicate_group_paranoia;
+use atlas_scanner::action::hardlink_dedup::{execute_hardlink_dedup, undo_hardlink_dedup};
+use atlas_scanner::cleaners::audio_dups::scan_similar_audio;
 use atlas_scanner::cleaners::perceptual::PerceptualAlgo;
 use gpui::{div, img, prelude::*, px, Context, Div, FontWeight, ObjectFit, SharedString};
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 
 fn render_duplicate_thumbnail(app: &AtlasDesktopApp, path: &str, p: ThemePalette) -> Option<Div> {
     if !is_supported_image_ext(path) {
@@ -588,6 +593,28 @@ fn render_exact_duplicates_tab(
             })),
         )
         .child({
+            let paranoia_on = core_p5().paranoia_verify_bytes;
+            rtl_row(is_rtl)
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child(t(lang, "p5.paranoiaToggle")),
+                )
+                .child(
+                    switch_toggle("dup-paranoia-toggle", paranoia_on, p).on_click(cx.listener(
+                        |_, _, _, cx| {
+                            let mut st = core_p5();
+                            st.paranoia_verify_bytes = !st.paranoia_verify_bytes;
+                            cx.notify();
+                        },
+                    )),
+                )
+        })
+        .child({
             let verify_paths: Vec<String> = displayed
                 .iter()
                 .take(40)
@@ -615,7 +642,22 @@ fn render_exact_duplicates_tab(
             })),
         );
 
-    let mut toolbar_right = rtl_row(is_rtl).items_center().gap(px(8.0));
+    let undo_hardlink_paths = core_p5().last_hardlinked_paths.clone();
+    let mut toolbar_right = rtl_row(is_rtl).flex_wrap().items_center().gap(px(8.0));
+    if !undo_hardlink_paths.is_empty() {
+        let count_str = undo_hardlink_paths.len().to_string();
+        let undo_paths_clone = undo_hardlink_paths.clone();
+        toolbar_right = toolbar_right.child(
+            secondary_button(
+                "dup-hardlink-undo",
+                t_fmt(lang, "p5.hardlinkUndoBtn", &[("count", count_str)]),
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                trigger_hardlink_undo(this, undo_paths_clone.clone(), cx);
+            })),
+        );
+    }
     if total_dup_selected > 0 {
         toolbar_right = toolbar_right.child(
             danger_button(
@@ -762,6 +804,53 @@ fn render_exact_duplicates_tab(
                 .filter(|f| is_supported_image_ext(&f.path))
                 .map(|f| f.path.clone())
                 .collect();
+            let paranoia_res = core_p5().paranoia_results.get(&group.hash).cloned();
+            let paranoia_hash = group.hash.clone();
+            let paranoia_paths: Vec<PathBuf> =
+                group.files.iter().map(|f| PathBuf::from(&f.path)).collect();
+            let survivor_path = group
+                .files
+                .iter()
+                .filter(|f| app.files_live_status.get(&f.path) != Some(&false))
+                .find(|f| {
+                    selected_set.is_none_or(|s| !s.contains(&f.path)) && f.is_recommended_keep
+                })
+                .or_else(|| {
+                    group
+                        .files
+                        .iter()
+                        .filter(|f| app.files_live_status.get(&f.path) != Some(&false))
+                        .find(|f| selected_set.is_none_or(|s| !s.contains(&f.path)))
+                })
+                .map(|f| PathBuf::from(&f.path));
+            let hardlink_dups: Vec<PathBuf> = if let Some(ref surv) = survivor_path {
+                let surv_s = surv.to_string_lossy();
+                if let Some(sel) = selected_set.filter(|s| !s.is_empty()) {
+                    group
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            app.files_live_status.get(&f.path) != Some(&false)
+                                && sel.contains(&f.path)
+                                && !f.path.eq_ignore_ascii_case(surv_s.as_ref())
+                        })
+                        .map(|f| PathBuf::from(&f.path))
+                        .collect()
+                } else {
+                    group
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            app.files_live_status.get(&f.path) != Some(&false)
+                                && !f.path.eq_ignore_ascii_case(surv_s.as_ref())
+                        })
+                        .map(|f| PathBuf::from(&f.path))
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
+            let hardlink_count = hardlink_dups.len();
             let mut card = bento_card(p).child(
                 rtl_row(is_rtl)
                     .flex_wrap()
@@ -847,7 +936,22 @@ fn render_exact_duplicates_tab(
                                                 ),
                                                 BadgeTone::Coral,
                                                 p,
-                                            )),
+                                            ))
+                                            .when_some(paranoia_res, |el, pr| {
+                                                el.child(pill_badge(
+                                                    if pr.all_identical {
+                                                        t(lang, "p5.paranoiaOk")
+                                                    } else {
+                                                        t(lang, "p5.paranoiaDiff")
+                                                    },
+                                                    if pr.all_identical {
+                                                        BadgeTone::Green
+                                                    } else {
+                                                        BadgeTone::Coral
+                                                    },
+                                                    p,
+                                                ))
+                                            }),
                                     )
                                     .child(mono_text(p).text_color(p.text_muted).child(format!(
                                         "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
@@ -862,6 +966,49 @@ fn render_exact_duplicates_tab(
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
+                            .child(
+                                secondary_button(
+                                    format!("dup-pbyte-{g_idx}"),
+                                    t(lang, "p5.paranoiaBtn"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        trigger_paranoia_verify(
+                                            this,
+                                            paranoia_hash.clone(),
+                                            paranoia_paths.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .when(hardlink_count > 0 && survivor_path.is_some(), |el| {
+                                let surv_clone = survivor_path.clone().unwrap_or_default();
+                                let dups_clone = hardlink_dups.clone();
+                                el.child(
+                                    subtle_button(
+                                        format!("dup-hlink-{g_idx}"),
+                                        t_fmt(
+                                            lang,
+                                            "p5.hardlinkBtn",
+                                            &[("count", hardlink_count.to_string())],
+                                        ),
+                                        BadgeTone::Blue,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            trigger_hardlink_for_group(
+                                                this,
+                                                surv_clone.clone(),
+                                                dups_clone.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 secondary_button(
                                     format!("dup-auto-{g_idx}"),
@@ -1699,6 +1846,526 @@ fn render_duplicate_folders_tab(
     col
 }
 
+fn trigger_paranoia_verify(
+    app: &mut AtlasDesktopApp,
+    group_hash: String,
+    paths: Vec<PathBuf>,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    if paths.len() < 2 {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Need at least two copies to run byte-for-byte proof.",
+            cx,
+        );
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| verify_duplicate_group_paranoia(&paths)))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let lang = app.lang;
+            match res {
+                Ok(Ok(report)) => {
+                    let ok = report.all_identical;
+                    core_p5().paranoia_results.insert(group_hash, report);
+                    app.push_toast(
+                        if ok {
+                            ToastVariant::Success
+                        } else {
+                            ToastVariant::Error
+                        },
+                        t(
+                            lang,
+                            if ok {
+                                "p5.paranoiaMatchToast"
+                            } else {
+                                "p5.paranoiaMismatchToast"
+                            },
+                        ),
+                        cx,
+                    );
+                }
+                Ok(Err(err)) => app.push_toast(ToastVariant::Error, err, cx),
+                Err(_) => app.push_toast(
+                    ToastVariant::Error,
+                    "Unexpected panic during byte-for-byte verification.",
+                    cx,
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_hardlink_for_group(
+    app: &mut AtlasDesktopApp,
+    survivor: PathBuf,
+    duplicates: Vec<PathBuf>,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    if duplicates.is_empty() {
+        return;
+    }
+    let verify_bytes = core_p5().paranoia_verify_bytes;
+    let data_dir = app.config.data_dir.clone();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    execute_hardlink_dedup(
+                        &survivor,
+                        &duplicates,
+                        verify_bytes,
+                        false,
+                        Some(&data_dir),
+                    )
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let lang = app.lang;
+            match res {
+                Ok(Ok(report)) => {
+                    let linked: Vec<String> = report
+                        .items
+                        .iter()
+                        .filter(|it| it.status == "linked")
+                        .map(|it| it.path.clone())
+                        .collect();
+                    if !linked.is_empty() {
+                        let mut st = core_p5();
+                        for p in linked {
+                            if !st.last_hardlinked_paths.contains(&p) {
+                                st.last_hardlinked_paths.push(p);
+                            }
+                        }
+                    }
+                    app.push_toast(
+                        if report.linked_count > 0 {
+                            ToastVariant::Success
+                        } else {
+                            ToastVariant::Warning
+                        },
+                        t_fmt(
+                            lang,
+                            "p5.hardlinkDoneToast",
+                            &[
+                                ("count", report.linked_count.to_string()),
+                                ("size", format_bytes(report.saved_bytes)),
+                            ],
+                        ),
+                        cx,
+                    );
+                }
+                Ok(Err(err)) => app.push_toast(ToastVariant::Error, err, cx),
+                Err(_) => app.push_toast(
+                    ToastVariant::Error,
+                    "Unexpected panic during hardlink deduplication.",
+                    cx,
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_hardlink_undo(
+    app: &mut AtlasDesktopApp,
+    paths: Vec<String>,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let data_dir = app.config.data_dir.clone();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    let mut unlinked = Vec::new();
+                    let mut errors = Vec::new();
+                    for p in paths {
+                        match undo_hardlink_dedup(&PathBuf::from(&p), Some(&data_dir)) {
+                            Ok(r) if r.unlinked => unlinked.push(p),
+                            Ok(r) => errors.push(r.message),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                    (unlinked, errors)
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let lang = app.lang;
+            match res {
+                Ok((unlinked, errors)) => {
+                    let count = unlinked.len();
+                    {
+                        let mut st = core_p5();
+                        st.last_hardlinked_paths.retain(|p| !unlinked.contains(p));
+                    }
+                    if !errors.is_empty() && count == 0 {
+                        app.push_toast(ToastVariant::Error, errors.join(" · "), cx);
+                    } else {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            t_fmt(
+                                lang,
+                                "p5.hardlinkUndoToast",
+                                &[("count", count.to_string())],
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                Err(_) => app.push_toast(
+                    ToastVariant::Error,
+                    "Unexpected panic during hardlink undo.",
+                    cx,
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_similar_audio_scan(cx: &mut Context<AtlasDesktopApp>) {
+    {
+        let mut st = core_p5();
+        if st.audio_loading {
+            return;
+        }
+        st.audio_loading = true;
+        st.audio_error = None;
+        st.selected_audio_paths.clear();
+    }
+    cx.notify();
+
+    let roots: Vec<PathBuf> = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|profile| {
+            ["Music", "Downloads", "Desktop"]
+                .iter()
+                .map(|sub| profile.join(sub))
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { catch_unwind(AssertUnwindSafe(|| scan_similar_audio(&roots, 0))) })
+            .await;
+        let _ = this.update(cx, |_, cx| {
+            let mut st = core_p5();
+            st.audio_loading = false;
+            match res {
+                Ok(report) => {
+                    st.audio_dup_report = Some(report);
+                }
+                Err(_) => {
+                    st.audio_error = Some("Failed to scan audio libraries.".to_string());
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn render_similar_audio_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let (report, selected_map, loading, error) = {
+        let st = core_p5();
+        (
+            st.audio_dup_report.clone(),
+            st.selected_audio_paths.clone(),
+            st.audio_loading,
+            st.audio_error.clone(),
+        )
+    };
+    let sel_paths: Vec<String> = selected_map.values().flatten().cloned().collect();
+    let sel_count = sel_paths.len();
+
+    let controls = bento_card(p).child(card_header(
+        t(lang, "p5.audioTitle"),
+        Some(t(lang, "p5.audioSub")),
+        Some(
+            rtl_row(is_rtl)
+                .items_center()
+                .gap(px(8.0))
+                .when(sel_count > 0, |el| {
+                    let paths_clone = sel_paths.clone();
+                    el.child(
+                        secondary_button("aud-clear", t(lang, "common.clear"), p).on_click(
+                            cx.listener(|_, _, _, cx| {
+                                core_p5().selected_audio_paths.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        danger_button(
+                            "aud-preview-rec",
+                            t_fmt(
+                                lang,
+                                "common.previewRecycle",
+                                &[("count", sel_count.to_string())],
+                            ),
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_dry_run_preview(paths_clone.clone(), "Similar Audio", cx);
+                        })),
+                    )
+                })
+                .child(
+                    primary_button(
+                        "aud-scan-btn",
+                        if loading {
+                            t(lang, "p5.scanning")
+                        } else {
+                            t(lang, "p5.scanBtn")
+                        },
+                        p,
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        trigger_similar_audio_scan(cx);
+                    })),
+                ),
+        ),
+        p,
+    ));
+
+    let mut body = div().flex().flex_col().gap(px(12.0)).child(controls);
+    if let Some(err) = error {
+        body = body.child(
+            bento_card(p).child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.danger_text)
+                    .child(err),
+            ),
+        );
+    }
+
+    match report {
+        None => {
+            body = body.child(
+                bento_card(p).child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t(lang, "p5.audioHint")),
+                ),
+            );
+        }
+        Some(rep) if rep.groups.is_empty() => {
+            body = body.child(
+                bento_card(p).child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t_fmt(
+                            lang,
+                            "p5.audioEmpty",
+                            &[("count", rep.scanned_files.to_string())],
+                        )),
+                ),
+            );
+        }
+        Some(rep) => {
+            body = body.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(t_fmt(
+                        lang,
+                        "p5.audioSummary",
+                        &[
+                            ("groups", rep.groups.len().to_string()),
+                            ("files", rep.scanned_files.to_string()),
+                            ("size", format_bytes(rep.reclaimable_bytes)),
+                        ],
+                    )),
+            );
+
+            for (g_idx, grp) in rep.groups.iter().enumerate() {
+                let total_items = grp.items.len();
+                let mut rows = div().flex().flex_col().gap(px(8.0));
+                for (i_idx, it) in grp.items.iter().enumerate() {
+                    let is_sel = selected_map
+                        .get(&grp.group_id)
+                        .is_some_and(|s| s.contains(&it.path));
+                    let gid = grp.group_id.clone();
+                    let p_toggle = it.path.clone();
+                    let is_primary = it.is_primary;
+
+                    rows = rows.child(
+                        rtl_row(is_rtl)
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .p(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(if is_sel {
+                                p.accent_soft
+                            } else {
+                                p.bg_surface_alt
+                            })
+                            .border_1()
+                            .border_color(if is_sel { p.border_strong } else { p.border })
+                            .child(
+                                rtl_row(is_rtl)
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(if is_primary {
+                                        div().child(pill_badge(
+                                            t(lang, "duplicates.recommendedKeep"),
+                                            BadgeTone::Blue,
+                                            p,
+                                        ))
+                                    } else {
+                                        div().child(
+                                            subtle_button(
+                                                format!("aud-chk-{g_idx}-{i_idx}"),
+                                                if is_sel {
+                                                    t(lang, "duplicates.recycleCopy")
+                                                } else {
+                                                    t(lang, "duplicates.keepCopy")
+                                                },
+                                                if is_sel {
+                                                    BadgeTone::Coral
+                                                } else {
+                                                    BadgeTone::Neutral
+                                                },
+                                                p,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    let changed = toggle_audio_selection(
+                                                        &mut core_p5(),
+                                                        &gid,
+                                                        total_items,
+                                                        &p_toggle,
+                                                        false,
+                                                    );
+                                                    if !changed {
+                                                        this.push_toast(
+                                                            ToastVariant::Warning,
+                                                            "Keep-at-least-one guard: at least one audio copy must remain.",
+                                                            cx,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                rtl_row(is_rtl)
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(p.text_xs_px())
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.text_primary)
+                                                            .child(ltr_isolate(
+                                                                it.title
+                                                                    .as_deref()
+                                                                    .unwrap_or(&it.name),
+                                                            )),
+                                                    )
+                                                    .child(pill_badge(
+                                                        it.format.to_uppercase(),
+                                                        BadgeTone::Neutral,
+                                                        p,
+                                                    ))
+                                                    .child(
+                                                        tabular_num(
+                                                            format!("{}%", it.similarity_pct),
+                                                            p,
+                                                        )
+                                                        .text_color(p.text_muted),
+                                                    ),
+                                            )
+                                            .child(
+                                                mono_path_text(truncate_str(&it.path, 86), p)
+                                                    .text_color(p.text_muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                rtl_row(false)
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .when_some(it.bitrate_kbps, |el, br| {
+                                        el.child(
+                                            tabular_num(format!("{br} kbps"), p)
+                                                .text_color(p.text_muted),
+                                        )
+                                    })
+                                    .when_some(it.duration_secs, |el, dur| {
+                                        el.child(
+                                            tabular_num(format!("{}s", dur.round() as u64), p)
+                                                .text_color(p.text_muted),
+                                        )
+                                    })
+                                    .child(
+                                        tabular_num(format_bytes(it.size_bytes), p)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary),
+                                    ),
+                            ),
+                    );
+                }
+
+                body = body.child(
+                    bento_card(p)
+                        .child(card_header(
+                            &grp.match_reason,
+                            None,
+                            Some(pill_badge(
+                                ltr_isolate(format_bytes(grp.reclaimable_bytes)),
+                                BadgeTone::Coral,
+                                p,
+                            )),
+                            p,
+                        ))
+                        .child(rows),
+                );
+            }
+        }
+    }
+
+    body
+}
+
 pub(super) fn render_duplicates(
     app: &AtlasDesktopApp,
     p: ThemePalette,
@@ -1852,11 +2519,32 @@ pub(super) fn render_duplicates(
                 this.dup_sub_tab = 2;
                 cx.notify();
             })),
+        )
+        .child(
+            tab_pill(
+                "dup-tab-audio",
+                format!(
+                    "{} ({})",
+                    t(lang, "p5.audioTab"),
+                    core_p5()
+                        .audio_dup_report
+                        .as_ref()
+                        .map(|r| r.groups.len())
+                        .unwrap_or(0)
+                ),
+                app.dup_sub_tab == 3,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dup_sub_tab = 3;
+                cx.notify();
+            })),
         );
 
     let tab_body = match app.dup_sub_tab {
         1 => render_perceptual_tab(app, p, cx),
         2 => render_duplicate_folders_tab(app, p, cx),
+        3 => render_similar_audio_tab(app, p, cx),
         _ => render_exact_duplicates_tab(app, &visible_groups, p, cx),
     };
 

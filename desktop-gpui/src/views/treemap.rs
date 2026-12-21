@@ -1,10 +1,11 @@
-use super::primitives::truncate_str;
+use super::primitives::{ltr_isolate, tabular_num, truncate_str};
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use gpui::{
     div, prelude::*, px, relative, rgb, rgba, Context, Div, FontWeight, Rgba, SharedString,
 };
+use std::collections::HashMap;
 
 /// Computes WCAG 2.1 relative luminance for an sRGB `Rgba` color (`0.0` black .. `1.0` white).
 pub(crate) fn relative_luminance(c: Rgba) -> f32 {
@@ -720,6 +721,347 @@ pub(super) fn render_squarified_treemap(
     canvas
 }
 
+/// Positioned rectangle in the bottom-up Disk Flame Graph visualization (Phase 5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlameRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub depth: u8,
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub gb: f64,
+    pub pct: f64,
+    pub is_dir: bool,
+    pub color_idx: usize,
+}
+
+/// Computes up to 3 stacked Flame Graph bands (root at bottom, top-level entries, direct children)
+/// matching `FlameGraphChart` in `dashboard/src/components/Charts.tsx`.
+pub fn layout_flame_graph(
+    entries: &[TreemapEntry],
+    children_by_path: &HashMap<String, Vec<TreemapEntry>>,
+    width: f32,
+    height: f32,
+    root_label: &str,
+) -> Vec<FlameRect> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    let eff_bytes = |e: &TreemapEntry| -> u64 {
+        if e.bytes > 0 {
+            e.bytes
+        } else if e.gb.is_finite() && e.gb > 0.0 {
+            let scaled = (e.gb * 1_073_741_824.0).round();
+            if scaled.is_finite() && scaled >= 1.0 {
+                scaled.min(u64::MAX as f64) as u64
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+    };
+
+    let valid: Vec<(usize, &TreemapEntry, u64)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i, e, eff_bytes(e)))
+        .filter(|(_, _, b)| *b > 0)
+        .collect();
+    let total_bytes: u64 = valid
+        .iter()
+        .map(|(_, _, b)| *b)
+        .fold(0u64, u64::saturating_add);
+    if total_bytes == 0 {
+        return Vec::new();
+    }
+
+    let has_children = valid.iter().any(|(_, e, _)| {
+        let key = e.path.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        children_by_path
+            .get(&key)
+            .is_some_and(|ch| ch.iter().any(|c| eff_bytes(c) > 0))
+    });
+    let rows: f32 = if has_children { 3.0 } else { 2.0 };
+    let band_h = (height / rows).max(1.0);
+    let total_f = total_bytes as f64;
+    let total_gb = total_f / 1_073_741_824.0;
+
+    let mut out = vec![FlameRect {
+        x: 0.0,
+        y: (height - band_h).max(0.0),
+        w: width,
+        h: (band_h - 2.0).max(1.0),
+        depth: 0,
+        name: root_label.to_string(),
+        path: String::new(),
+        bytes: total_bytes,
+        gb: total_gb,
+        pct: 100.0,
+        is_dir: false,
+        color_idx: usize::MAX,
+    }];
+
+    let mut x = 0.0_f64;
+    for (idx, item, item_bytes) in valid {
+        let w = (item_bytes as f64 / total_f) * (width as f64);
+        if w < 1.0 {
+            x += w;
+            continue;
+        }
+        let item_gb = if item.gb.is_finite() && item.gb > 0.0 {
+            item.gb
+        } else {
+            item_bytes as f64 / 1_073_741_824.0
+        };
+        out.push(FlameRect {
+            x: x as f32,
+            y: (height - band_h * 2.0).max(0.0),
+            w: w as f32,
+            h: (band_h - 2.0).max(1.0),
+            depth: 1,
+            name: item.name.clone(),
+            path: item.path.clone(),
+            bytes: item_bytes,
+            gb: item_gb,
+            pct: (item_bytes as f64 / total_f) * 100.0,
+            is_dir: item.is_dir,
+            color_idx: idx,
+        });
+
+        if has_children {
+            let key = item.path.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if let Some(children) = children_by_path.get(&key) {
+                let mut child_valid: Vec<(&TreemapEntry, u64)> = children
+                    .iter()
+                    .map(|c| (c, eff_bytes(c)))
+                    .filter(|(_, b)| *b > 0)
+                    .collect();
+                child_valid.sort_by_key(|a| std::cmp::Reverse(a.1));
+                child_valid.truncate(10);
+                let child_sum: u64 = child_valid
+                    .iter()
+                    .map(|(_, b)| *b)
+                    .fold(0u64, u64::saturating_add);
+                if child_sum > 0 {
+                    let mut cx = x;
+                    for (ch, cb) in child_valid {
+                        let cw = (cb as f64 / child_sum as f64) * w;
+                        if cw >= 3.0 {
+                            let ch_gb = if ch.gb.is_finite() && ch.gb > 0.0 {
+                                ch.gb
+                            } else {
+                                cb as f64 / 1_073_741_824.0
+                            };
+                            out.push(FlameRect {
+                                x: cx as f32,
+                                y: (height - band_h * 3.0).max(0.0),
+                                w: cw as f32,
+                                h: (band_h - 2.0).max(1.0),
+                                depth: 2,
+                                name: ch.name.clone(),
+                                path: ch.path.clone(),
+                                bytes: cb,
+                                gb: ch_gb,
+                                pct: (cb as f64 / total_f) * 100.0,
+                                is_dir: ch.is_dir,
+                                color_idx: idx,
+                            });
+                        }
+                        cx += cw;
+                    }
+                }
+            }
+        }
+        x += w;
+    }
+    out
+}
+
+/// Renders an interactive Disk Flame Graph matching `FlameGraphChart` with RTL-aware tooltips
+/// and high-contrast label foreground selection.
+pub(super) fn render_flame_graph(
+    app: &AtlasDesktopApp,
+    entries: &[TreemapEntry],
+    children_by_path: &HashMap<String, Vec<TreemapEntry>>,
+    root_label: &str,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let layout_w = 1000.0_f32;
+    let layout_h = treemap_layout_height(app.treemap_zoom_pct);
+    let rects = layout_flame_graph(entries, children_by_path, layout_w, layout_h, root_label);
+
+    let mut canvas = div()
+        .relative()
+        .w_full()
+        .h(px(layout_h))
+        .rounded(px(14.0))
+        .bg(p.bg_surface_alt)
+        .overflow_hidden();
+
+    if rects.is_empty() {
+        return canvas
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.0))
+            .child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "common.noData")),
+            );
+    }
+
+    for (idx, rect) in rects.iter().enumerate() {
+        if rect.w < 3.0 {
+            continue;
+        }
+        let is_hovered = app.treemap_hovered_idx == Some(idx);
+        let fill = if rect.depth == 0 {
+            rgb(0x334155)
+        } else {
+            p.treemap_bars[rect.color_idx % p.treemap_bars.len()]
+        };
+        let (title_fg, sub_fg) = treemap_label_colors(fill);
+        let clickable = rect.depth > 0 && !rect.path.is_empty();
+        let click_path = rect.path.clone();
+        let click_is_dir = rect.is_dir;
+        let show_title = rect.w >= 48.0 && rect.h >= 24.0;
+        let show_size = rect.w >= 72.0 && rect.h >= 46.0;
+        let max_chars = ((rect.w - 12.0) / 7.2).max(4.0) as usize;
+
+        let mut el = div()
+            .id(SharedString::from(format!("fg-bar-{idx}")))
+            .absolute()
+            .left(relative((rect.x / layout_w).clamp(0.0, 1.0)))
+            .top(relative((rect.y / layout_h).clamp(0.0, 1.0)))
+            .w(relative(
+                ((rect.w - 1.0).max(1.0) / layout_w).clamp(0.001, 1.0),
+            ))
+            .h(relative((rect.h / layout_h).clamp(0.01, 1.0)))
+            .rounded(px(4.0))
+            .bg(fill)
+            .border_1()
+            .border_color(if is_hovered {
+                if p.high_contrast {
+                    p.accent
+                } else {
+                    rgb(0xffffff)
+                }
+            } else {
+                p.bg_surface
+            })
+            .p(px(6.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(1.0))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.treemap_hovered_idx != Some(idx) {
+                        this.treemap_hovered_idx = Some(idx);
+                        cx.notify();
+                    }
+                } else if this.treemap_hovered_idx == Some(idx) {
+                    this.treemap_hovered_idx = None;
+                    cx.notify();
+                }
+            }));
+
+        if clickable {
+            el = el
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if click_is_dir {
+                        this.focus_storage_path(click_path.clone(), cx);
+                    } else {
+                        this.open_inspector(click_path.clone(), cx);
+                    }
+                }));
+        }
+
+        if show_title {
+            el = el.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(title_fg)
+                    .child(truncate_str(&rect.name, max_chars)),
+            );
+        }
+        if show_size {
+            let size_label = if rect.gb >= 0.01 {
+                format_gb(rect.gb)
+            } else {
+                format_bytes(rect.bytes)
+            };
+            el = el.child(
+                div()
+                    .text_size(p.font_px(10.0))
+                    .text_color(sub_fg)
+                    .child(ltr_isolate(format!("{size_label} · {:.1}%", rect.pct))),
+            );
+        }
+        canvas = canvas.child(el);
+    }
+
+    if let Some(h_idx) = app.treemap_hovered_idx {
+        if let Some(rect) = rects.get(h_idx) {
+            let size_str = if rect.gb >= 0.01 {
+                format_gb(rect.gb)
+            } else {
+                format_bytes(rect.bytes)
+            };
+            let tip = div()
+                .absolute()
+                .top(px(10.0))
+                .when(is_rtl, |el| el.left(px(10.0)))
+                .when(!is_rtl, |el| el.right(px(10.0)))
+                .max_w(px(260.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(if p.high_contrast {
+                    p.bg_surface
+                } else {
+                    rgba(0x0f172af2)
+                })
+                .border_1()
+                .border_color(if p.high_contrast {
+                    p.accent
+                } else {
+                    rgb(0x334155)
+                })
+                .shadow(p.modal_shadows())
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(truncate_str(&rect.name, 34)),
+                )
+                .child(
+                    tabular_num(format!("{size_str} · {:.1}%", rect.pct), p)
+                        .text_color(rgb(0xe2e8f0)),
+                );
+            canvas = canvas.child(tip);
+        }
+    }
+
+    canvas
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,5 +1288,53 @@ mod tests {
             resolve_treemap_enter_action(&make_tile("", false, true)),
             TreemapEnterAction::None
         );
+    }
+
+    #[test]
+    fn flame_graph_stacks_root_entries_and_children_within_bounds() {
+        let entries = vec![
+            TreemapEntry {
+                name: "Users".into(),
+                path: r"C:\Users".into(),
+                bytes: 700,
+                gb: 0.7,
+                files: 10,
+                is_dir: true,
+                has_children: true,
+            },
+            TreemapEntry {
+                name: "Windows".into(),
+                path: r"C:\Windows".into(),
+                bytes: 300,
+                gb: 0.3,
+                files: 5,
+                is_dir: true,
+                has_children: false,
+            },
+        ];
+        let mut children = HashMap::new();
+        children.insert(
+            r"c:\users".to_string(),
+            vec![TreemapEntry {
+                name: "Downloads".into(),
+                path: r"C:\Users\Downloads".into(),
+                bytes: 500,
+                gb: 0.5,
+                files: 4,
+                is_dir: true,
+                has_children: false,
+            }],
+        );
+        let rects = layout_flame_graph(&entries, &children, 1000.0, 300.0, "C:\\");
+        assert!(rects.iter().any(|r| r.depth == 0));
+        assert!(rects.iter().any(|r| r.depth == 1 && r.name == "Users"));
+        assert!(rects.iter().any(|r| r.depth == 2 && r.name == "Downloads"));
+        for r in &rects {
+            assert!(r.x >= -0.01 && r.y >= -0.01);
+            assert!(r.x + r.w <= 1000.5 && r.y + r.h <= 300.5);
+            assert!(r.w.is_finite() && r.h.is_finite());
+        }
+        assert!(layout_flame_graph(&[], &children, 1000.0, 300.0, "Root").is_empty());
+        assert!(layout_flame_graph(&entries, &children, f32::NAN, 300.0, "Root").is_empty());
     }
 }
