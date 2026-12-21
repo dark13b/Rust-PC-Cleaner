@@ -1230,7 +1230,10 @@ mod tests {
         assert!(story.slices.iter().any(|s| s.id == "apps"
             && s.target_page == "applications"
             && (s.pct_of_used - 40.0).abs() < 0.1));
-        assert!(story.slices.iter().any(|s| s.id == "dev" && s.target_page == "cleaners"));
+        assert!(story
+            .slices
+            .iter()
+            .any(|s| s.id == "dev" && s.target_page == "cleaners"));
 
         // Real ATLAS storage.json & duplicates.json schema fallbacks
         let real_storage = json!({
@@ -1253,9 +1256,27 @@ mod tests {
 
     #[test]
     fn local_ollama_query_rejects_unconfirmed_and_non_loopback() {
-        assert!(query_local_ollama_only("http://127.0.0.1:11434/api/chat", "llama3.2", "hi", false).is_err());
-        assert!(query_local_ollama_only("https://api.openai.com/v1/chat/completions", "gpt-4o", "hi", true).is_err());
-        assert!(query_local_ollama_only("http://192.168.1.5:11434/api/chat", "llama3.2", "hi", true).is_err());
+        assert!(query_local_ollama_only(
+            "http://127.0.0.1:11434/api/chat",
+            "llama3.2",
+            "hi",
+            false
+        )
+        .is_err());
+        assert!(query_local_ollama_only(
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-4o",
+            "hi",
+            true
+        )
+        .is_err());
+        assert!(query_local_ollama_only(
+            "http://192.168.1.5:11434/api/chat",
+            "llama3.2",
+            "hi",
+            true
+        )
+        .is_err());
     }
 }
 
@@ -1310,16 +1331,34 @@ fn explanation_for_slice(id: &str) -> (&'static str, &'static str) {
     let lower = id.to_ascii_lowercase();
     if lower.contains("app") || lower.contains("game") || lower.contains("program") {
         ("Installed software, runtimes, and games.", "applications")
-    } else if lower.contains("media") || lower.contains("video") || lower.contains("photo") || lower.contains("image") || lower.contains("audio") {
+    } else if lower.contains("media")
+        || lower.contains("video")
+        || lower.contains("photo")
+        || lower.contains("image")
+        || lower.contains("audio")
+    {
         ("Photos, videos, and large media libraries.", "storage")
-    } else if lower.contains("dev") || lower.contains("project") || lower.contains("build") || lower.contains("code") {
+    } else if lower.contains("dev")
+        || lower.contains("project")
+        || lower.contains("build")
+        || lower.contains("code")
+    {
         ("Source builds, package caches, and toolchains.", "cleaners")
     } else if lower.contains("dup") {
-        ("Exact duplicate files that can be deduplicated or recycled.", "duplicates")
+        (
+            "Exact duplicate files that can be deduplicated or recycled.",
+            "duplicates",
+        )
     } else if lower.contains("temp") || lower.contains("cache") {
-        ("Temporary files and browser/app caches safe to review.", "cleaners")
+        (
+            "Temporary files and browser/app caches safe to review.",
+            "cleaners",
+        )
     } else {
-        ("General files and folders stored on your drives.", "storage")
+        (
+            "General files and folders stored on your drives.",
+            "storage",
+        )
     }
 }
 
@@ -1328,33 +1367,58 @@ fn gb_to_bytes(gb: f64) -> u64 {
 }
 
 /// Builds a deterministic, zero-network plain-language "Space Story" from scan JSON datasets.
-pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&Value>) -> SpaceStory {
-    let summary = storage_json.and_then(|v| v.get("summary")).unwrap_or(&Value::Null);
+pub fn build_space_story(
+    storage_json: Option<&Value>,
+    duplicates_json: Option<&Value>,
+) -> SpaceStory {
+    let summary = storage_json
+        .and_then(|v| v.get("summary"))
+        .unwrap_or(&Value::Null);
 
     let mut total_capacity_bytes = summary
         .get("total_capacity_bytes")
         .or_else(|| summary.get("total_bytes"))
         .and_then(Value::as_u64)
-        .or_else(|| summary.get("total_capacity_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .or_else(|| {
+            summary
+                .get("total_capacity_gb")
+                .and_then(Value::as_f64)
+                .map(gb_to_bytes)
+        })
         .unwrap_or(0);
     let mut total_used_bytes = summary
         .get("total_used_bytes")
         .or_else(|| summary.get("used_bytes"))
         .and_then(Value::as_u64)
-        .or_else(|| summary.get("total_used_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .or_else(|| {
+            summary
+                .get("total_used_gb")
+                .and_then(Value::as_f64)
+                .map(gb_to_bytes)
+        })
         .unwrap_or(0);
 
     if (total_capacity_bytes == 0 || total_used_bytes == 0)
-        && storage_json.and_then(|v| v.get("drives")).and_then(Value::as_array).is_some()
+        && storage_json
+            .and_then(|v| v.get("drives"))
+            .and_then(Value::as_array)
+            .is_some()
     {
-        if let Some(drives) = storage_json.and_then(|v| v.get("drives")).and_then(Value::as_array) {
+        if let Some(drives) = storage_json
+            .and_then(|v| v.get("drives"))
+            .and_then(Value::as_array)
+        {
             let mut cap_sum = 0u64;
             let mut used_sum = 0u64;
             for d in drives {
-                let c = d.get("total_bytes").and_then(Value::as_u64)
+                let c = d
+                    .get("total_bytes")
+                    .and_then(Value::as_u64)
                     .or_else(|| d.get("total_gb").and_then(Value::as_f64).map(gb_to_bytes))
                     .unwrap_or(0);
-                let u = d.get("used_bytes").and_then(Value::as_u64)
+                let u = d
+                    .get("used_bytes")
+                    .and_then(Value::as_u64)
                     .or_else(|| d.get("used_gb").and_then(Value::as_f64).map(gb_to_bytes))
                     .unwrap_or(0);
                 cap_sum = cap_sum.saturating_add(c);
@@ -1369,12 +1433,19 @@ pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&
         }
     }
 
-    let dup_summary = duplicates_json.and_then(|v| v.get("summary")).unwrap_or(&Value::Null);
+    let dup_summary = duplicates_json
+        .and_then(|v| v.get("summary"))
+        .unwrap_or(&Value::Null);
     let reclaimable_bytes = dup_summary
         .get("reclaimable_bytes")
         .or_else(|| dup_summary.get("total_wasted_bytes"))
         .and_then(Value::as_u64)
-        .or_else(|| dup_summary.get("total_recoverable_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .or_else(|| {
+            dup_summary
+                .get("total_recoverable_gb")
+                .and_then(Value::as_f64)
+                .map(gb_to_bytes)
+        })
         .unwrap_or_else(|| {
             summary
                 .get("reclaimable_bytes")
@@ -1405,8 +1476,16 @@ pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&
 
     if let Some(cats) = summary.get("categories").and_then(Value::as_array) {
         for c in cats.iter().take(6) {
-            let id = c.get("id").and_then(Value::as_str).unwrap_or("other").to_string();
-            let label = c.get("label").and_then(Value::as_str).unwrap_or(&id).to_string();
+            let id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("other")
+                .to_string();
+            let label = c
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
             let bytes = c.get("bytes").and_then(Value::as_u64).unwrap_or(0);
             push_slice(&mut slices, id, label, bytes);
         }
@@ -1415,7 +1494,8 @@ pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&
             let mut entries: Vec<(String, u64)> = map
                 .iter()
                 .map(|(k, v)| {
-                    let b = v.as_u64()
+                    let b = v
+                        .as_u64()
                         .or_else(|| v.get("bytes").and_then(Value::as_u64))
                         .or_else(|| v.get("size_bytes").and_then(Value::as_u64))
                         .or_else(|| v.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
@@ -1429,18 +1509,35 @@ pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&
             }
         } else if let Some(arr) = breakdown.as_array() {
             for c in arr.iter().take(6) {
-                let label = c.get("category").or_else(|| c.get("name")).and_then(Value::as_str).unwrap_or("Other").to_string();
-                let bytes = c.get("bytes").or_else(|| c.get("size_bytes")).and_then(Value::as_u64)
+                let label = c
+                    .get("category")
+                    .or_else(|| c.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Other")
+                    .to_string();
+                let bytes = c
+                    .get("bytes")
+                    .or_else(|| c.get("size_bytes"))
+                    .and_then(Value::as_u64)
                     .or_else(|| c.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
                     .unwrap_or(0);
                 push_slice(&mut slices, label.to_ascii_lowercase(), label, bytes);
             }
         }
-    } else if let Some(dirs) = storage_json.and_then(|v| v.get("largest_dirs")).and_then(Value::as_array) {
+    } else if let Some(dirs) = storage_json
+        .and_then(|v| v.get("largest_dirs"))
+        .and_then(Value::as_array)
+    {
         for d in dirs.iter().take(5) {
             let path = d.get("path").and_then(Value::as_str).unwrap_or("Folder");
-            let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
-            let bytes = d.get("size_bytes").and_then(Value::as_u64)
+            let label = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+                .to_string();
+            let bytes = d
+                .get("size_bytes")
+                .and_then(Value::as_u64)
                 .or_else(|| d.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
                 .unwrap_or(0);
             push_slice(&mut slices, label.to_ascii_lowercase(), label, bytes);
@@ -1495,9 +1592,8 @@ pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&
             format_gb(reclaimable_bytes)
         ));
     } else if total_capacity_bytes > 0 {
-        summary_sentences.push(
-            "No immediate duplicate bloat detected in the latest snapshot.".to_string(),
-        );
+        summary_sentences
+            .push("No immediate duplicate bloat detected in the latest snapshot.".to_string());
     }
 
     SpaceStory {
@@ -1566,7 +1662,10 @@ pub fn query_local_ollama_only(
     confirmed: bool,
 ) -> Result<OllamaLocalAuditOutcome, String> {
     if !confirmed {
-        return Err("Explicit confirmation (confirmed: true) required before querying local Ollama".to_string());
+        return Err(
+            "Explicit confirmation (confirmed: true) required before querying local Ollama"
+                .to_string(),
+        );
     }
     let trimmed = endpoint.trim();
     if trimmed != "http://127.0.0.1:11434/api/chat" {

@@ -187,7 +187,10 @@ pub fn parse_cargo_install_list(output: &str) -> Vec<PackageEntry> {
         let trimmed = line.trim();
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         if cols.len() >= 2 && cols[1].starts_with('v') {
-            let ver = cols[1].trim_start_matches('v').trim_end_matches(':').to_string();
+            let ver = cols[1]
+                .trim_start_matches('v')
+                .trim_end_matches(':')
+                .to_string();
             items.push(PackageEntry {
                 manager: "cargo".to_string(),
                 id: cols[0].to_string(),
@@ -204,7 +207,14 @@ pub fn audit_installed_packages() -> PackageAuditReport {
     let mut managers_found = Vec::new();
     let mut packages = Vec::new();
 
-    if let Some(out) = run_pkg_cmd("winget", &["list", "--disable-interactivity", "--accept-source-agreements"]) {
+    if let Some(out) = run_pkg_cmd(
+        "winget",
+        &[
+            "list",
+            "--disable-interactivity",
+            "--accept-source-agreements",
+        ],
+    ) {
         managers_found.push("winget".to_string());
         packages.extend(parse_winget_list(&out));
     }
@@ -313,6 +323,9 @@ mod tests {
             bundle["Sources"][0]["Packages"][0]["PackageIdentifier"],
             "Git.Git"
         );
-        assert_eq!(bundle["Sources"][0]["Packages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            bundle["Sources"][0]["Packages"].as_array().unwrap().len(),
+            1
+        );
     }
 }

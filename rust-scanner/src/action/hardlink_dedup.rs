@@ -80,11 +80,7 @@ fn ensure_no_named_streams(path: &Path) -> io::Result<()> {
     if finder == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let name = stream
-        .cStreamName
-        .split(|u| *u == 0)
-        .next()
-        .unwrap_or(&[]);
+    let name = stream.cStreamName.split(|u| *u == 0).next().unwrap_or(&[]);
     let unnamed = name.iter().copied().eq("::$DATA".encode_utf16());
     let has_next = unsafe { FindNextStreamW(finder, buffer) } != 0;
     let err = io::Error::last_os_error();
@@ -191,8 +187,13 @@ fn verify_survivor(survivor: &Path) -> Result<VerifiedSurvivor, String> {
             survivor.display()
         ));
     }
-    let canon = canonicalize_with_winapi(survivor)
-        .map_err(|r| format!("Cannot canonicalize survivor '{}': {}", survivor.display(), r.message))?;
+    let canon = canonicalize_with_winapi(survivor).map_err(|r| {
+        format!(
+            "Cannot canonicalize survivor '{}': {}",
+            survivor.display(),
+            r.message
+        )
+    })?;
     let vol_root = require_ntfs_fixed_volume(&canon)?;
     ensure_no_named_streams(&canon)
         .map_err(|e| format!("Survivor '{}' rejected: {}", canon.display(), e))?;
@@ -682,14 +683,26 @@ mod tests {
         fs::write(&keeper, &payload).unwrap();
         fs::write(&dup, &payload).unwrap();
 
-        let dry = execute_hardlink_dedup(&keeper, &[dup.clone()], true, true, Some(&data_dir))
-            .unwrap();
+        let dry = execute_hardlink_dedup(
+            &keeper,
+            std::slice::from_ref(&dup),
+            true,
+            true,
+            Some(&data_dir),
+        )
+        .unwrap();
         assert!(dry.ok && dry.dry_run);
         assert_eq!(dry.linked_count, 1);
         assert_eq!(dry.items[0].status, "would_link");
 
-        let res = execute_hardlink_dedup(&keeper, &[dup.clone()], true, false, Some(&data_dir))
-            .unwrap();
+        let res = execute_hardlink_dedup(
+            &keeper,
+            std::slice::from_ref(&dup),
+            true,
+            false,
+            Some(&data_dir),
+        )
+        .unwrap();
         assert!(res.ok && !res.dry_run);
         assert_eq!(res.linked_count, 1);
         assert_eq!(res.saved_bytes, payload.len() as u64);
@@ -702,8 +715,14 @@ mod tests {
         assert_eq!(d_id.link_count, 2);
 
         // Already hardlinked is blocked
-        let again = execute_hardlink_dedup(&keeper, &[dup.clone()], false, false, Some(&data_dir))
-            .unwrap();
+        let again = execute_hardlink_dedup(
+            &keeper,
+            std::slice::from_ref(&dup),
+            false,
+            false,
+            Some(&data_dir),
+        )
+        .unwrap();
         assert_eq!(again.linked_count, 0);
         assert_eq!(again.items[0].status, "blocked");
 
@@ -732,7 +751,7 @@ mod tests {
         fs::write(&a, b"AAAA1111").unwrap();
         fs::write(&b, b"BBBB1111").unwrap();
 
-        let rep = execute_hardlink_dedup(&a, &[b.clone()], true, false, None).unwrap();
+        let rep = execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, None).unwrap();
         assert_eq!(rep.linked_count, 0);
         assert_eq!(rep.items[0].status, "blocked");
         assert_eq!(fs::read(&b).unwrap(), b"BBBB1111");
@@ -742,8 +761,8 @@ mod tests {
 
     #[test]
     fn undo_hardlink_dedup_refuses_protected_system_path() {
-        let err = undo_hardlink_dedup(Path::new(r"C:\Windows\System32\notepad.exe"), None)
-            .unwrap_err();
+        let err =
+            undo_hardlink_dedup(Path::new(r"C:\Windows\System32\notepad.exe"), None).unwrap_err();
         assert!(
             err.to_ascii_lowercase().contains("blocked"),
             "expected safety gate block, got: {err}"

@@ -930,7 +930,10 @@ fn min_valid_header_bytes(ext_family: &str) -> usize {
 
 /// Checks a single file's magic bytes (<=4 KiB header + <=64 B tail check for PDF/JPEG)
 /// against its claimed extension. Skips 0-byte files, reparse points, and cloud placeholders.
-pub fn inspect_file_magic_header(path: &Path, safety_ctx: &SafetyContext) -> Option<CorruptFileItem> {
+pub fn inspect_file_magic_header(
+    path: &Path,
+    safety_ctx: &SafetyContext,
+) -> Option<CorruptFileItem> {
     use std::io::{Read, Seek, SeekFrom};
     let claimed_ext = path
         .extension()
@@ -986,9 +989,7 @@ pub fn inspect_file_magic_header(path: &Path, safety_ctx: &SafetyContext) -> Opt
                 let tail_len = size.min(1024) as usize;
                 if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
                     let mut tail = vec![0u8; tail_len];
-                    if f.read_exact(&mut tail).is_ok()
-                        && !tail.windows(5).any(|w| w == b"%%EOF")
-                    {
+                    if f.read_exact(&mut tail).is_ok() && !tail.windows(5).any(|w| w == b"%%EOF") {
                         return Some(CorruptFileItem {
                             path: path.to_string_lossy().to_string(),
                             name,
@@ -1105,11 +1106,19 @@ mod magic_header_tests {
         fs::create_dir_all(&dir).unwrap();
 
         fs::write(dir.join("ok.pdf"), b"%PDF-1.7\nhello\n%%EOF").unwrap();
-        fs::write(dir.join("ok.png"), &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]).unwrap();
-        fs::write(dir.join("ok.jpg"), &[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0xFF, 0xD9]).unwrap();
+        fs::write(
+            dir.join("ok.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ok.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0xFF, 0xD9],
+        )
+        .unwrap();
         fs::write(dir.join("ok.gif"), b"GIF89a\x01\x00").unwrap();
         fs::write(dir.join("ok.webp"), b"RIFF\x10\x00\x00\x00WEBPxxxx").unwrap();
-        fs::write(dir.join("ok.zip"), &[b'P', b'K', 0x03, 0x04, 0, 0]).unwrap();
+        fs::write(dir.join("ok.zip"), [b'P', b'K', 0x03, 0x04, 0, 0]).unwrap();
         fs::write(dir.join("ok.mp4"), b"\x00\x00\x00\x18ftypisom").unwrap();
         fs::write(dir.join("ok.mp3"), b"ID3\x03\x00\x00\x00\x00\x00\x00").unwrap();
         fs::write(dir.join("ok.flac"), b"fLaC\x00\x00\x00\x22").unwrap();
@@ -1118,15 +1127,30 @@ mod magic_header_tests {
         // Zero-byte files are skipped (handled by zero-byte scanner)
         fs::write(dir.join("empty.png"), b"").unwrap();
         // Bad files
-        fs::write(dir.join("trunc.png"), &[0x89, b'P']).unwrap();
+        fs::write(dir.join("trunc.png"), [0x89, b'P']).unwrap();
         fs::write(dir.join("corrupt.pdf"), b"NOT_A_PDF_AT_ALL").unwrap();
-        fs::write(dir.join("disguised.jpg"), &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]).unwrap();
+        fs::write(
+            dir.join("disguised.jpg"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        )
+        .unwrap();
 
         let report = scan_corrupt_and_bad_extensions(std::slice::from_ref(&dir), 0);
         assert_eq!(report.scanned_files, 14);
-        assert_eq!(report.items.len(), 3, "unexpected findings: {:?}", report.items);
-        assert!(report.items.iter().any(|f| f.issue_kind == "truncated" && f.name == "trunc.png"));
-        assert!(report.items.iter().any(|f| f.issue_kind == "corrupt_header" && f.name == "corrupt.pdf"));
+        assert_eq!(
+            report.items.len(),
+            3,
+            "unexpected findings: {:?}",
+            report.items
+        );
+        assert!(report
+            .items
+            .iter()
+            .any(|f| f.issue_kind == "truncated" && f.name == "trunc.png"));
+        assert!(report
+            .items
+            .iter()
+            .any(|f| f.issue_kind == "corrupt_header" && f.name == "corrupt.pdf"));
         assert!(report.items.iter().any(|f| {
             f.issue_kind == "extension_mismatch"
                 && f.detected_format.as_deref() == Some("png")

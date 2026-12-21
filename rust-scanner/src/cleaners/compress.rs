@@ -1113,9 +1113,7 @@ mod tests {
 
         // High-entropy pseudo-random bytes (uniform distribution across 0..256)
         let mut counts = [0u64; 256];
-        for c in &mut counts {
-            *c = 1000;
-        }
+        counts.fill(1000);
         let high = estimate_from_histogram(&counts, 256_000);
         assert!((high.entropy_bits_per_byte - 8.0).abs() < 0.01);
         assert!(!high.compressible);
@@ -1132,7 +1130,8 @@ mod tests {
         }
         assert!(CompactAlgo::parse("BOGUS").is_err());
 
-        let cmd = format_compress_command_with_algo(Path::new(r"C:\Games\Test"), CompactAlgo::Xpress8k);
+        let cmd =
+            format_compress_command_with_algo(Path::new(r"C:\Games\Test"), CompactAlgo::Xpress8k);
         assert!(cmd.contains("/EXE:XPRESS8K"));
 
         let _ = fs::remove_dir_all(&dir);

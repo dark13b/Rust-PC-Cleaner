@@ -782,11 +782,7 @@ mod tests {
 
         let res = execute_sqlite_vacuum(&[db_path], false, None);
         assert_eq!(res.vacuumed_count, 0);
-        assert!(res.items[0]
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("locked"));
+        assert!(res.items[0].error.as_deref().unwrap().contains("locked"));
 
         drop(_lock);
         let _ = fs::remove_dir_all(&root);
@@ -794,9 +790,13 @@ mod tests {
 
     #[test]
     fn refuses_protected_system_and_ai_agent_sqlite_paths() {
-        assert!(validate_sqlite_vacuum_path(Path::new(r"C:\Windows\System32\test.sqlite")).is_err());
+        assert!(
+            validate_sqlite_vacuum_path(Path::new(r"C:\Windows\System32\test.sqlite")).is_err()
+        );
         if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
-            assert!(validate_sqlite_vacuum_path(&home.join(".claude").join("data.sqlite")).is_err());
+            assert!(
+                validate_sqlite_vacuum_path(&home.join(".claude").join("data.sqlite")).is_err()
+            );
             assert!(validate_sqlite_vacuum_path(&home.join(".codex").join("data.sqlite")).is_err());
         }
     }

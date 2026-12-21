@@ -277,7 +277,11 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| data_dir.to_path_buf());
             match super::tui::run_tui(&start, data_dir) {
-                Ok(()) => CliOutcome::ok(json!({ "ok": true }), "Exited ATLAS TUI.".to_string(), json_mode),
+                Ok(()) => CliOutcome::ok(
+                    json!({ "ok": true }),
+                    "Exited ATLAS TUI.".to_string(),
+                    json_mode,
+                ),
                 Err(e) => CliOutcome::err(EXIT_ERROR, "TUI_ERROR", e, json_mode),
             }
         }
@@ -544,7 +548,9 @@ pub(super) fn filter_plan_items_by_min_age(
 pub fn render_plan_powershell(paths: &[String]) -> String {
     let mut out = String::new();
     out.push_str("# ATLAS Safe Cleanup Plan (Recycle Bin Only)\r\n");
-    out.push_str("# Dry-run by default. Pass -Apply to move listed items to the Windows Recycle Bin.\r\n");
+    out.push_str(
+        "# Dry-run by default. Pass -Apply to move listed items to the Windows Recycle Bin.\r\n",
+    );
     out.push_str("param([switch]$Apply)\r\n");
     out.push_str("$ErrorActionPreference = 'Stop'\r\n");
     out.push_str("Add-Type -AssemblyName Microsoft.VisualBasic\r\n\r\n");
@@ -664,7 +670,10 @@ fn cmd_plan(
             return CliOutcome::err(EXIT_ERROR, "PS1_EXPORT_FAILED", e, json_mode);
         }
         if let Some(obj) = response.as_object_mut() {
-            obj.insert("exported_ps1".to_string(), json!(ps1_path.to_string_lossy()));
+            obj.insert(
+                "exported_ps1".to_string(),
+                json!(ps1_path.to_string_lossy()),
+            );
         }
     }
 

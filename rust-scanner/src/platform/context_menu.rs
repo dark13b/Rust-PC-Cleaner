@@ -117,8 +117,7 @@ mod win_impl {
         }
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let icon_val = format!("{},0", exe_path.to_string_lossy());
-        for (subkey, placeholder, is_dir) in
-            [(file_subkey, "%1", false), (dir_subkey, "%1", true)]
+        for (subkey, placeholder, is_dir) in [(file_subkey, "%1", false), (dir_subkey, "%1", true)]
         {
             let (key, _) = hkcu
                 .create_subkey(subkey)

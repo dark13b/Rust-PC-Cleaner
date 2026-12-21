@@ -45,8 +45,7 @@ fn load_queue(data_dir: &Path) -> RebootQueue {
 
 fn save_queue(data_dir: &Path, queue: &RebootQueue) -> Result<(), String> {
     let val = serde_json::to_value(queue).map_err(|e| format!("Serialize reboot queue: {e}"))?;
-    atomic_write_json(&queue_path(data_dir), &val)
-        .map_err(|e| format!("Write reboot queue: {e}"))
+    atomic_write_json(&queue_path(data_dir), &val).map_err(|e| format!("Write reboot queue: {e}"))
 }
 
 fn verify_audit_writable(data_dir: &Path) -> Result<(), String> {
@@ -89,8 +88,8 @@ const APPDATA_CACHE_COMPONENTS: &[&str] = &[
 /// can never target user libraries (`Documents`, `Desktop`, etc.) or arbitrary directories
 /// that merely happen to have a subfolder named `temp` or `cache`.
 pub fn is_temp_or_cache_path(path: &Path) -> bool {
-    let resolved = crate::safety::canonicalize_with_winapi(path)
-        .unwrap_or_else(|_| path.to_path_buf());
+    let resolved =
+        crate::safety::canonicalize_with_winapi(path).unwrap_or_else(|_| path.to_path_buf());
     let lower = resolved
         .to_string_lossy()
         .replace('/', "\\")
@@ -102,8 +101,7 @@ pub fn is_temp_or_cache_path(path: &Path) -> bool {
 
     // 1. Process / OS temp directory (`std::env::temp_dir()`)
     let env_tmp = std::env::temp_dir();
-    let env_tmp_canon = crate::safety::canonicalize_with_winapi(&env_tmp)
-        .unwrap_or(env_tmp);
+    let env_tmp_canon = crate::safety::canonicalize_with_winapi(&env_tmp).unwrap_or(env_tmp);
     let tmp_prefix = format!(
         "{}\\",
         env_tmp_canon
@@ -125,8 +123,7 @@ pub fn is_temp_or_cache_path(path: &Path) -> bool {
 
     // 3. `%LOCALAPPDATA%` or `%APPDATA%` (or `\appdata\local\` / `\appdata\roaming\`)
     //    AND must contain a recognized temp/cache component.
-    let mut in_appdata =
-        lower.contains(r"\appdata\local\") || lower.contains(r"\appdata\roaming\");
+    let mut in_appdata = lower.contains(r"\appdata\local\") || lower.contains(r"\appdata\roaming\");
     for var in ["LOCALAPPDATA", "APPDATA"] {
         if let Ok(base) = std::env::var(var) {
             let b = base
@@ -193,7 +190,10 @@ where
     F: FnOnce(&Path) -> Result<(), String>,
 {
     if !confirmed {
-        return Err("Explicit confirmation (confirmed: true) required to schedule Delete-on-Reboot".to_string());
+        return Err(
+            "Explicit confirmation (confirmed: true) required to schedule Delete-on-Reboot"
+                .to_string(),
+        );
     }
     if !is_temp_or_cache_path(path) {
         return Err(format!(
@@ -207,10 +207,14 @@ where
     let meta = fs::symlink_metadata(to_win32_path(path))
         .map_err(|e| format!("Cannot inspect target '{}': {e}", path.display()))?;
     if crate::platform::is_reparse_or_symlink(&meta) {
-        return Err("Refusing to schedule symlink or reparse point for Delete-on-Reboot".to_string());
+        return Err(
+            "Refusing to schedule symlink or reparse point for Delete-on-Reboot".to_string(),
+        );
     }
     if meta.is_dir() {
-        return Err("Delete-on-Reboot only supports individual locked temp/cache files".to_string());
+        return Err(
+            "Delete-on-Reboot only supports individual locked temp/cache files".to_string(),
+        );
     }
 
     let locked_by = lock_inspector(path);
@@ -226,33 +230,38 @@ where
     let size_bytes = meta.len();
     let timestamp = now_rfc3339();
 
-    with_receipt_classified(Some(data_dir), "delete_on_reboot_schedule", &path_str, || {
-        verify_audit_writable(data_dir).map_err(EffectError::CleanAbort)?;
-        schedule_fn(path).map_err(EffectError::CleanAbort)?;
-        append_record(
-            data_dir,
-            &JournalRecord {
-                item_id: item_id.clone(),
-                session_id: session_id.clone(),
-                timestamp: timestamp.clone(),
-                action_kind: "delete_on_reboot_schedule".to_string(),
-                original_path: path_str.clone(),
-                size: size_bytes,
-                mtime: None,
-                plan_id: None,
-                result: "ok".to_string(),
-                error: None,
-                restored_path: None,
-                restored_item_id: None,
-            },
-        )
-        .map_err(|e| {
-            EffectError::Uncertain(format!(
-                "Scheduled Delete-on-Reboot for '{}' but audit journal append failed: {e}",
-                path_str
-            ))
-        })
-    })?;
+    with_receipt_classified(
+        Some(data_dir),
+        "delete_on_reboot_schedule",
+        &path_str,
+        || {
+            verify_audit_writable(data_dir).map_err(EffectError::CleanAbort)?;
+            schedule_fn(path).map_err(EffectError::CleanAbort)?;
+            append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: item_id.clone(),
+                    session_id: session_id.clone(),
+                    timestamp: timestamp.clone(),
+                    action_kind: "delete_on_reboot_schedule".to_string(),
+                    original_path: path_str.clone(),
+                    size: size_bytes,
+                    mtime: None,
+                    plan_id: None,
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: None,
+                    restored_item_id: None,
+                },
+            )
+            .map_err(|e| {
+                EffectError::Uncertain(format!(
+                    "Scheduled Delete-on-Reboot for '{}' but audit journal append failed: {e}",
+                    path_str
+                ))
+            })
+        },
+    )?;
 
     let entry = ScheduledRebootDeletion {
         item_id,

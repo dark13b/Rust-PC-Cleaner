@@ -151,7 +151,8 @@ fn parse_winapp2_sections(src: &str) -> Vec<IniSection> {
         }
         if let Some((k, v)) = line.split_once('=') {
             if let Some(ref mut sec) = current {
-                sec.entries.push((k.trim().to_string(), v.trim().to_string()));
+                sec.entries
+                    .push((k.trim().to_string(), v.trim().to_string()));
             }
         }
     }
@@ -210,7 +211,9 @@ pub fn import_winapp2_ini(
                 skipped_regkeys_count += 1;
                 rejected_rules.push(RejectedWinapp2Rule {
                     section: sec.name.clone(),
-                    reason: format!("Registry key '{k}' rejected (ATLAS never cleans registry keys)"),
+                    reason: format!(
+                        "Registry key '{k}' rejected (ATLAS never cleans registry keys)"
+                    ),
                 });
             } else if kl.starts_with("excludekey") {
                 if let Some(last) = v.split('|').nth(2) {
@@ -366,13 +369,22 @@ FileKey1=%LocalAppData%\CadApp\Temp|*.dwg
         assert_eq!(report.imported_count, 1);
         assert_eq!(report.skipped_regkeys_count, 1);
         assert!(report.rejected_count >= 4);
-        assert!(report.rejected_rules.iter().any(|r| r.reason.contains("RegKey")));
-        assert!(report.rejected_rules.iter().any(|r| r.reason.contains("cookies")));
+        assert!(report
+            .rejected_rules
+            .iter()
+            .any(|r| r.reason.contains("RegKey")));
+        assert!(report
+            .rejected_rules
+            .iter()
+            .any(|r| r.reason.contains("cookies")));
         assert!(report
             .rejected_rules
             .iter()
             .any(|r| r.reason.contains("System directory")));
-        assert!(report.rejected_rules.iter().any(|r| r.reason.contains(".dwg")));
+        assert!(report
+            .rejected_rules
+            .iter()
+            .any(|r| r.reason.contains(".dwg")));
 
         let reparsed = parse_rule_pack(&report.toml_preview).expect("valid TOML output");
         assert_eq!(reparsed.rules.len(), 1);

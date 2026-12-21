@@ -1,14 +1,12 @@
 //! Phase 5 HTTP API routes (`/api/phase5/*`).
 //!
 //! All routes are mounted behind `security_middleware` (`127.0.0.1` loopback +
-//! `X-Atlas-Token`, zero CORS). Features 8–15 are wired directly to Track B modules;
-//! Track A endpoints (1–7) expose exact contract shapes with clean stubs ready for
-//! `@verifier` to swap in during merge.
+//! `X-Atlas-Token`, zero CORS), wiring all 15 Phase 5 QoL features end-to-end.
 
 use super::{validate_local_fs_path, AppState};
-use crate::action::delete_on_reboot::{
-    list_scheduled_reboot_deletions, schedule_delete_on_reboot,
-};
+use crate::action::delete_on_reboot::{list_scheduled_reboot_deletions, schedule_delete_on_reboot};
+use crate::action::duplicate_proof::verify_duplicate_group_paranoia;
+use crate::action::hardlink_dedup::{execute_hardlink_dedup, undo_hardlink_dedup};
 use crate::action::quarantine::{
     list_quarantine_entries, purge_expired_quarantine, quarantine_paths, restore_quarantine_by_id,
     DEFAULT_TTL_DAYS,
@@ -16,12 +14,22 @@ use crate::action::quarantine::{
 use crate::ai_advisor::{
     build_space_story, probe_local_ollama_status, query_local_ollama_only, LOCAL_OLLAMA_BASE,
 };
+use crate::cleaners::audio_dups::scan_similar_audio;
+use crate::cleaners::compress::game_compress::compress_or_undo_game_with_algo;
+use crate::cleaners::compress::{
+    estimate_shannon_entropy, execute_compress_with_algo, format_compress_command_with_algo,
+    format_decompress_command, preview_compress_with_algo, undo_compress, CompactAlgo,
+    DEFAULT_COMPRESS_MIN_AGE_DAYS,
+};
+use crate::cleaners::hygiene::scan_corrupt_and_bad_extensions;
 use crate::cleaners::phase5_storage::{
     audit_vss_shadow_storage, build_wsl_vhdx_workflow, execute_wsl_set_sparse,
 };
 use crate::cleaners::privacy_blueprints::{
     apply_privacy_blueprint, list_privacy_blueprints, revert_privacy_blueprint,
 };
+use crate::cleaners::sqlite_vacuum::{execute_sqlite_vacuum, scan_sqlite_vacuum_candidates};
+use crate::cleaners::winapp2_import::import_winapp2_ini;
 use crate::collectors::package_audit::{audit_installed_packages, build_winget_export_json};
 use crate::paths::safe_read_json;
 use crate::platform::context_menu::{
@@ -43,43 +51,34 @@ use std::sync::Arc;
 
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
-        // Track A (Features 1–7) contract stubs — swap in during merge
-        .route("/api/phase5/duplicates/hardlink", post(api_hardlink_stub))
+        // Track A (Features 1–7) live endpoints
+        .route("/api/phase5/duplicates/hardlink", post(api_hardlink_dedup))
         .route(
             "/api/phase5/duplicates/hardlink-undo",
-            post(api_hardlink_undo_stub),
+            post(api_hardlink_undo),
         )
         .route(
             "/api/phase5/duplicates/verify-bytes",
-            post(api_verify_bytes_stub),
+            post(api_verify_bytes),
         )
-        .route(
-            "/api/phase5/hygiene/corrupt-scan",
-            post(api_corrupt_scan_stub),
-        )
-        .route(
-            "/api/phase5/audio/similar-scan",
-            post(api_audio_similar_stub),
-        )
+        .route("/api/phase5/hygiene/corrupt-scan", post(api_corrupt_scan))
+        .route("/api/phase5/audio/similar-scan", post(api_audio_similar))
         .route(
             "/api/phase5/compress/entropy-preview",
-            post(api_compress_entropy_stub),
+            post(api_compress_entropy),
         )
-        .route(
-            "/api/phase5/compress/execute",
-            post(api_compress_execute_stub),
-        )
+        .route("/api/phase5/compress/execute", post(api_compress_execute))
         .route(
             "/api/phase5/cleaners/winapp2-import",
-            post(api_winapp2_import_stub),
+            post(api_winapp2_import),
         )
         .route(
             "/api/phase5/cleaners/sqlite-vacuum/scan",
-            get(api_sqlite_vacuum_scan_stub),
+            get(api_sqlite_vacuum_scan),
         )
         .route(
             "/api/phase5/cleaners/sqlite-vacuum/execute",
-            post(api_sqlite_vacuum_exec_stub),
+            post(api_sqlite_vacuum_exec),
         )
         // Track B (Features 8–15) live endpoints
         .route("/api/phase5/quarantine", get(api_quarantine_list))
@@ -93,7 +92,10 @@ pub(super) fn router() -> Router<Arc<AppState>> {
             post(api_quarantine_purge),
         )
         .route("/api/phase5/storage/vss-wsl", get(api_storage_vss_wsl))
-        .route("/api/phase5/storage/wsl-shrink", post(api_storage_wsl_shrink))
+        .route(
+            "/api/phase5/storage/wsl-shrink",
+            post(api_storage_wsl_shrink),
+        )
         .route("/api/phase5/sentinel/status", get(api_sentinel_status))
         .route("/api/phase5/sentinel/toggle", post(api_sentinel_toggle))
         .route(
@@ -129,8 +131,19 @@ fn unix_to_rfc3339(secs: u64) -> String {
 }
 
 // ============================================================================
-// Track A Contract Stubs (Features 1–7) — TODO(@verifier): wire to @algo modules
+// Track A Endpoints (Features 1–7)
 // ============================================================================
+
+fn default_user_roots(subdirs: &[&str]) -> Vec<PathBuf> {
+    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    subdirs
+        .iter()
+        .map(|sub| profile.join(sub))
+        .filter(|p| p.is_dir())
+        .collect()
+}
 
 #[derive(Deserialize)]
 struct HardlinkReq {
@@ -149,15 +162,42 @@ fn default_true() -> bool {
     true
 }
 
-async fn api_hardlink_stub(Json(req): Json<HardlinkReq>) -> (StatusCode, Json<Value>) {
-    if let Err(e) = validate_local_fs_path(&req.survivor_path) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
+async fn api_hardlink_dedup(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HardlinkReq>,
+) -> (StatusCode, Json<Value>) {
+    let survivor = match validate_local_fs_path(&req.survivor_path) {
+        Ok(clean) => PathBuf::from(clean),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    let mut duplicates = Vec::with_capacity(req.duplicate_paths.len());
+    for p in &req.duplicate_paths {
+        match validate_local_fs_path(p) {
+            Ok(clean) => duplicates.push(PathBuf::from(clean)),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        }
     }
-    let _ = (req.duplicate_paths, req.verify_bytes, req.dry_run, req.confirmed);
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A hardlink_dedup not yet wired" })),
-    )
+    let effective_dry_run = req.dry_run || !req.confirmed;
+    let verify_bytes = req.verify_bytes;
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        execute_hardlink_dedup(
+            &survivor,
+            &duplicates,
+            verify_bytes,
+            effective_dry_run,
+            Some(&data_dir),
+        )
+    })
+    .await
+    {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hardlink dedup task failed: {e}") })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -167,20 +207,29 @@ struct HardlinkUndoReq {
     confirmed: bool,
 }
 
-async fn api_hardlink_undo_stub(Json(req): Json<HardlinkUndoReq>) -> (StatusCode, Json<Value>) {
-    if let Err(e) = validate_local_fs_path(&req.path) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
-    }
+async fn api_hardlink_undo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HardlinkUndoReq>,
+) -> (StatusCode, Json<Value>) {
+    let path = match validate_local_fs_path(&req.path) {
+        Ok(clean) => PathBuf::from(clean),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
     if !req.confirmed {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Explicit confirmation required" })),
+            Json(json!({ "error": "Explicit confirmation (confirmed: true) required" })),
         );
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A hardlink_undo not yet wired" })),
-    )
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || undo_hardlink_dedup(&path, Some(&data_dir))).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(json!(res))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hardlink undo task failed: {e}") })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -189,65 +238,328 @@ struct PathsReq {
     paths: Vec<String>,
 }
 
-async fn api_verify_bytes_stub(Json(req): Json<PathsReq>) -> (StatusCode, Json<Value>) {
+async fn api_verify_bytes(Json(req): Json<PathsReq>) -> (StatusCode, Json<Value>) {
+    let mut valid_paths = Vec::with_capacity(req.paths.len());
     for p in &req.paths {
-        if let Err(e) = validate_local_fs_path(p) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
+        match validate_local_fs_path(p) {
+            Ok(clean) => valid_paths.push(PathBuf::from(clean)),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
         }
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A duplicate_proof paranoia not yet wired" })),
-    )
+    match tokio::task::spawn_blocking(move || verify_duplicate_group_paranoia(&valid_paths)).await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Byte verification task failed: {e}") })),
+        ),
+    }
 }
 
-async fn api_corrupt_scan_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "stub": true, "scanned_files": 0, "total_bytes": 0, "items": [] })),
-    )
+#[derive(Deserialize, Default)]
+struct ScanRootsReq {
+    #[serde(default)]
+    roots: Option<Vec<String>>,
+    min_age_days: Option<u64>,
 }
 
-async fn api_audio_similar_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "stub": true, "scanned_files": 0, "group_count": 0, "reclaimable_bytes": 0, "groups": [] })),
-    )
+async fn api_corrupt_scan(req: Option<Json<ScanRootsReq>>) -> (StatusCode, Json<Value>) {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let roots = match body.roots {
+        Some(raw) if !raw.is_empty() => {
+            let mut out = Vec::with_capacity(raw.len());
+            for p in &raw {
+                match validate_local_fs_path(p) {
+                    Ok(clean) => out.push(PathBuf::from(clean)),
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+                }
+            }
+            out
+        }
+        _ => default_user_roots(&["Downloads", "Documents", "Pictures", "Music", "Videos"]),
+    };
+    let min_age_days = body.min_age_days.unwrap_or(0);
+    match tokio::task::spawn_blocking(move || scan_corrupt_and_bad_extensions(&roots, min_age_days))
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Corrupt files scan failed: {e}") })),
+        ),
+    }
 }
 
-async fn api_compress_entropy_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "stub": true, "message": "Track A compress entropy preview not yet wired" })),
-    )
+async fn api_audio_similar(req: Option<Json<ScanRootsReq>>) -> (StatusCode, Json<Value>) {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let roots = match body.roots {
+        Some(raw) if !raw.is_empty() => {
+            let mut out = Vec::with_capacity(raw.len());
+            for p in &raw {
+                match validate_local_fs_path(p) {
+                    Ok(clean) => out.push(PathBuf::from(clean)),
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+                }
+            }
+            out
+        }
+        _ => default_user_roots(&["Music", "Downloads"]),
+    };
+    let min_age_days = body.min_age_days.unwrap_or(0);
+    match tokio::task::spawn_blocking(move || scan_similar_audio(&roots, min_age_days)).await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Similar audio scan failed: {e}") })),
+        ),
+    }
 }
 
-async fn api_compress_execute_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A compress execute not yet wired" })),
-    )
+#[derive(Deserialize)]
+struct CompressEntropyReq {
+    path: String,
+    algorithm: Option<String>,
+    min_age_days: Option<u64>,
 }
 
-async fn api_winapp2_import_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A winapp2 importer not yet wired" })),
-    )
+async fn api_compress_entropy(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressEntropyReq>,
+) -> (StatusCode, Json<Value>) {
+    let path = match validate_local_fs_path(&req.path) {
+        Ok(clean) => PathBuf::from(clean),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    let algo = match CompactAlgo::parse(req.algorithm.as_deref().unwrap_or("LZX")) {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    let min_age_days = req.min_age_days.unwrap_or(DEFAULT_COMPRESS_MIN_AGE_DAYS);
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        match preview_compress_with_algo(&path, min_age_days, Some(&data_dir), algo) {
+            Ok(pv) => {
+                let ent = pv
+                    .entropy
+                    .unwrap_or_else(|| estimate_shannon_entropy(&path));
+                json!({
+                    "path": pv.canonical_path,
+                    "algorithm": algo.as_cli_flag(),
+                    "entropy_bits_per_byte": ent.entropy_bits_per_byte,
+                    "predicted_ratio": ent.predicted_ratio,
+                    "recommended_algo": ent.recommended_algo,
+                    "compressible": ent.compressible,
+                    "sampled_bytes": ent.sampled_bytes,
+                    "logical_bytes": pv.logical_bytes,
+                    "estimated_saved_bytes": pv.estimated_saved_bytes,
+                    "command_preview": pv.command_preview,
+                    "undo_command_preview": pv.undo_command_preview,
+                })
+            }
+            Err(_) => {
+                let ent = estimate_shannon_entropy(&path);
+                let cmd = format_compress_command_with_algo(&path, algo);
+                let undo_cmd = format_decompress_command(&path);
+                let est_saved = if ent.compressible {
+                    ((ent.sampled_bytes as f64) * (1.0 - ent.predicted_ratio).max(0.0)).round()
+                        as u64
+                } else {
+                    0
+                };
+                json!({
+                    "path": path.to_string_lossy(),
+                    "algorithm": algo.as_cli_flag(),
+                    "entropy_bits_per_byte": ent.entropy_bits_per_byte,
+                    "predicted_ratio": ent.predicted_ratio,
+                    "recommended_algo": ent.recommended_algo,
+                    "compressible": ent.compressible,
+                    "sampled_bytes": ent.sampled_bytes,
+                    "logical_bytes": ent.sampled_bytes,
+                    "estimated_saved_bytes": est_saved,
+                    "command_preview": cmd,
+                    "undo_command_preview": undo_cmd,
+                })
+            }
+        }
+    })
+    .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Entropy preview task failed: {e}") })),
+        ),
+    }
 }
 
-async fn api_sqlite_vacuum_scan_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "stub": true, "total_databases": 0, "total_bytes": 0, "estimated_reclaimable_bytes": 0, "items": [] })),
-    )
+#[derive(Deserialize)]
+struct CompressExecuteReq {
+    path: String,
+    algorithm: Option<String>,
+    #[serde(default)]
+    is_game: bool,
+    #[serde(default)]
+    undo: bool,
+    #[serde(default)]
+    confirmed: bool,
 }
 
-async fn api_sqlite_vacuum_exec_stub() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "ok": false, "stub": true, "message": "Track A sqlite_vacuum execute not yet wired" })),
-    )
+async fn api_compress_execute(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompressExecuteReq>,
+) -> (StatusCode, Json<Value>) {
+    if !req.confirmed {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Explicit confirmation (confirmed: true) required" })),
+        );
+    }
+    let path = match validate_local_fs_path(&req.path) {
+        Ok(clean) => PathBuf::from(clean),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    let algo = match CompactAlgo::parse(req.algorithm.as_deref().unwrap_or("LZX")) {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    let is_game = req.is_game;
+    let undo = req.undo;
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        if is_game {
+            let res = compress_or_undo_game_with_algo(&path, undo, true, Some(&data_dir), algo)
+                .map_err(|b| b.message)?;
+            Ok(json!({
+                "ok": res.ok,
+                "algorithm": algo.as_cli_flag(),
+                "path": res.install_dir,
+                "measured_saved_bytes": res.measured_saved_bytes,
+                "measured_saved_mb": res.measured_saved_mb,
+                "command": if undo { res.undo_command_preview } else { res.command_preview },
+                "session_id": res.session_id,
+                "message": res.message,
+            }))
+        } else if undo {
+            let res = undo_compress(&path, Some(&data_dir)).map_err(|b| b.message)?;
+            Ok(json!({
+                "ok": res.ok,
+                "algorithm": algo.as_cli_flag(),
+                "path": res.path,
+                "measured_saved_bytes": res.measured_saved_bytes,
+                "measured_saved_mb": res.measured_saved_mb,
+                "command": res.command,
+                "session_id": res.session_id,
+                "message": res.message,
+            }))
+        } else {
+            let res = execute_compress_with_algo(&path, Some(&data_dir), None, algo)
+                .map_err(|b| b.message)?;
+            Ok(json!({
+                "ok": res.ok,
+                "algorithm": algo.as_cli_flag(),
+                "path": res.path,
+                "measured_saved_bytes": res.measured_saved_bytes,
+                "measured_saved_mb": res.measured_saved_mb,
+                "command": res.command,
+                "session_id": res.session_id,
+                "message": res.message,
+            }))
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Compression execution task failed: {e}") })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct Winapp2ImportReq {
+    ini_content: String,
+    pack_name: Option<String>,
+    #[serde(default = "default_true")]
+    dry_run: bool,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn api_winapp2_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<Winapp2ImportReq>,
+) -> (StatusCode, Json<Value>) {
+    let effective_dry_run = req.dry_run || !req.confirmed;
+    let pack_name = req
+        .pack_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "winapp2_imported".to_string());
+    let ini_content = req.ini_content;
+    let save_dir = if effective_dry_run {
+        None
+    } else {
+        Some(state.data_dir.clone())
+    };
+    match tokio::task::spawn_blocking(move || {
+        import_winapp2_ini(&ini_content, &pack_name, save_dir.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("winapp2 import task failed: {e}") })),
+        ),
+    }
+}
+
+async fn api_sqlite_vacuum_scan() -> (StatusCode, Json<Value>) {
+    match tokio::task::spawn_blocking(scan_sqlite_vacuum_candidates).await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("SQLite vacuum scan failed: {e}") })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SqliteVacuumExecReq {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default = "default_true")]
+    dry_run: bool,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn api_sqlite_vacuum_exec(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SqliteVacuumExecReq>,
+) -> (StatusCode, Json<Value>) {
+    let mut valid_paths = Vec::with_capacity(req.paths.len());
+    for p in &req.paths {
+        match validate_local_fs_path(p) {
+            Ok(clean) => valid_paths.push(PathBuf::from(clean)),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        }
+    }
+    let effective_dry_run = req.dry_run || !req.confirmed;
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        execute_sqlite_vacuum(&valid_paths, effective_dry_run, Some(&data_dir))
+    })
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("SQLite vacuum execution failed: {e}") })),
+        ),
+    }
 }
 
 // ============================================================================
@@ -413,7 +725,8 @@ async fn api_quarantine_purge(
         );
     }
     let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || purge_expired_quarantine(&data_dir, true, None)).await {
+    match tokio::task::spawn_blocking(move || purge_expired_quarantine(&data_dir, true, None)).await
+    {
         Ok(Ok(out)) => (
             StatusCode::OK,
             Json(json!({
@@ -520,8 +833,10 @@ async fn api_storage_wsl_shrink(Json(req): Json<WslShrinkReq>) -> (StatusCode, J
             })),
         );
     }
-    match tokio::task::spawn_blocking(move || execute_wsl_set_sparse(&req.distro, effective_confirm))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        execute_wsl_set_sparse(&req.distro, effective_confirm)
+    })
+    .await
     {
         Ok(Ok(out)) => {
             let after_bytes = std::fs::symlink_metadata(&req.path)
@@ -782,8 +1097,10 @@ async fn api_plan_export_ps1(
             for it in &plan.items {
                 if it.kind != "info" && it.blocked_reason.is_none() {
                     target_paths.push(it.target.clone());
-                    total_bytes = total_bytes
-                        .saturating_add(it.snapshot_size_bytes.unwrap_or((it.size_mb * 1_048_576.0) as u64));
+                    total_bytes = total_bytes.saturating_add(
+                        it.snapshot_size_bytes
+                            .unwrap_or((it.size_mb * 1_048_576.0) as u64),
+                    );
                 }
             }
         }
@@ -797,7 +1114,9 @@ async fn api_plan_export_ps1(
                 if let Err(reason) = crate::safety::check_deletable_with_context(&pb, &safety_ctx) {
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("Blocked protected path '{}': {}", clean, reason.message) })),
+                        Json(
+                            json!({ "error": format!("Blocked protected path '{}': {}", clean, reason.message) }),
+                        ),
                     );
                 }
                 if let Ok(m) = std::fs::symlink_metadata(&clean) {
@@ -888,7 +1207,12 @@ async fn api_reboot_delete_queue(
     }
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        schedule_delete_on_reboot(&data_dir, &PathBuf::from(&clean), true, "locked temp/cache file")
+        schedule_delete_on_reboot(
+            &data_dir,
+            &PathBuf::from(&clean),
+            true,
+            "locked temp/cache file",
+        )
     })
     .await
     {

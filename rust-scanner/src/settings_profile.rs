@@ -52,15 +52,29 @@ fn unescape_toml_str(raw: &str) -> Result<String, String> {
 pub fn format_profile_toml(settings: &AtlasSettings) -> String {
     let s = settings.clone().sanitize();
     let mut out = String::new();
-    out.push_str("# ATLAS Portable Profile (secret-free; Danger Mode & AI keys are never exported)\n");
+    out.push_str(
+        "# ATLAS Portable Profile (secret-free; Danger Mode & AI keys are never exported)\n",
+    );
     out.push_str(&format!("schema_version = {PROFILE_SCHEMA_VERSION}\n\n"));
     out.push_str("[settings]\n");
-    out.push_str(&format!("min_project_age_days = {}\n", s.min_project_age_days));
+    out.push_str(&format!(
+        "min_project_age_days = {}\n",
+        s.min_project_age_days
+    ));
     out.push_str(&format!("font_scale = {}\n", s.font_scale));
     out.push_str(&format!("reduced_motion = {}\n", s.reduced_motion));
-    out.push_str(&format!("tray_alerts_enabled = {}\n", s.tray_alerts_enabled));
-    out.push_str(&format!("tray_alert_threshold_gb = {}\n", s.tray_alert_threshold_gb));
-    out.push_str(&format!("tray_alert_interval_hours = {}\n", s.tray_alert_interval_hours));
+    out.push_str(&format!(
+        "tray_alerts_enabled = {}\n",
+        s.tray_alerts_enabled
+    ));
+    out.push_str(&format!(
+        "tray_alert_threshold_gb = {}\n",
+        s.tray_alert_threshold_gb
+    ));
+    out.push_str(&format!(
+        "tray_alert_interval_hours = {}\n",
+        s.tray_alert_interval_hours
+    ));
     out.push_str(&format!("advanced_mode = {}\n", s.advanced_mode));
     out.push_str(&format!("high_contrast = {}\n", s.high_contrast));
     if let Some(ref cp) = s.chart_palette {
@@ -116,9 +130,9 @@ pub fn parse_profile_toml(toml_str: &str, base: &AtlasSettings) -> Result<AtlasS
                 continue;
             }
             let item_raw = line.trim_end_matches(',').trim();
-            parsed_exclusions.push(unescape_toml_str(item_raw).map_err(|e| {
-                format!("Line {}: {e}", line_no + 1)
-            })?);
+            parsed_exclusions.push(
+                unescape_toml_str(item_raw).map_err(|e| format!("Line {}: {e}", line_no + 1))?,
+            );
             if parsed_exclusions.len() > MAX_EXCLUSIONS {
                 return Err(format!("Exclusions exceed max limit of {MAX_EXCLUSIONS}"));
             }
@@ -206,9 +220,7 @@ pub fn parse_profile_toml(toml_str: &str, base: &AtlasSettings) -> Result<AtlasS
                 settings.saved_cleanup_profiles = parsed;
             }
             _ => {
-                return Err(format!(
-                    "Unknown key '{key}' in section '[{section}]'"
-                ));
+                return Err(format!("Unknown key '{key}' in section '[{section}]'"));
             }
         }
     }

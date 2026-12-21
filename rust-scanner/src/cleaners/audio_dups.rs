@@ -218,7 +218,8 @@ fn parse_wav_metadata(header: &[u8], file_len: u64) -> AudioMetadata {
         file_len.saturating_sub(meta.audio_data_offset)
     };
     if byte_rate > 0 {
-        meta.duration_secs = Some((effective_data as f64 / byte_rate as f64 * 100.0).round() / 100.0);
+        meta.duration_secs =
+            Some((effective_data as f64 / byte_rate as f64 * 100.0).round() / 100.0);
     }
     meta
 }
@@ -496,7 +497,11 @@ fn normalize_tag(s: &str) -> String {
         .collect()
 }
 
-fn match_audio_pair(a: &AudioDupItem, b: &AudioDupItem, cfg: &AudioDupConfig) -> Option<(String, u8)> {
+fn match_audio_pair(
+    a: &AudioDupItem,
+    b: &AudioDupItem,
+    cfg: &AudioDupConfig,
+) -> Option<(String, u8)> {
     if let (Some(ta), Some(tb)) = (&a.title, &b.title) {
         let nta = normalize_tag(ta);
         let ntb = normalize_tag(tb);
@@ -643,8 +648,7 @@ fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, V
                 if age_days.unwrap_or(0) < cfg.min_age_days {
                     continue;
                 }
-                let energy_sig =
-                    compute_energy_signature(&p, ameta.audio_data_offset, meta.len());
+                let energy_sig = compute_energy_signature(&p, ameta.audio_data_offset, meta.len());
                 let name = entry.file_name().to_string_lossy().to_string();
                 entries.push(AudioDupItem {
                     path: p.to_string_lossy().to_string(),
@@ -671,7 +675,11 @@ fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, V
     entries.sort_by(|a, b| {
         b.lossless
             .cmp(&a.lossless)
-            .then_with(|| b.bitrate_kbps.unwrap_or(0).cmp(&a.bitrate_kbps.unwrap_or(0)))
+            .then_with(|| {
+                b.bitrate_kbps
+                    .unwrap_or(0)
+                    .cmp(&a.bitrate_kbps.unwrap_or(0))
+            })
             .then_with(|| {
                 b.sample_rate_hz
                     .unwrap_or(0)
@@ -913,7 +921,9 @@ mod tests {
 
         let both = vec![grp.items[0].path.clone(), grp.items[1].path.clone()];
         assert!(validate_audio_delete_selection(&report.groups, &both).is_err());
-        assert!(validate_audio_delete_selection(&report.groups, &[grp.items[1].path.clone()]).is_ok());
+        assert!(
+            validate_audio_delete_selection(&report.groups, &[grp.items[1].path.clone()]).is_ok()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

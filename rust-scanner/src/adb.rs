@@ -847,13 +847,17 @@ R58M123456A            device product:beyond1 model:SM_G973F device:beyond1 tran
 
     #[test]
     fn corpse_finder_matches_orphaned_packages_only() {
-        let installed = parse_pm_list_packages(
-            "package:com.whatsapp\npackage:com.spotify.music\n",
-        );
+        let installed = parse_pm_list_packages("package:com.whatsapp\npackage:com.spotify.music\n");
         let dirs = vec![
             ("/sdcard/Android/data/com.whatsapp".to_string(), 10_000_000),
-            ("/sdcard/Android/data/org.telegram.messenger".to_string(), 50_000_000),
-            ("/sdcard/Android/obb/com.unknown.game".to_string(), 120_000_000),
+            (
+                "/sdcard/Android/data/org.telegram.messenger".to_string(),
+                50_000_000,
+            ),
+            (
+                "/sdcard/Android/obb/com.unknown.game".to_string(),
+                120_000_000,
+            ),
         ];
         let corpses = detect_android_corpses(&dirs, &installed);
         assert_eq!(corpses.len(), 2);
@@ -941,7 +945,9 @@ pub fn detect_android_corpses(
             app_label,
             size_bytes: *size_bytes,
             cleanable: false,
-            reason: "Package is not installed in `pm list packages` (read-only CorpseFinder advisory).".to_string(),
+            reason:
+                "Package is not installed in `pm list packages` (read-only CorpseFinder advisory)."
+                    .to_string(),
         });
     }
     corpses.sort_by_key(|c| std::cmp::Reverse(c.size_bytes));

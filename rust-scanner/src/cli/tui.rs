@@ -177,7 +177,9 @@ impl TuiState {
         let mut out = String::with_capacity(2048);
         out.push_str("\x1b[2J\x1b[H");
         out.push_str(&format!("ATLAS TUI  |  {}\r\n", self.cwd.display()));
-        out.push_str("------------------------------------------------------------------------\r\n");
+        out.push_str(
+            "------------------------------------------------------------------------\r\n",
+        );
         let list_rows = rows.saturating_sub(4).max(5);
         let max_bytes = self
             .entries
@@ -214,7 +216,9 @@ impl TuiState {
         if self.entries.is_empty() {
             out.push_str("  (empty directory)\r\n");
         }
-        out.push_str("------------------------------------------------------------------------\r\n");
+        out.push_str(
+            "------------------------------------------------------------------------\r\n",
+        );
         out.push_str(&self.status_msg);
         out
     }
@@ -303,13 +307,13 @@ pub fn run_tui(start_dir: &Path, data_dir: &Path) -> Result<(), String> {
         }
         let ch = unsafe { ke.uChar.UnicodeChar };
         let key = match (ke.wVirtualKeyCode, char::from_u32(ch as u32)) {
-            (0x1B, _) => TuiKey::Quit,      // VK_ESCAPE
-            (0x0D, _) => TuiKey::Enter,     // VK_RETURN
-            (0x08, _) => TuiKey::Back,      // VK_BACK
-            (0x26, _) => TuiKey::Up,        // VK_UP
-            (0x28, _) => TuiKey::Down,      // VK_DOWN
-            (0x25, _) => TuiKey::Back,      // VK_LEFT
-            (0x27, _) => TuiKey::Enter,     // VK_RIGHT
+            (0x1B, _) => TuiKey::Quit,  // VK_ESCAPE
+            (0x0D, _) => TuiKey::Enter, // VK_RETURN
+            (0x08, _) => TuiKey::Back,  // VK_BACK
+            (0x26, _) => TuiKey::Up,    // VK_UP
+            (0x28, _) => TuiKey::Down,  // VK_DOWN
+            (0x25, _) => TuiKey::Back,  // VK_LEFT
+            (0x27, _) => TuiKey::Enter, // VK_RIGHT
             (_, Some('j')) | (_, Some('J')) => TuiKey::Down,
             (_, Some('k')) | (_, Some('K')) => TuiKey::Up,
             (_, Some('l')) | (_, Some('L')) => TuiKey::Enter,

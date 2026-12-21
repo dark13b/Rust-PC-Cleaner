@@ -428,6 +428,7 @@ impl DuplicateProof {
     /// Paranoia-mode live verification: runs full BLAKE3 verification and, when
     /// `verify_bytes` is `true`, performs a streaming byte-for-byte comparison
     /// across both locked handles from offset 0 before approving execution.
+    #[allow(dead_code)]
     pub(super) fn verify_live_paranoia(
         &self,
         original_target: &str,
@@ -782,7 +783,13 @@ mod tests {
         let scope = RecycleScope::new(&items);
         let proof = items[0].duplicate_proof.as_ref().unwrap();
         assert!(proof
-            .verify_live_paranoia(&items[0].target, &fixture.copy, &fixture.report, &scope, true)
+            .verify_live_paranoia(
+                &items[0].target,
+                &fixture.copy,
+                &fixture.report,
+                &scope,
+                true
+            )
             .is_ok());
 
         let diff = fixture.root.join("diff.tmp");

@@ -109,12 +109,15 @@ fn extract_drive_letter(for_volume: &str) -> String {
     "C:".to_string()
 }
 
-fn build_vss_guidance(for_volume: &str, on_volume: &str, max_raw: &str, max_pct: Option<f64>) -> (String, String) {
+fn build_vss_guidance(
+    for_volume: &str,
+    on_volume: &str,
+    max_raw: &str,
+    max_pct: Option<f64>,
+) -> (String, String) {
     let for_drv = extract_drive_letter(for_volume);
     let on_drv = extract_drive_letter(on_volume);
-    let preview = format!(
-        "vssadmin resize shadowstorage /for={for_drv} /on={on_drv} /maxsize=10%"
-    );
+    let preview = format!("vssadmin resize shadowstorage /for={for_drv} /on={on_drv} /maxsize=10%");
     let lower = max_raw.to_ascii_lowercase();
     let guidance = if lower.contains("unbounded") {
         "MaxSize is UNBOUNDED; consider capping it to 5%–10% to keep restore points without starving free space.".to_string()
@@ -174,7 +177,14 @@ pub fn parse_vss_shadow_storage(output: &str) -> Vec<VssShadowStorageEntry> {
                 .to_ascii_lowercase();
             let v = val.trim().to_string();
             if key.starts_with("for volume") {
-                flush(&mut entries, &mut for_vol, &mut on_vol, &mut used, &mut allocated, &mut max_raw);
+                flush(
+                    &mut entries,
+                    &mut for_vol,
+                    &mut on_vol,
+                    &mut used,
+                    &mut allocated,
+                    &mut max_raw,
+                );
                 for_vol = Some(v);
             } else if key.starts_with("shadow copy storage volume") {
                 on_vol = Some(v);
@@ -187,7 +197,14 @@ pub fn parse_vss_shadow_storage(output: &str) -> Vec<VssShadowStorageEntry> {
             }
         }
     }
-    flush(&mut entries, &mut for_vol, &mut on_vol, &mut used, &mut allocated, &mut max_raw);
+    flush(
+        &mut entries,
+        &mut for_vol,
+        &mut on_vol,
+        &mut used,
+        &mut allocated,
+        &mut max_raw,
+    );
     entries
 }
 
@@ -221,9 +238,11 @@ pub fn audit_vss_shadow_storage() -> VssAuditReport {
                 };
                 VssAuditReport {
                     read_only: true,
-                    requires_admin: raw_error
-                        .as_deref()
-                        .is_some_and(|m| m.to_ascii_lowercase().contains("permission") || m.to_ascii_lowercase().contains("privilege") || m.to_ascii_lowercase().contains("admin")),
+                    requires_admin: raw_error.as_deref().is_some_and(|m| {
+                        m.to_ascii_lowercase().contains("permission")
+                            || m.to_ascii_lowercase().contains("privilege")
+                            || m.to_ascii_lowercase().contains("admin")
+                    }),
                     entries,
                     raw_error,
                 }
@@ -285,18 +304,16 @@ pub fn build_wsl_vhdx_workflow(roots: Option<&[PathBuf]>) -> WslVhdxWorkflowRepo
             .strip_prefix("WSL2: ")
             .unwrap_or(&info.label)
             .to_string();
-        let guidance = build_vhdx_shrink_guidance(
-            std::path::Path::new(&info.path),
-            runtime,
-            &info.label,
-        );
+        let guidance =
+            build_vhdx_shrink_guidance(std::path::Path::new(&info.path), runtime, &info.label);
         let commands = if is_docker {
             vec![
                 "wsl --shutdown".to_string(),
                 format!("Optimize-VHD -Path \"{}\" -Mode Full", info.path),
             ]
         } else {
-            let safe_d = validate_wsl_distro_name(&distro).unwrap_or_else(|_| "<Distro>".to_string());
+            let safe_d =
+                validate_wsl_distro_name(&distro).unwrap_or_else(|_| "<Distro>".to_string());
             vec![
                 "wsl --shutdown".to_string(),
                 format!("wsl --manage {safe_d} --set-sparse true"),
@@ -323,7 +340,10 @@ pub fn build_wsl_vhdx_workflow(roots: Option<&[PathBuf]>) -> WslVhdxWorkflowRepo
 
 /// Opt-in execution of `wsl --manage <distro> --set-sparse true`.
 /// Dry-run unless `confirmed == true`. Never deletes any `.vhdx`.
-pub fn execute_wsl_set_sparse(distro: &str, confirmed: bool) -> Result<WslSparseExecOutcome, String> {
+pub fn execute_wsl_set_sparse(
+    distro: &str,
+    confirmed: bool,
+) -> Result<WslSparseExecOutcome, String> {
     let clean = validate_wsl_distro_name(distro)?;
     let cmd_preview = format!("wsl --manage {clean} --set-sparse true");
     if !confirmed {
@@ -332,7 +352,8 @@ pub fn execute_wsl_set_sparse(distro: &str, confirmed: bool) -> Result<WslSparse
             distro: clean,
             dry_run: true,
             command: cmd_preview,
-            output: "Dry-run preview only. Pass confirmed: true to enable sparse VHDX mode.".to_string(),
+            output: "Dry-run preview only. Pass confirmed: true to enable sparse VHDX mode."
+                .to_string(),
         });
     }
 
@@ -411,6 +432,9 @@ Shadow Copy Storage association
 
         let preview = execute_wsl_set_sparse("Ubuntu-22.04", false).unwrap();
         assert!(preview.dry_run);
-        assert_eq!(preview.command, "wsl --manage Ubuntu-22.04 --set-sparse true");
+        assert_eq!(
+            preview.command,
+            "wsl --manage Ubuntu-22.04 --set-sparse true"
+        );
     }
 }

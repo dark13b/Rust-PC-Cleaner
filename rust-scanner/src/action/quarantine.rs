@@ -128,7 +128,8 @@ fn load_index(data_dir: &Path) -> QuarantineIndex {
 }
 
 fn save_index(data_dir: &Path, index: &QuarantineIndex) -> Result<(), String> {
-    let val = serde_json::to_value(index).map_err(|e| format!("Serialize quarantine index: {e}"))?;
+    let val =
+        serde_json::to_value(index).map_err(|e| format!("Serialize quarantine index: {e}"))?;
     atomic_write_json(&index_path(data_dir), &val)
         .map_err(|e| format!("Write quarantine index: {e}"))
 }
@@ -277,7 +278,8 @@ pub fn quarantine_paths_with_options(
         if is_inside_quarantine_vault(raw_path) {
             skipped.push((
                 raw_path.to_string_lossy().to_string(),
-                "Refusing to recursively quarantine items already inside .atlas-quarantine".to_string(),
+                "Refusing to recursively quarantine items already inside .atlas-quarantine"
+                    .to_string(),
             ));
             continue;
         }
@@ -337,38 +339,33 @@ pub fn quarantine_paths_with_options(
         let orig_str = raw_path.to_string_lossy().to_string();
         let vault_str = vault_path.to_string_lossy().to_string();
 
-        let step = with_receipt_classified(
-            Some(data_dir),
-            "quarantine_move",
-            &orig_str,
-            || {
-                verify_audit_writable(data_dir).map_err(EffectError::CleanAbort)?;
-                atomic_move_same_volume(raw_path, &vault_path).map_err(EffectError::CleanAbort)?;
-                append_record(
-                    data_dir,
-                    &JournalRecord {
-                        item_id: item_id.clone(),
-                        session_id: session_id.clone(),
-                        timestamp: now_rfc3339(),
-                        action_kind: "quarantine_move".to_string(),
-                        original_path: orig_str.clone(),
-                        size: size_bytes,
-                        mtime: None,
-                        plan_id: plan_id.map(str::to_string),
-                        result: "ok".to_string(),
-                        error: None,
-                        restored_path: Some(vault_str.clone()),
-                        restored_item_id: None,
-                    },
-                )
-                .map_err(|e| {
-                    EffectError::Uncertain(format!(
-                        "Moved to quarantine '{}' but journal append failed: {e}",
-                        vault_str
-                    ))
-                })
-            },
-        );
+        let step = with_receipt_classified(Some(data_dir), "quarantine_move", &orig_str, || {
+            verify_audit_writable(data_dir).map_err(EffectError::CleanAbort)?;
+            atomic_move_same_volume(raw_path, &vault_path).map_err(EffectError::CleanAbort)?;
+            append_record(
+                data_dir,
+                &JournalRecord {
+                    item_id: item_id.clone(),
+                    session_id: session_id.clone(),
+                    timestamp: now_rfc3339(),
+                    action_kind: "quarantine_move".to_string(),
+                    original_path: orig_str.clone(),
+                    size: size_bytes,
+                    mtime: None,
+                    plan_id: plan_id.map(str::to_string),
+                    result: "ok".to_string(),
+                    error: None,
+                    restored_path: Some(vault_str.clone()),
+                    restored_item_id: None,
+                },
+            )
+            .map_err(|e| {
+                EffectError::Uncertain(format!(
+                    "Moved to quarantine '{}' but journal append failed: {e}",
+                    vault_str
+                ))
+            })
+        });
 
         match step {
             Ok(()) => {
@@ -514,8 +511,12 @@ pub fn restore_quarantine_item(
                 ));
             }
         }
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to recreate parent directory '{}': {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to recreate parent directory '{}': {e}",
+                parent.display()
+            )
+        })?;
     }
     let (target, renamed) = non_overwriting_restore_path(&original);
     let target_str = target.to_string_lossy().to_string();
@@ -582,7 +583,10 @@ pub fn purge_expired_quarantine(
     now_unix: Option<u64>,
 ) -> Result<QuarantinePurgeOutcome, String> {
     if !confirmed {
-        return Err("Explicit confirmation (confirmed: true) required to purge expired quarantine items".to_string());
+        return Err(
+            "Explicit confirmation (confirmed: true) required to purge expired quarantine items"
+                .to_string(),
+        );
     }
     verify_audit_writable(data_dir)?;
     let now = now_unix.unwrap_or_else(unix_now_secs);
@@ -738,8 +742,7 @@ mod tests {
         assert_eq!(active_list.active.len(), 1);
         assert_eq!(active_list.expired.len(), 0);
 
-        let expired_list =
-            list_quarantine_entries(&data_dir, Some(item.expires_at_unix + 1));
+        let expired_list = list_quarantine_entries(&data_dir, Some(item.expires_at_unix + 1));
         assert_eq!(expired_list.active.len(), 0);
         assert_eq!(expired_list.expired.len(), 1);
         // Expiry listing must never silently delete payload.

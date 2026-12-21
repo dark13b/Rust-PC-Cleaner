@@ -11,7 +11,7 @@
 //!
 //! - Every apply takes a mandatory `.reg` backup (via `startup::reg_backup::format_reg_backup`)
 //!   + prior-state JSON snapshot under `<data_dir>/privacy-backups/` and journals both apply
-//!   and 1-click Revert in `journal.jsonl`.
+//!     and 1-click Revert in `journal.jsonl`.
 
 use crate::journal::{append_record, new_item_id, new_session_id, now_rfc3339, JournalRecord};
 use crate::paths::{atomic_write_json, safe_read_json};
@@ -36,7 +36,8 @@ pub const PRIVACY_BLUEPRINTS: &[BlueprintDef] = &[
         id: "advertising_id",
         title: "Disable Windows Advertising ID",
         category: "tracking",
-        description: "Prevents apps from using your per-user advertising ID for cross-app ad tracking.",
+        description:
+            "Prevents apps from using your per-user advertising ID for cross-app ad tracking.",
         subkey: r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
         value_name: "Enabled",
         recommended_value: 0,
@@ -54,7 +55,8 @@ pub const PRIVACY_BLUEPRINTS: &[BlueprintDef] = &[
         id: "tailored_experiences",
         title: "Disable Tailored Experiences",
         category: "tracking",
-        description: "Stops Microsoft from using diagnostic data to offer personalized tips and ads.",
+        description:
+            "Stops Microsoft from using diagnostic data to offer personalized tips and ads.",
         subkey: r"Software\Microsoft\Windows\CurrentVersion\Privacy",
         value_name: "TailoredExperiencesWithDiagnosticDataEnabled",
         recommended_value: 0,
@@ -63,7 +65,8 @@ pub const PRIVACY_BLUEPRINTS: &[BlueprintDef] = &[
         id: "content_suggestions",
         title: "Disable Windows Tips & Suggestions",
         category: "suggestions",
-        description: "Turns off soft-landing tips and feature nudges in the Content Delivery Manager.",
+        description:
+            "Turns off soft-landing tips and feature nudges in the Content Delivery Manager.",
         subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
         value_name: "SoftLandingEnabled",
         recommended_value: 0,
@@ -81,7 +84,8 @@ pub const PRIVACY_BLUEPRINTS: &[BlueprintDef] = &[
         id: "recall_policy",
         title: "Disable Windows Recall AI Data Analysis",
         category: "ai_policies",
-        description: "Sets per-user policy flag DisableAIDataAnalysis=1 to opt out of Recall snapshots.",
+        description:
+            "Sets per-user policy flag DisableAIDataAnalysis=1 to opt out of Recall snapshots.",
         subkey: r"Software\Policies\Microsoft\Windows\WindowsAI",
         value_name: "DisableAIDataAnalysis",
         recommended_value: 1,
@@ -230,19 +234,34 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), String> {
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
     };
     let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut hkey: HKEY = std::ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
     if rc == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
     if rc != ERROR_SUCCESS {
-        return Err(format!("Failed to open HKCU\\{subkey} for revert (error {rc})"));
+        return Err(format!(
+            "Failed to open HKCU\\{subkey} for revert (error {rc})"
+        ));
     }
     let del_rc = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
     unsafe { RegCloseKey(hkey) };
     if del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND {
-        return Err(format!("Failed to delete value '{value_name}' (error {del_rc})"));
+        return Err(format!(
+            "Failed to delete value '{value_name}' (error {del_rc})"
+        ));
     }
     Ok(())
 }
@@ -285,8 +304,7 @@ fn write_mandatory_reg_backup(
     previous: Option<u32>,
 ) -> Result<String, String> {
     let bdir = backup_dir(data_dir);
-    fs::create_dir_all(&bdir)
-        .map_err(|e| format!("Failed to create privacy-backups dir: {e}"))?;
+    fs::create_dir_all(&bdir).map_err(|e| format!("Failed to create privacy-backups dir: {e}"))?;
     let (_, revert_content) = format_blueprint_previews(def, previous);
     let path = bdir.join(format!("{}_{}.reg", def.id, new_session_id()));
     fs::write(&path, revert_content.as_bytes())
@@ -301,7 +319,10 @@ pub fn apply_privacy_blueprint(
     confirmed: bool,
 ) -> Result<PrivacyApplyOutcome, String> {
     if !confirmed {
-        return Err("Explicit confirmation (confirmed: true) required to apply privacy blueprint".to_string());
+        return Err(
+            "Explicit confirmation (confirmed: true) required to apply privacy blueprint"
+                .to_string(),
+        );
     }
     let def = find_blueprint(id)?;
     verify_audit_writable(data_dir)?;
@@ -365,14 +386,22 @@ pub fn revert_privacy_blueprint(
     confirmed: bool,
 ) -> Result<PrivacyRevertOutcome, String> {
     if !confirmed {
-        return Err("Explicit confirmation (confirmed: true) required to revert privacy blueprint".to_string());
+        return Err(
+            "Explicit confirmation (confirmed: true) required to revert privacy blueprint"
+                .to_string(),
+        );
     }
     let def = find_blueprint(id)?;
     verify_audit_writable(data_dir)?;
 
     let state: BlueprintBackupState = safe_read_json(&backup_state_path(data_dir, def.id))
         .and_then(|v| serde_json::from_value(v).ok())
-        .ok_or_else(|| format!("No backup snapshot found for privacy blueprint '{}'", def.id))?;
+        .ok_or_else(|| {
+            format!(
+                "No backup snapshot found for privacy blueprint '{}'",
+                def.id
+            )
+        })?;
 
     #[cfg(not(target_os = "windows"))]
     {
@@ -447,7 +476,10 @@ mod tests {
         assert!(fs::read_to_string(&path)
             .unwrap()
             .contains("\"TurnOffWindowsCopilot\"=-"));
-        assert_eq!(list_privacy_blueprints(&root).len(), PRIVACY_BLUEPRINTS.len());
+        assert_eq!(
+            list_privacy_blueprints(&root).len(),
+            PRIVACY_BLUEPRINTS.len()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
