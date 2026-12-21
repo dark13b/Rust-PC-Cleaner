@@ -1,9 +1,13 @@
 mod actions;
 mod config;
 mod models;
+pub mod phase5;
 mod settings;
 mod snapshot;
 pub mod thumbnails;
+
+#[allow(unused_imports)]
+pub use phase5::*;
 
 #[allow(unused_imports)]
 pub use actions::{
