@@ -1,9 +1,10 @@
 mod approval;
 pub mod cold_archive;
 mod danger;
-mod duplicate_proof;
+pub mod duplicate_proof;
 mod executor;
 mod git_safety;
+pub mod hardlink_dedup;
 pub mod organizer_exec;
 mod plan_types;
 mod planner;
