@@ -32,7 +32,7 @@
 | ![Space Story & Local Ollama Auditor](docs/screenshots/space-story-ollama.png) | ![ATLAS Arabic RTL Dashboard](docs/screenshots/arabic-rtl.png) |
 
 <details>
-<summary><b>Explore more v1.4.0 screens</b> — Deep Hygiene Cleaners, Reversible Privacy Blueprints, Quarantine Vault &amp; Storage Explorer</summary>
+<summary><b>Explore more v0.1.4 screens</b> — Deep Hygiene Cleaners, Reversible Privacy Blueprints, Quarantine Vault &amp; Storage Explorer</summary>
 <br/>
 
 | Deep Hygiene, SQLite VACUUM, VSS/WSL2 &amp; Safe `winapp2.ini` | Reversible Privacy Blueprints (Code Preview + 1-Click Revert) |
@@ -47,9 +47,9 @@
 
 ---
 
-## ✨ What's New in v1.4.0 — Phase 5 QoL & 100% GPUI Parity
+## ✨ What's New in v0.1.4 — Phase 5 QoL & 100% GPUI Parity
 
-v1.4.0 adds **15 safe Quality-of-Life engines**, **33 hardened `/api/phase5/*` endpoints**, an anti-slop UI polish pass, and **100% visual & feature parity in the native GPUI desktop client (`desktop-gpui`)** — with **zero new external Rust or npm dependencies**.
+v0.1.4 adds **15 safe Quality-of-Life engines**, **33 hardened `/api/phase5/*` endpoints**, an anti-slop UI polish pass, and **100% visual & feature parity in the native GPUI desktop client (`desktop-gpui`)** — with **zero new external Rust or npm dependencies**.
 
 | Area | Capabilities |
 | :--- | :--- |
@@ -99,11 +99,13 @@ See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) f
 
 | Binary | Experience | Best For |
 | :--- | :--- | :--- |
-| **`atlas-gui-windows-x64.exe`** | Console-free desktop app hosting the embedded 20-view dashboard | Daily Windows desktop use (Recommended) |
+| **`atlas-gui-windows-x64.exe`** | Console-free launcher. Keep it beside `atlas-windows-x64.exe` | Daily Windows desktop use (Recommended) |
 | **`atlas-desktop-windows-x64.exe`** | Native GPU-accelerated Rust UI (`desktop-gpui`) at 100% parity (`atlas --gpui`) | Zero-browser-overhead native performance |
 | **`atlas-windows-x64.exe`** | Portable server + JSON CLI + `atlas tui` + `atlas mcp` | Power users, scripts, CI & AI agents |
 
 ### Option A: Zero-Install Release Binary (Recommended)
+
+**Updating from 1.x?** This release uses the version number `0.1.4`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
 
 1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
 2. Verify checksum, SLSA provenance, and signature in PowerShell:
@@ -144,7 +146,7 @@ atlas --bench C:\                                      # Benchmark MFT+USN vs ra
 atlas mcp                                              # Start read-only inspection & planning MCP server
 ```
 
-> **MCP Server (`atlas mcp`)**: Exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search` and resources `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state — **no MCP tool executes cleanup or restore**. See [`docs/AGENTS.md`](docs/AGENTS.md), [`docs/skills/atlas/SKILL.md`](docs/skills/atlas/SKILL.md), and [`llms.txt`](llms.txt).
+> **MCP Server (`atlas mcp`)**: ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state — **no MCP tool executes cleanup or restore**. See [`docs/AGENTS.md`](docs/AGENTS.md), [`docs/skills/atlas/SKILL.md`](docs/skills/atlas/SKILL.md), and [`llms.txt`](llms.txt).
 
 ---
 
