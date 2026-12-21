@@ -1,16 +1,17 @@
 use super::overview::render_category_bars;
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, estimate_age_days, mono_path_text, mono_text,
-    pill_badge, render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
+    bento_card, card_header, core_p5, estimate_age_days, mono_path_text, mono_text, pill_badge,
+    render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
     short_folder_name, subtle_button, tab_pill, truncate_str, BadgeTone,
 };
-use super::treemap::{render_squarified_treemap, TreemapEntry};
+use super::treemap::{render_flame_graph, render_squarified_treemap, TreemapEntry};
 use super::what_grew::render_what_grew_panel;
 use crate::app::AtlasDesktopApp;
 use crate::backend::StorageTreeNode;
 use crate::i18n::{t, t_fmt};
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
+use std::collections::HashMap;
 
 fn normalize_win_path(raw: &str) -> String {
     let s = raw.trim().replace('/', "\\");
@@ -462,25 +463,66 @@ pub(super) fn render_storage(
             );
     }
 
-    // Treemap header actions: Chart | Table + Zoom controls + Open in Explorer + Up One Level
+    // Treemap header actions: Treemap | Flame Graph | Table + Zoom controls + Open in Explorer + Up One Level
     let zoom_pct = super::treemap::clamp_treemap_zoom(app.treemap_zoom_pct);
     let current_explorer_path = app.storage_drill_path.clone();
+    let viz_mode = if app.storage_view_table {
+        2u8
+    } else {
+        core_p5().storage_viz_mode.min(1)
+    };
+    let viz_toggle = rtl_row(is_rtl)
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(px(10.0))
+        .bg(p.bg_surface_alt)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            tab_pill(
+                "st-tm-view-treemap",
+                t(lang, "common.chartView"),
+                viz_mode == 0,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                core_p5().storage_viz_mode = 0;
+                this.storage_view_table = false;
+                this.treemap_hovered_idx = None;
+                cx.notify();
+            })),
+        )
+        .child(
+            tab_pill("st-tm-view-flame", t(lang, "p5.vizFlame"), viz_mode == 1, p).on_click(
+                cx.listener(|this, _, _, cx| {
+                    core_p5().storage_viz_mode = 1;
+                    this.storage_view_table = false;
+                    this.treemap_hovered_idx = None;
+                    cx.notify();
+                }),
+            ),
+        )
+        .child(
+            tab_pill(
+                "st-tm-view-table",
+                t(lang, "common.tableView"),
+                viz_mode == 2,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                core_p5().storage_viz_mode = 2;
+                this.storage_view_table = true;
+                cx.notify();
+            })),
+        );
+
     let treemap_actions = rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
-        .child(chart_table_toggle(
-            "st-tm-view",
-            app.storage_view_table,
-            lang,
-            p,
-            |this, is_table, cx| {
-                this.storage_view_table = is_table;
-                cx.notify();
-            },
-            cx,
-        ))
-        .when(!app.storage_view_table, |el| {
+        .child(viz_toggle)
+        .when(viz_mode != 2, |el| {
             el.child(
                 rtl_row(is_rtl)
                     .items_center()
@@ -504,17 +546,19 @@ pub(super) fn render_storage(
                             this.zoom_treemap(true, cx);
                         },
                     )))
-                    .child(
-                        subtle_button(
-                            "st-drill-sel",
-                            t(lang, "storage.drillIn"),
-                            BadgeTone::Blue,
-                            p,
+                    .when(viz_mode == 0, |inner| {
+                        inner.child(
+                            subtle_button(
+                                "st-drill-sel",
+                                t(lang, "storage.drillIn"),
+                                BadgeTone::Blue,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.activate_selected_treemap_tile(cx);
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.activate_selected_treemap_tile(cx);
-                        })),
-                    ),
+                    }),
             )
         })
         .when_some(current_explorer_path, |el, dir_path| {
@@ -538,9 +582,40 @@ pub(super) fn render_storage(
             div().child(pill_badge(t(lang, "app.allDrives"), BadgeTone::Blue, p))
         });
 
-    // Main visualization: Responsive Squarified Treemap OR Accessible Table
-    let treemap_or_table = if !app.storage_view_table {
+    // Main visualization: Squarified Treemap, Disk Flame Graph, OR Accessible Table
+    let treemap_or_table = if viz_mode == 0 {
         render_squarified_treemap(app, &current_entries, p, cx)
+    } else if viz_mode == 1 {
+        let mut children_map: HashMap<String, Vec<TreemapEntry>> = HashMap::new();
+        let node_list: &[StorageTreeNode] = if let Some(last) = trail.last() {
+            &last.children
+        } else {
+            &app.snapshot.hierarchy
+        };
+        for node in node_list {
+            if !node.children.is_empty() {
+                let key = normalize_win_path(&node.path).to_ascii_lowercase();
+                let ch_entries = node
+                    .children
+                    .iter()
+                    .map(|c| TreemapEntry {
+                        name: c.name.clone(),
+                        path: normalize_win_path(&c.path),
+                        bytes: c.bytes,
+                        gb: c.gb,
+                        files: c.files,
+                        is_dir: true,
+                        has_children: !c.children.is_empty(),
+                    })
+                    .collect();
+                children_map.insert(key, ch_entries);
+            }
+        }
+        let root_label = app
+            .storage_drill_path
+            .as_deref()
+            .unwrap_or_else(|| t(lang, "app.allDrives"));
+        render_flame_graph(app, &current_entries, &children_map, root_label, p, cx)
     } else if current_entries.is_empty() {
         div()
             .py(px(20.0))

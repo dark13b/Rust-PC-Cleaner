@@ -1,6 +1,6 @@
 use super::primitives::{
-    danger_button, finite_clamp_f32, finite_clamp_f64, pill_badge, primary_button, rtl_row,
-    score_color, secondary_button, subtle_button, tab_pill, BadgeTone,
+    danger_button, finite_clamp_f32, finite_clamp_f64, ltr_isolate, pill_badge, primary_button,
+    rtl_row, score_color, secondary_button, subtle_button, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
@@ -222,7 +222,7 @@ pub fn render_sidebar(
                         .text_size(p.text_xs_px())
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.accent_text)
-                        .child(format!("{score:.0}/100")),
+                        .child(ltr_isolate(format!("{score:.0}/100"))),
                 ),
         )
         .child(
@@ -249,12 +249,12 @@ pub fn render_sidebar(
                 .justify_between()
                 .text_size(p.text_xs_px())
                 .text_color(p.text_muted)
-                .child(format!("{c_root} {c_used_pct:.0}%"))
-                .child(format!(
+                .child(ltr_isolate(format!("{c_root} {c_used_pct:.0}%")))
+                .child(ltr_isolate(format!(
                     "{}: {}",
                     t(lang, "common.safe"),
                     format_gb(app.snapshot.summary.low_risk_recoverable_gb)
-                )),
+                ))),
         );
 
     let conn_label = if app.snapshot.server_connected {
@@ -294,7 +294,7 @@ pub fn render_sidebar(
                             div()
                                 .w(px(36.0))
                                 .h(px(36.0))
-                                .rounded(px(14.0))
+                                .rounded(px(12.0))
                                 .bg(p.brand_bg)
                                 .flex()
                                 .items_center()

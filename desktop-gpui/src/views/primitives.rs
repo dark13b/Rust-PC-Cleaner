@@ -4,8 +4,98 @@ use crate::app::AtlasDesktopApp;
 use crate::backend::DriveItem;
 use crate::i18n::{t, t_fmt, Lang};
 use crate::theme::{format_gb, ThemePalette};
+use atlas_scanner::action::duplicate_proof::GroupParanoiaReport;
+use atlas_scanner::ai_advisor::{OllamaLocalAuditOutcome, OllamaLocalStatus, SpaceStory};
+use atlas_scanner::cleaners::audio_dups::AudioDupReport;
+use atlas_scanner::cleaners::compress::{CompactAlgo, EntropyEstimate};
+use atlas_scanner::cleaners::hygiene::CorruptFilesReport;
+use atlas_scanner::cleaners::phase5_storage::{VssAuditReport, WslVhdxWorkflowReport};
+use atlas_scanner::cleaners::sqlite_vacuum::SqliteVacuumScanReport;
+use atlas_scanner::cleaners::winapp2_import::Winapp2ImportReport;
 use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, Rgba, SharedString};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Shared in-process state store for Phase 5 core views (`overview`, `storage`, `duplicates`, `cleaners`).
+/// Lives in `primitives.rs` so core view polish compiles standalone without touching `app.rs`.
+#[derive(Debug, Default)]
+pub struct CorePhase5Store {
+    /// Disk Map visualization mode: `0` = Treemap, `1` = Flame Graph, `2` = Table.
+    pub storage_viz_mode: u8,
+
+    // Overview: Cached Space Story + Local Ollama Auditor
+    pub space_story_cache: Option<(String, SpaceStory)>,
+    pub ollama_expanded: bool,
+    pub ollama_status: Option<OllamaLocalStatus>,
+    pub ollama_audit: Option<OllamaLocalAuditOutcome>,
+    pub ollama_model: String,
+    pub ollama_loading: bool,
+    pub ollama_error: Option<String>,
+
+    // Duplicates: Paranoia Byte-Verify, Hardlink Dedup, Similar Audio
+    pub paranoia_verify_bytes: bool,
+    pub paranoia_results: HashMap<String, GroupParanoiaReport>,
+    pub last_hardlinked_paths: Vec<String>,
+    pub audio_dup_report: Option<AudioDupReport>,
+    pub selected_audio_paths: HashMap<String, HashSet<String>>,
+    pub audio_loading: bool,
+    pub audio_error: Option<String>,
+
+    // Cleaners: Compact Algo + Shannon Entropy + Deep Hygiene panels
+    pub compress_algo: CompactAlgo,
+    pub entropy_cache: HashMap<String, EntropyEstimate>,
+    pub corrupt_report: Option<CorruptFilesReport>,
+    pub corrupt_loading: bool,
+    pub corrupt_error: Option<String>,
+    pub sqlite_scan: Option<SqliteVacuumScanReport>,
+    pub sqlite_selected: HashSet<String>,
+    pub sqlite_loading: bool,
+    pub sqlite_error: Option<String>,
+    pub vss_wsl: Option<(VssAuditReport, WslVhdxWorkflowReport)>,
+    pub vss_loading: bool,
+    pub vss_error: Option<String>,
+    pub winapp2_report: Option<Winapp2ImportReport>,
+    pub winapp2_error: Option<String>,
+}
+
+static CORE_PHASE5_STORE: OnceLock<Mutex<CorePhase5Store>> = OnceLock::new();
+
+pub fn core_p5() -> MutexGuard<'static, CorePhase5Store> {
+    CORE_PHASE5_STORE
+        .get_or_init(|| Mutex::new(CorePhase5Store::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Toggles an audio duplicate copy while enforcing strict primary-copy protection
+/// and the keep-at-least-one invariant. Returns `true` when the selection changed.
+pub fn toggle_audio_selection(
+    store: &mut CorePhase5Store,
+    group_id: &str,
+    total_items: usize,
+    path: &str,
+    is_primary: bool,
+) -> bool {
+    if is_primary {
+        return false;
+    }
+    let set = store
+        .selected_audio_paths
+        .entry(group_id.to_string())
+        .or_default();
+    let already_selected = set.contains(path);
+    if !already_selected && set.len().saturating_add(1) >= total_items {
+        return false;
+    }
+    if already_selected {
+        set.remove(path);
+    } else {
+        set.insert(path.to_string());
+    }
+    store.selected_audio_paths.retain(|_, s| !s.is_empty());
+    true
+}
 
 /// Guards non-finite floats (`NaN`, `+-inf`) before clamping so GPUI `relative()` / `px()`
 /// layout calculations never receive `NaN`.
@@ -283,6 +373,12 @@ pub fn mono_path_text(path: impl AsRef<str>, p: ThemePalette) -> Div {
     mono_text(p).child(ltr_isolate(path))
 }
 
+/// Monospace tabular-numeric readout isolated LTR so byte counts, ratios, and percentages
+/// stay aligned and unscrambled inside Arabic RTL layouts.
+pub fn tabular_num(s: impl AsRef<str>, p: ThemePalette) -> Div {
+    mono_text(p).child(ltr_isolate(s))
+}
+
 fn badge_colors(tone: BadgeTone, p: ThemePalette) -> (Rgba, Rgba, Rgba) {
     match tone {
         BadgeTone::Blue => (p.accent_soft, p.accent_text, p.border_strong),
@@ -310,17 +406,19 @@ pub fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, p: ThemePalet
         .child(label.into())
 }
 
-/// `.bento-card` equivalent: exact `20px` radius, `BoxShadow` presets, `2px` `#FFFFFF` border in HC.
+/// `.bento-card` equivalent matching `dashboard/src/index.css`: `16px` (`1rem`) radius,
+/// flat rest surface in Light/HC (subtle shadow only in Dark), crisp hover border shift.
 pub fn bento_card(p: ThemePalette) -> Div {
     let base = div()
         .flex()
         .flex_col()
         .gap(px(14.0))
         .p(px(20.0))
-        .rounded(px(20.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.card_shadows());
+        .shadow(p.bento_shadows())
+        .hover(move |s| s.border_color(p.border_hover));
     if p.high_contrast {
         base.border_2()
     } else {
@@ -1035,10 +1133,10 @@ pub fn kpi_tile(
         .min_w(px(180.0))
         .gap(px(6.0))
         .p(px(16.0))
-        .rounded(px(20.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.card_shadows())
+        .shadow(p.bento_shadows())
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong))
         .child(
@@ -1090,10 +1188,10 @@ pub fn static_kpi_tile(
         .min_w(px(180.0))
         .gap(px(6.0))
         .p(px(16.0))
-        .rounded(px(20.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.card_shadows())
+        .shadow(p.bento_shadows())
         .child(
             rtl_row(p.is_rtl)
                 .items_center()
@@ -1349,5 +1447,59 @@ mod tests {
         assert!(wrapped.contains(path));
         // Idempotent when already wrapped
         assert_eq!(ltr_isolate(&wrapped), wrapped);
+    }
+
+    #[test]
+    fn audio_selection_enforces_primary_and_keep_at_least_one_guard() {
+        let mut store = CorePhase5Store::default();
+        assert!(!toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track.flac",
+            true
+        ));
+        assert!(toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track_1.mp3",
+            false
+        ));
+        assert!(toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track_2.mp3",
+            false
+        ));
+        // Cannot select the 3rd copy of 3
+        assert!(!toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track_3.mp3",
+            false
+        ));
+        assert_eq!(
+            store.selected_audio_paths.get("grp1").map(HashSet::len),
+            Some(2)
+        );
+        // Deselect works and removes empty group map entry
+        assert!(toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track_1.mp3",
+            false
+        ));
+        assert!(toggle_audio_selection(
+            &mut store,
+            "grp1",
+            3,
+            r"C:\Music\track_2.mp3",
+            false
+        ));
+        assert!(store.selected_audio_paths.is_empty());
     }
 }
