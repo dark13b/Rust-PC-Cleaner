@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HorizontalBarChart, IcicleChart, SquarifiedTreemap, SunburstChart } from '../components/Charts';
+import { FlameGraphChart, HorizontalBarChart, IcicleChart, SquarifiedTreemap, SunburstChart } from '../components/Charts';
 import {
   FolderTree, ChevronRight, ArrowLeft, Download, Trash2, Eye,
   Radio, FileCode2, SlidersHorizontal, HardDrive, Loader2, X,
@@ -80,7 +80,7 @@ export function DiskMapPage({
   const [trail, setTrail] = useState<any[]>(() => (defaultDriveNode ? [defaultDriveNode] : []));
   const [userNavigatedRoot, setUserNavigatedRoot] = useState(false);
   const [showFilterExport, setShowFilterExport] = useState(false);
-  const [treemapView, setTreemapView] = useState<'treemap' | 'sunburst' | 'icicle' | 'table'>('treemap');
+  const [treemapView, setTreemapView] = useState<'treemap' | 'sunburst' | 'flame' | 'icicle' | 'table'>('treemap');
   const [treemapDeltaMap, setTreemapDeltaMap] = useState<Record<string, { delta_bytes: number; percent_change?: number | null }>>({});
   const [catChartView, setCatChartView] = useState<'chart' | 'table'>('chart');
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting');
@@ -494,6 +494,7 @@ export function DiskMapPage({
               {([
                 { id: 'treemap', label: t('p3.vizTreemap') },
                 { id: 'sunburst', label: t('p3.vizSunburst') },
+                { id: 'flame', label: t('p5.vizFlame') },
                 { id: 'icicle', label: t('p3.vizIcicle') },
                 { id: 'table', label: t('a11y.viewTable') },
               ] as const).map((m) => (
@@ -609,6 +610,15 @@ export function DiskMapPage({
         ) : treemapView === 'sunburst' ? (
           <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizSunburst')}>
             <SunburstChart data={treemapData} colors={palette} onTileClick={(node: any) => { void drillIntoNode(node); }} />
+          </div>
+        ) : treemapView === 'flame' ? (
+          <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p5.vizFlame')}>
+            <FlameGraphChart
+              data={treemapData}
+              colors={palette}
+              rootLabel={activeRoot?.name || t('storage.computer')}
+              onTileClick={(node: any) => { void drillIntoNode(node); }}
+            />
           </div>
         ) : treemapView === 'icicle' ? (
           <div className="h-72 w-full" dir="ltr" role="img" aria-label={t('p3.vizIcicle')}>
