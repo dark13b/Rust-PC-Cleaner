@@ -1,47 +1,35 @@
 import React from 'react';
-import { AnimatePresence, m } from 'framer-motion';
-import { AlertCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Transition } from './Transition';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import type { ToastVariant } from '../types';
+import { useI18n } from '../i18n';
 
-export function ToastBanner({
-  message,
-  variant = 'success',
-}: {
+export function ToastBanner({ message, variant = 'success', onDismiss }: {
   message: string | null;
   variant?: ToastVariant;
+  onDismiss?: () => void;
 }) {
-  const isError = variant === 'error';
-  const isWarning = variant === 'warning';
-
-  const containerStyle = isError
-    ? 'border-rose-300 bg-rose-50/95 text-rose-900'
-    : isWarning
-    ? 'border-amber-300 bg-amber-50/95 text-amber-950'
-    : 'border-blue-200/80 bg-white/95 text-slate-800';
+  const { t } = useI18n();
+  const Icon = variant === 'error' ? AlertCircle : variant === 'warning' ? AlertTriangle : variant === 'success' ? CheckCircle2 : Info;
 
   return (
-    <AnimatePresence>
-      {message && (
-        <m.div
-          role={isError ? 'alert' : 'status'}
-          aria-live={isError ? 'assertive' : 'polite'}
+    <Transition show={!!message} duration="--toast-close">
+      {state => (
+        <div
+          key={message}
+          role={variant === 'error' ? 'alert' : 'status'}
+          aria-live={variant === 'error' ? 'assertive' : 'polite'}
           data-toast-variant={variant}
-          initial={{ opacity: 0, y: -14, scale: 0.96 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -10, scale: 0.96 }}
-          transition={{ duration: 0.16 }}
-          className={`fixed top-4 end-5 z-[60] flex items-center gap-2 rounded-2xl border backdrop-blur px-4 py-2.5 text-xs font-semibold shadow-lg ${containerStyle}`}
+          className={'t-toast atlas-toast notice ' + state + ' ' + variant}
         >
-          {isError ? (
-            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
-          ) : isWarning ? (
-            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
-          ) : (
-            <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-          )}
+          <Icon aria-hidden="true" />
           <span>{message}</span>
-        </m.div>
+          {onDismiss && <button type="button" className="grid place-items-center size-9 rounded-lg hover:bg-black/5"
+            onClick={onDismiss} aria-label={t('common.close')}>
+            <X className="size-4" aria-hidden="true" />
+          </button>}
+        </div>
       )}
-    </AnimatePresence>
+    </Transition>
   );
 }

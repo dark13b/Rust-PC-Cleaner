@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, m } from 'framer-motion';
-import { ArrowRight, Search } from 'lucide-react';
+import { Transition } from './Transition';
+import { ArrowRight, Search, X } from 'lucide-react';
+import { useModalFocusTrap } from './InteractiveModals';
 import { Lang, PageId } from '../types';
 import { SUPPORTED_LANGUAGES, getNavGroupLabel, getNavLabel, useI18n } from '../i18n';
-import { useModalFocusTrap } from './InteractiveModals';
 
 const ALL_PAGE_IDS: PageId[] = [
   'command', 'cleaners', 'storage', 'files', 'duplicates', 'forgotten', 'projects', 'git',
@@ -34,10 +34,9 @@ export function CommandPalette({
 }) {
   const { t, dir } = useI18n();
   const [q, setQ] = useState('');
-  const dialogRef = useRef<HTMLDivElement>(null);
 
-  useModalFocusTrap(open, dialogRef, onClose);
-
+  const dialog = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(open, dialog, onClose);
   useEffect(() => {
     if (!open) setQ('');
   }, [open]);
@@ -67,12 +66,6 @@ export function CommandPalette({
       group: t('spells.paletteGroupQuick'),
       run: () => onRescan('storage'),
     },
-    ...SUPPORTED_LANGUAGES.filter((l) => l.code !== lang).map((l) => ({
-      id: `lang-${l.code}`,
-      label: t('spells.paletteSwitchLang', { native: l.nativeName, english: l.englishName }),
-      group: t('spells.paletteGroupLang'),
-      run: () => onSetLang(l.code),
-    })),
     ...pageIds.map((pid) => {
       const activeLabel = getSimpleOrAdvLabel(pid);
       const enLabel = getNavLabel('en', pid);
@@ -83,74 +76,86 @@ export function CommandPalette({
         run: () => onNavigate(pid),
       };
     }),
+    ...SUPPORTED_LANGUAGES.filter((l) => l.code !== lang).map((l) => ({
+      id: `lang-${l.code}`,
+      label: t('spells.paletteSwitchLang', { native: l.nativeName, english: l.englishName }),
+      group: t('spells.paletteGroupLang'),
+      run: () => onSetLang(l.code),
+    })),
   ];
 
-  const filtered = actions.filter((a) => !q.trim() || a.label.toLowerCase().includes(q.toLowerCase()));
+  const filtered = actions.filter((a) => !q.trim() || a.label.toLowerCase().includes(q.trim().toLowerCase()));
+
+  const onResultKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[data-command]'));
+    if (!buttons.length) return;
+    e.preventDefault();
+    const index = buttons.findIndex(button => button === document.activeElement);
+    const next = index + (e.key === 'ArrowDown' ? 1 : -1);
+    if (index < 0 && next < 0) buttons[buttons.length - 1].focus();
+    else (buttons[next] ?? e.currentTarget.querySelector('input'))?.focus();
+  };
 
   return (
-    <AnimatePresence>
-      {open && (
+    <Transition show={open} duration="--modal-close-dur">
+      {state => (
         <div
+          ref={dialog}
+          onKeyDown={onResultKey}
           role="dialog"
           aria-modal="true"
           aria-label={t('app.commandPalette')}
-          className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4"
+          className={'atlas-scrim fixed inset-0 z-50 flex items-start justify-center pt-[min(10dvh,5rem)] px-4 ' + state}
         >
-          <m.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+          <div
             onClick={onClose}
             className="fixed inset-0 bg-slate-900/20 backdrop-blur-xs"
           />
-          <m.div
-            ref={dialogRef}
-            tabIndex={-1}
-            initial={{ opacity: 0, scale: 0.95, y: -14 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: -10 }}
-            transition={{ duration: 0.14 }}
-            className="relative z-10 w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+          <div
+            className={'t-modal relative z-10 w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden ' + state}
           >
             <div className="flex items-center gap-2.5 border-b border-slate-100 px-4 py-3">
               <Search className="h-4 w-4 text-blue-500 shrink-0" aria-hidden="true" />
               <input
-                autoFocus
+                aria-label={t('app.commandPalette')}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && filtered[0]) {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && q.trim() && filtered[0]) {
                     filtered[0].run();
                     onClose();
                   }
                 }}
                 placeholder={t('spells.palettePlaceholder')}
-                className="flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
+                className="flex-1 min-w-0 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
               />
-              <kbd className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">ESC</kbd>
+              <button type="button" onClick={onClose} aria-label={t('a11y.closeDialog')} className="grid place-items-center size-9 rounded-lg hover:bg-slate-100"><X className="size-4" aria-hidden="true" /></button>
             </div>
-            <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
-              {filtered.slice(0, 16).map((item) => (
+            <div className="max-h-[min(25rem,65dvh)] overflow-y-auto p-2 space-y-0.5">
+              {!filtered.length && <p role="status" className="p-4 text-sm text-slate-600">{t('app.noCommands')}</p>}
+              {filtered.map((item) => (
                 <button
                   type="button"
+                  data-command
                   key={item.id}
                   onClick={() => {
                     item.run();
                     onClose();
                   }}
-                  className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-start text-xs text-slate-700 hover:bg-blue-50 transition-colors cursor-pointer"
+                  className="w-full min-h-11 flex flex-wrap gap-x-3 items-center justify-between rounded-xl px-3 py-2 text-start text-sm text-slate-700 hover:bg-blue-50 transition-colors cursor-pointer"
                   style={{ direction: dir }}
                 >
-                  <span className="font-medium truncate">{item.label}</span>
-                  <span className="flex items-center gap-1 text-[10px] text-slate-400 shrink-0">
+                  <span className="font-medium">{item.label}</span>
+                  <span className="flex items-center gap-1 text-xs text-slate-500">
                     {item.group} <ArrowRight className="h-3 w-3 rtl:rotate-180" aria-hidden="true" />
                   </span>
                 </button>
               ))}
             </div>
-          </m.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Transition>
   );
 }

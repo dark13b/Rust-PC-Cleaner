@@ -162,7 +162,7 @@ export function compileSafePattern(
   if (mode === 'glob') {
     // Convert glob (*, ?) to safe anchored/substring regex without nested quantifiers
     const escaped = trimmed.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    const regexStr = escaped.replace(/\*+/g, '[^]*?').replace(/\?/g, '.');
+    const regexStr = escaped.replace(/\?/g, '.').replace(/\*+/g, '[^]*?');
     try {
       const re = new RegExp(regexStr, 'i');
       return { matcher: (s: string) => re.test(s.slice(0, MAX_MATCH_INPUT_LEN)), error: null };
@@ -269,7 +269,7 @@ export function PrecisionFilterBar({
   return (
     <section
       aria-label={resolvedTitle}
-      className="bento-card p-3.5 space-y-2.5 border-slate-200/90"
+      className="precision-filter bento-card p-3.5 space-y-2.5 border-slate-200/90"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
@@ -309,7 +309,7 @@ export function PrecisionFilterBar({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-xs">
+      <div className="precision-fields grid gap-2 text-xs">
         <input
           type="text"
           aria-label={t('filter.includeExtAria')}

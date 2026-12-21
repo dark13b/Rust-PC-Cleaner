@@ -104,3 +104,38 @@ export function VirtualList<T>({
     </div>
   );
 }
+
+// Narrow file rows wrap into cards of different heights. Page those records
+// progressively and keep the virtual table for uniform desktop rows.
+export function useFileTableRows(count: number) {
+  const [compact, setCompact] = useState(false);
+  const [limit, setLimit] = useState(80);
+  const [height, setHeight] = useState(76);
+  const table = useVirtualRows({ count, rowHeight: height });
+  const { containerRef } = table;
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      setCompact(node.clientWidth <= 58 * rem);
+      setHeight(Math.round(4.75 * rem));
+    });
+    observer.observe(node);
+    observer.observe(document.documentElement);
+    return () => observer.disconnect();
+  }, [containerRef]);
+  const progressive = compact || count <= 80;
+  const indices = useMemo(() => progressive
+    ? Array.from({ length: Math.min(count, limit) }, (_, index) => index)
+    : table.visibleIndices, [count, limit, progressive, table.visibleIndices]);
+  return {
+    ...table,
+    onScroll: progressive ? undefined : table.onScroll,
+    topSpacer: progressive ? 0 : table.topSpacer,
+    bottomSpacer: progressive ? 0 : table.bottomSpacer,
+    visibleIndices: indices,
+    showMore: progressive && count > limit ? () => setLimit(n => n + 80) : undefined,
+    virtual: !progressive,
+  };
+}

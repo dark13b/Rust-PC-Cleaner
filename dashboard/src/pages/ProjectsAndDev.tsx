@@ -20,7 +20,7 @@ export function ProjectObservatoryPage({ bundle, favorites, onToggleFavorite }: 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('projects.kpiProtectedFiles')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-700">{(sum.total_protected_files || 0).toLocaleString()}</div>
+          <div className="mt-1 text-2xl font-bold text-slate-900">{(sum.total_protected_files || 0).toLocaleString()}</div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('projects.kpiProtectedVol')}</div>
@@ -124,7 +124,7 @@ export function GitRepositoriesPage({ bundle, favorites, onToggleFavorite }: Com
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('git.kpiClones')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-600">{sum.duplicate_clones_count || 0}</div>
+          <div className="mt-1 text-2xl font-bold text-slate-900">{sum.duplicate_clones_count || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('git.kpiStorage')}</div>

@@ -3,6 +3,8 @@ import {
   ChevronRight, ChevronDown, Trash2, RefreshCw, Eye, EyeOff, FolderOpen,
   ArrowUpDown, CheckSquare, Wand2, SlidersHorizontal,
 } from 'lucide-react';
+import { usePathVerification } from '../components/usePathVerification';
+import { ViewTabs } from '../components/ViewTabs';
 import { apiFetch } from '../api';
 import { CommonProps, DuplicateFolderGroup, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
@@ -42,8 +44,7 @@ export function DuplicatesPage({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [requestedCopies, setSelectedCopies] = useState<Record<string, boolean>>({});
   const [preferredKeepers, setPreferredKeepers] = useState<Record<string, string>>({});
-  const [liveExists, setLiveExists] = useState<Record<string, boolean>>({});
-  const [verifying, setVerifying] = useState(false);
+  const { liveExists, verifying, verify, message, failed } = usePathVerification(dups.verified_groups);
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
@@ -63,7 +64,10 @@ export function DuplicatesPage({
     setSelectedCopies({});
     setPreferredKeepers({});
     setActiveSmartRule(null);
-    setLiveExists({});
+    setExpanded({});
+    setFolderPick('');
+    setVisibleLimit(80);
+    setComparePaths(null);
   }, [dups.generated_at, dups.verified_groups]);
 
   const dupFolderGroups: DuplicateFolderGroup[] = dups.duplicate_folders || [];
@@ -208,6 +212,9 @@ export function DuplicatesPage({
 
   const selectedCopiesSet = useMemo(() => new Set(selectedList), [selectedList]);
 
+  const verifyAllVisible = () => verify(displayedGroups.flatMap((group: any) =>
+    (group.files || []).map((file: DuplicateFileEntry) => file.path)));
+
   const runParanoiaVerify = async (group: any) => {
     const paths = (group.files || []).map((f: any) => String(f.path || '')).filter(Boolean);
     if (paths.length < 2) return;
@@ -317,25 +324,6 @@ export function DuplicatesPage({
     }
   };
 
-  const verifyAllVisible = async () => {
-    setVerifying(true);
-    try {
-      const paths: string[] = [];
-      visibleGroups.slice(0, 40).forEach((g: any) => {
-        (g.files || []).forEach((f: any) => paths.push(f.path));
-      });
-      const r = await apiFetch('/api/verify-paths', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths: paths.slice(0, 200) }),
-      });
-      const d = await r.json();
-      setLiveExists(d.exists || {});
-    } finally {
-      setVerifying(false);
-    }
-  };
-
   const ignoredCount = (dups.verified_groups || []).length - visibleGroups.length;
 
   return (
@@ -379,61 +367,12 @@ export function DuplicatesPage({
       </div>
 
       {/* #25 Tabs: Duplicate Files vs Duplicate Folders */}
-      <div role="tablist" aria-label={t('duplicates.viewModeAria')} className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'files'}
-          onClick={() => setActiveTab('files')}
-          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
-            activeTab === 'files'
-              ? 'bg-blue-600 text-white'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          {t('duplicates.tabFiles', { count: visibleGroups.length })}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'folders'}
-          onClick={() => setActiveTab('folders')}
-          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
-            activeTab === 'folders'
-              ? 'bg-blue-600 text-white'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          {t('duplicates.tabFolders', { count: dupFolderGroups.length })}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'near'}
-          onClick={() => setActiveTab('near')}
-          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
-            activeTab === 'near'
-              ? 'bg-blue-600 text-white'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          {t('p3.nearDupTab')}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'audio'}
-          onClick={() => setActiveTab('audio')}
-          className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer ${
-            activeTab === 'audio'
-              ? 'bg-blue-600 text-white'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          {t('p5.audioTab')}
-        </button>
-      </div>
-
+      <ViewTabs label={t('duplicates.viewModeAria')} value={activeTab} onChange={setActiveTab} items={[
+        { id: 'files', label: t('duplicates.tabFiles', { count: visibleGroups.length }) },
+        { id: 'folders', label: t('duplicates.tabFolders', { count: dupFolderGroups.length }) },
+        { id: 'near', label: t('p3.nearDupTab') },
+        { id: 'audio', label: t('p5.audioTab') },
+      ]}>
       {activeTab === 'audio' ? (
         <SimilarAudioTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
       ) : activeTab === 'near' ? (
@@ -571,7 +510,7 @@ export function DuplicatesPage({
                 <button
                   type="button"
                   onClick={verifyAllVisible}
-                  disabled={verifying}
+                  disabled={verifying || !displayedGroups.length}
                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLiveDisk')}
@@ -622,6 +561,7 @@ export function DuplicatesPage({
               )}
             </div>
 
+            {message && <p className={failed ? "notice warning" : "text-sm text-slate-600"} role={failed ? "alert" : "status"}>{message}</p>}
             {/* Select all duplicates inside folder X */}
             {duplicateFolders.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
@@ -673,12 +613,12 @@ export function DuplicatesPage({
               const imagePaths = (g.files || []).map((f: any) => String(f.path || '')).filter((p: string) => IMAGE_EXT_RE.test(p));
               return (
                 <div key={g.hash_sha256} className="bento-card overflow-hidden">
-                  <div className="flex items-center justify-between gap-2 p-4 hover:bg-slate-50/70">
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-4 hover:bg-slate-50/70">
                     <button
                       type="button"
                       aria-expanded={isOpen}
                       onClick={() => setExpanded({ ...expanded, [g.hash_sha256]: !isOpen })}
-                      className="flex-1 flex items-center justify-between gap-3 text-start cursor-pointer min-w-0"
+                      className="flex-1 basis-80 flex flex-wrap items-center justify-between gap-3 text-start cursor-pointer min-w-0"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         {isOpen ? (
@@ -691,7 +631,7 @@ export function DuplicatesPage({
                             <span dir="ltr">{g.files?.[0]?.name || t('duplicates.groupFallback')}</span>{' '}
                             <span className="font-normal text-slate-500">{t('duplicates.identicalCopies', { count: g.copies })}</span>
                           </div>
-                          <div className="text-[11px] text-slate-600 mt-0.5">
+                          <div className="text-[11px] text-slate-600 break-all mt-0.5">
                             <span dir="ltr">BLAKE3: <span className="font-mono">{g.hash_sha256}…</span></span> · {t('duplicates.retainReason')} {g.reason}
                           </div>
                         </div>
@@ -743,9 +683,9 @@ export function DuplicatesPage({
                             key={f.path}
                             data-atlas-row=""
                             tabIndex={0}
-                            className={`flex items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${gone ? 'opacity-45 line-through' : ''}`}
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${gone ? 'opacity-45 line-through' : ''}`}
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex flex-1 basis-64 items-center gap-2.5 min-w-0">
                               {selectable.has(f.path) && (
                                 <input
                                   type="checkbox"
@@ -777,7 +717,7 @@ export function DuplicatesPage({
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => openLocalFolder(f.path)}
+                                onClick={async () => { if (!await openLocalFolder(f.path)) onToast?.(t('app.openFailed'), 'error'); }}
                                 title={t('common.openFolderShort')}
                                 aria-label={`${t('common.openFolderShort')}: ${f.name || f.path}`}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
@@ -833,6 +773,7 @@ export function DuplicatesPage({
           })()}
         </>
       )}
+      </ViewTabs>
       <PhotoCompareModal
         paths={comparePaths}
         onClose={() => setComparePaths(null)}

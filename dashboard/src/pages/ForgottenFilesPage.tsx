@@ -9,7 +9,7 @@ import {
 } from '../components/UiPrimitives';
 import { SupersededInstallersCard } from '../components/Phase3ScanPanels';
 import { ColdArchivePanel } from '../components/Phase3ActionPanels';
-import { useVirtualRows } from '../components/VirtualList';
+import { useFileTableRows } from '../components/VirtualList';
 
 export function ForgottenFilesPage({
   bundle,
@@ -32,7 +32,7 @@ export function ForgottenFilesPage({
   }));
 
   const forgottenFiles = fg.large_forgotten_files || [];
-  const v = useVirtualRows({ count: forgottenFiles.length, rowHeight: 54 });
+  const v = useFileTableRows(forgottenFiles.length);
   return (
     <div className="space-y-5">
       <FreshnessBar timestamp={fg.generated_at} note={t('forgotten.freshnessNote')} />
@@ -78,8 +78,8 @@ export function ForgottenFilesPage({
       </BentoCard>
 
       <BentoCard title={t('forgotten.inactiveTitle')} subtitle={t('forgotten.inactiveSub')}>
-        <div ref={v.containerRef} onScroll={v.onScroll} className="overflow-x-auto max-h-[600px] overflow-y-auto">
-          <table aria-rowcount={forgottenFiles.length} className="w-full text-start text-xs">
+        <div ref={v.containerRef} onScroll={v.onScroll} className={v.virtual ? "file-rows virtual-files max-h-[600px] overflow-auto" : "file-rows"}>
+          <table aria-rowcount={forgottenFiles.length} className="w-full text-start text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pe-3">{t('common.file')}</th>
@@ -100,7 +100,9 @@ export function ForgottenFilesPage({
                   data-atlas-row=""
                   tabIndex={0}
                   aria-label={`${t('common.liveInspect')}: ${f.name}`}
-                  onClick={() => onInspectPath(f.path)}
+                  onClick={e => {
+                    if (!(e.target as Element).closest('button, a, input')) onInspectPath(f.path);
+                  }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -111,8 +113,10 @@ export function ForgottenFilesPage({
                   className="hover:bg-blue-50/40 focus-visible:bg-blue-50/50 cursor-pointer transition-colors"
                 >
                   <td className="py-2.5 pe-3 max-w-md">
-                    <div className="font-medium text-slate-900 truncate" dir="ltr">{f.name}</div>
-                    <div className="font-mono text-[10px] text-slate-400 truncate" dir="ltr">{f.path}</div>
+                    <button type="button" className="file-name" onClick={() => onInspectPath(f.path)} title={f.path}>
+                      <bdi dir="ltr" className="font-semibold">{f.name}</bdi>
+                      <span className="font-mono text-xs text-slate-500" dir="ltr">{f.path}</span>
+                    </button>
                   </td>
                   <td className="py-2.5 pe-3 text-slate-600">{t('common.days', { days: f.age_days })}</td>
                   <td className="py-2.5 pe-3 font-mono font-semibold" dir="ltr">
@@ -121,8 +125,8 @@ export function ForgottenFilesPage({
                   <td className="py-2.5 pe-3">
                     <Badge tone={severityTone(f.classification)}>{f.classification}</Badge>
                   </td>
-                  <td className="py-2.5 text-end" onClick={(e) => e.stopPropagation()}>
-                    <div className="inline-flex items-center gap-1">
+                  <td className="py-2.5 text-end">
+                    <div className="inline-flex flex-wrap items-center gap-1">
                       {!String(f.classification).includes('Protected') && (
                         <button
                           type="button"
@@ -143,6 +147,8 @@ export function ForgottenFilesPage({
               {v.bottomSpacer > 0 && <tr aria-hidden="true"><td colSpan={5} style={{ height: v.bottomSpacer, padding: 0 }} /></tr>}
             </tbody>
           </table>
+          {!(fg.large_forgotten_files || []).length && <p role="status" className="py-6 text-center text-sm text-slate-600">{t('common.noData')}</p>}
+          {v.showMore && <button type="button" className="show-more" onClick={v.showMore}>{t('globalFiles.more')}</button>}
         </div>
       </BentoCard>
 

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LazyMotion, domAnimation, m, AnimatePresence, MotionConfig } from 'framer-motion';
+import { Transition } from './components/Transition';
 import {
   LayoutDashboard, HardDrive, FileSearch, Copy, Clock, Briefcase, GitBranch,
   FolderGit2, Sparkles, AppWindow, Cpu, Activity, Gauge, Shield, Trash2,
@@ -21,7 +21,7 @@ import {
   ThemeMode, ToastVariant,
 } from './types';
 import { I18nProvider, PAGE_GROUPS, type Lang, getNavLabel, isValidLang, useI18n } from './i18n';
-import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
+import { InspectorDrawer, RecycleConfirmModal, useModalFocusTrap } from './components/InteractiveModals';
 import { SectionPromptBar } from './components/SectionPromptBar';
 
 const QuickCleanPage = lazy(() => import('./pages/QuickCleanPage').then((mod) => ({ default: mod.QuickCleanPage })));
@@ -222,7 +222,7 @@ function getSystemPrefersDark(): boolean {
 
 function PageSkeleton() {
   return (
-    <div role="status" aria-label="Loading section" className="space-y-4 animate-pulse">
+    <div role="status" aria-label="Loading section" className="atlas-skeleton space-y-4">
       <div className="h-10 rounded-xl bg-slate-200/70 w-full" />
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="h-36 rounded-2xl bg-slate-200/60" />
@@ -245,6 +245,8 @@ function AtlasShell() {
   );
   const [bundle, setBundle] = useState<AtlasBundle | null>(null);
   const [loading, setLoading] = useState(true);
+  const [prefs, setPrefs] = useState<'loading' | 'ready' | 'failed' | 'saving'>('loading');
+  const [incomplete, setIncomplete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [authHintElevated, setAuthHintElevated] = useState(initialDeepLink.authHintElevated);
@@ -271,9 +273,32 @@ function AtlasShell() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
 
   const isAdvanced = !!settings.advanced_mode;
+  const [initialDrive, setInitialDrive] = useState<string>();
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanPending, setScanPending] = useState(false);
+  const navRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const screen = useRef<HTMLDivElement>(null);
   const resolvedDark =
     !settings.high_contrast &&
     (settings.theme_mode === 'dark' || (settings.theme_mode !== 'light' && systemDark));
+
+  useModalFocusTrap(mobileNav, navRef, () => setMobileNav(false));
+
+  useEffect(() => {
+    if (!mobileNav) return;
+    const desktop = window.matchMedia('(min-width: 64rem)');
+    const closeOnDesktop = () => { if (desktop.matches) setMobileNav(false); };
+    desktop.addEventListener('change', closeOnDesktop);
+    return () => desktop.removeEventListener('change', closeOnDesktop);
+  }, [mobileNav]);
+
+  useEffect(() => {
+    const overlay = !!(paletteOpen || shortcutModalOpen || inspectPath || recycleRequest);
+    if (screen.current) screen.current.inert = mobileNav || overlay;
+    if (navRef.current) navRef.current.inert = overlay;
+  }, [mobileNav, paletteOpen, shortcutModalOpen, inspectPath, recycleRequest]);
 
   const announceLive = useCallback((msg: string) => {
     setLiveAnnouncement('');
@@ -283,35 +308,21 @@ function AtlasShell() {
 
   const showToast = useCallback((msg: string, variant: ToastVariant = 'success') => {
     setToast({ message: msg, variant });
-    announceLive(msg);
-    setTimeout(() => setToast((cur) => (cur?.message === msg ? null : cur)), 3200);
-  }, [announceLive]);
+  }, []);
 
-  const handleFocusStoragePath = useCallback((targetPath: string) => {
-    setStorageFocusPath(targetPath);
+  const navigate = useCallback((next: PageId, drive?: string, focusPath?: string) => {
+    if (next !== page || drive !== initialDrive || focusPath) {
+      window.history.pushState({ atlasPage: next, drive, focusPath }, '');
+    }
+    setInitialDrive(drive);
+    setStorageFocusPath(focusPath ?? null);
     setStorageInitialView(null);
-    setPage('storage');
-  }, []);
+    setPage(next);
+    setSearch('');
+    setMobileNav(false);
+  }, [page, initialDrive]);
 
-  // Listen to hashchange/popstate for dynamic deep-links
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onUrlChange = () => {
-      const parsed = parseDeepLink(window.location.search, window.location.hash);
-      if (parsed.page !== 'command' || window.location.hash || window.location.search) {
-        setPage(parsed.page);
-      }
-      if (parsed.focusPath !== null) setStorageFocusPath(parsed.focusPath);
-      if (parsed.view !== null) setStorageInitialView(parsed.view);
-      if (parsed.authHintElevated) setAuthHintElevated(true);
-    };
-    window.addEventListener('hashchange', onUrlChange);
-    window.addEventListener('popstate', onUrlChange);
-    return () => {
-      window.removeEventListener('hashchange', onUrlChange);
-      window.removeEventListener('popstate', onUrlChange);
-    };
-  }, []);
+  const handleFocusStoragePath = useCallback((target: string) => navigate('storage', undefined, target), [navigate]);
 
   // Track live OS prefers-color-scheme: dark
   useEffect(() => {
@@ -323,17 +334,94 @@ function AtlasShell() {
     return () => mq.removeEventListener?.('change', handler);
   }, []);
 
+  useEffect(() => {
+    const restore = () => {
+      const parsed = parseDeepLink(window.location.search, window.location.hash);
+      const state = window.history.state;
+      const next = state?.atlasPage ?? parsed.page;
+      if (!NAV_ITEMS.some(item => item.id === next)) return;
+      setPage(isAdvanced || SIMPLE_PAGES.has(next) ? next : 'command');
+      setInitialDrive(state?.drive);
+      setStorageFocusPath(state?.atlasPage ? state.focusPath ?? null : parsed.focusPath);
+      setStorageInitialView(state?.atlasPage ? null : parsed.view);
+      setAuthHintElevated(parsed.authHintElevated);
+      setSearch('');
+      setMobileNav(false);
+    };
+    window.addEventListener('popstate', restore);
+    window.addEventListener('hashchange', restore);
+    return () => {
+      window.removeEventListener('popstate', restore);
+      window.removeEventListener('hashchange', restore);
+    };
+  }, [isAdvanced]);
+
+  const lastView = useRef({ page, isAdvanced });
+  useEffect(() => {
+    if (lastView.current.page === page && lastView.current.isAdvanced === isAdvanced) return;
+    lastView.current = { page, isAdvanced };
+    setSearch('');
+    if (!mobileNav) {
+      document.scrollingElement?.scrollTo?.({ top: 0, behavior: 'instant' });
+      document.getElementById('main-content')?.focus({ preventScroll: true });
+    }
+  }, [page, isAdvanced, mobileNav]);
+
+  useEffect(() => {
+    if (!search) return;
+    const dismiss = (event: Event) => {
+      if (!searchRef.current?.contains(event.target as Node)) setSearch('');
+    };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+    };
+  }, [!!search]);
+
+  const onSearchKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setSearch('');
+      searchInput.current?.focus();
+      return;
+    }
+    const targets = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    if (!targets.length) return;
+    if (event.key === 'Enter' && event.target === searchInput.current) {
+      event.preventDefault();
+      event.currentTarget.querySelector<HTMLButtonElement>('[data-search-result]')?.click();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const index = targets.indexOf(document.activeElement as HTMLButtonElement);
+      const next = index + (event.key === 'ArrowDown' ? 1 : -1);
+      if (index < 0 && next < 0) targets[targets.length - 1].focus();
+      else (targets[next] ?? searchInput.current)?.focus();
+    }
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), toast.variant === 'error' ? 8000 : 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
   const loadSettings = async () => {
+    setPrefs('loading');
     const localPrefs = loadLocalA11yPrefs();
     const cachedAdv = readInitialAdvancedMode();
     try {
       const res = await apiFetch('/api/settings');
       if (res.status === 401) {
         setAuthRequired(true);
+        setPrefs('failed');
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      const data = await res.json();
+      if (res.ok && data && typeof data === 'object' && !Array.isArray(data)) {
+        setPrefs('ready');
         const adv = typeof data.advanced_mode === 'boolean' ? data.advanced_mode : cachedAdv;
         const resolvedHighContrast =
           typeof data.high_contrast === 'boolean' ? data.high_contrast : localPrefs.high_contrast;
@@ -365,19 +453,23 @@ function AtlasShell() {
         setSettingsLoaded(true);
         return;
       }
-      showToast(data.error || t('app.settingsLoadError'), 'error');
+      showToast(data?.error || t('app.settingsLoadError'), 'error');
     } catch (err) {
       if (isAtlasAuthError(err)) {
         setAuthRequired(true);
+        setPrefs('failed');
         return;
       }
       // keep defaults + local prefs if unavailable
     }
+    setPrefs('failed');
     setSettings((prev) => ({ ...prev, ...localPrefs, advanced_mode: cachedAdv }));
     setSettingsLoaded(true);
   };
 
   const saveSettings = async (next: AtlasSettings) => {
+    if (prefs !== 'ready') return false;
+    setPrefs('saving');
     const nextAdv = !!next.advanced_mode;
     const normalized: AtlasSettings = { ...next, advanced_mode: nextAdv };
     try {
@@ -388,10 +480,10 @@ function AtlasShell() {
       });
       if (res.status === 401) {
         setAuthRequired(true);
-        return;
+        return false;
       }
-      const saved = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(saved.error || t('app.settingsSaveError'));
+      const saved = await res.json();
+      if (!res.ok || !saved || typeof saved !== 'object' || Array.isArray(saved) || saved.error) throw new Error(saved?.error || t('app.prefsSaveError'));
       setSettings({
         ...DEFAULT_ATLAS_SETTINGS,
         ...saved,
@@ -419,12 +511,13 @@ function AtlasShell() {
         // ignore storage errors
       }
       showToast(t('settings.savedToast'), 'success');
-    } catch (err) {
-      if (isAtlasAuthError(err)) {
-        setAuthRequired(true);
-        return;
-      }
-      showToast(err instanceof Error ? err.message : t('app.settingsSaveError'), 'error');
+      return true;
+    } catch (error) {
+      if (isAtlasAuthError(error)) setAuthRequired(true);
+      else showToast(error instanceof Error ? error.message : t('app.prefsSaveError'), 'error');
+      return false;
+    } finally {
+      setPrefs('ready');
     }
   };
 
@@ -490,47 +583,27 @@ function AtlasShell() {
     }
   }, [settingsLoaded, isAdvanced, page]);
 
-  const ignoreDuplicate = async (hash: string) => {
+  const updateDuplicateRule = async (hash: string, ignore: boolean) => {
+    if (prefs !== 'ready') return;
+    setPrefs('saving');
     try {
-      const res = await apiFetch('/api/duplicates/ignore', {
+      const res = await apiFetch(ignore ? '/api/duplicates/ignore' : '/api/duplicates/unignore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hash_sha256: hash }),
       });
-      if (res.ok) {
-        const saved = await res.json();
-        setSettings((prev) => ({
-          ...DEFAULT_ATLAS_SETTINGS,
-          ...saved,
-          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : prev.advanced_mode,
-        }));
-        showToast(t('duplicates.ignoredToast'));
-      }
+      const saved = await res.json();
+      if (!res.ok || !saved || saved.error) throw new Error();
+      setSettings(prev => ({ ...prev, ...saved }));
+      showToast(t(ignore ? 'duplicates.ignoredToast' : 'settings.savedToast'), 'success');
     } catch {
-      // ignore
+      showToast(t('app.prefsSaveError'), 'error');
+    } finally {
+      setPrefs('ready');
     }
   };
-
-  const unignoreDuplicate = async (hash: string) => {
-    try {
-      const res = await apiFetch('/api/duplicates/unignore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hash_sha256: hash }),
-      });
-      if (res.ok) {
-        const saved = await res.json();
-        setSettings((prev) => ({
-          ...DEFAULT_ATLAS_SETTINGS,
-          ...saved,
-          advanced_mode: typeof saved.advanced_mode === 'boolean' ? saved.advanced_mode : prev.advanced_mode,
-        }));
-        showToast(t('settings.savedToast'));
-      }
-    } catch {
-      // ignore
-    }
-  };
+  const ignoreDuplicate = (hash: string) => updateDuplicateRule(hash, true);
+  const unignoreDuplicate = (hash: string) => updateDuplicateRule(hash, false);
 
   // Apply HiDPI font scale (90%–150%), reduced-motion, Dark Mode, and WCAG AAA high-contrast theme
   useEffect(() => {
@@ -558,15 +631,18 @@ function AtlasShell() {
     };
 
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (!inspectPath && !recycleRequest && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        if (!paletteOpen && !mobileNav && document.querySelector('[aria-modal="true"]:not([inert] *)')) return;
+        setMobileNav(false);
         setPaletteOpen((v) => !v);
         return;
       }
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
 
-      const otherModalOpen = paletteOpen || !!inspectPath || !!recycleRequest;
+      const otherModalOpen = mobileNav || paletteOpen || !!inspectPath || !!recycleRequest ||
+        (!shortcutModalOpen && !!document.querySelector('[aria-modal="true"]:not([inert] *)'));
       if (e.key === '?') {
         if (!otherModalOpen) {
           e.preventDefault();
@@ -615,7 +691,7 @@ function AtlasShell() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [paletteOpen, inspectPath, recycleRequest, shortcutModalOpen]);
+  }, [mobileNav, paletteOpen, inspectPath, recycleRequest, shortcutModalOpen]);
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -684,6 +760,7 @@ function AtlasShell() {
 
   // Lazily fetch only the datasets needed for the active page when booted via /api/overview
   useEffect(() => {
+    setIncomplete(false);
     if (loading || authRequired || bundleModeRef.current !== 'overview') return;
     const needed = getRequiredDatasets(page, isAdvanced).filter((d) => !loadedDatasetsRef.current.has(d));
     if (needed.length === 0) return;
@@ -699,7 +776,7 @@ function AtlasShell() {
           if (isAtlasAuthError(err)) {
             authFailed = true;
           }
-          return [name, null] as const;
+          return [name, undefined] as const;
         }
       })
     ).then((entries) => {
@@ -708,9 +785,10 @@ function AtlasShell() {
         setAuthRequired(true);
         return;
       }
+      setIncomplete(entries.some(([, data]) => data === undefined));
       const patch: Partial<AtlasBundle> = {};
       for (const [name, data] of entries) {
-        if (data !== null) {
+        if (data != null) {
           patch[name] = data;
           loadedDatasetsRef.current.add(name);
         }
@@ -727,15 +805,21 @@ function AtlasShell() {
 
   useEffect(() => {
     if (!scanStatus.running || authRequired) return;
-    const id = setInterval(async () => {
+    let active = true;
+    let timer: number;
+    const poll = async () => {
       try {
         const r = await apiFetch('/api/rescan/status');
+        if (!active) return;
         if (r.status === 401) {
           setAuthRequired(true);
           return;
         }
-        if (!r.ok) return;
+        if (!r.ok) throw new Error();
         const st = await r.json();
+        if (!active) return;
+        if (typeof st?.running !== 'boolean') throw new Error();
+        setScanError(null);
         setScanStatus(st);
         if (!st.running) {
           setCancellingScan(false);
@@ -743,27 +827,37 @@ function AtlasShell() {
             showToast(t('app.scanCancelled'), 'warning');
             announceLive(t('a11y.scanCancelledAnnouncement'));
           } else if (typeof st.last_exit_code === 'number' && st.last_exit_code !== 0) {
+            setScanError(st.last_error || t('app.scanFailed', { code: st.last_exit_code }));
             showToast(
               st.last_error || t('app.scanFailed', { code: st.last_exit_code }),
               'error'
             );
             announceLive(t('a11y.scanFailedAnnouncement', { code: st.last_exit_code }));
           } else {
+            showToast(t('app.scanDone'), 'success');
             announceLive(t('a11y.scanFinishedAnnouncement'));
           }
           refreshAllData();
+          return;
         }
       } catch (err) {
+        if (!active) return;
         if (isAtlasAuthError(err)) {
           setAuthRequired(true);
+          return;
         }
-        // ignore transient poll failure
+        setScanError(t('app.scanDisconnected'));
       }
-    }, 2000);
-    return () => clearInterval(id);
+      if (active) timer = window.setTimeout(poll, 2000);
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => { active = false; window.clearTimeout(timer); };
   }, [scanStatus.running, authRequired, refreshAllData, showToast, announceLive, t]);
 
   const triggerRescan = async (cat: string) => {
+    if (scanPending || scanStatus.running) return;
+    setScanPending(true);
+    setScanError(null);
     try {
       const r = await apiFetch(`/api/rescan/${cat}`, { method: 'POST' });
       if (r.status === 401) {
@@ -786,6 +880,8 @@ function AtlasShell() {
         return;
       }
       showToast(t('app.rescanError'), 'error');
+    } finally {
+      setScanPending(false);
     }
   };
 
@@ -866,7 +962,7 @@ function AtlasShell() {
       bundle,
       favorites,
       onToggleFavorite: toggleFavorite,
-      onNavigate: setPage,
+      onNavigate: navigate,
       onInspectPath: setInspectPath,
       onRequestRecycle: requestRecycle,
       lang,
@@ -893,7 +989,7 @@ function AtlasShell() {
             <>
               <UndoLastCleanupBar
                 refreshKey={dataVersion}
-                onNavigateHistory={() => setPage('undo')}
+                onNavigateHistory={() => navigate('undo')}
                 onRestored={refreshAllData}
                 onToast={showToast}
               />
@@ -901,7 +997,7 @@ function AtlasShell() {
             </>
           );
         case 'storage':
-          return <DiskMapPage {...props} />;
+          return <DiskMapPage initialDrive={initialDrive} {...props} />;
         case 'duplicates':
           return <DuplicatesPage {...props} />;
         case 'undo':
@@ -918,7 +1014,7 @@ function AtlasShell() {
             <>
               <UndoLastCleanupBar
                 refreshKey={dataVersion}
-                onNavigateHistory={() => setPage('undo')}
+                onNavigateHistory={() => navigate('undo')}
                 onRestored={refreshAllData}
                 onToast={showToast}
               />
@@ -934,14 +1030,14 @@ function AtlasShell() {
           <>
             <UndoLastCleanupBar
               refreshKey={dataVersion}
-              onNavigateHistory={() => setPage('undo')}
+              onNavigateHistory={() => navigate('undo')}
               onRestored={refreshAllData}
               onToast={showToast}
             />
             <CommandCenterPage {...props} />
           </>
         );
-      case 'storage': return <DiskMapPage {...props} />;
+      case 'storage': return <DiskMapPage initialDrive={initialDrive} {...props} />;
       case 'files': return <FileIntelligencePage {...props} />;
       case 'duplicates': return <DuplicatesPage {...props} />;
       case 'forgotten': return <ForgottenFilesPage {...props} />;
@@ -955,7 +1051,7 @@ function AtlasShell() {
       case 'performance': return <PerformancePage {...props} />;
       case 'security': return <SecurityPage {...props} />;
       case 'cleanup': return <CleanupPlannerPage {...props} />;
-      case 'cleaners': return <CleanersAndOrganizerPage bundle={bundle} onRefreshBundle={refreshAllData} onToast={showToast} />;
+      case 'cleaners': return <CleanersAndOrganizerPage {...props} onRefreshBundle={refreshAllData} />;
       case 'tools': return <SkillsAndToolsPage {...props} />;
       case 'history': return <AuditHistoryPage {...props} />;
       case 'undo': return <HistoryAndUndoPage onRestored={refreshAllData} onToast={showToast} />;
@@ -964,24 +1060,39 @@ function AtlasShell() {
   };
 
   return (
-    <MotionConfig reducedMotion={settings.reduced_motion ? 'always' : 'user'}>
-    <LazyMotion features={domAnimation} strict>
     <div className="min-h-screen flex bg-[#FAF9F6] text-slate-800 relative">
       <a
         href="#main-content"
+        onClick={event => {
+          const main = document.getElementById('main-content');
+          if (!main) return;
+          // Route hashes and browser history belong to page navigation.
+          event.preventDefault();
+          main.focus({ preventScroll: true });
+          main.scrollIntoView?.({ block: 'start' });
+        }}
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:start-3 focus:z-50 focus:rounded-xl focus:bg-blue-600 focus:px-4 focus:py-2 focus:text-xs focus:font-semibold focus:text-white focus:shadow-lg"
       >
         {t('a11y.skipToMain')}
       </a>
-      <ToastBanner message={toast?.message ?? null} variant={toast?.variant ?? 'success'} />
+      <ToastBanner message={toast?.message ?? null} variant={toast?.variant ?? 'success'} onDismiss={() => setToast(null)} />
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
       </div>
 
       {/* Sidebar */}
+      <Transition show={mobileNav} duration="--modal-close-dur">
+        {state => <div className={'atlas-scrim fixed inset-0 z-40 bg-slate-950/35 lg:hidden ' + state}
+          aria-hidden="true" onClick={() => setMobileNav(false)} />}
+      </Transition>
       <aside
-        className={`fixed inset-y-0 start-0 z-40 w-64 max-w-[260px] shrink-0 border-e border-[#ECEAE4] bg-white/95 backdrop-blur flex flex-col transition-transform lg:static lg:translate-x-0 ${
-          mobileNav ? 'translate-x-0' : 'max-lg:ltr:-translate-x-full max-lg:rtl:translate-x-full'
+        ref={navRef}
+        id="atlas-navigation"
+        role={mobileNav ? 'dialog' : undefined}
+        aria-modal={mobileNav || undefined}
+        aria-label={t('a11y.mainNav')}
+        className={`atlas-nav fixed inset-y-0 start-0 z-40 w-64 shrink-0 border-e border-[#ECEAE4] bg-white flex flex-col lg:sticky lg:top-0 lg:translate-x-0 ${
+          mobileNav ? 'translate-x-0' : 'max-lg:invisible max-lg:ltr:-translate-x-full max-lg:rtl:translate-x-full'
         }`}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-[#F1EFEA]">
@@ -998,7 +1109,7 @@ function AtlasShell() {
             type="button"
             onClick={() => setMobileNav(false)}
             aria-label={t('a11y.closeMenu')}
-            className="lg:hidden p-1 text-slate-500"
+            className="lg:hidden grid size-11 place-items-center text-slate-600"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -1013,10 +1124,7 @@ function AtlasShell() {
                   type="button"
                   key={id}
                   aria-current={active ? 'page' : undefined}
-                  onClick={() => {
-                    setPage(id);
-                    setMobileNav(false);
-                  }}
+                  onClick={() => navigate(id)}
                   className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium transition cursor-pointer ${
                     active ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/70' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
                   }`}
@@ -1040,10 +1148,7 @@ function AtlasShell() {
                         type="button"
                         key={id}
                         aria-current={active ? 'page' : undefined}
-                        onClick={() => {
-                          setPage(id);
-                          setMobileNav(false);
-                        }}
+                        onClick={() => navigate(id)}
                         className={`relative w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition cursor-pointer ${
                           active ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/70' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
                         }`}
@@ -1060,7 +1165,12 @@ function AtlasShell() {
         </nav>
 
         {/* Simple | Advanced Mode Switcher */}
-        <div className="px-3 py-2.5 border-t border-[#F1EFEA]">
+        <div className="px-3 py-3 border-t border-[#F1EFEA]">
+          <button type="button" className="lg:hidden mb-2 flex items-center gap-2 w-full px-2 text-sm font-medium"
+            onClick={() => { setMobileNav(false); setPaletteOpen(true); }}>
+            <Command className="size-4" aria-hidden="true" /> {t('app.commandPalette')}
+          </button>
+
           <div
             role="group"
             aria-label={t('mode.toggleAria')}
@@ -1069,6 +1179,7 @@ function AtlasShell() {
             <button
               type="button"
               aria-pressed={!isAdvanced}
+              disabled={prefs !== 'ready'}
               onClick={() => setAdvancedMode(false)}
               className={`rounded-lg py-1.5 font-semibold transition cursor-pointer ${
                 !isAdvanced ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -1079,6 +1190,7 @@ function AtlasShell() {
             <button
               type="button"
               aria-pressed={isAdvanced}
+              disabled={prefs !== 'ready'}
               onClick={() => setAdvancedMode(true)}
               className={`rounded-lg py-1.5 font-semibold transition cursor-pointer ${
                 isAdvanced ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -1091,26 +1203,27 @@ function AtlasShell() {
 
         <div className="p-3 border-t border-[#F1EFEA] text-[10px] text-slate-400 flex items-center justify-between gap-2">
           <span className="truncate">{t('app.localOnly')}</span>
-          <span className="font-semibold text-blue-600 shrink-0">{t('app.rustReadOnly')}</span>
+          <Compass className="size-4 text-blue-700" aria-hidden="true" />
         </div>
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div ref={screen} className="flex-1 flex flex-col min-w-0">
         {/* Top Bar */}
-        <header className="sticky top-0 z-30 border-b border-[#ECEAE4] bg-[#FAF9F6]/90 backdrop-blur px-4 sm:px-6 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+        <header className="atlas-header sticky top-0 z-30 border-b border-[#ECEAE4] bg-white px-3 sm:px-6 py-3">
+          <div className="atlas-toolbar">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileNav(true)}
+                aria-controls="atlas-navigation" aria-expanded={mobileNav}
                 aria-label={t('a11y.openMenu')}
-                className="lg:hidden rounded-xl border border-slate-200 bg-white p-2"
+                className="lg:hidden grid place-items-center size-11 shrink-0 rounded-xl hover:bg-slate-100"
               >
-                <Menu className="h-4 w-4" aria-hidden="true" />
+                <Menu className="size-5" aria-hidden="true" />
               </button>
               <div className="min-w-0">
-                <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 truncate">
+                <h1 className="text-lg sm:text-xl leading-tight font-semibold tracking-tight text-slate-900">
                   {currentHeading}
                 </h1>
               </div>
@@ -1118,10 +1231,10 @@ function AtlasShell() {
 
             {/* Global Search (Advanced Mode) */}
             {isAdvanced && (
-              <div className="relative flex-1 min-w-0 max-w-md hidden md:block">
+              <div className="atlas-search relative" ref={searchRef} onKeyDown={onSearchKey}>
                 <Search className="h-4 w-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
-                  type="search"
+                  type="search" ref={searchInput} autoComplete="off" aria-controls={search.trim() ? "atlas-search-results" : undefined}
                   aria-label={t('a11y.searchLabel')}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
@@ -1129,7 +1242,7 @@ function AtlasShell() {
                   className="w-full rounded-xl border border-[#E5E2DC] bg-white ps-9 pe-3 py-2 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
                 />
                 {search.trim() && (
-                  <div className="absolute inset-x-0 mt-1.5 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 max-h-80 overflow-y-auto">
+                  <div id="atlas-search-results" className="absolute inset-x-0 mt-1.5 rounded-xl border border-slate-200 bg-white shadow-xl p-2 z-50 overflow-y-auto">
                     <GlobalFileSearch
                       query={search}
                       fallbackFiles={bundle?.storage?.largest_files || []}
@@ -1140,9 +1253,9 @@ function AtlasShell() {
                       <button
                         type="button"
                         key={i}
+                        data-search-result
                         onClick={() => {
-                          setPage(h.target);
-                          setSearch('');
+                          navigate(h.target);
                         }}
                         className="w-full text-start rounded-xl px-3 py-2 hover:bg-blue-50/60 transition cursor-pointer"
                       >
@@ -1159,11 +1272,11 @@ function AtlasShell() {
             )}
 
             {/* Right controls */}
-            <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <div className="atlas-tools flex items-center gap-1 sm:gap-2">
               <PageExportMenu
                 page={page}
                 title={currentHeading}
-                bundle={bundle}
+                bundle={incomplete || error || loading ? null : bundle}
                 settings={settings}
                 onToast={showToast}
               />
@@ -1172,7 +1285,7 @@ function AtlasShell() {
                 onClick={() => setPaletteOpen(true)}
                 title={t('app.commandPalette')}
                 aria-label={t('app.commandPalette')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
+                className="hidden lg:inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 cursor-pointer"
               >
                 <Command className="h-3.5 w-3.5 text-blue-500" aria-hidden="true" />
                 <span className="hidden sm:inline font-mono text-[11px]" dir="ltr">Ctrl+K</span>
@@ -1205,7 +1318,8 @@ function AtlasShell() {
               <LanguageSelector variant="compact" onSelectLang={handleLanguageChange} />
               <button
                 type="button"
-                disabled={scanStatus.running}
+                disabled={scanPending || scanStatus.running}
+                title={t('app.refreshAudit')} aria-label={scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}
                 onClick={() => triggerRescan(isAdvanced ? 'all' : 'storage')}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shadow-sm"
               >
@@ -1215,8 +1329,9 @@ function AtlasShell() {
             </div>
           </div>
 
+          {scanError && <div role="alert" className="notice warning mt-2">{scanError}</div>}
           {scanStatus.running && (
-            <div className="mt-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 flex flex-wrap items-center justify-between gap-2">
+            <div role="status" className="mt-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800 flex flex-wrap items-center justify-between gap-2">
               <span>{t('app.runningRescan', { category: scanStatus.category })}</span>
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-mono text-[11px] truncate max-w-md" dir="ltr">
@@ -1237,9 +1352,15 @@ function AtlasShell() {
         </header>
 
         {/* Page Body */}
-        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-6 pb-8 max-w-[1480px] w-full mx-auto outline-none">
-          {loading ? (
-            <div className="bento-card p-10 text-center text-sm text-slate-500">{t('app.loading')}</div>
+        <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 p-4 sm:p-6 pb-8 max-w-[1480px] w-full mx-auto outline-none">
+          {!authRequired && prefs === 'failed' && <div role="alert" className="notice warning mb-4">
+            <span>{t('app.prefsError')}</span><button type="button" onClick={loadSettings}>{t('app.retry')}</button>
+          </div>}
+          {!authRequired && incomplete && !error && <div role="alert" className="notice warning mb-4">
+            <span>{t('app.partial')}</span><button type="button" onClick={() => setDataVersion(v => v + 1)}>{t('app.retry')}</button>
+          </div>}
+          {loading || (!authRequired && prefs === 'loading') ? (
+            <PageSkeleton />
           ) : authRequired ? (
             <div role="alert" className="bento-card p-8 max-w-xl mx-auto space-y-4">
               <div className="flex items-start gap-3">
@@ -1259,7 +1380,7 @@ function AtlasShell() {
               )}
               <ol className="list-decimal ps-5 space-y-1.5 text-xs text-slate-700">
                 <li>{t('app.authStep1')}</li>
-                <li>{t('app.authStep2')}</li>
+                <li>{t('app.authStep2', { noBrowser: '\u2066--no-browser\u2069', browser: '\u2066--browser\u2069' })}</li>
               </ol>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -1278,19 +1399,12 @@ function AtlasShell() {
           ) : error ? (
             <div role="alert" className="bento-card p-8 text-center">
               <p className="text-sm font-semibold text-rose-600">{error}</p>
-              <button type="button" onClick={refreshAllData} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
+              <button type="button" onClick={() => { setLoading(true); refreshAllData(); }} className="mt-3 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
                 {t('app.retry')}
               </button>
             </div>
           ) : (
-            <AnimatePresence mode="wait">
-              <m.div
-                key={`${isAdvanced ? 'adv' : 'simple'}-${page}`}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.14 }}
-              >
+            <div className="atlas-view" key={(isAdvanced ? 'adv-' : 'simple-') + page}>
                 {isAdvanced && (
                   <SectionPromptBar
                     section={page}
@@ -1302,8 +1416,7 @@ function AtlasShell() {
                 <Suspense fallback={<PageSkeleton />}>
                   {renderPage()}
                 </Suspense>
-              </m.div>
-            </AnimatePresence>
+            </div>
           )}
         </main>
       </div>
@@ -1315,7 +1428,7 @@ function AtlasShell() {
         lang={lang}
         advancedMode={isAdvanced}
         onToggleAdvancedMode={() => setAdvancedMode(!isAdvanced)}
-        onNavigate={setPage}
+        onNavigate={navigate}
         onSetLang={handleLanguageChange}
         onRescan={triggerRescan}
       />
@@ -1329,6 +1442,7 @@ function AtlasShell() {
       {/* Live Slide-Over Disk Inspector Drawer */}
       <InspectorDrawer
         path={inspectPath}
+        suspended={!!recycleRequest}
         onClose={() => setInspectPath(null)}
         onInspectPath={setInspectPath}
         onRequestRecycle={requestRecycle}
@@ -1346,8 +1460,6 @@ function AtlasShell() {
         }}
       />
     </div>
-    </LazyMotion>
-    </MotionConfig>
   );
 }
 

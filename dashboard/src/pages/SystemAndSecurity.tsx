@@ -40,7 +40,7 @@ export function ApplicationsPage({ bundle, onToast }: CommonProps) {
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('apps.kpiStartup')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-600">{sum.startup_entries_count || 0}</div>
+          <div className="mt-1 text-2xl font-bold text-slate-900">{sum.startup_entries_count || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('apps.kpiOverlapping')}</div>
@@ -326,7 +326,7 @@ export function SystemHealthPage({ bundle }: CommonProps) {
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('os.kpiMinidumps')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-600">{sum.bsod_minidumps_count || 0}</div>
+          <div className="mt-1 text-2xl font-bold text-slate-900">{sum.bsod_minidumps_count || 0}</div>
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{t('os.kpiDiskEvents')}</div>
@@ -463,7 +463,7 @@ export function PerformancePage({ bundle }: CommonProps) {
         </BentoCard>
         <BentoCard className="p-4">
           <div className="text-[11px] text-slate-500">{liveMode ? t('perf.liveCpu') : t('perf.avgCpu')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-600">
+          <div className="mt-1 text-2xl font-bold text-slate-900">
             {liveMode && latestLive ? (latestLive.cpu_percent ?? 0) : (avg.cpu_percent ?? 0)}%
           </div>
         </BentoCard>

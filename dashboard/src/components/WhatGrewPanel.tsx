@@ -65,7 +65,7 @@ export function WhatGrewPanel({
       <div
         role="group"
         aria-label={t('diff.toggleAria')}
-        className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px]"
+        className="chart-switch inline-flex max-w-full items-stretch rounded-xl border border-slate-200 bg-white p-0.5 text-xs"
       >
         <button
           type="button"
@@ -138,8 +138,8 @@ export function WhatGrewPanel({
           </div>
         ) : !data || !data.available ? (
           <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
-            <div className="space-y-1 min-w-0">
-              <div className="flex items-center gap-2">
+            <div className="space-y-1 min-w-0 flex-1 basis-60">
+              <div className="flex flex-wrap items-center gap-2">
                 <TrendingUp className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
                 <span className="text-xs font-semibold text-slate-900">
                   {t('diff.notEnoughTitle')}
@@ -148,7 +148,7 @@ export function WhatGrewPanel({
                   {t('diff.snapshotsSaved', { count: data?.snapshot_count ?? 0 })}
                 </Badge>
               </div>
-              <p className="text-[11px] text-slate-600 max-w-2xl leading-relaxed">
+              <p className="text-sm text-slate-600 max-w-2xl leading-relaxed">
                 {t('diff.notEnoughDesc')}
               </p>
             </div>

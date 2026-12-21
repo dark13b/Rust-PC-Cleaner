@@ -62,7 +62,7 @@ export interface SnapshotDiffResponse {
 
 export type ChartPaletteId = 'default' | 'okabe-ito' | 'viridis' | 'cividis';
 export type ThemeMode = 'system' | 'light' | 'dark';
-export type ToastVariant = 'success' | 'warning' | 'error';
+export type ToastVariant = 'success' | 'warning' | 'error' | 'info';
 
 export interface AtlasSettings {
   exclusions: string[];
@@ -207,6 +207,7 @@ export interface SafetyExplainResponse {
 }
 
 export interface CleanupPlanItem {
+  risk?: string;
   id: string;
   kind: string;
   label: string;
@@ -223,9 +224,10 @@ export interface CleanupPlanItem {
 export interface CleanupPlan {
   plan_id: string;
   items: CleanupPlanItem[];
+  expiresAt: number;
 }
 
-export function parseCleanupPlan(value: unknown): CleanupPlan {
+export function parseCleanupPlan(value: unknown, requestedAt = Date.now()): CleanupPlan {
   if (typeof value !== 'object' || value === null) throw new Error('Invalid cleanup preview.');
   const plan = value as Record<string, unknown>;
   if (typeof plan.error === 'string') throw new Error(plan.error);
@@ -234,9 +236,10 @@ export function parseCleanupPlan(value: unknown): CleanupPlan {
   }
   const seen = new Set<string>();
   for (const item of plan.items) {
-    if (!item || typeof item.id !== 'string' || seen.has(item.id)
+    if (!item || typeof item.id !== 'string' || !item.id || seen.has(item.id)
       || typeof item.kind !== 'string' || typeof item.label !== 'string'
       || typeof item.target !== 'string' || !Number.isFinite(item.size_mb)
+      || (item.risk != null && typeof item.risk !== 'string')
       || typeof item.exists_live !== 'boolean' || typeof item.excluded_by_rule !== 'boolean'
       || (item.blocked_reason != null && typeof item.blocked_reason !== 'string')
       || (item.block_code != null && typeof item.block_code !== 'string')
@@ -246,7 +249,23 @@ export function parseCleanupPlan(value: unknown): CleanupPlan {
     }
     seen.add(item.id);
   }
-  return { plan_id: plan.plan_id, items: plan.items as CleanupPlanItem[] };
+  const ttl = plan.expires_in_seconds ?? 900;
+  if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl < 0) throw new Error('Invalid preview lifetime.');
+  return { plan_id: plan.plan_id, items: plan.items as CleanupPlanItem[], expiresAt: requestedAt + Math.min(ttl, 900) * 1000 };
+}
+
+// A completed request is only a receipt if every approved item is accounted for.
+export function readActionCounts(value: unknown, expected: number) {
+  if (!value || typeof value !== 'object' || expected < 1) return null;
+  const data = value as Record<string, unknown>;
+  const succeeded = data.succeeded ?? data.moved_count;
+  const failed = data.failed ?? data.failed_count;
+  if (data.error || typeof succeeded !== 'number' || !Number.isSafeInteger(succeeded) || succeeded < 0 ||
+      typeof failed !== 'number' || !Number.isSafeInteger(failed) || failed < 0 ||
+      succeeded + failed !== expected || (data.ok === false && failed === 0) ||
+      (data.moved_count != null && data.moved_count !== succeeded) ||
+      (data.failed_count != null && data.failed_count !== failed)) return null;
+  return { succeeded, failed };
 }
 
 export function isEligibleRecycleItem(item: CleanupPlanItem): boolean {
@@ -455,7 +474,7 @@ export interface CommonProps {
   bundle: AtlasBundle;
   favorites: string[];
   onToggleFavorite: (p: string) => void;
-  onNavigate: (p: PageId) => void;
+  onNavigate: (p: PageId, drive?: string) => void;
   onInspectPath: (p: string) => void;
   onRequestRecycle: (paths: string[], duplicateOnly?: boolean) => void;
   lang?: Lang;
@@ -469,7 +488,7 @@ export interface CommonProps {
   initialView?: string | null;
   scanStatus?: any;
   settings?: AtlasSettings;
-  onSaveSettings?: (next: AtlasSettings) => Promise<void>;
+  onSaveSettings?: (next: AtlasSettings) => Promise<boolean | void>;
   onSettingsImported?: (saved: AtlasSettings) => void;
   onIgnoreDuplicate?: (hash: string) => Promise<void>;
   onUnignoreDuplicate?: (hash: string) => Promise<void>;

@@ -626,10 +626,10 @@ export function SettingsPage({
     next: AtlasSettings,
     extra?: { confirm_clear_exclusions?: boolean; confirm_danger_mode?: boolean }
   ) => {
-    if (!onSaveSettings) return;
+    if (!onSaveSettings || saving) return false;
     setSaving(true);
     try {
-      await onSaveSettings(extra ? ({ ...next, ...extra } as AtlasSettings) : next);
+      return (await onSaveSettings(extra ? ({ ...next, ...extra } as AtlasSettings) : next)) !== false;
     } finally {
       setSaving(false);
     }
@@ -642,12 +642,9 @@ export function SettingsPage({
       setNewRule('');
       return;
     }
-    setNewRule('');
     setConfirmClearRule(null);
-    await commitSettings({
-      ...settings,
-      exclusions: [...settings.exclusions, trimmed],
-    });
+    const saved = await commitSettings({ ...settings, exclusions: [...settings.exclusions, trimmed] });
+    if (saved) setNewRule(value => value.trim() === trimmed ? '' : value);
   };
 
   const removeExclusion = async (rule: string, confirmedClear = false) => {
