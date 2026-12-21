@@ -375,9 +375,16 @@ mod tests {
         assert!(rep.read_only);
 
         // Unsigned temp file must never be reported as Authenticode-trusted, even under \microsoft\.
-        let dir = std::env::temp_dir().join(format!("atlas_wvt_test_{}", std::process::id()));
+        // The CLI and server include this module in the same test process.
+        // Give each test thread its own file while WinVerifyTrust holds it open.
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_wvt_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let ms_fake = dir.join("microsoft").join("fake_unsigned.exe");
-        let _ = std::fs::create_dir_all(ms_fake.parent().unwrap());
+        std::fs::create_dir(ms_fake.parent().unwrap()).unwrap();
         std::fs::write(&ms_fake, b"not a signed pe binary").unwrap();
         let mut cache = HashMap::new();
         assert!(!verify_authenticode_offline(
