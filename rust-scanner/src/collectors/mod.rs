@@ -1,5 +1,6 @@
 mod classify;
 mod git_dev;
+pub mod package_audit;
 mod software;
 mod system;
 mod tools;

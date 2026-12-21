@@ -1,0 +1,1168 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle, CheckCircle2, Database, Download, FileWarning,
+  Lock, Package, RefreshCw, RotateCcw, ShieldCheck, Smartphone,
+} from 'lucide-react';
+import { apiFetch } from '../api';
+import { useI18n } from '../i18n';
+import { ToastVariant, fmtTime } from '../types';
+import { Badge, BentoCard } from './UiPrimitives';
+
+function fmtBytes(bytes?: number | null): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
+  const sign = bytes < 0 ? '-' : '';
+  const abs = Math.abs(bytes);
+  if (abs >= 1_073_741_824) return `${sign}${(abs / 1_073_741_824).toFixed(2)} GB`;
+  if (abs >= 1_048_576) return `${sign}${(abs / 1_048_576).toFixed(1)} MB`;
+  if (abs >= 1024) return `${sign}${(abs / 1024).toFixed(0)} KB`;
+  return `${sign}${abs} B`;
+}
+
+function downloadJsonFile(obj: unknown, filename: string) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* ==================== 3. BROKEN FILES & BAD EXTENSIONS ==================== */
+interface CorruptFileItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  issue_kind: 'corrupt_header' | 'truncated' | 'extension_mismatch';
+  claimed_ext: string;
+  detected_format?: string;
+  suggested_ext?: string;
+  reason: string;
+  deletable: boolean;
+}
+
+export function CorruptFilesPanel() {
+  const { t } = useI18n();
+  const [items, setItems] = useState<CorruptFileItem[] | null>(null);
+  const [scanned, setScanned] = useState(0);
+  const [totalBytes, setTotalBytes] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const scan = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/phase5/hygiene/corrupt-scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roots: [], min_age_days: 0 }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setItems(Array.isArray(json.items) ? json.items : []);
+      setScanned(Number(json.scanned_files || 0));
+      setTotalBytes(Number(json.total_bytes || 0));
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.corruptTitle')}
+      subtitle={t('p5.corruptSub')}
+      action={
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void scan()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+        >
+          <FileWarning className={`h-3.5 w-3.5 ${loading ? 'animate-pulse' : ''}`} aria-hidden="true" />
+          {loading ? t('p5.scanning') : t('p5.scanBtn')}
+        </button>
+      }
+    >
+      {error && (
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      {items === null && !loading && !error && <p className="text-xs text-slate-500">{t('p5.corruptHint')}</p>}
+      {items !== null && items.length === 0 && (
+        <p className="text-xs text-slate-500">{t('p5.corruptEmpty', { count: scanned })}</p>
+      )}
+      {items !== null && items.length > 0 && (
+        <div className="space-y-2 text-xs">
+          <div className="text-slate-600 tabular-nums">
+            {t('p5.corruptSummary', { count: items.length, scanned, size: fmtBytes(totalBytes) })}
+          </div>
+          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {items.slice(0, 100).map((it) => (
+              <div key={it.path} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-slate-900 break-all" dir="ltr">{it.name}</span>
+                    <Badge tone={it.issue_kind === 'extension_mismatch' ? 'amber' : 'coral'}>
+                      {it.issue_kind.replace(/_/g, ' ')}
+                    </Badge>
+                    {it.suggested_ext && (
+                      <span className="font-mono text-[10px] text-blue-700" dir="ltr">→ .{it.suggested_ext}</span>
+                    )}
+                  </div>
+                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{it.path}</div>
+                  <div className="text-[11px] text-slate-600">{it.reason}</div>
+                </div>
+                <span className="font-mono font-semibold text-slate-800 tabular-nums shrink-0" dir="ltr">
+                  {fmtBytes(it.size_bytes)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
+/* ==================== 7. SAFE SQLITE VACUUM ==================== */
+interface SqliteDbItem {
+  path: string;
+  app: string;
+  name: string;
+  size_bytes: number;
+  freelist_bytes: number;
+  locked: boolean;
+  locked_by: string[];
+}
+
+export function SqliteVacuumPanel({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [items, setItems] = useState<SqliteDbItem[] | null>(null);
+  const [estReclaim, setEstReclaim] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [resultMsg, setResultMsg] = useState<string | null>(null);
+
+  const scan = async () => {
+    setLoading(true);
+    setError(null);
+    setResultMsg(null);
+    setSelected(new Set());
+    try {
+      const res = await apiFetch('/api/phase5/cleaners/sqlite-vacuum/scan');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setItems(Array.isArray(json.items) ? json.items : []);
+      setEstReclaim(Number(json.estimated_reclaimable_bytes || 0));
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const execute = async () => {
+    if (selected.size === 0) return;
+    setBusy(true);
+    setError(null);
+    setResultMsg(null);
+    try {
+      const res = await apiFetch('/api/phase5/cleaners/sqlite-vacuum/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: Array.from(selected), dry_run: false, confirmed: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      const msg = t('p5.sqliteDoneToast', {
+        count: Number(json.vacuumed_count || 0),
+        size: fmtBytes(Number(json.reclaimed_bytes || 0)),
+      });
+      setResultMsg(msg);
+      onToast?.(msg, 'success');
+      await scan();
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = (path: string, locked: boolean) => {
+    if (locked) return;
+    const next = new Set(selected);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    setSelected(next);
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.sqliteTitle')}
+      subtitle={t('p5.sqliteSub')}
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          {selected.size > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void execute()}
+              className="rounded-xl bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+            >
+              {busy ? t('p5.loading') : t('p5.sqliteRunBtn', { count: selected.size })}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void scan()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            <Database className="h-3.5 w-3.5" aria-hidden="true" />
+            {loading ? t('p5.scanning') : t('p5.scanBtn')}
+          </button>
+        </div>
+      }
+    >
+      {error && (
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      {resultMsg && (
+        <div role="status" className="mb-2 flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{resultMsg}</span>
+        </div>
+      )}
+      {items === null && !loading && !error && <p className="text-xs text-slate-500">{t('p5.sqliteHint')}</p>}
+      {items !== null && items.length === 0 && <p className="text-xs text-slate-500">{t('p5.sqliteEmpty')}</p>}
+      {items !== null && items.length > 0 && (
+        <div className="space-y-2 text-xs">
+          <div className="text-slate-600 tabular-nums">
+            {t('p5.sqliteSummary', { count: items.length, size: fmtBytes(estReclaim) })}
+          </div>
+          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {items.map((it) => (
+              <label
+                key={it.path}
+                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 ${it.locked ? 'opacity-70' : 'cursor-pointer hover:bg-slate-50'}`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(it.path)}
+                    disabled={it.locked}
+                    onChange={() => toggle(it.path, it.locked)}
+                    aria-label={t('a11y.selectItem', { name: it.name })}
+                    className="h-4 w-4 rounded accent-blue-700 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">{it.app}</span>
+                      <span className="font-mono text-[11px] text-slate-700" dir="ltr">{it.name}</span>
+                      {it.locked && <Badge tone="amber">{t('p5.sqliteLockedBadge')}</Badge>}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{it.path}</div>
+                  </div>
+                </div>
+                <div className="font-mono text-[11px] text-end tabular-nums shrink-0" dir="ltr">
+                  <div className="font-semibold text-slate-900">{fmtBytes(it.size_bytes)}</div>
+                  <div className="text-slate-500">+{fmtBytes(it.freelist_bytes)}</div>
+                </div>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
+/* ==================== 9. VSS SHADOW STORAGE & WSL2 .VHDX SHRINK ==================== */
+interface VssWslResponse {
+  is_elevated: boolean;
+  vss: {
+    available: boolean;
+    requires_elevation: boolean;
+    volumes: { volume: string; used_bytes: number; allocated_bytes: number; max_bytes?: number; recommended_command: string }[];
+    note: string;
+  };
+  wsl_vhdx: {
+    distro: string;
+    path: string;
+    size_bytes: number;
+    allocated_bytes: number;
+    is_running: boolean;
+    sparse_command_preview: string;
+    compact_command_preview: string;
+  }[];
+}
+
+export function VssWslPanel({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [data, setData] = useState<VssWslResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/phase5/storage/vss-wsl');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setData(await res.json());
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const shrinkWsl = async (distro: string, path: string, mode: 'set_sparse' | 'compact_check') => {
+    setBusyPath(path);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/phase5/storage/wsl-shrink', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ distro, path, mode, dry_run: false, confirmed: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      const msg = String(json.message || t('p5.wslShrinkDone', { size: fmtBytes(Number(json.saved_bytes || 0)) }));
+      setNotice(msg);
+      onToast?.(msg, 'success');
+      await load();
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setBusyPath(null);
+    }
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.vssWslTitle')}
+      subtitle={t('p5.vssWslSub')}
+      action={
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void load()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          {loading ? t('p5.scanning') : t('p5.scanBtn')}
+        </button>
+      }
+    >
+      {error && (
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      {notice && (
+        <div role="status" className="mb-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
+          {notice}
+        </div>
+      )}
+      {!data && !loading && !error && <p className="text-xs text-slate-500">{t('p5.vssWslHint')}</p>}
+      {data && (
+        <div className="space-y-4 text-xs">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 font-semibold text-slate-900">
+              <span>{t('p5.vssHeading')}</span>
+              {data.vss.requires_elevation && <Badge tone="amber">{t('common.adminRequired')}</Badge>}
+            </div>
+            {data.vss.volumes.length === 0 ? (
+              <p className="text-slate-500">{data.vss.note || t('p5.vssEmpty')}</p>
+            ) : (
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                {data.vss.volumes.map((v) => (
+                  <div key={v.volume} className="p-3 space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-900" dir="ltr">{v.volume}</span>
+                      <span className="font-mono text-slate-700 tabular-nums" dir="ltr">
+                        {fmtBytes(v.used_bytes)} / {fmtBytes(v.allocated_bytes)}
+                        {v.max_bytes != null ? ` (max ${fmtBytes(v.max_bytes)})` : ''}
+                      </span>
+                    </div>
+                    {v.recommended_command && (
+                      <code className="block rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 font-mono text-[10px] text-slate-800 break-all" dir="ltr">
+                        {v.recommended_command}
+                      </code>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="font-semibold text-slate-900">{t('p5.wslHeading')}</div>
+            {data.wsl_vhdx.length === 0 ? (
+              <p className="text-slate-500">{t('p5.wslEmpty')}</p>
+            ) : (
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                {data.wsl_vhdx.map((w) => (
+                  <div key={w.path} className="p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">{w.distro}</span>
+                        <Badge tone={w.is_running ? 'amber' : 'neutral'}>
+                          {w.is_running ? t('p5.wslRunning') : t('p5.wslStopped')}
+                        </Badge>
+                      </div>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums" dir="ltr">
+                        {fmtBytes(w.allocated_bytes)} / {fmtBytes(w.size_bytes)}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{w.path}</div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busyPath === w.path || w.is_running}
+                        onClick={() => void shrinkWsl(w.distro, w.path, 'set_sparse')}
+                        className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('p5.wslSetSparseBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyPath === w.path}
+                        onClick={() => void shrinkWsl(w.distro, w.path, 'compact_check')}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('p5.wslCompactCheckBtn')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
+/* ==================== 6. SAFE WINAPP2.INI IMPORTER ==================== */
+interface Winapp2ImportResult {
+  ok: boolean;
+  dry_run: boolean;
+  pack_name: string;
+  saved_path?: string;
+  imported_count: number;
+  rejected_count: number;
+  skipped_regkeys_count: number;
+  toml_preview: string;
+  rejected_rules: { section: string; reason: string }[];
+}
+
+export function Winapp2ImportPanel({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [packName, setPackName] = useState('custom-winapp2');
+  const [iniText, setIniText] = useState('');
+  const [preview, setPreview] = useState<Winapp2ImportResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (dryRun: boolean) => {
+    if (!iniText.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/phase5/cleaners/winapp2-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ini_content: iniText,
+          pack_name: packName.trim() || 'custom-winapp2',
+          dry_run: dryRun,
+          confirmed: !dryRun,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      setPreview(json as Winapp2ImportResult);
+      if (!dryRun) {
+        onToast?.(t('p5.winapp2SavedToast', { count: Number(json.imported_count || 0) }), 'success');
+      }
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <BentoCard title={t('p5.winapp2Title')} subtitle={t('p5.winapp2Sub')}>
+      <div className="space-y-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={packName}
+            onChange={(e) => setPackName(e.target.value)}
+            aria-label={t('p5.winapp2PackLabel')}
+            placeholder="custom-winapp2"
+            className="w-48 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
+            dir="ltr"
+          />
+          <button
+            type="button"
+            disabled={busy || !iniText.trim()}
+            onClick={() => void submit(true)}
+            className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            {t('p5.winapp2PreviewBtn')}
+          </button>
+          <button
+            type="button"
+            disabled={busy || !preview || preview.imported_count === 0}
+            onClick={() => void submit(false)}
+            className="rounded-xl bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+          >
+            {t('p5.winapp2SaveBtn')}
+          </button>
+        </div>
+
+        <textarea
+          rows={4}
+          value={iniText}
+          onChange={(e) => { setIniText(e.target.value); setPreview(null); }}
+          aria-label={t('p5.winapp2Title')}
+          placeholder="[Example App Cache*]&#10;FileKey1=%LocalAppData%\ExampleApp\Cache|*.*|RECURSE"
+          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[11px]"
+          dir="ltr"
+        />
+
+        {error && (
+          <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {preview && (
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="blue">{t('p5.winapp2Imported', { count: preview.imported_count })}</Badge>
+              <Badge tone={preview.rejected_count > 0 ? 'coral' : 'neutral'}>
+                {t('p5.winapp2Rejected', { count: preview.rejected_count })}
+              </Badge>
+              <Badge tone="neutral">{t('p5.winapp2RegSkipped', { count: preview.skipped_regkeys_count })}</Badge>
+            </div>
+            {preview.rejected_rules.length > 0 && (
+              <ul className="space-y-1 text-[11px] text-rose-800">
+                {preview.rejected_rules.map((r, i) => (
+                  <li key={`${r.section}-${i}`}>{r.section}: {r.reason}</li>
+                ))}
+              </ul>
+            )}
+            {preview.toml_preview && (
+              <pre className="max-h-40 overflow-auto rounded-lg border border-slate-200 bg-white p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+                {preview.toml_preview}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+    </BentoCard>
+  );
+}
+
+/* ==================== 11. REVERSIBLE PRIVACY BLUEPRINTS ==================== */
+interface PrivacyBlueprint {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  risk: 'safe';
+  requires_admin: boolean;
+  reg_path: string;
+  value_name: string;
+  current_value?: number;
+  recommended_value: number;
+  is_applied: boolean;
+  has_backup: boolean;
+  backup_path?: string;
+  code_preview: string;
+  revert_preview: string;
+}
+
+export function PrivacyBlueprintsPanel({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [blueprints, setBlueprints] = useState<PrivacyBlueprint[] | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/phase5/privacy/blueprints');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setBlueprints(Array.isArray(json.blueprints) ? json.blueprints : []);
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  }, [t]);
+
+  const mutate = async (id: string, action: 'apply' | 'revert') => {
+    setBusyId(id);
+    setError(null);
+    try {
+      const res = await apiFetch(`/api/phase5/privacy/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ blueprint_id: id, confirmed: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      onToast?.(t(action === 'apply' ? 'p5.privacyAppliedToast' : 'p5.privacyRevertedToast'), 'success');
+      await load();
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.privacyTitle')}
+      subtitle={t('p5.privacySub')}
+      action={
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void load()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+        >
+          <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+          {loading ? t('p5.loading') : t('p5.refreshBtn')}
+        </button>
+      }
+    >
+      {error && (
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      {blueprints === null && !loading && !error && (
+        <p className="text-xs text-slate-500">{t('p5.privacyHint')}</p>
+      )}
+      {blueprints !== null && blueprints.length > 0 && (
+        <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 text-xs">
+          {blueprints.map((bp) => {
+            const open = expandedId === bp.id;
+            return (
+              <div key={bp.id} className="p-3 space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">{bp.title}</span>
+                      <Badge tone={bp.is_applied ? 'blue' : 'neutral'}>
+                        {bp.is_applied ? t('p5.privacyAppliedBadge') : t('p5.privacyDefaultBadge')}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-600">{bp.description}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedId(open ? null : bp.id)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {t('p5.privacyPreviewBtn')}
+                    </button>
+                    {bp.is_applied ? (
+                      <button
+                        type="button"
+                        disabled={busyId === bp.id}
+                        onClick={() => void mutate(bp.id, 'revert')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        {t('p5.privacyRevertBtn')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId === bp.id}
+                        onClick={() => void mutate(bp.id, 'apply')}
+                        className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        {t('p5.privacyApplyBtn')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {open && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <div className="text-[10px] font-semibold text-slate-500 mb-1">{t('p5.privacyApplyCode')}</div>
+                      <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+                        {bp.code_preview}
+                      </pre>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold text-slate-500 mb-1">{t('p5.privacyRevertCode')}</div>
+                      <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+                        {bp.revert_preview}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
+/* ==================== 10. REAL-TIME UNINSTALL SENTINEL ==================== */
+interface SentinelEvent {
+  event_id: string;
+  detected_at: string;
+  app_name: string;
+  publisher?: string;
+  leftover_count: number;
+  leftover_bytes: number;
+  leftover_paths: string[];
+  dismissed: boolean;
+}
+
+export function UninstallSentinelCard({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [enabled, setEnabled] = useState(false);
+  const [trackedApps, setTrackedApps] = useState(0);
+  const [events, setEvents] = useState<SentinelEvent[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/phase5/sentinel/status');
+      if (!res.ok) return;
+      const json = await res.json();
+      setEnabled(Boolean(json.enabled));
+      setTrackedApps(Number(json.tracked_apps_count || 0));
+      setEvents(Array.isArray(json.events) ? json.events : []);
+      setLoaded(true);
+    } catch {
+      // degrade quietly
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      const next = !enabled;
+      const res = await apiFetch('/api/phase5/sentinel/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next, confirmed: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      setEnabled(Boolean(json.enabled));
+      setTrackedApps(Number(json.tracked_apps_count || trackedApps));
+      onToast?.(t(next ? 'p5.sentinelEnabledToast' : 'p5.sentinelDisabledToast'), 'success');
+    } catch (e: any) {
+      onToast?.(e?.message || t('p5.unavailable'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checkNow = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch('/api/phase5/sentinel/check-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setEvents(Array.isArray(json.events) ? json.events : []);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.sentinelTitle')}
+      subtitle={t('p5.sentinelSub')}
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void checkNow()}
+            className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {t('p5.sentinelCheckBtn')}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            aria-pressed={enabled}
+            onClick={() => void toggle()}
+            className={`rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+              enabled
+                ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                : 'bg-blue-700 text-white hover:bg-blue-800'
+            }`}
+          >
+            {enabled ? t('p5.disableBtn') : t('p5.enableBtn')}
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-slate-600">
+          <Badge tone={enabled ? 'blue' : 'neutral'}>
+            {enabled ? t('p5.sentinelActive') : t('p5.sentinelPaused')}
+          </Badge>
+          {loaded && <span>{t('p5.sentinelTracked', { count: trackedApps })}</span>}
+        </div>
+        {events.length === 0 ? (
+          <p className="text-slate-500">{t('p5.sentinelEmpty')}</p>
+        ) : (
+          <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {events.map((ev) => (
+              <li key={ev.event_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <div>
+                  <span className="font-semibold text-slate-900">{ev.app_name}</span>
+                  <div className="text-[10px] text-slate-500" dir="ltr">{fmtTime(ev.detected_at)}</div>
+                </div>
+                <span className="font-mono text-[11px] text-slate-700 tabular-nums" dir="ltr">
+                  {ev.leftover_count} · {fmtBytes(ev.leftover_bytes)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </BentoCard>
+  );
+}
+
+/* ==================== 12a. UNIFIED PACKAGE AUDIT & WINGET BUNDLE ==================== */
+interface PackageAuditResponse {
+  generated_at: string;
+  managers: {
+    manager: string;
+    available: boolean;
+    package_count: number;
+    packages: { name: string; id: string; version: string; source: string }[];
+  }[];
+  winget_bundle_json: Record<string, unknown>;
+}
+
+export function PackageAuditPanel() {
+  const { t } = useI18n();
+  const [data, setData] = useState<PackageAuditResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/phase5/packages/audit');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setData(await res.json());
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <BentoCard
+      title={t('p5.packagesTitle')}
+      subtitle={t('p5.packagesSub')}
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          {data?.winget_bundle_json && (
+            <button
+              type="button"
+              onClick={() => downloadJsonFile(data.winget_bundle_json, 'apps-bundle.json')}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('p5.wingetExportBtn')}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            <Package className="h-3.5 w-3.5" aria-hidden="true" />
+            {loading ? t('p5.scanning') : t('p5.scanBtn')}
+          </button>
+        </div>
+      }
+    >
+      {error && (
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      {!data && !loading && !error && <p className="text-xs text-slate-500">{t('p5.packagesHint')}</p>}
+      {data && (
+        <div className="overflow-x-auto text-xs">
+          <table className="w-full text-start">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500">
+                <th className="py-2 pe-3 font-semibold">{t('p5.pkgManagerCol')}</th>
+                <th className="py-2 pe-3 font-semibold">{t('common.status')}</th>
+                <th className="py-2 font-semibold text-end">{t('p5.pkgCountCol')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {data.managers.map((m) => (
+                <tr key={m.manager}>
+                  <td className="py-2 pe-3 font-semibold text-slate-900 capitalize">{m.manager}</td>
+                  <td className="py-2 pe-3">
+                    <Badge tone={m.available ? 'blue' : 'neutral'}>
+                      {m.available ? t('p5.available') : t('p5.unavailable')}
+                    </Badge>
+                  </td>
+                  <td className="py-2 font-mono text-end tabular-nums" dir="ltr">{m.package_count}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </BentoCard>
+  );
+}
+
+/* ==================== 15c. ADB CORPSEFINDER ==================== */
+interface AdbCorpseItem {
+  path: string;
+  package_id: string;
+  app_label: string;
+  size_bytes: number;
+  cleanable: boolean;
+  reason: string;
+}
+
+export function AdbCorpseFinderPanel() {
+  const { t } = useI18n();
+  const [serial, setSerial] = useState('');
+  const [corpses, setCorpses] = useState<AdbCorpseItem[] | null>(null);
+  const [pkgCount, setPkgCount] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const scan = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/phase5/adb/corpses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serial: serial.trim() }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      setCorpses(Array.isArray(json.corpses) ? json.corpses : []);
+      setPkgCount(Number(json.installed_packages_count || 0));
+    } catch (e: any) {
+      setError(e?.message || t('p5.unavailable'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <BentoCard title={t('p5.adbTitle')} subtitle={t('p5.adbSub')}>
+      <div className="space-y-3 text-xs">
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={serial}
+            onChange={(e) => setSerial(e.target.value)}
+            placeholder={t('p5.adbSerialPlaceholder')}
+            aria-label={t('p5.adbSerialPlaceholder')}
+            className="flex-1 min-w-[180px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
+            dir="ltr"
+          />
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void scan()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+            {loading ? t('p5.scanning') : t('p5.scanBtn')}
+          </button>
+        </div>
+        {error && (
+          <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+        {corpses !== null && corpses.length === 0 && (
+          <p className="text-slate-500">{t('p5.adbEmpty', { count: pkgCount })}</p>
+        )}
+        {corpses !== null && corpses.length > 0 && (
+          <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {corpses.map((c) => (
+              <li key={c.path} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-slate-900">{c.app_label}</span>
+                    <span className="font-mono text-[10px] text-slate-500" dir="ltr">{c.package_id}</span>
+                    {c.cleanable && <Badge tone="amber">{t('p5.adbCleanable')}</Badge>}
+                  </div>
+                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{c.path}</div>
+                  <div className="text-[11px] text-slate-600">{c.reason}</div>
+                </div>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0" dir="ltr">
+                  {fmtBytes(c.size_bytes)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </BentoCard>
+  );
+}
+
+/* ==================== 13c. CONTEXT MENU LOCK INSPECTOR TOGGLE ==================== */
+export function ContextMenuLockInspectorRow({
+  onToast,
+}: {
+  onToast?: (msg: string, variant?: ToastVariant) => void;
+}) {
+  const { t } = useI18n();
+  const [registered, setRegistered] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void apiFetch('/api/phase5/context-menu/locks')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d && typeof d.registered === 'boolean') {
+          setRegistered(d.registered);
+        }
+      })
+      .catch(() => { /* degrade quietly */ });
+    return () => { active = false; };
+  }, []);
+
+  const toggle = async () => {
+    setBusy(true);
+    const next = !registered;
+    try {
+      const res = await apiFetch('/api/phase5/context-menu/locks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next, confirmed: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      setRegistered(Boolean(json.registered));
+      onToast?.(t(next ? 'p5.lockMenuToastOn' : 'p5.lockMenuToastOff'), 'success');
+    } catch (e: any) {
+      onToast?.(e?.message || t('p5.unavailable'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+      <div className="flex items-start gap-2.5">
+        <Lock className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+        <div className="text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-slate-800">{t('p5.lockMenuLabel')}</span>
+            {registered !== null && (
+              <Badge tone={registered ? 'blue' : 'neutral'}>
+                {registered ? t('settings.contextMenuRegistered') : t('settings.contextMenuNotRegistered')}
+              </Badge>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5">{t('p5.lockMenuHint')}</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        disabled={busy}
+        aria-label={`${t('p5.lockMenuLabel')}: ${registered ? t('p5.disableBtn') : t('p5.enableBtn')}`}
+        onClick={() => void toggle()}
+        className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
+          registered
+            ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            : 'bg-blue-700 text-white hover:bg-blue-800'
+        }`}
+      >
+        {registered ? t('p5.disableBtn') : t('p5.enableBtn')}
+      </button>
+    </div>
+  );
+}

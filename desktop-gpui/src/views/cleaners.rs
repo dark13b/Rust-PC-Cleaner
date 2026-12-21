@@ -1,12 +1,15 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, disabled_button, mono_text, pill_badge, primary_button,
-    render_precision_filter_bar, rtl_row, secondary_button, subtle_button, tab_bar_container,
-    tab_pill, text_input, truncate_str, BadgeTone, ToastVariant,
+    bento_card, card_header, core_p5, danger_button, disabled_button, ltr_isolate, mono_path_text,
+    mono_text, pill_badge, primary_button, render_precision_filter_bar, rtl_row, secondary_button,
+    subtle_button, tab_bar_container, tab_pill, tabular_num, text_input, truncate_str, BadgeTone,
+    ToastVariant,
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::{
     inspect_live_path, is_executable_cleaner_item, is_guided_cli_cleaner_item,
-    CLEANER_INITIAL_LIMIT,
+    p5_audit_vss_and_wsl, p5_estimate_entropy, p5_execute_sqlite_vacuum, p5_import_winapp2,
+    p5_preview_compress_algo, p5_scan_corrupt_files, p5_scan_sqlite_vacuum, p5_wsl_set_sparse,
+    CompactAlgo, CLEANER_INITIAL_LIMIT,
 };
 use crate::i18n::{t, t_fmt};
 use crate::theme::{format_bytes, ThemePalette};
@@ -15,6 +18,7 @@ use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, SharedString};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrganizerCachedFile {
@@ -1186,6 +1190,99 @@ fn render_safe_cleaners_tab(
     content
 }
 
+fn trigger_entropy_check(
+    app: &mut AtlasDesktopApp,
+    folder: String,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let trimmed = folder.trim().to_string();
+    if trimmed.is_empty() {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Enter a folder path to estimate Shannon entropy.",
+            cx,
+        );
+        return;
+    }
+    let key = trimmed.to_ascii_lowercase();
+    let path = PathBuf::from(&trimmed);
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { catch_unwind(AssertUnwindSafe(|| p5_estimate_entropy(&path))) })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            match res {
+                Ok(est) => {
+                    let msg = format!(
+                        "Entropy {:.2} b/B · ~{:.2}x · {}",
+                        est.entropy_bits_per_byte, est.predicted_ratio, est.recommended_algo
+                    );
+                    if let Ok(algo) = CompactAlgo::parse(&est.recommended_algo) {
+                        core_p5().compress_algo = algo;
+                    }
+                    core_p5().entropy_cache.insert(key, est);
+                    app.push_toast(ToastVariant::Success, msg, cx);
+                }
+                Err(_) => {
+                    app.push_toast(
+                        ToastVariant::Error,
+                        "Unexpected panic estimating folder entropy.",
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_compress_preview_algo(
+    app: &mut AtlasDesktopApp,
+    folder: String,
+    algo: CompactAlgo,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let trimmed = folder.trim().to_string();
+    if trimmed.is_empty() {
+        app.push_toast(ToastVariant::Warning, "Enter a folder path to preview.", cx);
+        return;
+    }
+    let data_dir = app.config.data_dir.clone();
+    let min_age = app.compress_min_age_days;
+    let path = PathBuf::from(&trimmed);
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    p5_preview_compress_algo(&data_dir, &path, min_age, algo)
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            match res {
+                Ok(Ok(pv)) => {
+                    app.compress_preview = Some(pv);
+                }
+                Ok(Err(reason)) => {
+                    app.push_toast(ToastVariant::Error, reason, cx);
+                }
+                Err(_) => {
+                    app.push_toast(
+                        ToastVariant::Error,
+                        "Unexpected panic previewing NTFS compression.",
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 fn render_compress_tab(
     app: &AtlasDesktopApp,
     p: ThemePalette,
@@ -1194,6 +1291,60 @@ fn render_compress_tab(
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
     let folder_val = app.input_value("compress.folder").to_string();
+    let selected_algo = core_p5().compress_algo;
+    let entropy_est = core_p5()
+        .entropy_cache
+        .get(&folder_val.trim().to_ascii_lowercase())
+        .cloned();
+
+    let mut algo_row = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child(format!("{}:", t(lang, "p5.algoLabel"))),
+        );
+    for algo in [
+        CompactAlgo::Xpress4k,
+        CompactAlgo::Xpress8k,
+        CompactAlgo::Xpress16k,
+        CompactAlgo::Lzx,
+    ] {
+        let active = selected_algo == algo;
+        let flag = algo.as_cli_flag();
+        algo_row = algo_row.child(
+            tab_pill(format!("cmp-algo-{flag}"), ltr_isolate(flag), active, p).on_click(
+                cx.listener(move |_, _, _, cx| {
+                    core_p5().compress_algo = algo;
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+    if let Some(est) = &entropy_est {
+        let badge_txt = t_fmt(
+            lang,
+            "p5.entropyBadge",
+            &[
+                ("bits", format!("{:.2}", est.entropy_bits_per_byte)),
+                ("ratio", format!("{:.2}", est.predicted_ratio)),
+                ("algo", est.recommended_algo.clone()),
+            ],
+        );
+        algo_row = algo_row.child(pill_badge(
+            ltr_isolate(badge_txt),
+            if est.compressible {
+                BadgeTone::Green
+            } else {
+                BadgeTone::Amber
+            },
+            p,
+        ));
+    }
 
     let mut age_row = rtl_row(is_rtl)
         .flex_wrap()
@@ -1241,7 +1392,11 @@ fn render_compress_tab(
         .child(card_header(
             t(lang, "compress.title"),
             Some(t(lang, "compress.subtitle")),
-            Some(pill_badge("compact.exe /EXE:LZX", BadgeTone::Blue, p)),
+            Some(pill_badge(
+                ltr_isolate(format!("compact.exe /EXE:{}", selected_algo.as_cli_flag())),
+                BadgeTone::Blue,
+                p,
+            )),
             p,
         ))
         .child(
@@ -1257,14 +1412,23 @@ fn render_compress_tab(
                     cx,
                 )))
                 .child({
+                    let f_ent = folder_val.clone();
+                    secondary_button("cmp-entropy-btn", t(lang, "p5.entropyCheckBtn"), p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            trigger_entropy_check(this, f_ent.clone(), cx);
+                        }),
+                    )
+                })
+                .child({
                     let f_clone = folder_val.clone();
                     primary_button("cmp-preview-btn", t(lang, "compress.previewBtn"), p).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.trigger_compress_preview(f_clone.clone(), cx);
+                            trigger_compress_preview_algo(this, f_clone.clone(), selected_algo, cx);
                         }),
                     )
                 }),
         )
+        .child(algo_row)
         .child(age_row)
         .when(!app.snapshot.largest_dirs.is_empty(), |el| {
             el.child(
@@ -1799,6 +1963,1018 @@ fn render_organizer_tab(
     card
 }
 
+fn trigger_corrupt_scan(cx: &mut Context<AtlasDesktopApp>) {
+    {
+        let mut st = core_p5();
+        if st.corrupt_loading {
+            return;
+        }
+        st.corrupt_loading = true;
+        st.corrupt_error = None;
+    }
+    cx.notify();
+
+    let roots: Vec<PathBuf> = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|profile| {
+            ["Downloads", "Documents", "Pictures", "Videos", "Desktop"]
+                .iter()
+                .map(|sub| profile.join(sub))
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| p5_scan_corrupt_files(Some(&roots), 0)))
+            })
+            .await;
+        let _ = this.update(cx, |_, cx| {
+            let mut st = core_p5();
+            st.corrupt_loading = false;
+            match res {
+                Ok(rep) => st.corrupt_report = Some(rep),
+                Err(_) => st.corrupt_error = Some("Unexpected panic scanning headers.".to_string()),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_sqlite_scan(cx: &mut Context<AtlasDesktopApp>) {
+    {
+        let mut st = core_p5();
+        if st.sqlite_loading {
+            return;
+        }
+        st.sqlite_loading = true;
+        st.sqlite_error = None;
+        st.sqlite_selected.clear();
+    }
+    cx.notify();
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_scan_sqlite_vacuum)) })
+            .await;
+        let _ = this.update(cx, |_, cx| {
+            let mut st = core_p5();
+            st.sqlite_loading = false;
+            match res {
+                Ok(rep) => st.sqlite_scan = Some(rep),
+                Err(_) => {
+                    st.sqlite_error = Some("Unexpected panic scanning SQLite DBs.".to_string())
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_sqlite_vacuum(app: &mut AtlasDesktopApp, cx: &mut Context<AtlasDesktopApp>) {
+    let paths: Vec<PathBuf> = core_p5()
+        .sqlite_selected
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let data_dir = app.config.data_dir.clone();
+    core_p5().sqlite_loading = true;
+    cx.notify();
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    p5_execute_sqlite_vacuum(&data_dir, &paths, false, true)
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let lang = app.lang;
+            core_p5().sqlite_loading = false;
+            match res {
+                Ok(report) => {
+                    core_p5().sqlite_selected.clear();
+                    app.push_toast(
+                        if report.ok {
+                            ToastVariant::Success
+                        } else {
+                            ToastVariant::Warning
+                        },
+                        t_fmt(
+                            lang,
+                            "p5.sqliteDoneToast",
+                            &[
+                                ("count", report.vacuumed_count.to_string()),
+                                ("size", format_bytes(report.reclaimed_bytes)),
+                            ],
+                        ),
+                        cx,
+                    );
+                    trigger_sqlite_scan(cx);
+                }
+                Err(_) => {
+                    app.push_toast(
+                        ToastVariant::Error,
+                        "Unexpected panic during SQLite VACUUM.",
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_vss_wsl_audit(cx: &mut Context<AtlasDesktopApp>) {
+    {
+        let mut st = core_p5();
+        if st.vss_loading {
+            return;
+        }
+        st.vss_loading = true;
+        st.vss_error = None;
+    }
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_audit_vss_and_wsl)) })
+            .await;
+        let _ = this.update(cx, |_, cx| {
+            let mut st = core_p5();
+            st.vss_loading = false;
+            match res {
+                Ok(pair) => st.vss_wsl = Some(pair),
+                Err(_) => st.vss_error = Some("Unexpected panic auditing VSS / WSL2.".to_string()),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_wsl_sparse(
+    app: &mut AtlasDesktopApp,
+    distro: String,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    app.busy_label = Some(format!("Setting sparse mode on WSL2 '{distro}'...").into());
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(
+                async move { catch_unwind(AssertUnwindSafe(|| p5_wsl_set_sparse(&distro, true))) },
+            )
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            app.busy_label = None;
+            match res {
+                Ok(Ok(outcome)) => {
+                    app.push_toast(
+                        if outcome.ok {
+                            ToastVariant::Success
+                        } else {
+                            ToastVariant::Warning
+                        },
+                        outcome.output,
+                        cx,
+                    );
+                    trigger_vss_wsl_audit(cx);
+                }
+                Ok(Err(err)) => app.push_toast(ToastVariant::Error, err, cx),
+                Err(_) => app.push_toast(
+                    ToastVariant::Error,
+                    "Unexpected panic running wsl --set-sparse.",
+                    cx,
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn trigger_winapp2_import(
+    app: &mut AtlasDesktopApp,
+    pack_name: String,
+    ini_content: String,
+    save: bool,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    if ini_content.trim().is_empty() {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Paste winapp2.ini rules before running dry-run preview.",
+            cx,
+        );
+        return;
+    }
+    let data_dir = app.config.data_dir.clone();
+    core_p5().winapp2_error = None;
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    p5_import_winapp2(&data_dir, &ini_content, &pack_name, !save, save)
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let lang = app.lang;
+            match res {
+                Ok(Ok(report)) => {
+                    let count = report.imported_count;
+                    core_p5().winapp2_report = Some(report);
+                    if save {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            t_fmt(
+                                lang,
+                                "p5.winapp2SavedToast",
+                                &[("count", count.to_string())],
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    core_p5().winapp2_error = Some(err.clone());
+                    app.push_toast(ToastVariant::Error, err, cx);
+                }
+                Err(_) => {
+                    let msg = "Unexpected panic parsing winapp2.ini.".to_string();
+                    core_p5().winapp2_error = Some(msg.clone());
+                    app.push_toast(ToastVariant::Error, msg, cx);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Phase 5 Deep Hygiene & Storage tab: Broken Files, Safe SQLite VACUUM,
+/// VSS Shadow Storage & WSL2 `.vhdx` Shrink, and Safe `winapp2.ini` Importer.
+fn render_hygiene_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let (
+        corrupt_rep,
+        corrupt_loading,
+        corrupt_err,
+        sqlite_rep,
+        sqlite_sel,
+        sqlite_loading,
+        sqlite_err,
+        vss_wsl,
+        vss_loading,
+        vss_err,
+        winapp2_rep,
+        winapp2_err,
+    ) = {
+        let st = core_p5();
+        (
+            st.corrupt_report.clone(),
+            st.corrupt_loading,
+            st.corrupt_error.clone(),
+            st.sqlite_scan.clone(),
+            st.sqlite_selected.clone(),
+            st.sqlite_loading,
+            st.sqlite_error.clone(),
+            st.vss_wsl.clone(),
+            st.vss_loading,
+            st.vss_error.clone(),
+            st.winapp2_report.clone(),
+            st.winapp2_error.clone(),
+        )
+    };
+
+    // 1. Broken Files & Bad Extensions
+    let mut corrupt_card = bento_card(p).child(card_header(
+        t(lang, "p5.corruptTitle"),
+        Some(t(lang, "p5.corruptSub")),
+        Some(
+            div().child(
+                primary_button(
+                    "hyg-corrupt-scan",
+                    if corrupt_loading {
+                        t(lang, "p5.scanning")
+                    } else {
+                        t(lang, "p5.scanBtn")
+                    },
+                    p,
+                )
+                .on_click(cx.listener(|_, _, _, cx| trigger_corrupt_scan(cx))),
+            ),
+        ),
+        p,
+    ));
+    if let Some(err) = corrupt_err {
+        corrupt_card = corrupt_card.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.danger_text)
+                .child(err),
+        );
+    }
+    match corrupt_rep {
+        None => {
+            corrupt_card = corrupt_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.corruptHint")),
+            );
+        }
+        Some(rep) if rep.items.is_empty() => {
+            corrupt_card = corrupt_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t_fmt(
+                        lang,
+                        "p5.corruptEmpty",
+                        &[("count", rep.scanned_files.to_string())],
+                    )),
+            );
+        }
+        Some(rep) => {
+            corrupt_card = corrupt_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(t_fmt(
+                        lang,
+                        "p5.corruptSummary",
+                        &[
+                            ("count", rep.items.len().to_string()),
+                            ("scanned", rep.scanned_files.to_string()),
+                            ("size", format_bytes(rep.total_bytes)),
+                        ],
+                    )),
+            );
+            let mut list = div().flex().flex_col().gap(px(6.0));
+            for it in rep.items.iter().take(50) {
+                let tone = if it.issue_kind == "extension_mismatch" {
+                    BadgeTone::Amber
+                } else {
+                    BadgeTone::Coral
+                };
+                list = list.child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .gap(px(2.0))
+                                .child(
+                                    rtl_row(is_rtl)
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(p.text_xs_px())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(ltr_isolate(&it.name)),
+                                        )
+                                        .child(pill_badge(it.issue_kind.replace('_', " "), tone, p))
+                                        .when_some(it.suggested_ext.clone(), |el, ext| {
+                                            el.child(
+                                                tabular_num(format!("→ .{ext}"), p)
+                                                    .text_color(p.accent_text),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    mono_path_text(truncate_str(&it.path, 86), p)
+                                        .text_color(p.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(p.font_px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(it.reason.clone()),
+                                ),
+                        )
+                        .child(
+                            tabular_num(format_bytes(it.size_bytes), p)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary),
+                        ),
+                );
+            }
+            corrupt_card = corrupt_card.child(list);
+        }
+    }
+
+    // 2. Safe SQLite VACUUM
+    let sqlite_sel_count = sqlite_sel.len();
+    let mut sqlite_card = bento_card(p).child(card_header(
+        t(lang, "p5.sqliteTitle"),
+        Some(t(lang, "p5.sqliteSub")),
+        Some(
+            rtl_row(is_rtl)
+                .items_center()
+                .gap(px(8.0))
+                .when(sqlite_sel_count > 0, |el| {
+                    el.child(
+                        primary_button(
+                            "hyg-sqlite-exec",
+                            t_fmt(
+                                lang,
+                                "p5.sqliteRunBtn",
+                                &[("count", sqlite_sel_count.to_string())],
+                            ),
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| trigger_sqlite_vacuum(this, cx))),
+                    )
+                })
+                .child(
+                    secondary_button(
+                        "hyg-sqlite-scan",
+                        if sqlite_loading {
+                            t(lang, "p5.scanning")
+                        } else {
+                            t(lang, "p5.scanBtn")
+                        },
+                        p,
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| trigger_sqlite_scan(cx))),
+                ),
+        ),
+        p,
+    ));
+    if let Some(err) = sqlite_err {
+        sqlite_card = sqlite_card.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.danger_text)
+                .child(err),
+        );
+    }
+    match sqlite_rep {
+        None => {
+            sqlite_card = sqlite_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.sqliteHint")),
+            );
+        }
+        Some(rep) if rep.items.is_empty() => {
+            sqlite_card = sqlite_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.sqliteEmpty")),
+            );
+        }
+        Some(rep) => {
+            sqlite_card = sqlite_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(t_fmt(
+                        lang,
+                        "p5.sqliteSummary",
+                        &[
+                            ("count", rep.items.len().to_string()),
+                            ("size", format_bytes(rep.estimated_reclaimable_bytes)),
+                        ],
+                    )),
+            );
+            let mut list = div().flex().flex_col().gap(px(6.0));
+            for (idx, db) in rep.items.iter().enumerate() {
+                let is_sel = sqlite_sel.contains(&db.path);
+                let db_path = db.path.clone();
+                let locked = db.locked;
+                list = list.child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(if is_sel {
+                            p.accent_soft
+                        } else {
+                            p.bg_surface_alt
+                        })
+                        .border_1()
+                        .border_color(if is_sel {
+                            p.border_strong
+                        } else {
+                            p.border_subtle
+                        })
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .child(if locked {
+                                    div().child(pill_badge(
+                                        t(lang, "p5.sqliteLockedBadge"),
+                                        BadgeTone::Amber,
+                                        p,
+                                    ))
+                                } else {
+                                    div().child(
+                                        subtle_button(
+                                            format!("hyg-sql-chk-{idx}"),
+                                            if is_sel { "[x]" } else { "[ ]" },
+                                            if is_sel {
+                                                BadgeTone::Blue
+                                            } else {
+                                                BadgeTone::Neutral
+                                            },
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                let mut st = core_p5();
+                                                if !st.sqlite_selected.remove(&db_path) {
+                                                    st.sqlite_selected.insert(db_path.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            rtl_row(is_rtl)
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(p.text_xs_px())
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(db.app.clone()),
+                                                )
+                                                .child(
+                                                    mono_text(p)
+                                                        .text_color(p.text_secondary)
+                                                        .child(ltr_isolate(&db.name)),
+                                                ),
+                                        )
+                                        .child(
+                                            mono_path_text(truncate_str(&db.path, 86), p)
+                                                .text_color(p.text_muted),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .child(
+                                    tabular_num(format_bytes(db.size_bytes), p)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary),
+                                )
+                                .child(
+                                    tabular_num(format!("+{}", format_bytes(db.freelist_bytes)), p)
+                                        .text_color(p.text_muted),
+                                ),
+                        ),
+                );
+            }
+            sqlite_card = sqlite_card.child(list);
+        }
+    }
+
+    // 3. VSS Shadow Storage & WSL2 .vhdx Shrink
+    let mut vss_card = bento_card(p).child(card_header(
+        t(lang, "p5.vssWslTitle"),
+        Some(t(lang, "p5.vssWslSub")),
+        Some(
+            div().child(
+                secondary_button(
+                    "hyg-vss-scan",
+                    if vss_loading {
+                        t(lang, "p5.scanning")
+                    } else {
+                        t(lang, "p5.scanBtn")
+                    },
+                    p,
+                )
+                .on_click(cx.listener(|_, _, _, cx| trigger_vss_wsl_audit(cx))),
+            ),
+        ),
+        p,
+    ));
+    if let Some(err) = vss_err {
+        vss_card = vss_card.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.danger_text)
+                .child(err),
+        );
+    }
+    match vss_wsl {
+        None => {
+            vss_card = vss_card.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.vssWslHint")),
+            );
+        }
+        Some((vss, wsl)) => {
+            let mut vss_col = div().flex().flex_col().gap(px(8.0)).child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(p.text_xs_px())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child(t(lang, "p5.vssHeading")),
+                    )
+                    .when(vss.requires_admin, |el| {
+                        el.child(pill_badge(
+                            t(lang, "common.adminRequired"),
+                            BadgeTone::Amber,
+                            p,
+                        ))
+                    }),
+            );
+            if vss.entries.is_empty() {
+                vss_col = vss_col.child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(
+                            vss.raw_error
+                                .unwrap_or_else(|| t(lang, "p5.vssEmpty").to_string()),
+                        ),
+                );
+            } else {
+                for (idx, e) in vss.entries.iter().enumerate() {
+                    let cmd_copy = e.preview_command.clone();
+                    vss_col =
+                        vss_col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .p(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(p.bg_surface_alt)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    rtl_row(is_rtl)
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            tabular_num(&e.for_volume, p)
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary),
+                                        )
+                                        .child(
+                                            tabular_num(
+                                                format!(
+                                                    "{} / {} (max {})",
+                                                    e.used_raw, e.allocated_raw, e.max_raw
+                                                ),
+                                                p,
+                                            )
+                                            .text_color(p.text_secondary),
+                                        ),
+                                )
+                                .when(!e.preview_command.is_empty(), |el| {
+                                    el.child(
+                                        rtl_row(is_rtl)
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                mono_text(p)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(p.text_secondary)
+                                                    .child(ltr_isolate(&e.preview_command)),
+                                            )
+                                            .child(
+                                                secondary_button(
+                                                    format!("hyg-vss-copy-{idx}"),
+                                                    t(lang, "cleaners.copyCommand"),
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_text(cmd_copy.clone(), cx);
+                                                })),
+                                            ),
+                                    )
+                                }),
+                        );
+                }
+            }
+
+            let mut wsl_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(t(lang, "p5.wslHeading")),
+                );
+            if wsl.items.is_empty() {
+                wsl_col = wsl_col.child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t(lang, "p5.wslEmpty")),
+                );
+            } else {
+                for (idx, w) in wsl.items.iter().enumerate() {
+                    let distro = w.distro.clone();
+                    let first_cmd = w.commands.first().cloned().unwrap_or_default();
+                    wsl_col =
+                        wsl_col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(p.bg_surface_alt)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    rtl_row(is_rtl)
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            rtl_row(is_rtl)
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(p.text_xs_px())
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(w.distro.clone()),
+                                                )
+                                                .child(pill_badge(
+                                                    w.runtime.clone(),
+                                                    BadgeTone::Neutral,
+                                                    p,
+                                                )),
+                                        )
+                                        .child(
+                                            tabular_num(format!("{} MB", w.size_mb), p)
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary),
+                                        ),
+                                )
+                                .child(mono_path_text(&w.path, p).text_color(p.text_muted))
+                                .child(
+                                    rtl_row(is_rtl)
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when(w.set_sparse_supported && !distro.is_empty(), |el| {
+                                            el.child(
+                                                primary_button(
+                                                    format!("hyg-wsl-sparse-{idx}"),
+                                                    t(lang, "p5.wslSetSparseBtn"),
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    trigger_wsl_sparse(this, distro.clone(), cx);
+                                                })),
+                                            )
+                                        })
+                                        .when(!first_cmd.is_empty(), |el| {
+                                            el.child(
+                                                secondary_button(
+                                                    format!("hyg-wsl-copy-{idx}"),
+                                                    t(lang, "cleaners.copyCommand"),
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_text(first_cmd.clone(), cx);
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        );
+                }
+            }
+
+            vss_card = vss_card.child(vss_col).child(wsl_col);
+        }
+    }
+
+    // 4. Safe winapp2.ini Importer
+    let pack_val = {
+        let v = app.input_value("winapp2.pack").trim().to_string();
+        if v.is_empty() {
+            "custom-winapp2".to_string()
+        } else {
+            v
+        }
+    };
+    let ini_val = app.input_value("winapp2.ini").to_string();
+    let can_save = winapp2_rep.as_ref().is_some_and(|r| r.imported_count > 0);
+    let mut winapp2_card =
+        bento_card(p)
+            .child(card_header(
+                t(lang, "p5.winapp2Title"),
+                Some(t(lang, "p5.winapp2Sub")),
+                None,
+                p,
+            ))
+            .child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(200.0)).child(text_input(
+                        app,
+                        "winapp2.pack",
+                        t(lang, "p5.winapp2PackLabel"),
+                        p,
+                        cx,
+                    )))
+                    .child({
+                        let pv_pack = pack_val.clone();
+                        let pv_ini = ini_val.clone();
+                        secondary_button("hyg-w2-prev", t(lang, "p5.winapp2PreviewBtn"), p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                trigger_winapp2_import(
+                                    this,
+                                    pv_pack.clone(),
+                                    pv_ini.clone(),
+                                    false,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .when(can_save, |el| {
+                        let sv_pack = pack_val.clone();
+                        let sv_ini = ini_val.clone();
+                        el.child(
+                            primary_button("hyg-w2-save", t(lang, "p5.winapp2SaveBtn"), p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    trigger_winapp2_import(
+                                        this,
+                                        sv_pack.clone(),
+                                        sv_ini.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .child(text_input(
+                app,
+                "winapp2.ini",
+                "[Example Cache*] FileKey1=%LocalAppData%\\Example\\Cache|*.*|RECURSE",
+                p,
+                cx,
+            ));
+
+    if let Some(err) = winapp2_err {
+        winapp2_card = winapp2_card.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.danger_text)
+                .child(err),
+        );
+    }
+    if let Some(rep) = winapp2_rep {
+        winapp2_card = winapp2_card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(p.bg_surface_alt)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_badge(
+                            t_fmt(
+                                lang,
+                                "p5.winapp2Imported",
+                                &[("count", rep.imported_count.to_string())],
+                            ),
+                            BadgeTone::Blue,
+                            p,
+                        ))
+                        .child(pill_badge(
+                            t_fmt(
+                                lang,
+                                "p5.winapp2Rejected",
+                                &[("count", rep.rejected_count.to_string())],
+                            ),
+                            if rep.rejected_count > 0 {
+                                BadgeTone::Coral
+                            } else {
+                                BadgeTone::Neutral
+                            },
+                            p,
+                        ))
+                        .child(pill_badge(
+                            t_fmt(
+                                lang,
+                                "p5.winapp2RegSkipped",
+                                &[("count", rep.skipped_regkeys_count.to_string())],
+                            ),
+                            BadgeTone::Neutral,
+                            p,
+                        )),
+                )
+                .when(!rep.rejected_rules.is_empty(), |el| {
+                    let mut reasons = div().flex().flex_col().gap(px(2.0));
+                    for rr in rep.rejected_rules.iter().take(10) {
+                        reasons = reasons.child(
+                            div()
+                                .text_size(p.font_px(11.0))
+                                .text_color(p.danger_text)
+                                .child(format!("{}: {}", rr.section, rr.reason)),
+                        );
+                    }
+                    el.child(reasons)
+                })
+                .when(!rep.toml_preview.is_empty(), |el| {
+                    el.child(
+                        mono_text(p)
+                            .text_color(p.text_primary)
+                            .child(ltr_isolate(&rep.toml_preview)),
+                    )
+                }),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(corrupt_card)
+        .child(sqlite_card)
+        .child(vss_card)
+        .child(winapp2_card)
+}
+
 pub(super) fn render_cleaners(
     app: &AtlasDesktopApp,
     p: ThemePalette,
@@ -1843,11 +3019,24 @@ pub(super) fn render_cleaners(
                 this.cleaners_sub_tab = 2;
                 cx.notify();
             })),
+        )
+        .child(
+            tab_pill(
+                "cln-tab-hygiene",
+                t(lang, "cleaners.tabHygiene"),
+                app.cleaners_sub_tab == 3,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cleaners_sub_tab = 3;
+                cx.notify();
+            })),
         );
 
     let body = match app.cleaners_sub_tab {
         1 => render_compress_tab(app, p, cx),
         2 => render_organizer_tab(app, p, cx),
+        3 => render_hygiene_tab(app, p, cx),
         _ => render_safe_cleaners_tab(app, p, cx),
     };
 

@@ -24,7 +24,7 @@ pub(crate) struct MirrorEntry {
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -41,20 +41,20 @@ mod imp {
     // SQLITE_TRANSIENT = (sqlite3_destructor_type)-1
     const SQLITE_TRANSIENT: isize = -1;
 
-    enum Sqlite3 {}
-    enum Sqlite3Stmt {}
+    pub(crate) enum Sqlite3 {}
+    pub(crate) enum Sqlite3Stmt {}
 
     #[link(name = "winsqlite3")]
     extern "system" {
-        fn sqlite3_open_v2(
+        pub(crate) fn sqlite3_open_v2(
             filename: *const c_char,
             pp_db: *mut *mut Sqlite3,
             flags: c_int,
             z_vfs: *const c_char,
         ) -> c_int;
-        fn sqlite3_close(db: *mut Sqlite3) -> c_int;
-        fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
-        fn sqlite3_exec(
+        pub(crate) fn sqlite3_close(db: *mut Sqlite3) -> c_int;
+        pub(crate) fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
+        pub(crate) fn sqlite3_exec(
             db: *mut Sqlite3,
             sql: *const c_char,
             callback: Option<
@@ -63,19 +63,19 @@ mod imp {
             arg: *mut c_void,
             errmsg: *mut *mut c_char,
         ) -> c_int;
-        fn sqlite3_free(ptr: *mut c_void);
-        fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
-        fn sqlite3_prepare_v2(
+        pub(crate) fn sqlite3_free(ptr: *mut c_void);
+        pub(crate) fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
+        pub(crate) fn sqlite3_prepare_v2(
             db: *mut Sqlite3,
             z_sql: *const c_char,
             n_byte: c_int,
             pp_stmt: *mut *mut Sqlite3Stmt,
             pz_tail: *mut *const c_char,
         ) -> c_int;
-        fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub(crate) fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
         fn sqlite3_reset(stmt: *mut Sqlite3Stmt) -> c_int;
         fn sqlite3_clear_bindings(stmt: *mut Sqlite3Stmt) -> c_int;
-        fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub(crate) fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
         fn sqlite3_bind_text(
             stmt: *mut Sqlite3Stmt,
             idx: c_int,
@@ -86,9 +86,9 @@ mod imp {
         fn sqlite3_bind_int64(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
         fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
         fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
-        fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
-        fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
-        fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+        pub(crate) fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+        pub(crate) fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
+        pub(crate) fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
     }
 
     struct Db(*mut Sqlite3);

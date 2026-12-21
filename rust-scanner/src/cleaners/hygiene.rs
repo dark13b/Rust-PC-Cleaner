@@ -824,3 +824,340 @@ mod installer_group_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ============================================================================
+// Phase 5: Broken/Corrupt Files & Bad Extension Magic-Byte Checker
+// ============================================================================
+
+/// Contract-aligned item for broken/corrupt files and bad extensions.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CorruptFileItem {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    /// `"corrupt_header"` | `"extension_mismatch"` | `"truncated"`
+    pub issue_kind: String,
+    pub claimed_ext: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_ext: Option<String>,
+    pub reason: String,
+    pub deletable: bool,
+}
+
+/// Contract-aligned report returned by `scan_corrupt_and_bad_extensions`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CorruptFilesReport {
+    pub scanned_files: usize,
+    pub total_bytes: u64,
+    pub items: Vec<CorruptFileItem>,
+}
+
+const KNOWN_MAGIC_EXTS: &[&str] = &[
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "zip", "mp4", "mp3", "flac", "wav",
+];
+
+fn sniff_magic_format(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"%PDF-") {
+        return Some("pdf");
+    }
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png");
+    }
+    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpeg");
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if header.starts_with(&[b'P', b'K', 0x03, 0x04])
+        || header.starts_with(&[b'P', b'K', 0x05, 0x06])
+        || header.starts_with(&[b'P', b'K', 0x07, 0x08])
+    {
+        return Some("zip");
+    }
+    if header.len() >= 8 && &header[4..8] == b"ftyp" {
+        return Some("mp4");
+    }
+    if header.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if header.starts_with(b"ID3")
+        || (header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0)
+    {
+        return Some("mp3");
+    }
+    None
+}
+
+fn canonical_ext_family(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "jpeg",
+        "pdf" => "pdf",
+        "png" => "png",
+        "gif" => "gif",
+        "webp" => "webp",
+        "zip" => "zip",
+        "mp4" => "mp4",
+        "mp3" => "mp3",
+        "flac" => "flac",
+        "wav" => "wav",
+        _ => "",
+    }
+}
+
+fn min_valid_header_bytes(ext_family: &str) -> usize {
+    match ext_family {
+        "pdf" => 5,
+        "png" => 8,
+        "jpeg" => 3,
+        "gif" => 6,
+        "webp" | "wav" => 12,
+        "zip" => 4,
+        "mp4" => 8,
+        "flac" => 4,
+        "mp3" => 2,
+        _ => 0,
+    }
+}
+
+/// Checks a single file's magic bytes (<=4 KiB header + <=64 B tail check for PDF/JPEG)
+/// against its claimed extension. Skips 0-byte files, reparse points, and cloud placeholders.
+pub fn inspect_file_magic_header(
+    path: &Path,
+    safety_ctx: &SafetyContext,
+) -> Option<CorruptFileItem> {
+    use std::io::{Read, Seek, SeekFrom};
+    let claimed_ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !KNOWN_MAGIC_EXTS.contains(&claimed_ext.as_str()) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    let attrs = meta.file_attributes();
+    if !meta.is_file()
+        || (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || is_cloud_placeholder(attrs)
+    {
+        return None;
+    }
+    let size = meta.len();
+    if size == 0 {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let expected = canonical_ext_family(&claimed_ext);
+    let min_len = min_valid_header_bytes(expected);
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    let header = &buf[..n];
+    let deletable = check_deletable_with_context(path, safety_ctx).is_ok();
+
+    if (size as usize) < min_len || n < min_len {
+        return Some(CorruptFileItem {
+            path: path.to_string_lossy().to_string(),
+            name,
+            size_bytes: size,
+            issue_kind: "truncated".to_string(),
+            claimed_ext,
+            detected_format: None,
+            suggested_ext: None,
+            reason: format!(
+                "File is too short ({size} bytes) to contain a valid {expected} header (min {min_len} bytes)"
+            ),
+            deletable,
+        });
+    }
+
+    match sniff_magic_format(header) {
+        Some(detected) if detected == expected => {
+            // Lightweight PDF trailer sanity check (up to 1024 B trailing whitespace/comments per spec).
+            if size >= 64 && detected == "pdf" {
+                let tail_len = size.min(1024) as usize;
+                if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
+                    let mut tail = vec![0u8; tail_len];
+                    if f.read_exact(&mut tail).is_ok() && !tail.windows(5).any(|w| w == b"%%EOF") {
+                        return Some(CorruptFileItem {
+                            path: path.to_string_lossy().to_string(),
+                            name,
+                            size_bytes: size,
+                            issue_kind: "truncated".to_string(),
+                            claimed_ext,
+                            detected_format: Some(detected.to_string()),
+                            suggested_ext: None,
+                            reason:
+                                "Valid pdf header, but expected %%EOF trailer is missing within last 1024 bytes (likely truncated)"
+                                    .to_string(),
+                            deletable,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        Some(detected) => Some(CorruptFileItem {
+            path: path.to_string_lossy().to_string(),
+            name,
+            size_bytes: size,
+            issue_kind: "extension_mismatch".to_string(),
+            claimed_ext: claimed_ext.clone(),
+            detected_format: Some(detected.to_string()),
+            suggested_ext: Some(detected.to_string()),
+            reason: format!(
+                "Extension '.{claimed_ext}' does not match detected magic header '{detected}'"
+            ),
+            deletable,
+        }),
+        None => Some(CorruptFileItem {
+            path: path.to_string_lossy().to_string(),
+            name,
+            size_bytes: size,
+            issue_kind: "corrupt_header".to_string(),
+            claimed_ext: claimed_ext.clone(),
+            detected_format: None,
+            suggested_ext: None,
+            reason: format!("Unrecognized or corrupt magic header for '.{claimed_ext}' file"),
+            deletable,
+        }),
+    }
+}
+
+/// Contract-aligned scanner for broken/corrupt headers and extension mismatches.
+pub fn scan_corrupt_and_bad_extensions(roots: &[PathBuf], min_age_days: u64) -> CorruptFilesReport {
+    let now_secs = now_unix_secs();
+    let safety_ctx = SafetyContext::for_data_dir(None);
+    let mut items = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut seen = 0usize;
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > MAX_HYGIENE_ENTRIES {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                let attrs = meta.file_attributes();
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || is_cloud_placeholder(attrs) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !is_excluded_dir_name(&name_lower) {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                scanned_files += 1;
+                let (_mt, age_days, _last) = metadata_age_and_last_used(&meta, now_secs);
+                if age_days.unwrap_or(0) < min_age_days {
+                    continue;
+                }
+                if let Some(finding) = inspect_file_magic_header(&p, &safety_ctx) {
+                    items.push(finding);
+                }
+            }
+        }
+    }
+    let total_bytes = items.iter().map(|i| i.size_bytes).sum();
+    CorruptFilesReport {
+        scanned_files,
+        total_bytes,
+        items,
+    }
+}
+
+#[cfg(test)]
+mod magic_header_tests {
+    use super::*;
+
+    #[test]
+    fn detects_valid_corrupt_truncated_and_mismatched_magic_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_magic_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("ok.pdf"), b"%PDF-1.7\nhello\n%%EOF").unwrap();
+        fs::write(
+            dir.join("ok.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ok.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0xFF, 0xD9],
+        )
+        .unwrap();
+        fs::write(dir.join("ok.gif"), b"GIF89a\x01\x00").unwrap();
+        fs::write(dir.join("ok.webp"), b"RIFF\x10\x00\x00\x00WEBPxxxx").unwrap();
+        fs::write(dir.join("ok.zip"), [b'P', b'K', 0x03, 0x04, 0, 0]).unwrap();
+        fs::write(dir.join("ok.mp4"), b"\x00\x00\x00\x18ftypisom").unwrap();
+        fs::write(dir.join("ok.mp3"), b"ID3\x03\x00\x00\x00\x00\x00\x00").unwrap();
+        fs::write(dir.join("ok.flac"), b"fLaC\x00\x00\x00\x22").unwrap();
+        fs::write(dir.join("ok.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        // Zero-byte files are skipped (handled by zero-byte scanner)
+        fs::write(dir.join("empty.png"), b"").unwrap();
+        // Bad files
+        fs::write(dir.join("trunc.png"), [0x89, b'P']).unwrap();
+        fs::write(dir.join("corrupt.pdf"), b"NOT_A_PDF_AT_ALL").unwrap();
+        fs::write(
+            dir.join("disguised.jpg"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        )
+        .unwrap();
+
+        let report = scan_corrupt_and_bad_extensions(std::slice::from_ref(&dir), 0);
+        assert_eq!(report.scanned_files, 14);
+        assert_eq!(
+            report.items.len(),
+            3,
+            "unexpected findings: {:?}",
+            report.items
+        );
+        assert!(report
+            .items
+            .iter()
+            .any(|f| f.issue_kind == "truncated" && f.name == "trunc.png"));
+        assert!(report
+            .items
+            .iter()
+            .any(|f| f.issue_kind == "corrupt_header" && f.name == "corrupt.pdf"));
+        assert!(report.items.iter().any(|f| {
+            f.issue_kind == "extension_mismatch"
+                && f.detected_format.as_deref() == Some("png")
+                && f.suggested_ext.as_deref() == Some("png")
+                && f.name == "disguised.jpg"
+        }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

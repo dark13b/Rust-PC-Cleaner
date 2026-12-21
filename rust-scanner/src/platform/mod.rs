@@ -9,6 +9,7 @@ pub mod os_confirm;
 #[cfg(target_os = "windows")]
 pub mod registry;
 pub mod tray;
+pub mod uninstall_sentinel;
 pub mod update_checker;
 
 use serde::{Deserialize, Serialize};

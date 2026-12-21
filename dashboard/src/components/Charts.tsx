@@ -1057,3 +1057,173 @@ export function IcicleChart({
     </div>
   );
 }
+
+/* ==================== 8. FLAME GRAPH CHART (PHASE 5) ==================== */
+interface FlameRect {
+  name: string;
+  size: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  depth: number;
+  fill: string;
+  node?: any;
+  pct: number;
+}
+
+export function FlameGraphChart({
+  data,
+  colors,
+  onTileClick,
+  rootLabel = 'Root',
+}: {
+  data: TreemapItem[];
+  colors: readonly string[];
+  onTileClick?: (node: any) => void;
+  rootLabel?: string;
+}) {
+  const { ref, width, height } = useContainerSize(800, 260);
+  const [hovered, setHovered] = useState<FlameRect | null>(null);
+
+  const rects = useMemo<FlameRect[]>(() => {
+    const valid = data
+      .map((d, i) => ({ ...d, size: Math.max(0, Number(d.size) || 0), idx: i }))
+      .filter((d) => d.size > 0);
+    const total = valid.reduce((s, d) => s + d.size, 0);
+    if (total <= 0 || width <= 0 || height <= 0) return [];
+
+    // Determine up to 3 levels (root band at bottom, top-level items, children)
+    const hasChildren = valid.some(
+      (item) => Array.isArray(item.node?.children) && item.node.children.length > 0
+    );
+    const rows = hasChildren ? 3 : 2;
+    const bandH = Math.floor(height / rows);
+    const out: FlameRect[] = [
+      {
+        name: rootLabel,
+        size: total,
+        x: 0,
+        y: height - bandH,
+        w: width,
+        h: bandH - 2,
+        depth: 0,
+        fill: '#334155',
+        pct: 100,
+      },
+    ];
+
+    let x = 0;
+    for (const item of valid) {
+      const w = (item.size / total) * width;
+      const fill = colors[item.idx % colors.length];
+      out.push({
+        name: item.name,
+        size: item.size,
+        x,
+        y: height - bandH * 2,
+        w,
+        h: bandH - 2,
+        depth: 1,
+        fill,
+        node: item.node,
+        pct: (item.size / total) * 100,
+      });
+
+      if (hasChildren) {
+        const children: any[] = Array.isArray(item.node?.children)
+          ? item.node.children
+              .filter((c: any) => Number(c.gb || 0) > 0 || Number(c.bytes || 0) > 0)
+              .slice(0, 10)
+          : [];
+        const childSum = children.reduce(
+          (s: number, c: any) =>
+            s + (Number(c.gb || 0) > 0 ? Number(c.gb) : Number(c.bytes || 0) / 1_073_741_824),
+          0
+        );
+        if (childSum > 0) {
+          let cx = x;
+          for (const ch of children) {
+            const val = Number(ch.gb || 0) > 0 ? Number(ch.gb) : Number(ch.bytes || 0) / 1_073_741_824;
+            const cw = (val / childSum) * w;
+            if (cw >= 3) {
+              out.push({
+                name: String(ch.name || ''),
+                size: val,
+                x: cx,
+                y: height - bandH * 3,
+                w: cw,
+                h: bandH - 2,
+                depth: 2,
+                fill,
+                node: ch,
+                pct: (val / total) * 100,
+              });
+            }
+            cx += cw;
+          }
+        }
+      }
+      x += w;
+    }
+    return out;
+  }, [data, colors, width, height, rootLabel]);
+
+  return (
+    <div ref={ref} className="relative h-full w-full select-none" onMouseLeave={() => setHovered(null)}>
+      <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`}>
+        {rects.map((r, idx) => {
+          if (r.w < 2) return null;
+          const clickable = !!(r.node && onTileClick);
+          return (
+            <g
+              key={`${r.depth}-${r.name}-${idx}`}
+              role={clickable ? 'button' : undefined}
+              tabIndex={clickable ? 0 : undefined}
+              aria-label={`${r.name}: ${fmtGB(r.size)} (${r.pct.toFixed(1)}%)`}
+              onClick={() => clickable && onTileClick!(r.node)}
+              onKeyDown={(e) => {
+                if (clickable && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  onTileClick!(r.node);
+                }
+              }}
+              onMouseEnter={() => setHovered(r)}
+              onFocus={() => setHovered(r)}
+              onBlur={() => setHovered(null)}
+              style={{ cursor: clickable ? 'pointer' : 'default' }}
+            >
+              <rect
+                x={r.x}
+                y={r.y}
+                width={Math.max(1, r.w - 1)}
+                height={Math.max(1, r.h - 1)}
+                rx={3}
+                fill={r.fill}
+                fillOpacity={r.depth === 0 ? 0.95 : r.depth === 1 ? 0.9 : 0.72}
+                stroke="#FFFFFF"
+                strokeWidth={1}
+              />
+              {r.w >= 48 && r.h >= 24 && (
+                <text x={r.x + 6} y={r.y + Math.min(20, r.h / 2 + 4)} fill="#FFFFFF" fontSize={11} fontWeight={600}>
+                  {r.name.slice(0, Math.max(3, Math.floor((r.w - 10) / 6.8)))}
+                </text>
+              )}
+              {r.w >= 72 && r.h >= 46 && (
+                <text x={r.x + 6} y={r.y + Math.min(36, r.h / 2 + 18)} fill="#FFFFFF" fillOpacity={0.9} fontSize={10}>
+                  {fmtGB(r.size)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {hovered && (
+        <div role="tooltip" className="pointer-events-none absolute top-2 end-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[240px]">
+          <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
+          <div className="font-mono text-slate-200 tabular-nums" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+        </div>
+      )}
+    </div>
+  );
+}

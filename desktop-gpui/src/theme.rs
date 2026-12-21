@@ -242,7 +242,7 @@ impl ThemePalette {
             bg_input: rgb(0xffffff),
             bg_hover: rgb(0xf1f5f9),
             border: rgb(0xeceae4),
-            border_hover: rgb(0xe2dfd7),
+            border_hover: rgb(0xd8d4cb),
             border_subtle: rgb(0xf1efea),
             border_input: rgb(0xe5e2dc),
             border_strong: rgb(0xbfdbfe),
@@ -268,11 +268,11 @@ impl ThemePalette {
             danger_soft: rgb(0xfff1f2),
             danger_border: rgb(0xfecdd3),
             track_bg: rgb(0xf1efea),
-            brand_bg: rgb(0x4f46e5),
+            brand_bg: rgb(0x1d4ed8),
             brand_fg: rgb(0xffffff),
-            hero_start: rgb(0x2563eb),
-            hero_mid: rgb(0x4f46e5),
-            hero_end: rgb(0x7c3aed),
+            hero_start: rgb(0x1d4ed8),
+            hero_mid: rgb(0x1d4ed8),
+            hero_end: rgb(0x1d4ed8),
             modal_backdrop: rgba(0x0f172a4d),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
@@ -321,11 +321,11 @@ impl ThemePalette {
             danger_soft: rgba(0x88133752),
             danger_border: rgb(0x9f1239),
             track_bg: rgb(0x1e293b),
-            brand_bg: rgb(0x4f46e5),
+            brand_bg: rgb(0x1d4ed8),
             brand_fg: rgb(0xffffff),
-            hero_start: rgb(0x2563eb),
-            hero_mid: rgb(0x4f46e5),
-            hero_end: rgb(0x7c3aed),
+            hero_start: rgb(0x1d4ed8),
+            hero_mid: rgb(0x1d4ed8),
+            hero_end: rgb(0x1d4ed8),
             modal_backdrop: rgba(0x020617a6),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
@@ -499,6 +499,16 @@ impl ThemePalette {
         }
     }
 
+    /// Calm rest shadow preset for `.bento-card` matching `dashboard/src/index.css`:
+    /// flat surface (zero rest shadow) in Warm Light and High-Contrast modes; subtle dark depth in Dark mode.
+    pub fn bento_shadows(&self) -> Vec<BoxShadow> {
+        if self.high_contrast || !self.is_dark {
+            Vec::new()
+        } else {
+            self.card_shadows()
+        }
+    }
+
     /// Elevated shadow preset for Modals, Inspector Drawer, Command Palette, and Toast overlays.
     pub fn modal_shadows(&self) -> Vec<BoxShadow> {
         if self.high_contrast {
@@ -622,5 +632,26 @@ mod tests {
         assert_eq!(ChartPaletteId::Viridis.colors()[0], rgb(0x440154));
         assert_eq!(ChartPaletteId::Cividis.colors()[0], rgb(0x00224e));
         assert_eq!(TREEMAP_OTHER_COLOR, rgb(0x64748b));
+    }
+
+    #[test]
+    fn flat_blue_hero_and_calm_bento_shadows_match_index_css() {
+        let light = ThemePalette::atlas_light();
+        let dark = ThemePalette::atlas_dark();
+        let hc = ThemePalette::high_contrast();
+
+        assert_eq!(light.hero_start, rgb(0x1d4ed8));
+        assert_eq!(light.hero_mid, rgb(0x1d4ed8));
+        assert_eq!(light.hero_end, rgb(0x1d4ed8));
+        assert_eq!(light.brand_bg, rgb(0x1d4ed8));
+        assert_eq!(light.border_hover, rgb(0xd8d4cb));
+
+        assert_eq!(dark.hero_start, rgb(0x1d4ed8));
+        assert_eq!(dark.hero_end, rgb(0x1d4ed8));
+        assert_eq!(dark.brand_bg, rgb(0x1d4ed8));
+
+        assert!(light.bento_shadows().is_empty());
+        assert_eq!(dark.bento_shadows().len(), 1);
+        assert!(hc.bento_shadows().is_empty());
     }
 }
