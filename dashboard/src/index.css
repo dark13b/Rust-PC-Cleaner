@@ -27,6 +27,14 @@
   --atlas-text: #1E293B;
   --atlas-muted: #475569;
   --atlas-accent: #1D4ED8;
+  --atlas-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not(.reduce-motion) button:not(:disabled):active {
+    transform: scale(0.98);
+    transition: transform 120ms var(--atlas-ease-out);
+  }
 }
 
 /* Standard Dark Mode (#14): comfortable low-glare slate palette (respects prefers-color-scheme: dark + manual toggle) */
@@ -751,6 +759,17 @@ button:disabled { opacity: .62; }
 }
 @media (max-width: 23rem) {
   .view-tabs [role="tab"] { flex-basis: 100%; }
+}
+
+.bento-card {
+  background: #FFFFFF;
+  border: 1px solid #ECEAE4;
+  border-radius: 1rem;
+  transition: border-color 160ms var(--atlas-ease-out);
+}
+
+.bento-card:hover {
+  border-color: #D8D4CB;
 }
 
 /* Custom subtle scrollbars */

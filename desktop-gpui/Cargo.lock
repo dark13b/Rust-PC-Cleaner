@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-desktop"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "atlas-scanner",
  "gpui",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-scanner"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "axum",
  "blake3",

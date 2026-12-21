@@ -1,6 +1,7 @@
 mod apps_startup;
 mod chrome;
 mod cleaners;
+mod dev_workspace;
 mod duplicates;
 mod files;
 mod forgotten;
@@ -9,8 +10,10 @@ pub mod modals;
 mod overview;
 mod planner;
 pub mod primitives;
+mod security_privacy;
 mod settings;
 mod storage;
+mod system_health;
 mod treemap;
 mod what_grew;
 
@@ -48,7 +51,10 @@ pub fn render_active_view(
         NavTab::Files => files::render_files(app, p, cx),
         NavTab::Duplicates => duplicates::render_duplicates(app, p, cx),
         NavTab::Forgotten => forgotten::render_forgotten(app, p, cx),
+        NavTab::DevWorkspace => dev_workspace::render_dev_workspace(app, p, cx),
         NavTab::AppsStartup => apps_startup::render_apps_startup(app, p, cx),
+        NavTab::SystemHealth => system_health::render_system_health(app, p, cx),
+        NavTab::SecurityPrivacy => security_privacy::render_security_privacy(app, p, cx),
         NavTab::Planner => planner::render_planner(app, p, cx),
         NavTab::History => history::render_history(app, p, cx),
         NavTab::Settings => settings::render_settings(app, p, cx),

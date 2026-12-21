@@ -6,9 +6,6 @@ use atlas_scanner::action::{
     build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
     execute_approved_selection, PlanRoute, StoredPlan,
 };
-use atlas_scanner::cleaners::compress::{
-    execute_compress, preview_compress, undo_compress, CompressExecutionResult, CompressPreview,
-};
 use atlas_scanner::cleaners::perceptual::{
     find_perceptual_groups, PerceptualConfig, PerceptualGroup,
 };
@@ -407,42 +404,6 @@ pub fn can_select_duplicate_copy(
     } else {
         currently_selected_in_group + 1 < total_copies
     }
-}
-
-// --- NTFS LZX Compression wrappers ---
-
-pub fn preview_folder_compress(
-    data_dir: &Path,
-    folder_path: &str,
-    min_age_days: u64,
-) -> Result<CompressPreview, String> {
-    let trimmed = folder_path.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a folder path to preview NTFS LZX compression.".to_string());
-    }
-    preview_compress(Path::new(trimmed), min_age_days, Some(data_dir)).map_err(|b| b.message)
-}
-
-pub fn execute_folder_compress(
-    data_dir: &Path,
-    folder_path: &str,
-) -> Result<CompressExecutionResult, String> {
-    let trimmed = folder_path.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a folder path to compress.".to_string());
-    }
-    execute_compress(Path::new(trimmed), Some(data_dir), None).map_err(|b| b.message)
-}
-
-pub fn undo_folder_compress(
-    data_dir: &Path,
-    folder_path: &str,
-) -> Result<CompressExecutionResult, String> {
-    let trimmed = folder_path.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a folder path to decompress.".to_string());
-    }
-    undo_compress(Path::new(trimmed), Some(data_dir)).map_err(|b| b.message)
 }
 
 // --- Perceptual Media wrapper ---

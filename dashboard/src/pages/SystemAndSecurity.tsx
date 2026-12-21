@@ -14,9 +14,12 @@ import {
   AppxPackagesCard, AutorunsAuditCard, BatteryHealthCard, BootTimelineCard, SmartNvmeCard,
 } from '../components/Phase3ScanPanels';
 import { BulkUninstallPanel } from '../components/Phase3ActionPanels';
+import {
+  AdbCorpseFinderPanel, PackageAuditPanel, PrivacyBlueprintsPanel, UninstallSentinelCard,
+} from '../components/Phase5SystemPanels';
 
 /* ==================== 10. APPLICATIONS ==================== */
-export function ApplicationsPage({ bundle }: CommonProps) {
+export function ApplicationsPage({ bundle, onToast }: CommonProps) {
   const { t } = useI18n();
   const appsData = bundle.applications || {};
   const sum = appsData.summary || {};
@@ -163,6 +166,13 @@ export function ApplicationsPage({ bundle }: CommonProps) {
       </div>
 
       <AppxPackagesCard />
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <UninstallSentinelCard onToast={onToast} />
+        <PackageAuditPanel />
+      </div>
+
+      <AdbCorpseFinderPanel />
 
       <UninstallLeftoversModal
         target={selectedApp}
@@ -523,7 +533,7 @@ export function PerformancePage({ bundle }: CommonProps) {
 }
 
 /* ==================== 14. SECURITY & PRIVACY ==================== */
-export function SecurityPage({ bundle }: CommonProps) {
+export function SecurityPage({ bundle, onToast }: CommonProps) {
   const { t } = useI18n();
   const sec = bundle.security || {};
   const sum = sec.summary || {};
@@ -617,6 +627,8 @@ export function SecurityPage({ bundle }: CommonProps) {
           </div>
         </BentoCard>
       </div>
+
+      <PrivacyBlueprintsPanel onToast={onToast} />
 
       <AutorunsAuditCard />
 

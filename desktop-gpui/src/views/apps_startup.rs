@@ -1,7 +1,7 @@
 use super::primitives::{
-    bento_card, card_header, danger_button, mono_path_text, mono_text, pill_badge, primary_button,
-    render_freshness_bar, rtl_row, secondary_button, static_kpi_tile, subtle_button, switch_toggle,
-    text_input, BadgeTone, ToastVariant,
+    bento_card, card_header, danger_button, ltr_isolate, mono_path_text, mono_text, pill_badge,
+    primary_button, render_freshness_bar, rtl_row, secondary_button, static_kpi_tile,
+    subtle_button, switch_toggle, text_input, BadgeTone, ToastVariant,
 };
 use crate::app::{AtlasDesktopApp, PendingStartupToggle};
 use crate::i18n::{t, t_fmt, Lang};
@@ -841,6 +841,355 @@ fn render_uninstall_leftovers_panel(
     Some(panel)
 }
 
+fn render_uninstall_sentinel_card(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let (enabled, tracked, events) = match &app.sentinel_status {
+        Some(st) => (st.enabled, st.tracked_apps_count, st.events.as_slice()),
+        None => (false, 0usize, &[][..]),
+    };
+
+    let mut body = div().flex().flex_col().gap(px(8.0)).child(
+        rtl_row(is_rtl)
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(pill_badge(
+                if enabled {
+                    t(lang, "p5.sentinelActive")
+                } else {
+                    t(lang, "p5.sentinelPaused")
+                },
+                if enabled {
+                    BadgeTone::Blue
+                } else {
+                    BadgeTone::Neutral
+                },
+                p,
+            ))
+            .child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(format!("Tracking {tracked} installed app(s)")),
+            ),
+    );
+
+    if events.is_empty() {
+        body = body.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(t(lang, "p5.sentinelEmpty")),
+        );
+    } else {
+        for ev in events.iter().take(20) {
+            body = body.child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(p.text_xs_px())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text_primary)
+                                    .child(ev.app_name.clone()),
+                            )
+                            .child(
+                                mono_text(p)
+                                    .text_color(p.text_muted)
+                                    .child(ltr_isolate(&ev.detected_at)),
+                            ),
+                    )
+                    .child(pill_badge(
+                        ltr_isolate(format!(
+                            "{} · {}",
+                            ev.leftover_count,
+                            format_bytes(ev.leftover_bytes)
+                        )),
+                        BadgeTone::Amber,
+                        p,
+                    )),
+            );
+        }
+    }
+
+    bento_card(p)
+        .child(card_header(
+            t(lang, "p5.sentinelTitle"),
+            Some(t(lang, "p5.sentinelSub")),
+            Some(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        secondary_button("sent-check", t(lang, "p5.sentinelCheckBtn"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_sentinel_check_now(cx);
+                            }),
+                        ),
+                    )
+                    .child(if enabled {
+                        secondary_button("sent-toggle", t(lang, "p5.disableBtn"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_sentinel_toggle(false, cx);
+                            }),
+                        )
+                    } else {
+                        primary_button("sent-toggle", t(lang, "p5.enableBtn"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_sentinel_toggle(true, cx);
+                            }),
+                        )
+                    }),
+            ),
+            p,
+        ))
+        .child(body)
+}
+
+fn render_package_audit_card(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let has_audit = app.package_audit.is_some();
+
+    let mut body = div().flex().flex_col().gap(px(8.0));
+    match &app.package_audit {
+        None => {
+            body = body.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.packagesHint")),
+            );
+        }
+        Some((report, _)) => {
+            let mut counts: std::collections::BTreeMap<&str, usize> =
+                std::collections::BTreeMap::new();
+            for pkg in &report.packages {
+                *counts.entry(pkg.manager.as_str()).or_insert(0) += 1;
+            }
+            body = body.child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pill_badge(
+                        ltr_isolate(format!("{} packages", report.total_packages)),
+                        BadgeTone::Blue,
+                        p,
+                    ))
+                    .children(report.managers_found.iter().map(|m| {
+                        let cnt = counts.get(m.as_str()).copied().unwrap_or(0);
+                        pill_badge(ltr_isolate(format!("{m}: {cnt}")), BadgeTone::Neutral, p)
+                    })),
+            );
+            if !report.packages.is_empty() {
+                for pkg in report.packages.iter().take(40) {
+                    body = body.child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_surface_alt)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .child(
+                                rtl_row(is_rtl)
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(pill_badge(pkg.manager.clone(), BadgeTone::Neutral, p))
+                                    .child(
+                                        div()
+                                            .text_size(p.text_xs_px())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(ltr_isolate(&pkg.name)),
+                                    ),
+                            )
+                            .child(
+                                mono_text(p)
+                                    .text_color(p.text_secondary)
+                                    .child(ltr_isolate(pkg.version.as_deref().unwrap_or("—"))),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    bento_card(p)
+        .child(card_header(
+            t(lang, "p5.packagesTitle"),
+            Some(t(lang, "p5.packagesSub")),
+            Some(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(has_audit, |el| {
+                        el.child(
+                            primary_button("pkg-export", t(lang, "p5.wingetExportBtn"), p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_export_winget_bundle(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        secondary_button("pkg-scan", t(lang, "p5.scanBtn"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_package_audit(cx);
+                            }),
+                        ),
+                    ),
+            ),
+            p,
+        ))
+        .child(body)
+}
+
+fn render_adb_corpse_card(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let serial_draft = app.input_value("apps.adb_serial").to_string();
+
+    let mut body = div().flex().flex_col().gap(px(10.0)).child(
+        rtl_row(is_rtl)
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().flex_1().min_w(px(200.0)).child(text_input(
+                app,
+                "apps.adb_serial",
+                t(lang, "p5.adbSerialPlaceholder"),
+                p,
+                cx,
+            )))
+            .child({
+                let ser = serial_draft.clone();
+                secondary_button("adb-corpse-scan", t(lang, "p5.scanBtn"), p).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.trigger_adb_corpse_scan(ser.clone(), cx);
+                    },
+                ))
+            }),
+    );
+
+    if let Some(rep) = &app.adb_corpse_report {
+        if rep.corpses.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "No orphan app folders detected ({} installed packages checked).",
+                        rep.installed_packages_count
+                    )),
+            );
+        } else {
+            for c in rep.corpses.iter().take(40) {
+                body = body.child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    rtl_row(is_rtl)
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(p.text_xs_px())
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary)
+                                                .child(c.app_label.clone()),
+                                        )
+                                        .child(
+                                            mono_text(p)
+                                                .text_color(p.text_muted)
+                                                .child(ltr_isolate(&c.package_id)),
+                                        )
+                                        .when(c.cleanable, |el| {
+                                            el.child(pill_badge(
+                                                t(lang, "p5.adbCleanable"),
+                                                BadgeTone::Amber,
+                                                p,
+                                            ))
+                                        }),
+                                )
+                                .child(mono_path_text(&c.path, p).text_color(p.text_muted))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .text_color(p.text_secondary)
+                                        .child(c.reason.clone()),
+                                ),
+                        )
+                        .child(
+                            mono_text(p)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(ltr_isolate(format_bytes(c.size_bytes))),
+                        ),
+                );
+            }
+        }
+    }
+
+    bento_card(p)
+        .child(card_header(
+            t(lang, "p5.adbTitle"),
+            Some(t(lang, "p5.adbSub")),
+            None,
+            p,
+        ))
+        .child(body)
+}
+
 pub(super) fn render_apps_startup(
     app: &AtlasDesktopApp,
     p: ThemePalette,
@@ -1113,4 +1462,7 @@ pub(super) fn render_apps_startup(
         })
         .when_some(overlapping_card, |el, ov| el.child(ov))
         .child(main_grid)
+        .child(render_uninstall_sentinel_card(app, p, cx))
+        .child(render_package_audit_card(app, p, cx))
+        .child(render_adb_corpse_card(app, p, cx))
 }

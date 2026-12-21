@@ -13,6 +13,7 @@ import { useI18n } from '../i18n';
 import { fmtTime } from '../types';
 import { Badge, BentoCard } from '../components/UiPrimitives';
 import { RecoveryCenterPanel } from '../components/Phase3ActionPanels';
+import { ExportPs1PlanButton, QuarantineVaultPanel } from '../components/Phase5CorePanels';
 
 export interface HistoryItemView {
   item_id: string;
@@ -281,7 +282,7 @@ interface HistoryAndUndoPageProps {
 
 export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPageProps) {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'history' | 'recovery'>('history');
+  const [subTab, setSubTab] = useState<'history' | 'recovery' | 'quarantine'>('history');
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -396,9 +397,20 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
         >
           {t('p3.recoveryTab')}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'quarantine'}
+          onClick={() => setSubTab('quarantine')}
+          className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${subTab === 'quarantine' ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
+        >
+          {t('p5.quarantineTab')}
+        </button>
       </div>
 
-      {subTab === 'recovery' ? (
+      {subTab === 'quarantine' ? (
+        <QuarantineVaultPanel onToast={onToast} />
+      ) : subTab === 'recovery' ? (
         <RecoveryCenterPanel onToast={onToast} />
       ) : (
       <>
@@ -406,18 +418,21 @@ export function HistoryAndUndoPage({ onRestored, onToast }: HistoryAndUndoPagePr
         title={t('undo.title')}
         subtitle={t('undo.subtitle')}
         action={
-          <button
-            type="button"
-            disabled={loading}
-            onClick={loadHistory}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>{loading ? t('undo.refreshing') : t('undo.refresh')}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <ExportPs1PlanButton onToast={onToast} />
+            <button
+              type="button"
+              disabled={loading}
+              onClick={loadHistory}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{loading ? t('undo.refreshing') : t('undo.refresh')}</span>
+            </button>
+          </div>
         }
       >
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">

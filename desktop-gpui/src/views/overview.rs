@@ -1,20 +1,670 @@
 use super::primitives::{
-    bento_card, card_header, chart_table_toggle, drive_usage_card, kpi_tile, metric_row, mono_text,
-    pill_badge, primary_button, render_freshness_bar, roadmap_tile, rtl_row, score_color,
-    score_ring_widget, secondary_button, short_folder_name, subtle_button, text_input,
-    truncate_str, BadgeTone,
+    bento_card, card_header, chart_table_toggle, core_p5, disabled_button, drive_usage_card,
+    kpi_tile, ltr_isolate, metric_row, mono_text, pill_badge, primary_button, render_freshness_bar,
+    roadmap_tile, rtl_row, score_color, score_ring_widget, secondary_button, short_folder_name,
+    subtle_button, tab_pill, tabular_num, text_input, truncate_str, BadgeTone, ToastVariant,
 };
 use super::what_grew::render_what_grew_panel;
 use crate::app::AtlasDesktopApp;
-use crate::backend::{executable_safe_cleaners_bytes, is_executable_cleaner_item};
+use crate::backend::{
+    executable_safe_cleaners_bytes, is_executable_cleaner_item, p5_ollama_audit, p5_ollama_status,
+    p5_space_story, SpaceStory,
+};
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
 use crate::theme::{format_bytes, format_gb, ThemePalette};
-use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Context, Div,
-    FontWeight, SharedString,
-};
+use atlas_scanner::ai_advisor::build_space_story;
+use gpui::{div, prelude::*, px, relative, rgb, rgba, Context, Div, FontWeight, SharedString};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+const SPACE_STORY_SLICE_COLORS: [u32; 6] =
+    [0x1d4ed8, 0x0284c7, 0x0d9488, 0xd97706, 0x64748b, 0x475569];
+
+fn build_space_story_for_app(app: &AtlasDesktopApp) -> SpaceStory {
+    let cache_key = format!(
+        "{}|{}|{:.2}|{}|{}",
+        app.config.data_dir.display(),
+        app.snapshot.summary.generated_at,
+        app.snapshot.summary.total_used_gb,
+        app.snapshot.categories.len(),
+        app.snapshot.duplicate_groups.len()
+    );
+    if let Some((ref k, ref cached)) = core_p5().space_story_cache {
+        if k == &cache_key {
+            return cached.clone();
+        }
+    }
+
+    let disk_story = p5_space_story(&app.config.data_dir);
+    let story = if disk_story.total_used_bytes > 0 || !disk_story.slices.is_empty() {
+        disk_story
+    } else {
+        let cats: Vec<Value> = app
+            .snapshot
+            .categories
+            .iter()
+            .map(|c| {
+                json!({
+                    "category": c.category,
+                    "bytes": c.bytes,
+                    "gb": c.gb,
+                    "count": c.count,
+                })
+            })
+            .collect();
+        let fallback_storage = json!({
+            "summary": {
+                "total_capacity_gb": app.snapshot.summary.total_capacity_gb,
+                "total_used_gb": app.snapshot.summary.total_used_gb,
+                "low_risk_recoverable_gb": app.snapshot.summary.low_risk_recoverable_gb,
+                "estimated_recoverable_gb": app.snapshot.summary.estimated_recoverable_gb,
+            },
+            "categories": cats,
+        });
+        let dup_bytes: u64 = app
+            .snapshot
+            .duplicate_groups
+            .iter()
+            .map(|g| g.recoverable_bytes)
+            .sum();
+        let fallback_dups = json!({
+            "summary": {
+                "recoverable_bytes": dup_bytes,
+                "total_groups": app.snapshot.duplicate_groups.len(),
+            }
+        });
+        build_space_story(Some(&fallback_storage), Some(&fallback_dups))
+    };
+    core_p5().space_story_cache = Some((cache_key, story.clone()));
+    story
+}
+
+fn target_tab_for_story_page(page: &str) -> NavTab {
+    match page.trim().to_ascii_lowercase().as_str() {
+        "applications" | "apps" | "startup" => NavTab::AppsStartup,
+        "cleaners" | "cleanup" => NavTab::Cleaners,
+        "duplicates" => NavTab::Duplicates,
+        "files" => NavTab::Files,
+        "forgotten" => NavTab::Forgotten,
+        "projects" | "git" | "worktrees" | "ai_workspaces" => NavTab::DevWorkspace,
+        "hardware" | "os_health" | "performance" => NavTab::SystemHealth,
+        "security" => NavTab::SecurityPrivacy,
+        _ => NavTab::Storage,
+    }
+}
+
+/// Deterministic plain-language Space Story card matching `SpaceStoryCard` in `Phase5CorePanels.tsx`.
+fn render_space_story_card(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let story = build_space_story_for_app(app);
+
+    let mut body = div().flex().flex_col().gap(px(12.0));
+    if story.total_used_bytes == 0 && story.slices.is_empty() {
+        return bento_card(p)
+            .child(card_header(
+                t(lang, "p5.storyTitle"),
+                Some(t(lang, "p5.storySub")),
+                None,
+                p,
+            ))
+            .child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "p5.storyOffline")),
+            );
+    }
+
+    body = body.child(
+        rtl_row(is_rtl)
+            .flex_wrap()
+            .items_baseline()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(240.0))
+                    .text_size(p.text_body_px())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(story.headline),
+            )
+            .child(
+                tabular_num(
+                    format!(
+                        "{} / {}",
+                        format_bytes(story.total_used_bytes),
+                        format_bytes(story.total_capacity_bytes)
+                    ),
+                    p,
+                )
+                .text_color(p.text_secondary),
+            ),
+    );
+
+    if !story.summary_sentences.is_empty() {
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        for s in story.summary_sentences.iter().take(4) {
+            list = list.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(s.clone()),
+            );
+        }
+        body = body.child(list);
+    }
+
+    if !story.slices.is_empty() {
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .h(px(12.0))
+            .rounded(px(999.0))
+            .overflow_hidden()
+            .bg(p.track_bg);
+        for (idx, slice) in story.slices.iter().enumerate() {
+            let pct = if slice.pct_of_used.is_finite() {
+                (slice.pct_of_used as f32).clamp(1.5, 100.0)
+            } else {
+                1.5
+            };
+            let color = rgb(SPACE_STORY_SLICE_COLORS[idx % SPACE_STORY_SLICE_COLORS.len()]);
+            bar = bar.child(div().w(relative(pct / 100.0)).h_full().bg(color));
+        }
+        body = body.child(bar);
+
+        let mut rows = div().flex().flex_col().gap(px(4.0));
+        for (idx, slice) in story.slices.iter().enumerate() {
+            let color = rgb(SPACE_STORY_SLICE_COLORS[idx % SPACE_STORY_SLICE_COLORS.len()]);
+            let dest = target_tab_for_story_page(&slice.target_page);
+            let pct_val = if slice.pct_of_used.is_finite() {
+                slice.pct_of_used.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("ss-slice-{idx}")))
+                    .flex()
+                    .when(is_rtl, |d| d.flex_row_reverse())
+                    .when(!is_rtl, |d| d.flex_row())
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_tab(dest, cx);
+                    }))
+                    .child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded(px(3.0))
+                                    .bg(color),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(p.text_xs_px())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(slice.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(p.font_px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child(slice.plain_explanation.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        rtl_row(false)
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                tabular_num(format!("{pct_val:.1}%"), p).text_color(p.text_muted),
+                            )
+                            .child(
+                                tabular_num(format_bytes(slice.bytes), p)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary),
+                            ),
+                    ),
+            );
+        }
+        body = body.child(rows);
+    }
+
+    if story.reclaimable_bytes > 0 {
+        body = body.child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_secondary)
+                        .child(t_fmt(
+                            lang,
+                            "p5.storyReclaimable",
+                            &[("size", format_bytes(story.reclaimable_bytes))],
+                        )),
+                )
+                .child(
+                    subtle_button(
+                        "ss-open-planner",
+                        t(lang, "planner.title"),
+                        BadgeTone::Blue,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_tab(NavTab::Planner, cx);
+                    })),
+                ),
+        );
+    }
+
+    bento_card(p)
+        .child(card_header(
+            t(lang, "p5.storyTitle"),
+            Some(t(lang, "p5.storySub")),
+            None,
+            p,
+        ))
+        .child(body)
+}
+
+fn check_ollama_status_async(_app: &mut AtlasDesktopApp, cx: &mut Context<AtlasDesktopApp>) {
+    {
+        let mut st = core_p5();
+        if st.ollama_loading {
+            return;
+        }
+        st.ollama_loading = true;
+        st.ollama_error = None;
+    }
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_ollama_status)) })
+            .await;
+        let _ = this.update(cx, |_, cx| {
+            let mut st = core_p5();
+            st.ollama_loading = false;
+            match res {
+                Ok(status) => {
+                    if st.ollama_model.is_empty() {
+                        if let Some(first) = status.models.first() {
+                            st.ollama_model = first.clone();
+                        }
+                    }
+                    st.ollama_status = Some(status);
+                }
+                Err(_) => {
+                    st.ollama_error = Some("Failed to probe local Ollama endpoint.".to_string());
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn run_ollama_audit_async(
+    app: &mut AtlasDesktopApp,
+    model: String,
+    question: String,
+    cx: &mut Context<AtlasDesktopApp>,
+) {
+    let model_name = model.trim().to_string();
+    if model_name.is_empty() {
+        app.push_toast(
+            ToastVariant::Warning,
+            "Check Ollama first and select a local model.",
+            cx,
+        );
+        return;
+    }
+    let data_dir = app.config.data_dir.clone();
+    let q_opt = {
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    {
+        let mut st = core_p5();
+        if st.ollama_loading {
+            return;
+        }
+        st.ollama_loading = true;
+        st.ollama_error = None;
+        st.ollama_audit = None;
+    }
+    cx.notify();
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| {
+                    p5_ollama_audit(&data_dir, Some(&model_name), q_opt.as_deref(), true)
+                }))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            let mut st = core_p5();
+            st.ollama_loading = false;
+            match res {
+                Ok(Ok(outcome)) => {
+                    st.ollama_audit = Some(outcome);
+                }
+                Ok(Err(err)) => {
+                    st.ollama_error = Some(err.clone());
+                    app.push_toast(ToastVariant::Error, err, cx);
+                }
+                Err(_) => {
+                    let msg = "Unexpected panic querying local Ollama.".to_string();
+                    st.ollama_error = Some(msg.clone());
+                    app.push_toast(ToastVariant::Error, msg, cx);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Collapsible strictly loopback-only Local Ollama Auditor (`127.0.0.1:11434`).
+fn render_ollama_auditor_card(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let (expanded, status, audit, selected_model, loading, err) = {
+        let st = core_p5();
+        (
+            st.ollama_expanded,
+            st.ollama_status.clone(),
+            st.ollama_audit.clone(),
+            st.ollama_model.clone(),
+            st.ollama_loading,
+            st.ollama_error.clone(),
+        )
+    };
+    let chevron = if expanded {
+        "▾"
+    } else if is_rtl {
+        "◂"
+    } else {
+        "▸"
+    };
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(16.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .shadow(p.bento_shadows())
+        .overflow_hidden()
+        .child(
+            div()
+                .id("cc-ollama-toggle")
+                .px(px(20.0))
+                .py(px(14.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(p.bg_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let should_probe = {
+                        let mut st = core_p5();
+                        st.ollama_expanded = !st.ollama_expanded;
+                        st.ollama_expanded && st.ollama_status.is_none()
+                    };
+                    if should_probe {
+                        check_ollama_status_async(this, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    rtl_row(is_rtl)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            rtl_row(is_rtl)
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_card_title_px())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(t(lang, "p5.ollamaTitle")),
+                                )
+                                .child(pill_badge(
+                                    ltr_isolate(t(lang, "p5.ollamaLocalBadge")),
+                                    BadgeTone::Neutral,
+                                    p,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(p.text_body_px())
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_secondary)
+                                .child(chevron),
+                        ),
+                ),
+        );
+
+    if expanded {
+        let question_val = app.input_value("ollama.question").to_string();
+        let can_ask =
+            !loading && status.as_ref().is_some_and(|s| s.available) && !selected_model.is_empty();
+        let mut inner = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_secondary)
+                            .child(t(lang, "p5.ollamaSub")),
+                    )
+                    .child(
+                        secondary_button("cc-ollama-check", t(lang, "p5.ollamaCheckBtn"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                check_ollama_status_async(this, cx);
+                            })),
+                    ),
+            );
+
+        if let Some(st) = &status {
+            let mut status_row = rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(pill_badge(
+                    if st.available {
+                        t(lang, "p5.ollamaOnline")
+                    } else {
+                        t(lang, "p5.ollamaOffline")
+                    },
+                    if st.available {
+                        BadgeTone::Blue
+                    } else {
+                        BadgeTone::Neutral
+                    },
+                    p,
+                ))
+                .child(tabular_num(&st.endpoint, p).text_color(p.text_muted));
+            for (idx, m) in st.models.iter().take(6).enumerate() {
+                let m_val = m.clone();
+                let active = m == &selected_model;
+                status_row = status_row.child(
+                    tab_pill(format!("cc-ollama-m-{idx}"), ltr_isolate(m), active, p).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            core_p5().ollama_model = m_val.clone();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            inner = inner.child(status_row);
+        }
+
+        inner = inner.child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w(px(240.0)).child(text_input(
+                    app,
+                    "ollama.question",
+                    t(lang, "p5.ollamaQuestionPlaceholder"),
+                    p,
+                    cx,
+                )))
+                .child({
+                    let m_clone = selected_model.clone();
+                    let q_clone = question_val.clone();
+                    let label = if loading {
+                        t(lang, "p5.ollamaRunning")
+                    } else {
+                        t(lang, "p5.ollamaAskBtn")
+                    };
+                    if can_ask {
+                        primary_button("cc-ollama-ask", label, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                run_ollama_audit_async(this, m_clone.clone(), q_clone.clone(), cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled_button(label, p).into_any_element()
+                    }
+                }),
+        );
+
+        if let Some(msg) = err {
+            inner = inner.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(p.danger_border)
+                    .text_size(p.text_xs_px())
+                    .text_color(p.danger_text)
+                    .child(msg),
+            );
+        }
+
+        if let Some(res) = audit {
+            inner = inner.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(p.text_xs_px())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(t(lang, "p5.ollamaResultLabel")),
+                            )
+                            .child(tabular_num(&res.model, p).text_color(p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_primary)
+                            .child(res.advisory),
+                    )
+                    .when(!res.prompt_preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    mono_text(p)
+                                        .text_color(p.text_muted)
+                                        .child(ltr_isolate(&res.prompt_preview)),
+                                ),
+                        )
+                    }),
+            );
+        }
+
+        card = card.child(inner);
+    }
+
+    if p.high_contrast {
+        card.border_2()
+    } else {
+        card.border_1()
+    }
+}
 
 /// Shared horizontal bar visualization of `snapshot.categories` (used by Overview and Disk Map).
 pub(super) fn render_category_bars(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
@@ -300,19 +950,12 @@ fn render_quick_clean_simple(
         .flex_col()
         .gap(px(16.0))
         .p(px(26.0))
-        .rounded(px(24.0))
-        .shadow(p.card_shadows());
+        .rounded(px(16.0));
 
     hero = if p.high_contrast {
         hero.bg(p.bg_surface).border_2().border_color(p.border)
     } else {
-        hero.bg(linear_gradient(
-            135.0,
-            linear_color_stop(p.hero_start, 0.0),
-            linear_color_stop(p.hero_end, 1.0),
-        ))
-        .border_1()
-        .border_color(rgba(0xbfdbfecc))
+        hero.bg(p.hero_start).border_1().border_color(p.hero_start)
     };
 
     hero = hero.child(
@@ -669,10 +1312,10 @@ fn render_quick_clean_simple(
     let mut compress_card = div()
         .flex()
         .flex_col()
-        .rounded(px(20.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.card_shadows())
+        .shadow(p.bento_shadows())
         .overflow_hidden()
         .child(
             div()
@@ -838,6 +1481,7 @@ fn render_quick_clean_simple(
         })
         .child(hero)
         .child(safe_cleaners_card)
+        .child(render_space_story_card(app, p, cx))
         .when_some(drives_card, |el, c| el.child(c))
         .child(compress_card)
         .child(render_what_grew_panel(app, p, cx))
@@ -926,13 +1570,9 @@ fn render_command_center_advanced(
             banner.bg(p.bg_surface).border_2().border_color(p.border)
         } else {
             banner
-                .bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(p.hero_start, 0.0),
-                    linear_color_stop(p.hero_end, 1.0),
-                ))
+                .bg(p.hero_start)
                 .border_1()
-                .border_color(rgba(0xbfdbfecc))
+                .border_color(p.hero_start)
         }
     });
 
@@ -1490,10 +2130,10 @@ fn render_command_center_advanced(
     let mut health_panel = div()
         .flex()
         .flex_col()
-        .rounded(px(20.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.card_shadows())
+        .shadow(p.bento_shadows())
         .overflow_hidden()
         .child(
             div()
@@ -1549,18 +2189,24 @@ fn render_command_center_advanced(
         );
 
     if app.overview_domains_expanded {
-        let domains = [
-            ("Storage", s.storage_score, NavTab::Storage),
-            ("Hardware", s.hardware_score, NavTab::Settings),
-            ("OS & Software", s.os_score, NavTab::AppsStartup),
-            ("Security", s.security_score, NavTab::Settings),
-            ("Performance", s.performance_score, NavTab::AppsStartup),
-            ("Dev Environment", s.dev_score, NavTab::Cleaners),
+        let domains: [(&str, f64, NavTab, Option<u8>); 6] = [
+            ("Storage", s.storage_score, NavTab::Storage, None),
+            ("Hardware", s.hardware_score, NavTab::SystemHealth, Some(0)),
+            ("OS & Software", s.os_score, NavTab::AppsStartup, None),
+            ("Security", s.security_score, NavTab::SecurityPrivacy, None),
+            (
+                "Performance",
+                s.performance_score,
+                NavTab::SystemHealth,
+                Some(2),
+            ),
+            ("Dev Environment", s.dev_score, NavTab::DevWorkspace, None),
         ];
 
         let mut domain_grid = rtl_row(is_rtl).flex_wrap().flex_1().gap(px(10.0));
-        for (idx, (label, score, target_tab)) in domains.iter().enumerate() {
+        for (idx, (label, score, target_tab, health_sub)) in domains.iter().enumerate() {
             let tab = *target_tab;
+            let sub = *health_sub;
             let col = score_color(*score, p);
             domain_grid = domain_grid.child(
                 div()
@@ -1578,6 +2224,9 @@ fn render_command_center_advanced(
                     .cursor_pointer()
                     .hover(move |st| st.border_color(p.border_strong))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(st) = sub {
+                            this.health_sub_tab = st;
+                        }
                         this.set_tab(tab, cx);
                     }))
                     .child(
@@ -1661,11 +2310,13 @@ fn render_command_center_advanced(
         })
         .when_some(first_run_banner, |el, b| el.child(b))
         .child(kpi_strip)
+        .child(render_space_story_card(app, p, cx))
         .child(middle_trio)
         .child(render_what_grew_panel(app, p, cx))
         .child(roadmap_card)
         .child(recommendations_card)
         .child(health_panel)
+        .child(render_ollama_auditor_card(app, p, cx))
 }
 
 /// Dispatches Simple Mode (`QuickCleanPage`) vs Advanced Mode (`CommandCenterPage`).

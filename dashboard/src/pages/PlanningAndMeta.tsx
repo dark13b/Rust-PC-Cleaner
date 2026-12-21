@@ -9,6 +9,8 @@ import {
 } from '../types';
 import { isValidLang, useI18n } from '../i18n';
 import { Badge, BentoCard, CHART_PALETTES, ChartTableToggle, FreshnessBar, PathActions, RiskBadge } from '../components/UiPrimitives';
+import { ProfileTomlCard } from '../components/Phase5CorePanels';
+import { ContextMenuLockInspectorRow } from '../components/Phase5SystemPanels';
 import { exportAuditReport } from '../utils/exportReport';
 import { LanguageSelector } from '../components/LanguageSelector';
 
@@ -1105,6 +1107,8 @@ export function SettingsPage({
             </div>
           </div>
 
+          <ContextMenuLockInspectorRow onToast={onToast} />
+
           <div className="space-y-3">
             <label className="flex items-start gap-2.5 cursor-pointer text-xs">
               <input
@@ -1320,6 +1324,8 @@ export function SettingsPage({
           )}
         </div>
       </BentoCard>
+
+      <ProfileTomlCard onToast={onToast} onImported={onSettingsImported} />
 
       <BentoCard title={t('settings.favoritesTitle')} subtitle={t('settings.favoritesSub', { count: favorites.length })}>
         {favorites.length === 0 ? (

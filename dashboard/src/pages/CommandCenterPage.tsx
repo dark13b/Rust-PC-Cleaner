@@ -9,6 +9,7 @@ import {
 } from '../components/UiPrimitives';
 import { DriveUsageCard } from '../components/DriveUsageCard';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
+import { OllamaAuditorPanel, SpaceStoryCard } from '../components/Phase5CorePanels';
 
 export function CommandCenterPage({
   bundle,
@@ -201,15 +202,15 @@ export function CommandCenterPage({
 
       {/* First-Run Welcome CTA Banner */}
       {isFirstRun && (
-        <div className="rounded-2xl border border-blue-200/90 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 p-5 sm:p-6 text-white shadow-md">
+        <div className="rounded-2xl bg-blue-700 p-5 sm:p-6 text-white">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
             <div className="space-y-1.5 max-w-2xl">
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-0.5 text-[11px] font-semibold backdrop-blur-xs">
-                <Sparkles className="h-3.5 w-3.5" />
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-100">
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('command.firstRunBadge')}</span>
               </div>
-              <h2 className="text-lg sm:text-xl font-extrabold tracking-tight">{t('command.firstRunTitle')}</h2>
-              <p className="text-xs sm:text-sm text-blue-50/90 leading-relaxed">{t('command.firstRunSubtitle')}</p>
+              <h2 className="text-lg sm:text-xl font-bold tracking-tight">{t('command.firstRunTitle')}</h2>
+              <p className="text-xs sm:text-sm text-blue-50 leading-relaxed">{t('command.firstRunSubtitle')}</p>
             </div>
             <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
               <button
@@ -333,6 +334,10 @@ export function CommandCenterPage({
           )}
         </BentoCard>
       </div>
+
+      {/* Plain-Language Space Story + Local Offline Ollama Auditor (Phase 5) */}
+      <SpaceStoryCard onNavigate={onNavigate} />
+      <OllamaAuditorPanel />
 
       {/* What Grew? Snapshot Diff Panel (WS10) */}
       <WhatGrewPanel

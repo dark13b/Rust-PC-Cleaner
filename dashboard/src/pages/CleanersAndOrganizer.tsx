@@ -25,6 +25,7 @@ import { ComponentStoreCard, InstallerAuditCard } from '../components/Phase3Scan
 import { GameCompressPanel } from '../components/Phase3ActionPanels';
 import { Phase4ProPanels } from '../components/Phase4ProPanels';
 import { ViewTabs } from '../components/ViewTabs';
+import { CorruptFilesPanel, SqliteVacuumPanel, VssWslPanel, Winapp2ImportPanel } from '../components/Phase5SystemPanels';
 import { VirtualList } from '../components/VirtualList';
 
 interface CleanersPageProps extends Pick<CommonProps, 'settings' | 'onSaveSettings'> {
@@ -1157,6 +1158,13 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
   const { t } = useI18n();
   const [folderPath, setFolderPath] = useState('');
   const [minAgeDays, setMinAgeDays] = useState(90);
+  const [algo, setAlgo] = useState<'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX'>('XPRESS8K');
+  const [entropyInfo, setEntropyInfo] = useState<{
+    entropy_bits_per_byte: number;
+    predicted_ratio: number;
+    recommended_algo: string;
+    compressible: boolean;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [undoing, setUndoing] = useState(false);
@@ -1172,6 +1180,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
 
   const resetPreview = () => {
     setPreviewData(null);
+    setEntropyInfo(null);
     setError(null);
     setExecResult(null);
     setUndoResult(false);
@@ -1186,13 +1195,23 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
       const res = await apiFetch('/api/cleaners/compress/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: trimmed, min_age_days: minAgeDays }),
+        body: JSON.stringify({ path: trimmed, min_age_days: minAgeDays, algorithm: algo }),
       });
       const data = await res.json();
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       setPreviewData(data);
+      // Read Shannon entropy inline when returned by the backend
+      const inlineEnt = data?.entropy ?? data?.preview;
+      if (inlineEnt && typeof inlineEnt.entropy_bits_per_byte === 'number') {
+        setEntropyInfo({
+          entropy_bits_per_byte: inlineEnt.entropy_bits_per_byte,
+          predicted_ratio: Number(inlineEnt.predicted_ratio || 1),
+          recommended_algo: String(inlineEnt.recommended_algo || algo),
+          compressible: Boolean(inlineEnt.compressible),
+        });
+      }
     } catch (e: any) {
       setPreviewData(null);
       setError(e?.message || 'Compression preview failed');
@@ -1206,25 +1225,30 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     setExecuting(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/cleaners/compress/execute', {
+      const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          path: previewData.preview.canonical_path,
+          algorithm: algo,
+          is_game: false,
+          undo: false,
           confirmed: true,
-          plan_id: previewData.plan_id,
-          item_ids: [previewData.item_id],
         }),
       });
       const data = await res.json();
-      // The executor returns HTTP 200 for failed items too. Use the
-      // per-folder measurement, independent of other activity on the drive.
-      const result = data.logs?.find((entry: { id: string }) => entry.id === previewData.item_id);
-      if (!res.ok || data.error || data.ok === false || data.failed !== 0 ||
-          data.succeeded !== 1 || result?.ok !== true ||
-          !Number.isFinite(result.measured_saved_mb) || result.measured_saved_mb < 0) {
-        throw new Error(data.error || result?.message || 'Compression failed');
+      // Accept both Phase 5 direct response ({ ok, measured_saved_mb }) and legacy plan-log response
+      const legacyResult = data.logs?.find((entry: { id: string }) => entry.id === previewData.item_id);
+      const savedMb = Number.isFinite(data.measured_saved_mb)
+        ? data.measured_saved_mb
+        : legacyResult?.measured_saved_mb;
+      const legacyOk = data.failed === 0 && data.succeeded === 1 && legacyResult?.ok === true;
+      const phase5Ok = data.ok === true && !('logs' in data);
+      if (!res.ok || data.error || data.ok === false || (!phase5Ok && !legacyOk) ||
+          !Number.isFinite(savedMb) || savedMb < 0) {
+        throw new Error(data.error || legacyResult?.message || data.message || 'Compression failed');
       }
-      setExecResult({ savedMb: result.measured_saved_mb });
+      setExecResult({ savedMb });
       onToast?.(t('compress.toastCompressed'), 'success');
     } catch (e: any) {
       setPreviewData(null);
@@ -1240,10 +1264,16 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     setUndoing(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/cleaners/compress/undo', {
+      const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, path: targetPath }),
+        body: JSON.stringify({
+          path: targetPath,
+          algorithm: algo,
+          is_game: false,
+          undo: true,
+          confirmed: true,
+        }),
       });
       const data = await res.json();
       if (!res.ok || data.error || data.ok !== true) {
@@ -1275,7 +1305,23 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
             className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800"
             dir="ltr"
           />
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="compress-algo" className="text-xs text-slate-600 shrink-0">
+              {t('p5.algoLabel')}
+            </label>
+            <select
+              id="compress-algo"
+              value={algo}
+              disabled={busy}
+              onChange={(e) => { resetPreview(); setAlgo(e.target.value as any); }}
+              className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono"
+              dir="ltr"
+            >
+              <option value="XPRESS4K">XPRESS4K</option>
+              <option value="XPRESS8K">XPRESS8K</option>
+              <option value="XPRESS16K">XPRESS16K</option>
+              <option value="LZX">LZX</option>
+            </select>
             <label htmlFor="compress-min-age" className="text-xs text-slate-600 shrink-0">
               {t('compress.minAgeLabel')}
             </label>
@@ -1324,9 +1370,55 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
                   })}
                 </div>
               </div>
-              <Badge tone={pv.eligible_by_age ? 'blue' : 'amber'}>
-                {pv.eligible_by_age ? t('compress.eligibleBadge') : t('compress.recentBadge')}
-              </Badge>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {entropyInfo && (
+                  <Badge tone={entropyInfo.compressible ? 'blue' : 'amber'}>
+                    <span dir="ltr">
+                      {t('p5.entropyBadge', {
+                        bits: entropyInfo.entropy_bits_per_byte.toFixed(2),
+                        ratio: entropyInfo.predicted_ratio.toFixed(2),
+                        algo: entropyInfo.recommended_algo,
+                      })}
+                    </span>
+                  </Badge>
+                )}
+                {!entropyInfo && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      void apiFetch('/api/phase5/compress/entropy-preview', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: pv.canonical_path, algorithm: algo, min_age_days: minAgeDays }),
+                      })
+                        .then((r) => (r.ok ? r.json() : null))
+                        .then((ent) => {
+                          if (ent && typeof ent.entropy_bits_per_byte === 'number') {
+                            setEntropyInfo({
+                              entropy_bits_per_byte: ent.entropy_bits_per_byte,
+                              predicted_ratio: Number(ent.predicted_ratio || 1),
+                              recommended_algo: String(ent.recommended_algo || algo),
+                              compressible: Boolean(ent.compressible),
+                            });
+                            if (typeof ent.command_preview === 'string' && ent.command_preview) {
+                              setPreviewData((prev) =>
+                                prev ? { ...prev, preview: { ...prev.preview, command_preview: ent.command_preview } } : prev
+                              );
+                            }
+                          }
+                        })
+                        .catch(() => { /* ignore */ });
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {t('p5.entropyCheckBtn')}
+                  </button>
+                )}
+                <Badge tone={pv.eligible_by_age ? 'blue' : 'amber'}>
+                  {pv.eligible_by_age ? t('compress.eligibleBadge') : t('compress.recentBadge')}
+                </Badge>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -1351,7 +1443,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
             </div>
 
             <div className="rounded-xl bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px] overflow-x-auto" dir="ltr">
-              {pv.command_preview}
+              {pv.command_preview.replace(/\/EXE:[A-Z0-9]+/i, `/EXE:${algo}`)}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1803,6 +1895,12 @@ export function CleanersAndOrganizerPage({ onRefreshBundle, onToast, settings, o
               <ComponentStoreCard />
             </div>
             <Phase4ProPanels />
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <CorruptFilesPanel />
+              <SqliteVacuumPanel onToast={onToast} />
+            </div>
+            <VssWslPanel onToast={onToast} />
+            <Winapp2ImportPanel onToast={onToast} />
             <RulePackTrustSection onChanged={onRefreshBundle} onToast={onToast} />
           </div>
         )}

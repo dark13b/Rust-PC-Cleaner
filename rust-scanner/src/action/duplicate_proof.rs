@@ -424,6 +424,162 @@ impl DuplicateProof {
         }
         Ok((selected.handle, survivor.handle))
     }
+
+    /// Paranoia-mode live verification: runs full BLAKE3 verification and, when
+    /// `verify_bytes` is `true`, performs a streaming byte-for-byte comparison
+    /// across both locked handles from offset 0 before approving execution.
+    #[allow(dead_code)]
+    pub(super) fn verify_live_paranoia(
+        &self,
+        original_target: &str,
+        canonical_target: &Path,
+        report: &Value,
+        scope: &RecycleScope,
+        verify_bytes: bool,
+    ) -> Result<(File, File), String> {
+        let (mut selected, mut survivor) =
+            self.verify_live(original_target, canonical_target, report, scope)?;
+        if verify_bytes {
+            let equal = compare_files_byte_for_byte(&mut selected, &mut survivor)
+                .map_err(|e| format!("Paranoia byte-for-byte verification error: {e}"))?;
+            if !equal {
+                return Err(
+                    "Paranoia mode blocked deletion: byte-for-byte comparison detected a mismatch."
+                        .to_string(),
+                );
+            }
+        }
+        Ok((selected, survivor))
+    }
+}
+
+/// Streaming byte-for-byte comparison between two open file handles (rewinds both to offset 0).
+pub fn compare_files_byte_for_byte(a: &mut File, b: &mut File) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 64 * 1024;
+    a.seek(SeekFrom::Start(0))?;
+    b.seek(SeekFrom::Start(0))?;
+    let mut ba = vec![0u8; CHUNK];
+    let mut bb = vec![0u8; CHUNK];
+    loop {
+        let na = a.read(&mut ba)?;
+        let nb = b.read(&mut bb)?;
+        if na != nb {
+            // Handle partial reads asymmetrically if one stream returns shorter chunks.
+            let mut rem_a = &ba[..na];
+            let mut rem_b = &bb[..nb];
+            if na == 0 || nb == 0 {
+                return Ok(false);
+            }
+            let min_n = na.min(nb);
+            if rem_a[..min_n] != rem_b[..min_n] {
+                return Ok(false);
+            }
+            if na > nb {
+                rem_a = &rem_a[min_n..];
+                let mut offset = 0usize;
+                while offset < rem_a.len() {
+                    let n = b.read(&mut bb[..rem_a.len() - offset])?;
+                    if n == 0 || bb[..n] != rem_a[offset..offset + n] {
+                        return Ok(false);
+                    }
+                    offset += n;
+                }
+            } else {
+                rem_b = &rem_b[min_n..];
+                let mut offset = 0usize;
+                while offset < rem_b.len() {
+                    let n = a.read(&mut ba[..rem_b.len() - offset])?;
+                    if n == 0 || ba[..n] != rem_b[offset..offset + n] {
+                        return Ok(false);
+                    }
+                    offset += n;
+                }
+            }
+            continue;
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+        if ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Report returned by `verify_duplicate_group_paranoia`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupParanoiaReport {
+    pub ok: bool,
+    pub all_identical: bool,
+    pub digest_blake3: String,
+    pub byte_size: u64,
+    pub compared_count: usize,
+    pub mismatches: Vec<String>,
+}
+
+/// Contract-aligned paranoia verification over a group of duplicate candidate paths:
+/// enforces ADS/reparse/local-fixed-volume checks, computes full BLAKE3 digests,
+/// and performs streaming 64 KiB byte-for-byte comparison against the first file.
+pub fn verify_duplicate_group_paranoia(paths: &[PathBuf]) -> Result<GroupParanoiaReport, String> {
+    if paths.len() < 2 {
+        return Err("Provide at least two file paths to verify byte-for-byte".to_string());
+    }
+    let mut reference = open_checked(&paths[0], FILE_SHARE_READ)?;
+    let byte_size = reference
+        .handle
+        .metadata()
+        .map_err(|e| format!("Cannot read metadata for '{}': {e}", paths[0].display()))?
+        .len();
+    let digest_blake3 = reference.digest.clone();
+    let mut mismatches = Vec::new();
+    let mut compared_count = 1usize;
+
+    for candidate in &paths[1..] {
+        compared_count += 1;
+        let mut other = match open_checked(candidate, FILE_SHARE_READ) {
+            Ok(f) => f,
+            Err(err) => {
+                mismatches.push(format!("{}: {err}", candidate.display()));
+                continue;
+            }
+        };
+        let other_size = other.handle.metadata().map(|m| m.len()).unwrap_or(0);
+        if other_size != byte_size || other.digest != digest_blake3 {
+            mismatches.push(candidate.to_string_lossy().to_string());
+            continue;
+        }
+        match compare_files_byte_for_byte(&mut reference.handle, &mut other.handle) {
+            Ok(true) => {}
+            Ok(false) => mismatches.push(candidate.to_string_lossy().to_string()),
+            Err(e) => mismatches.push(format!("{}: {e}", candidate.display())),
+        }
+    }
+
+    Ok(GroupParanoiaReport {
+        ok: true,
+        all_identical: mismatches.is_empty(),
+        digest_blake3,
+        byte_size,
+        compared_count,
+        mismatches,
+    })
+}
+
+/// Convenience helper for API/caller paranoia verification of two file paths on disk:
+/// checks matching length, full BLAKE3 hash, and (if `verify_bytes`) streaming byte-for-byte equality.
+pub fn verify_pair_paranoia(a: &Path, b: &Path, verify_bytes: bool) -> Result<bool, String> {
+    let mut fa = open_checked(a, FILE_SHARE_READ)?;
+    let mut fb = open_checked(b, FILE_SHARE_READ)?;
+    if fa.digest != fb.digest {
+        return Ok(false);
+    }
+    if verify_bytes {
+        compare_files_byte_for_byte(&mut fa.handle, &mut fb.handle)
+            .map_err(|e| format!("Byte-for-byte comparison failed: {e}"))
+    } else {
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -615,5 +771,46 @@ mod tests {
             .contains("advisory"));
         assert_eq!(items[1].kind, "recycle_file");
         assert!(items[1].blocked_reason.is_none());
+    }
+
+    #[test]
+    fn paranoia_byte_for_byte_verification_passes_identical_and_rejects_diff() {
+        let fixture = Fixture::new();
+        assert!(verify_pair_paranoia(&fixture.copy, &fixture.keeper, true).unwrap());
+        assert!(verify_pair_paranoia(&fixture.copy, &fixture.keeper, false).unwrap());
+
+        let items = fixture.proof_items(&fixture.selected(), true);
+        let scope = RecycleScope::new(&items);
+        let proof = items[0].duplicate_proof.as_ref().unwrap();
+        assert!(proof
+            .verify_live_paranoia(
+                &items[0].target,
+                &fixture.copy,
+                &fixture.report,
+                &scope,
+                true
+            )
+            .is_ok());
+
+        let diff = fixture.root.join("diff.tmp");
+        fs::write(&diff, b"originaX").unwrap();
+        assert!(!verify_pair_paranoia(&fixture.copy, &diff, true).unwrap());
+        assert!(!verify_pair_paranoia(&fixture.copy, &diff, false).unwrap());
+
+        let grp_ok =
+            verify_duplicate_group_paranoia(&[fixture.copy.clone(), fixture.keeper.clone()])
+                .unwrap();
+        assert!(grp_ok.ok && grp_ok.all_identical);
+        assert_eq!(grp_ok.compared_count, 2);
+        assert!(grp_ok.mismatches.is_empty());
+
+        let grp_bad = verify_duplicate_group_paranoia(&[
+            fixture.copy.clone(),
+            fixture.keeper.clone(),
+            diff.clone(),
+        ])
+        .unwrap();
+        assert!(grp_bad.ok && !grp_bad.all_identical);
+        assert_eq!(grp_bad.mismatches.len(), 1);
     }
 }
