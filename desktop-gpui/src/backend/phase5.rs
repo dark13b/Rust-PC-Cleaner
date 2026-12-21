@@ -19,7 +19,7 @@ use atlas_scanner::cleaners::audio_dups::scan_similar_audio;
 use atlas_scanner::cleaners::compress::game_compress::compress_or_undo_game_with_algo;
 use atlas_scanner::cleaners::compress::{
     estimate_shannon_entropy, execute_compress_with_algo, preview_compress_with_algo,
-    undo_compress, CompressPreview,
+    undo_compress, CompressExecutionResult, CompressPreview,
 };
 use atlas_scanner::cleaners::hygiene::scan_corrupt_and_bad_extensions;
 use atlas_scanner::cleaners::phase5_storage::{
@@ -285,21 +285,29 @@ pub fn p5_execute_compress_algo(
     is_game: bool,
     undo: bool,
     confirmed: bool,
-) -> Result<String, String> {
+) -> Result<CompressExecutionResult, String> {
     require_confirmed(confirmed, "run NTFS compression")?;
     let clean_path = validate_local_path(path)?;
     if is_game {
         compress_or_undo_game_with_algo(&clean_path, undo, true, Some(data_dir), algo)
-            .map(|res| res.message)
+            .map(|res| CompressExecutionResult {
+                ok: res.ok,
+                session_id: res.session_id,
+                path: res.install_dir,
+                command: res.command_preview,
+                allocated_before_bytes: res.allocated_before_bytes,
+                allocated_after_bytes: res.allocated_after_bytes,
+                measured_saved_bytes: res.measured_saved_bytes,
+                measured_saved_mb: res.measured_saved_mb,
+                volume_free_delta_bytes: 0,
+                skipped_cloud_placeholders: 0,
+                message: res.message,
+            })
             .map_err(|b| b.message)
     } else if undo {
-        undo_compress(&clean_path, Some(data_dir))
-            .map(|res| res.message)
-            .map_err(|b| b.message)
+        undo_compress(&clean_path, Some(data_dir)).map_err(|b| b.message)
     } else {
-        execute_compress_with_algo(&clean_path, Some(data_dir), None, algo)
-            .map(|res| res.message)
-            .map_err(|b| b.message)
+        execute_compress_with_algo(&clean_path, Some(data_dir), None, algo).map_err(|b| b.message)
     }
 }
 
@@ -686,7 +694,7 @@ mod tests {
             false
         )
         .is_err());
-        assert!(p5_quarantine_stage(&dir, &[sample_path.clone()], 14, false).is_err());
+        assert!(p5_quarantine_stage(&dir, std::slice::from_ref(&sample_path), 14, false).is_err());
         assert!(p5_quarantine_restore(&dir, &["id-1".to_string()], false).is_err());
         assert!(p5_quarantine_purge_expired(&dir, false).is_err());
         assert!(p5_sentinel_toggle(true, false).is_err());

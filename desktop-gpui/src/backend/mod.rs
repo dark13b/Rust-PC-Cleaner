@@ -11,16 +11,15 @@ pub use phase5::*;
 
 #[allow(unused_imports)]
 pub use actions::{
-    can_select_duplicate_copy, execute_folder_compress, execute_recycle_preview,
-    execute_recycle_preview_with_report, export_cleanup_plan_csv, export_files_csv,
-    export_organizer_powershell_script, export_reg_key_backup, export_snapshot_json,
-    export_standalone_html, inspect_live_path, launch_uninstaller, load_snapshot_diff,
-    load_startup_overview, open_in_explorer, preview_cleaners_plan,
-    preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
-    preview_duplicate_groups_recycle, preview_folder_compress, preview_planner_selection,
-    preview_recycle_paths, remove_reg_key_with_backup, sanitize_csv_formula,
-    scan_leftovers_for_app, scan_orphaned_registry_keys, scan_perceptual_media,
-    toggle_startup_item, undo_folder_compress, undo_session, undo_single_item, undo_startup_item,
+    can_select_duplicate_copy, execute_recycle_preview, execute_recycle_preview_with_report,
+    export_cleanup_plan_csv, export_files_csv, export_organizer_powershell_script,
+    export_reg_key_backup, export_snapshot_json, export_standalone_html, inspect_live_path,
+    launch_uninstaller, load_snapshot_diff, load_startup_overview, open_in_explorer,
+    preview_cleaners_plan, preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
+    preview_duplicate_groups_recycle, preview_planner_selection, preview_recycle_paths,
+    remove_reg_key_with_backup, sanitize_csv_formula, scan_leftovers_for_app,
+    scan_orphaned_registry_keys, scan_perceptual_media, toggle_startup_item, undo_session,
+    undo_single_item, undo_startup_item,
 };
 pub use config::LaunchConfig;
 #[allow(unused_imports)]

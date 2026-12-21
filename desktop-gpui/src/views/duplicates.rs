@@ -6,13 +6,13 @@ use super::primitives::{
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::thumbnails::is_supported_image_ext;
-use crate::backend::{can_select_duplicate_copy, DuplicateFileEntry, DuplicateGroupItem};
+use crate::backend::{
+    can_select_duplicate_copy, p5_hardlink_dedup, p5_hardlink_undo, p5_scan_similar_audio,
+    p5_verify_duplicate_bytes, DuplicateFileEntry, DuplicateGroupItem,
+};
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
 use crate::theme::{format_bytes, ThemePalette};
-use atlas_scanner::action::duplicate_proof::verify_duplicate_group_paranoia;
-use atlas_scanner::action::hardlink_dedup::{execute_hardlink_dedup, undo_hardlink_dedup};
-use atlas_scanner::cleaners::audio_dups::scan_similar_audio;
 use atlas_scanner::cleaners::perceptual::PerceptualAlgo;
 use gpui::{div, img, prelude::*, px, Context, Div, FontWeight, ObjectFit, SharedString};
 use std::collections::{HashMap, HashSet};
@@ -1863,9 +1863,9 @@ fn trigger_paranoia_verify(
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| verify_duplicate_group_paranoia(&paths)))
-            })
+            .spawn(
+                async move { catch_unwind(AssertUnwindSafe(|| p5_verify_duplicate_bytes(&paths))) },
+            )
             .await;
         let _ = this.update(cx, |app, cx| {
             let lang = app.lang;
@@ -1919,13 +1919,7 @@ fn trigger_hardlink_for_group(
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    execute_hardlink_dedup(
-                        &survivor,
-                        &duplicates,
-                        verify_bytes,
-                        false,
-                        Some(&data_dir),
-                    )
+                    p5_hardlink_dedup(&data_dir, &survivor, &duplicates, verify_bytes, false, true)
                 }))
             })
             .await;
@@ -1991,7 +1985,7 @@ fn trigger_hardlink_undo(
                     let mut unlinked = Vec::new();
                     let mut errors = Vec::new();
                     for p in paths {
-                        match undo_hardlink_dedup(&PathBuf::from(&p), Some(&data_dir)) {
+                        match p5_hardlink_undo(&data_dir, &PathBuf::from(&p), true) {
                             Ok(r) if r.unlinked => unlinked.push(p),
                             Ok(r) => errors.push(r.message),
                             Err(e) => errors.push(e),
@@ -2062,7 +2056,9 @@ fn trigger_similar_audio_scan(cx: &mut Context<AtlasDesktopApp>) {
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { catch_unwind(AssertUnwindSafe(|| scan_similar_audio(&roots, 0))) })
+            .spawn(async move {
+                catch_unwind(AssertUnwindSafe(|| p5_scan_similar_audio(Some(&roots), 0)))
+            })
             .await;
         let _ = this.update(cx, |_, cx| {
             let mut st = core_p5();

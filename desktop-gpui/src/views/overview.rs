@@ -6,15 +6,14 @@ use super::primitives::{
 };
 use super::what_grew::render_what_grew_panel;
 use crate::app::AtlasDesktopApp;
-use crate::backend::{executable_safe_cleaners_bytes, is_executable_cleaner_item};
+use crate::backend::{
+    executable_safe_cleaners_bytes, is_executable_cleaner_item, p5_ollama_audit, p5_ollama_status,
+    p5_space_story, SpaceStory,
+};
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
 use crate::theme::{format_bytes, format_gb, ThemePalette};
-use atlas_scanner::ai_advisor::{
-    build_space_story, probe_local_ollama_status, query_local_ollama_only, SpaceStory,
-    LOCAL_OLLAMA_BASE,
-};
-use atlas_scanner::paths::safe_read_json;
+use atlas_scanner::ai_advisor::build_space_story;
 use gpui::{div, prelude::*, px, relative, rgb, rgba, Context, Div, FontWeight, SharedString};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -38,12 +37,9 @@ fn build_space_story_for_app(app: &AtlasDesktopApp) -> SpaceStory {
         }
     }
 
-    let storage_path = app.config.data_dir.join("storage.json");
-    let dups_path = app.config.data_dir.join("duplicates.json");
-    let storage_disk: Option<Value> = safe_read_json(&storage_path);
-    let dups_disk: Option<Value> = safe_read_json(&dups_path);
-    let story = if storage_disk.is_some() || dups_disk.is_some() {
-        build_space_story(storage_disk.as_ref(), dups_disk.as_ref())
+    let disk_story = p5_space_story(&app.config.data_dir);
+    let story = if disk_story.total_used_bytes > 0 || !disk_story.slices.is_empty() {
+        disk_story
     } else {
         let cats: Vec<Value> = app
             .snapshot
@@ -92,6 +88,9 @@ fn target_tab_for_story_page(page: &str) -> NavTab {
         "duplicates" => NavTab::Duplicates,
         "files" => NavTab::Files,
         "forgotten" => NavTab::Forgotten,
+        "projects" | "git" | "worktrees" | "ai_workspaces" => NavTab::DevWorkspace,
+        "hardware" | "os_health" | "performance" => NavTab::SystemHealth,
+        "security" => NavTab::SecurityPrivacy,
         _ => NavTab::Storage,
     }
 }
@@ -320,7 +319,7 @@ fn check_ollama_status_async(_app: &mut AtlasDesktopApp, cx: &mut Context<AtlasD
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { catch_unwind(AssertUnwindSafe(probe_local_ollama_status)) })
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_ollama_status)) })
             .await;
         let _ = this.update(cx, |_, cx| {
             let mut st = core_p5();
@@ -359,23 +358,14 @@ fn run_ollama_audit_async(
         );
         return;
     }
-    let summary_prompt = {
-        let s = &app.snapshot.summary;
-        let q = question.trim();
-        let q_part = if q.is_empty() {
-            "Summarize safe space-recovery priorities from this metadata."
+    let data_dir = app.config.data_dir.clone();
+    let q_opt = {
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            None
         } else {
-            q
-        };
-        format!(
-            "Question: {q_part}\n\nMetadata summary (no file contents):\n- Used: {:.1} GB / {:.1} GB\n- Safe recoverable: {:.1} GB\n- Duplicate groups: {}\n- Files inspected: {}\n- Critical issues: {}",
-            s.total_used_gb,
-            s.total_capacity_gb,
-            s.low_risk_recoverable_gb,
-            s.verified_duplicate_groups,
-            s.files_inspected,
-            s.critical_issues_total
-        )
+            Some(trimmed.to_string())
+        }
     };
     {
         let mut st = core_p5();
@@ -388,13 +378,12 @@ fn run_ollama_audit_async(
     }
     cx.notify();
 
-    let endpoint = format!("{LOCAL_OLLAMA_BASE}/api/chat");
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    query_local_ollama_only(&endpoint, &model_name, &summary_prompt, true)
+                    p5_ollama_audit(&data_dir, Some(&model_name), q_opt.as_deref(), true)
                 }))
             })
             .await;
@@ -2200,18 +2189,24 @@ fn render_command_center_advanced(
         );
 
     if app.overview_domains_expanded {
-        let domains = [
-            ("Storage", s.storage_score, NavTab::Storage),
-            ("Hardware", s.hardware_score, NavTab::Settings),
-            ("OS & Software", s.os_score, NavTab::AppsStartup),
-            ("Security", s.security_score, NavTab::Settings),
-            ("Performance", s.performance_score, NavTab::AppsStartup),
-            ("Dev Environment", s.dev_score, NavTab::Cleaners),
+        let domains: [(&str, f64, NavTab, Option<u8>); 6] = [
+            ("Storage", s.storage_score, NavTab::Storage, None),
+            ("Hardware", s.hardware_score, NavTab::SystemHealth, Some(0)),
+            ("OS & Software", s.os_score, NavTab::AppsStartup, None),
+            ("Security", s.security_score, NavTab::SecurityPrivacy, None),
+            (
+                "Performance",
+                s.performance_score,
+                NavTab::SystemHealth,
+                Some(2),
+            ),
+            ("Dev Environment", s.dev_score, NavTab::DevWorkspace, None),
         ];
 
         let mut domain_grid = rtl_row(is_rtl).flex_wrap().flex_1().gap(px(10.0));
-        for (idx, (label, score, target_tab)) in domains.iter().enumerate() {
+        for (idx, (label, score, target_tab, health_sub)) in domains.iter().enumerate() {
             let tab = *target_tab;
+            let sub = *health_sub;
             let col = score_color(*score, p);
             domain_grid = domain_grid.child(
                 div()
@@ -2229,6 +2224,9 @@ fn render_command_center_advanced(
                     .cursor_pointer()
                     .hover(move |st| st.border_color(p.border_strong))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(st) = sub {
+                            this.health_sub_tab = st;
+                        }
                         this.set_tab(tab, cx);
                     }))
                     .child(

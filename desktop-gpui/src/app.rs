@@ -1,21 +1,28 @@
 use crate::backend::{
     build_local_search_index, can_select_duplicate_copy, disable_explorer_context_menu,
-    enable_explorer_context_menu, execute_folder_compress, execute_recycle_preview_with_report,
-    export_cleanup_plan_csv, export_files_csv, export_organizer_powershell_script,
-    export_reg_key_backup, export_snapshot_json, export_standalone_html,
-    generate_ai_metadata_preview, get_context_menu_status, ignore_dup_group, inspect_live_path,
-    launch_uninstaller, load_persisted_lang_code, load_snapshot, load_snapshot_diff,
-    load_startup_overview, open_in_explorer, persist_settings, preview_cleaners_plan,
-    preview_combined_duplicates_recycle, preview_duplicate_group_recycle, preview_folder_compress,
+    enable_explorer_context_menu, execute_recycle_preview_with_report, export_cleanup_plan_csv,
+    export_files_csv, export_organizer_powershell_script, export_reg_key_backup,
+    export_snapshot_json, export_standalone_html, generate_ai_metadata_preview,
+    get_context_menu_status, ignore_dup_group, inspect_live_path, launch_uninstaller,
+    load_persisted_lang_code, load_snapshot, load_snapshot_diff, load_startup_overview,
+    open_in_explorer, p5_adb_corpses, p5_audit_packages, p5_execute_compress_algo,
+    p5_export_plan_ps1, p5_export_winget_bundle_file, p5_load_dataset_json,
+    p5_locks_context_menu_status, p5_locks_context_menu_toggle, p5_preview_compress_algo,
+    p5_privacy_apply, p5_privacy_list, p5_privacy_revert, p5_profile_export_file,
+    p5_profile_import_toml, p5_quarantine_list, p5_quarantine_purge_expired, p5_quarantine_restore,
+    p5_quarantine_stage, p5_reboot_delete_list, p5_reboot_delete_queue, p5_sentinel_check_now,
+    p5_sentinel_status, p5_sentinel_toggle, persist_settings, preview_cleaners_plan,
+    preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
     preview_planner_selection, preview_recycle_paths, prune_cleaners_report,
     remove_reg_key_with_backup, run_category_rescan, run_cleaners_scan_with_age,
     run_full_storage_scan_cancellable, run_growth_check_now, save_persisted_lang_code,
     save_ui_prefs, scan_leftovers_for_app, scan_orphaned_registry_keys, scan_perceptual_media,
     select_visible_cleaner_paths,
     thumbnails::{load_thumbnail_render_image, ThumbnailCache},
-    toggle_ai_advisor, toggle_startup_item, undo_folder_compress, undo_session, undo_single_item,
-    undo_startup_item, unignore_dup_group, AtlasSnapshot, InstalledAppItem, LaunchConfig,
-    LivePathInspection, RecycleExecutionOutcome, RecyclePreview,
+    toggle_ai_advisor, toggle_startup_item, undo_session, undo_single_item, undo_startup_item,
+    unignore_dup_group, AtlasSnapshot, CorpseReport, InstalledAppItem, LaunchConfig,
+    LivePathInspection, PackageAuditReport, PrivacyBlueprintView, QuarantineListing,
+    RecycleExecutionOutcome, RecyclePreview, ScheduledRebootDeletion, UninstallSentinelStatus,
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
@@ -25,47 +32,22 @@ use crate::nav::{
     ToggleHighContrast, TreemapUp,
 };
 use crate::theme::{ChartPaletteId, ThemeMode, ThemePalette};
-use crate::views::primitives::rtl_row;
+use crate::views::primitives::{core_p5, rtl_row};
 use crate::views::{
     self, aggregate_and_layout_treemap, filtered_palette_commands, resolve_current_entries,
     resolve_treemap_enter_action, step_treemap_index, step_treemap_zoom, treemap_layout_height,
     OrganizerCachedScan, PaletteAction, PrecisionFilterState, ToastNotification, ToastVariant,
     TreemapEnterAction,
 };
-use atlas_scanner::action::delete_on_reboot::{
-    list_scheduled_reboot_deletions, schedule_delete_on_reboot, ScheduledRebootDeletion,
-};
-use atlas_scanner::action::quarantine::{
-    list_quarantine_entries, purge_expired_quarantine, quarantine_paths, restore_quarantine_by_id,
-    QuarantineListing,
-};
-use atlas_scanner::adb::{scan_android_corpses, CorpseReport};
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
 use atlas_scanner::cleaners::perceptual::{PerceptualAlgo, PerceptualConfig, PerceptualGroup};
-use atlas_scanner::cleaners::privacy_blueprints::{
-    apply_privacy_blueprint, list_privacy_blueprints, revert_privacy_blueprint,
-    PrivacyBlueprintView,
-};
 use atlas_scanner::cleaners::AllCleanersReport;
-use atlas_scanner::collectors::package_audit::{
-    audit_installed_packages, build_winget_export_json, PackageAuditReport,
-};
 use atlas_scanner::journal::RestoreSummary;
-use atlas_scanner::paths::safe_read_json;
-use atlas_scanner::platform::context_menu::{
-    locks_context_menu_status, register_locks_context_menu, unregister_locks_context_menu,
-    ContextMenuStatus,
-};
+use atlas_scanner::platform::context_menu::ContextMenuStatus;
 use atlas_scanner::platform::tray::GrowthAlertReport;
-use atlas_scanner::platform::uninstall_sentinel::{
-    check_now as sentinel_check_now, sentinel_status, start_sentinel, stop_sentinel,
-    UninstallSentinelStatus,
-};
-use atlas_scanner::safety::{check_deletable_with_context, SafetyContext};
 use atlas_scanner::search::{SearchIndex, SearchQuery, SearchRow};
 use atlas_scanner::settings::load_settings;
-use atlas_scanner::settings_profile::{export_profile_toml, import_profile_toml};
 use atlas_scanner::snapshots::{DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
     LeftoverRegistryKey, LeftoverScanResult, RegBackupResult, StartupOverview, StartupToggleResult,
@@ -357,17 +339,16 @@ struct AdvancedJsonBundle {
 }
 
 fn load_advanced_json_bundle(data_dir: &Path) -> AdvancedJsonBundle {
-    let read = |name: &str| safe_read_json(&data_dir.join(name)).unwrap_or(serde_json::Value::Null);
     AdvancedJsonBundle {
-        projects: read("projects.json"),
-        git_repos: read("git_repos.json"),
-        worktrees: read("worktrees.json"),
-        ai_workspaces: read("ai_workspaces.json"),
-        hardware_health: read("hardware_health.json"),
-        os_health: read("os_health.json"),
-        system_inventory: read("system_inventory.json"),
-        performance: read("performance.json"),
-        security: read("security.json"),
+        projects: p5_load_dataset_json(data_dir, "projects"),
+        git_repos: p5_load_dataset_json(data_dir, "git_repos"),
+        worktrees: p5_load_dataset_json(data_dir, "worktrees"),
+        ai_workspaces: p5_load_dataset_json(data_dir, "ai_workspaces"),
+        hardware_health: p5_load_dataset_json(data_dir, "hardware_health"),
+        os_health: p5_load_dataset_json(data_dir, "os_health"),
+        system_inventory: p5_load_dataset_json(data_dir, "system_inventory"),
+        performance: p5_load_dataset_json(data_dir, "performance"),
+        security: p5_load_dataset_json(data_dir, "security"),
     }
 }
 
@@ -394,9 +375,9 @@ impl AtlasDesktopApp {
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
                         let ctx_menu = get_context_menu_status();
-                        let locks_menu = locks_context_menu_status();
+                        let locks_menu = p5_locks_context_menu_status();
                         let adv = load_advanced_json_bundle(&data_dir);
-                        let bps = list_privacy_blueprints(&data_dir);
+                        let bps = p5_privacy_list(&data_dir);
                         (snap, diff, ctx_menu, locks_menu, adv, bps)
                     }))
                 })
@@ -1930,7 +1911,14 @@ impl AtlasDesktopApp {
         if self.busy_label.is_some() {
             return;
         }
-        self.busy_label = Some("Analyzing folder for NTFS LZX compression...".into());
+        let algo = core_p5().compress_algo;
+        self.busy_label = Some(
+            format!(
+                "Analyzing folder for NTFS {} compression...",
+                algo.as_cli_flag()
+            )
+            .into(),
+        );
         let data_dir = self.config.data_dir.clone();
         let min_age = self.compress_min_age_days;
         cx.notify();
@@ -1940,7 +1928,7 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        preview_folder_compress(&data_dir, &folder, min_age)
+                        p5_preview_compress_algo(&data_dir, Path::new(&folder), min_age, algo)
                     }))
                 })
                 .await;
@@ -1964,7 +1952,9 @@ impl AtlasDesktopApp {
         if self.busy_label.is_some() {
             return;
         }
-        self.busy_label = Some("Running NTFS LZX compact.exe...".into());
+        let algo = core_p5().compress_algo;
+        self.busy_label =
+            Some(format!("Running NTFS {} compact.exe...", algo.as_cli_flag()).into());
         let data_dir = self.config.data_dir.clone();
         cx.notify();
 
@@ -1973,7 +1963,14 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        execute_folder_compress(&data_dir, &folder)
+                        p5_execute_compress_algo(
+                            &data_dir,
+                            Path::new(&folder),
+                            algo,
+                            false,
+                            false,
+                            true,
+                        )
                     }))
                 })
                 .await;
@@ -2002,6 +1999,7 @@ impl AtlasDesktopApp {
         if self.busy_label.is_some() {
             return;
         }
+        let algo = core_p5().compress_algo;
         self.busy_label = Some("Decompressing folder (compact.exe /U)...".into());
         let data_dir = self.config.data_dir.clone();
         cx.notify();
@@ -2011,7 +2009,14 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        undo_folder_compress(&data_dir, &folder)
+                        p5_execute_compress_algo(
+                            &data_dir,
+                            Path::new(&folder),
+                            algo,
+                            false,
+                            true,
+                            true,
+                        )
                     }))
                 })
                 .await;
@@ -3327,9 +3332,7 @@ impl AtlasDesktopApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| list_privacy_blueprints(&data_dir)))
-                })
+                .spawn(async move { catch_unwind(AssertUnwindSafe(|| p5_privacy_list(&data_dir))) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
@@ -3348,9 +3351,7 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        apply_privacy_blueprint(&data_dir, &id, true)
-                    }))
+                    catch_unwind(AssertUnwindSafe(|| p5_privacy_apply(&data_dir, &id, true)))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -3378,9 +3379,7 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        revert_privacy_blueprint(&data_dir, &id, true)
-                    }))
+                    catch_unwind(AssertUnwindSafe(|| p5_privacy_revert(&data_dir, &id, true)))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -3406,7 +3405,7 @@ impl AtlasDesktopApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { catch_unwind(AssertUnwindSafe(sentinel_status)) })
+                .spawn(async move { catch_unwind(AssertUnwindSafe(p5_sentinel_status)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
@@ -3424,18 +3423,12 @@ impl AtlasDesktopApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        if enable {
-                            start_sentinel()
-                        } else {
-                            stop_sentinel()
-                        }
-                    }))
+                    catch_unwind(AssertUnwindSafe(|| p5_sentinel_toggle(enable, true)))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
-                    Ok(st) => {
+                    Ok(Ok(st)) => {
                         let key = if st.enabled {
                             "p5.sentinelEnabledToast"
                         } else {
@@ -3444,6 +3437,7 @@ impl AtlasDesktopApp {
                         app.sentinel_status = Some(st);
                         app.push_toast(ToastVariant::Success, t(app.lang, key), cx);
                     }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
                     Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
                 }
                 cx.notify();
@@ -3458,8 +3452,8 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let (tracked, events) = sentinel_check_now();
-                        (tracked, events, sentinel_status())
+                        let (tracked, events) = p5_sentinel_check_now();
+                        (tracked, events, p5_sentinel_status())
                     }))
                 })
                 .await;
@@ -3489,13 +3483,7 @@ impl AtlasDesktopApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let report = audit_installed_packages();
-                        let bundle = build_winget_export_json(&report);
-                        (report, bundle)
-                    }))
-                })
+                .spawn(async move { catch_unwind(AssertUnwindSafe(p5_audit_packages)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
@@ -3517,27 +3505,43 @@ impl AtlasDesktopApp {
     }
 
     pub fn trigger_export_winget_bundle(&mut self, cx: &mut Context<Self>) {
-        let Some((_, bundle)) = &self.package_audit else {
+        let Some((_, bundle)) = self
+            .package_audit
+            .as_ref()
+            .map(|(r, b)| (r.total_packages, b.clone()))
+        else {
             self.push_toast(
                 ToastVariant::Warning,
                 "Run package audit first before exporting apps-bundle.json.",
                 cx,
             );
+            cx.notify();
             return;
         };
-        let out_path = self.config.data_dir.join("apps-bundle.json");
-        match std::fs::write(
-            &out_path,
-            serde_json::to_string_pretty(bundle).unwrap_or_default(),
-        ) {
-            Ok(()) => self.push_toast(
-                ToastVariant::Success,
-                format!("Exported WinGet bundle: {}", out_path.display()),
-                cx,
-            ),
-            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
-        }
-        cx.notify();
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        p5_export_winget_bundle_file(&data_dir, &bundle)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(out_path)) => app.push_toast(
+                        ToastVariant::Success,
+                        format!("Exported WinGet bundle: {}", out_path.display()),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_adb_corpse_scan(&mut self, serial: String, cx: &mut Context<Self>) {
@@ -3545,9 +3549,9 @@ impl AtlasDesktopApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| scan_android_corpses(&serial_trim)))
-                })
+                .spawn(
+                    async move { catch_unwind(AssertUnwindSafe(|| p5_adb_corpses(&serial_trim))) },
+                )
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
@@ -3576,8 +3580,8 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let q = list_quarantine_entries(&data_dir, None);
-                        let rb = list_scheduled_reboot_deletions(&data_dir);
+                        let q = p5_quarantine_list(&data_dir);
+                        let rb = p5_reboot_delete_list(&data_dir);
                         (q, rb)
                     }))
                 })
@@ -3606,7 +3610,7 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        quarantine_paths(&data_dir, &path_bufs, ttl, None)
+                        p5_quarantine_stage(&data_dir, &path_bufs, ttl, true)
                     }))
                 })
                 .await;
@@ -3642,18 +3646,26 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        restore_quarantine_by_id(&data_dir, &item_id)
+                        p5_quarantine_restore(&data_dir, &[item_id], true)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match outcome {
-                    Ok(Ok(res)) => {
-                        app.push_toast(
-                            ToastVariant::Success,
-                            format!("Restored item to {}", res.restored_to),
-                            cx,
-                        );
+                    Ok(Ok((restored, errors))) => {
+                        if restored > 0 {
+                            app.push_toast(
+                                if errors.is_empty() {
+                                    ToastVariant::Success
+                                } else {
+                                    ToastVariant::Warning
+                                },
+                                format!("Restored {restored} quarantined item(s)."),
+                                cx,
+                            );
+                        } else if !errors.is_empty() {
+                            app.push_toast(ToastVariant::Error, errors.join(" · "), cx);
+                        }
                         app.refresh_quarantine_and_reboot(cx);
                     }
                     Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
@@ -3672,7 +3684,7 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        purge_expired_quarantine(&data_dir, true, None)
+                        p5_quarantine_purge_expired(&data_dir, true)
                     }))
                 })
                 .await;
@@ -3706,12 +3718,7 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        schedule_delete_on_reboot(
-                            &data_dir,
-                            Path::new(&path),
-                            true,
-                            "Queued via ATLAS GPUI",
-                        )
+                        p5_reboot_delete_queue(&data_dir, Path::new(&path), true)
                     }))
                 })
                 .await;
@@ -3736,49 +3743,30 @@ impl AtlasDesktopApp {
 
     pub fn trigger_export_ps1_plan(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.config.data_dir.clone();
-        let safety_ctx = SafetyContext::for_data_dir(Some(&data_dir));
-        let mut target_paths = Vec::new();
-        if let Some(plan_json) = safe_read_json(&data_dir.join("cleanup_plan.json")) {
-            if let Some(actions) = plan_json
-                .get("actions")
-                .and_then(serde_json::Value::as_array)
-            {
-                for act in actions {
-                    let risk = act
-                        .get("risk")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !matches!(risk.as_str(), "safe" | "low") {
-                        continue;
-                    }
-                    if let Some(raw) = act
-                        .get("path")
-                        .or_else(|| act.get("target"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        if check_deletable_with_context(Path::new(raw), &safety_ctx).is_ok() {
-                            target_paths.push(raw.to_string());
-                        }
-                    }
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| p5_export_plan_ps1(&data_dir, &[])))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok((out_path, count, _))) => app.push_toast(
+                        ToastVariant::Success,
+                        format!(
+                            "Exported PowerShell plan ({count} safe path(s)): {}",
+                            out_path.display()
+                        ),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
                 }
-            }
-        }
-        let script = atlas_scanner::cli::render_plan_powershell(&target_paths);
-        let out_path = data_dir.join("atlas-cleanup-plan.ps1");
-        match std::fs::write(&out_path, script) {
-            Ok(()) => self.push_toast(
-                ToastVariant::Success,
-                format!(
-                    "Exported PowerShell plan ({} safe path(s)): {}",
-                    target_paths.len(),
-                    out_path.display()
-                ),
-                cx,
-            ),
-            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_locks_context_menu(&mut self, enable: bool, cx: &mut Context<Self>) {
@@ -3787,13 +3775,7 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        if enable {
-                            let exe = std::env::current_exe()
-                                .map_err(|e| format!("Failed to locate executable: {e}"))?;
-                            register_locks_context_menu(&exe)
-                        } else {
-                            unregister_locks_context_menu()
-                        }
+                        p5_locks_context_menu_toggle(enable, true)
                     }))
                 })
                 .await;
@@ -3818,50 +3800,72 @@ impl AtlasDesktopApp {
     }
 
     pub fn trigger_export_profile_toml(&mut self, cx: &mut Context<Self>) {
-        let toml = export_profile_toml(&self.config.data_dir);
-        let out_path = self.config.data_dir.join("atlas-profile.toml");
-        match std::fs::write(&out_path, toml) {
-            Ok(()) => self.push_toast(
-                ToastVariant::Success,
-                format!("Exported profile: {}", out_path.display()),
-                cx,
-            ),
-            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
-        }
-        cx.notify();
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| p5_profile_export_file(&data_dir)))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok((out_path, _))) => app.push_toast(
+                        ToastVariant::Success,
+                        format!("Exported profile: {}", out_path.display()),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_import_profile_toml(&mut self, raw_path: String, cx: &mut Context<Self>) {
-        let trimmed = raw_path.trim();
-        let target = if trimmed.is_empty() {
-            self.config.data_dir.join("atlas-profile.toml")
-        } else {
-            std::path::PathBuf::from(trimmed)
-        };
-        let toml = match std::fs::read_to_string(&target) {
-            Ok(s) => s,
-            Err(e) => {
-                self.push_toast(
-                    ToastVariant::Error,
-                    format!("Could not read {}: {e}", target.display()),
-                    cx,
-                );
-                return;
-            }
-        };
-        match import_profile_toml(&self.config.data_dir, &toml) {
-            Ok(saved) => {
-                let count = saved.exclusions.len();
-                self.snapshot.settings = saved;
-                self.push_toast(
-                    ToastVariant::Success,
-                    format!("Imported atlas-profile.toml ({count} exclusion rule(s))."),
-                    cx,
-                );
-            }
-            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
-        }
-        cx.notify();
+        let data_dir = self.config.data_dir.clone();
+        let trimmed = raw_path.trim().to_string();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let target = if trimmed.is_empty() {
+                            let exported = data_dir.join("exports").join("atlas-profile.toml");
+                            if exported.is_file() {
+                                exported
+                            } else {
+                                data_dir.join("atlas-profile.toml")
+                            }
+                        } else {
+                            std::path::PathBuf::from(&trimmed)
+                        };
+                        let toml = std::fs::read_to_string(&target)
+                            .map_err(|e| format!("Could not read {}: {e}", target.display()))?;
+                        p5_profile_import_toml(&data_dir, &toml, true)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(saved)) => {
+                        let count = saved.exclusions.len();
+                        app.snapshot.settings = saved;
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Imported atlas-profile.toml ({count} exclusion rule(s))."),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

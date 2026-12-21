@@ -7,21 +7,12 @@ use super::primitives::{
 use crate::app::AtlasDesktopApp;
 use crate::backend::{
     inspect_live_path, is_executable_cleaner_item, is_guided_cli_cleaner_item,
-    CLEANER_INITIAL_LIMIT,
+    p5_audit_vss_and_wsl, p5_estimate_entropy, p5_execute_sqlite_vacuum, p5_import_winapp2,
+    p5_preview_compress_algo, p5_scan_corrupt_files, p5_scan_sqlite_vacuum, p5_wsl_set_sparse,
+    CompactAlgo, CLEANER_INITIAL_LIMIT,
 };
 use crate::i18n::{t, t_fmt};
 use crate::theme::{format_bytes, ThemePalette};
-use atlas_scanner::cleaners::compress::{
-    estimate_folder_entropy, execute_compress_with_algo, preview_compress_with_algo, CompactAlgo,
-};
-use atlas_scanner::cleaners::hygiene::scan_corrupt_and_bad_extensions;
-use atlas_scanner::cleaners::phase5_storage::{
-    audit_vss_shadow_storage, build_wsl_vhdx_workflow, execute_wsl_set_sparse,
-};
-use atlas_scanner::cleaners::sqlite_vacuum::{
-    execute_sqlite_vacuum, scan_sqlite_vacuum_candidates,
-};
-use atlas_scanner::cleaners::winapp2_import::import_winapp2_ini;
 use atlas_scanner::cleaners::CleanerItem;
 use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, SharedString};
 use serde::{Deserialize, Serialize};
@@ -1218,7 +1209,7 @@ fn trigger_entropy_check(
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { catch_unwind(AssertUnwindSafe(|| estimate_folder_entropy(&path))) })
+            .spawn(async move { catch_unwind(AssertUnwindSafe(|| p5_estimate_entropy(&path))) })
             .await;
         let _ = this.update(cx, |app, cx| {
             match res {
@@ -1266,7 +1257,7 @@ fn trigger_compress_preview_algo(
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    preview_compress_with_algo(&path, min_age, Some(&data_dir), algo)
+                    p5_preview_compress_algo(&data_dir, &path, min_age, algo)
                 }))
             })
             .await;
@@ -1276,67 +1267,12 @@ fn trigger_compress_preview_algo(
                     app.compress_preview = Some(pv);
                 }
                 Ok(Err(reason)) => {
-                    app.push_toast(ToastVariant::Error, reason.message, cx);
+                    app.push_toast(ToastVariant::Error, reason, cx);
                 }
                 Err(_) => {
                     app.push_toast(
                         ToastVariant::Error,
                         "Unexpected panic previewing NTFS compression.",
-                        cx,
-                    );
-                }
-            }
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-fn trigger_compress_exec_algo(
-    app: &mut AtlasDesktopApp,
-    folder: String,
-    algo: CompactAlgo,
-    cx: &mut Context<AtlasDesktopApp>,
-) {
-    let trimmed = folder.trim().to_string();
-    if trimmed.is_empty() {
-        return;
-    }
-    let data_dir = app.config.data_dir.clone();
-    let path = PathBuf::from(&trimmed);
-    app.busy_label = Some(format!("Compressing ({})...", algo.as_cli_flag()).into());
-    cx.notify();
-    cx.spawn(async move |this, cx| {
-        let res = cx
-            .background_executor()
-            .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| {
-                    execute_compress_with_algo(&path, Some(&data_dir), None, algo)
-                }))
-            })
-            .await;
-        let _ = this.update(cx, |app, cx| {
-            app.busy_label = None;
-            match res {
-                Ok(Ok(out)) => {
-                    app.push_toast(
-                        if out.ok {
-                            ToastVariant::Success
-                        } else {
-                            ToastVariant::Warning
-                        },
-                        out.message.clone(),
-                        cx,
-                    );
-                    app.compress_result = Some(out);
-                }
-                Ok(Err(reason)) => {
-                    app.push_toast(ToastVariant::Error, reason.message, cx);
-                }
-                Err(_) => {
-                    app.push_toast(
-                        ToastVariant::Error,
-                        "Unexpected panic executing NTFS compression.",
                         cx,
                     );
                 }
@@ -1685,18 +1621,12 @@ fn render_compress_tab(
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child({
-                            let exec_path = pv.canonical_path.clone();
+                        .child(
                             primary_button("cmp-exec-btn", t(lang, "compress.executeBtn"), p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    trigger_compress_exec_algo(
-                                        this,
-                                        exec_path.clone(),
-                                        selected_algo,
-                                        cx,
-                                    );
-                                }))
-                        })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_compress_confirm(cx);
+                                })),
+                        )
                         .child(
                             secondary_button("cmp-undo-btn", t(lang, "compress.undoBtn"), p)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2059,9 +1989,7 @@ fn trigger_corrupt_scan(cx: &mut Context<AtlasDesktopApp>) {
         let res = cx
             .background_executor()
             .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| {
-                    scan_corrupt_and_bad_extensions(&roots, 0)
-                }))
+                catch_unwind(AssertUnwindSafe(|| p5_scan_corrupt_files(Some(&roots), 0)))
             })
             .await;
         let _ = this.update(cx, |_, cx| {
@@ -2092,7 +2020,7 @@ fn trigger_sqlite_scan(cx: &mut Context<AtlasDesktopApp>) {
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { catch_unwind(AssertUnwindSafe(scan_sqlite_vacuum_candidates)) })
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_scan_sqlite_vacuum)) })
             .await;
         let _ = this.update(cx, |_, cx| {
             let mut st = core_p5();
@@ -2127,7 +2055,7 @@ fn trigger_sqlite_vacuum(app: &mut AtlasDesktopApp, cx: &mut Context<AtlasDeskto
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    execute_sqlite_vacuum(&paths, false, Some(&data_dir))
+                    p5_execute_sqlite_vacuum(&data_dir, &paths, false, true)
                 }))
             })
             .await;
@@ -2182,11 +2110,7 @@ fn trigger_vss_wsl_audit(cx: &mut Context<AtlasDesktopApp>) {
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| {
-                    (audit_vss_shadow_storage(), build_wsl_vhdx_workflow(None))
-                }))
-            })
+            .spawn(async move { catch_unwind(AssertUnwindSafe(p5_audit_vss_and_wsl)) })
             .await;
         let _ = this.update(cx, |_, cx| {
             let mut st = core_p5();
@@ -2211,9 +2135,9 @@ fn trigger_wsl_sparse(
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| execute_wsl_set_sparse(&distro, true)))
-            })
+            .spawn(
+                async move { catch_unwind(AssertUnwindSafe(|| p5_wsl_set_sparse(&distro, true))) },
+            )
             .await;
         let _ = this.update(cx, |app, cx| {
             app.busy_label = None;
@@ -2265,11 +2189,7 @@ fn trigger_winapp2_import(
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    import_winapp2_ini(
-                        &ini_content,
-                        &pack_name,
-                        if save { Some(&data_dir) } else { None },
-                    )
+                    p5_import_winapp2(&data_dir, &ini_content, &pack_name, !save, save)
                 }))
             })
             .await;

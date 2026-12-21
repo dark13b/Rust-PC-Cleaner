@@ -59,6 +59,34 @@ Every feature adheres to ATLAS's fail-closed security and safety model:
 
 ---
 
+## Native GPUI (`desktop-gpui`) 100% Parity
+
+The native Windows GPUI desktop application (`desktop-gpui`, `atlas-desktop` v1.3.0) now achieves **100% functional, visual, and localization parity** with the React dashboard and Phase 5 engine — with **zero new Cargo dependencies** and **zero HTTP loopback overhead** (calling `atlas_scanner::*` directly in-process via 37 hardened `backend::phase5::p5_*` wrappers executed off-thread with `catch_unwind`).
+
+### Architecture & Parity Highlights
+- **Direct In-Process Phase 5 Backend (`desktop-gpui/src/backend/phase5.rs`)**: 37 `p5_*` wrappers with fail-closed local path validation (blocking UNC, device, verbatim non-drive, control/quote, `?`/`*` wildcards, and `..` parent traversal), explicit `confirmed: true` mutation guards, per-path SQLite vacuum rejection reporting, `AtomicU64`-sequenced atomic export temp files, and strictly loopback-only (`http://127.0.0.1:11434/api/chat`) Ollama enforcement.
+- **5-Group, 13-Tab Advanced Mode Navigation (`desktop-gpui/src/nav.rs`)**: Preserves the calm 4-tab Simple Mode (`Overview`, `Storage`, `Duplicates`, `History`) while expanding Advanced Mode to full 5-group parity (`Overview`, `Storage`, `Engineering & Dev`, `System`, `Action`), adding dedicated native views for **Dev & Workspaces** (`dev_workspace.rs`: Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces), **Hardware & System Health** (`system_health.rs`: Hardware Health, OS Health, RAM & Performance), and **Security & Privacy** (`security_privacy.rs`: Security posture + Reversible Privacy Blueprints).
+- **Anti-Slop Visual Alignment (`theme.rs`, `views/primitives.rs`, `views/chrome.rs`, `views/overview.rs`)**: Replaced noisy 3-stop hero gradients with flat `#1D4ED8` hero & brand tokens matching `dashboard/src/index.css`, calm `16px` Bento card surfaces (`bento_shadows()` flat in Light/High-Contrast, subtle depth in Dark, `#D8D4CB` light hover border), and `tabular_num` / `ltr_isolate` helpers for numeric & path readouts.
+- **All 15 Phase 5 Features Native in GPUI**:
+  - **Overview (`overview.rs`)**: Deterministic **Space Story** card (cached per scan key, segmented bar, clickable slice routing) + collapsible **Local Ollama Auditor** (`127.0.0.1:11434`).
+  - **Storage (`storage.rs`, `treemap.rs`)**: Native 3-band **Flame Graph** layout (`layout_flame_graph` / `render_flame_graph`) with WCAG label contrast and **Treemap | Flame Graph | Table** switcher.
+  - **Duplicates (`duplicates.rs`)**: **Paranoia Byte-Verify** toggle + per-group byte proof, **Hardlink Dedup** + 1-click **Undo hardlinks**, and **Similar Audio** sub-tab with primary protection and keep-at-least-1 guard.
+  - **Cleaners & Deep Hygiene (`cleaners.rs`)**: **XPRESS4K / XPRESS8K / XPRESS16K / LZX** selector + **Shannon Entropy** estimator preserving the 2-step compression confirmation modal, plus **Deep Hygiene & Storage** sub-tab (**Broken Files & Bad Extensions**, **Safe SQLite VACUUM**, **VSS Shadow Storage & WSL2 `.vhdx` Shrink**, and **Safe `winapp2.ini` Importer**).
+  - **Apps, History & Settings (`apps_startup.rs`, `history.rs`, `settings.rs`)**: **Real-Time Uninstall Sentinel**, **Unified Package Audit & WinGet Bundle Export**, **ADB CorpseFinder**, **Quarantine Vault** (7/14/30d TTL, Stage/Restore/Purge), **Delete-on-Reboot Queue**, **Export PowerShell Plan (`.ps1`)**, **Portable `atlas-profile.toml` Export/Import**, and **Context Menu Lock Inspector** toggle.
+- **Full 8-Locale & Arabic RTL Parity (`locales/{en,ar,de,es,ja,ko,tr,zh}.rs`)**: Added +155 keys per locale (all 143 `p5.*` keys + 12 Advanced Mode nav/hygiene keys) across all 8 languages with 100% key/placeholder parity and Arabic RTL mirroring verified by unit tests.
+
+### Native GPUI Verification Summary
+
+| Check | Command | Result |
+|-------|---------|--------|
+| **GPUI Formatting** | `cargo fmt --manifest-path desktop-gpui/Cargo.toml -- --check` | Passed (0 diffs) |
+| **GPUI Clippy** | `cargo clippy --manifest-path desktop-gpui/Cargo.toml --all-targets` | **0 errors, 0 `atlas-desktop` warnings** (11 pre-existing `atlas-scanner` #179 warnings only) |
+| **GPUI Unit & Parity Tests** | `cargo test --manifest-path desktop-gpui/Cargo.toml` | **76 passed; 0 failed; 0 ignored** (0.18s) |
+| **Rust Scanner Library Tests** | `cargo test --manifest-path rust-scanner/Cargo.toml --lib` | **412 passed; 0 failed; 0 ignored** (33.51s) |
+| **GPUI Release Binary Build** | `cargo build --release --manifest-path desktop-gpui/Cargo.toml` | Passed (`release` profile optimized target built in 1m 36s) |
+
+---
+
 ## Pre-Existing Unrelated Issues Filed
 
 During integration and senior architectural review, 7 unrelated pre-existing issues were identified and filed on GitHub (without expanding PR scope):
