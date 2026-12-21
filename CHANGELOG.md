@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Phase 5 - New QoL Features (15 Safe Engines + 33 Localhost API Routes + Zero New Dependencies)**:
+  - **Algorithms & Deduplication**: Same-volume NTFS Hardlink Deduplication (`CreateHardLinkW` with reversible undo), Paranoia Byte-for-Byte Duplicate Proof, Broken/Corrupt Files & Bad Extensions magic-byte detector, Similar Audio/Music Finder (keep-at-least-one invariant), Shannon Entropy Compression Estimator + `XPRESS4K`/`XPRESS8K`/`XPRESS16K`/`LZX` selector, Safe `winapp2.ini` -> `rules.d/*.toml` Importer (drops all `RegKey*` and validates every path), and Automated Safe `SQLite VACUUM` (using Windows built-in `winsqlite3.dll`, lock checks, atomic `.atlas-bak` backup, and `PRAGMA quick_check`).
+  - **Platform & Workflows**: Same-Volume Local Quarantine Vault with 7/14/30-day TTL & 1-click Restore, VSS Shadow Storage Audit & WSL2 `.vhdx` Shrink Workflow, Real-Time Uninstall Sentinel (`RegNotifyChangeKeyValue`), Reversible Privacy Blueprints (HKCU-only with code preview, mandatory `.reg` backup, and 1-click Revert), Unified Package Audit & WinGet Bundle Export, Portable `atlas-profile.toml` Export/Import, Recycle-Bin-only PowerShell Plan Export (`--export-ps1`), Delete-on-Reboot Queue (`MOVEFILE_DELAY_UNTIL_REBOOT` strictly gated to locked temp/cache files), Context Menu Lock Inspector (`--check-locks`), Interactive Terminal UI (`atlas tui`), Plain-Language Space Story, Local-Only Ollama Auditor (`127.0.0.1:11434`), and ADB CorpseFinder.
+- **Dashboard & Anti-Slop UX Polish (`dashboard/`)**:
+  - Integrated all 15 Phase 5 features across existing views (including pure SVG Flame Graph alongside Treemap/Sunburst/Icicle/Table), replaced rainbow hero gradients with flat `#1D4ED8`, reduced visual noise, honored `prefers-reduced-motion`, and maintained 8-language + Arabic RTL parity (1,442/1,442 keys).
+- **100% Native GPUI Desktop Parity (`desktop-gpui/`)**:
+  - Aligned `theme.rs`, `primitives.rs`, and `chrome.rs` to `dashboard/src/index.css` (flat `#1D4ED8` hero, calm `16px` Bento surfaces, RTL mirroring), expanded Advanced Mode navigation to 5 sidebar groups / 13 tabs, wired all 15 Phase 5 engines directly to `atlas_scanner`, and synced +155 translation keys across all 8 locales.
+- **Shared `winsqlite3` FFI (Closes #179)**:
+  - Unified `winsqlite3` FFI declarations between `journal_sqlite.rs` and `cleaners/sqlite_vacuum.rs` to eliminate `clashing_extern_declarations` warnings under `clippy -D warnings`.
+
 ### Security
 - Hardened browser authentication bootstrap: `GET /` leaves `<meta name="atlas-token">` empty; launches exchange a one-time `#atlas-bootstrap=<nonce>` fragment at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie, with automatic `POST /api/auth/session` recovery and a plain-language 401 auth recovery screen.
 - Hardened Danger Mode with two-step `/api/danger/plan` + CSPRNG challenge code, single-use plan consumption, handle-verified deletion, and operation receipts; hardened `rules.d`, descendant `.git` detection, Revit sibling master guards, and unprefixed Windows task protection.

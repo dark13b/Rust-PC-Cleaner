@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 };
 
 #[path = "journal_sqlite.rs"]
-mod journal_sqlite;
+pub(crate) mod journal_sqlite;
 
 pub const JOURNAL_FILENAME: &str = "journal.jsonl";
 pub const JOURNAL_QUARANTINE_FILENAME: &str = "journal.quarantine.jsonl";

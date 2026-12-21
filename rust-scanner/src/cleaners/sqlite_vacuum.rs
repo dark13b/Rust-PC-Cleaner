@@ -144,7 +144,7 @@ fn validate_sqlite_vacuum_path(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 mod sqlite_ffi {
-    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::ffi::{c_char, c_int, CStr, CString};
     use std::path::Path;
     use std::ptr;
 
@@ -153,44 +153,11 @@ mod sqlite_ffi {
     const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
     const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 
-    enum Sqlite3 {}
-    enum Sqlite3Stmt {}
-
-    #[allow(clashing_extern_declarations)]
-    #[link(name = "winsqlite3")]
-    extern "system" {
-        fn sqlite3_open_v2(
-            filename: *const c_char,
-            pp_db: *mut *mut Sqlite3,
-            flags: c_int,
-            z_vfs: *const c_char,
-        ) -> c_int;
-        fn sqlite3_close(db: *mut Sqlite3) -> c_int;
-        fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
-        fn sqlite3_exec(
-            db: *mut Sqlite3,
-            sql: *const c_char,
-            callback: Option<
-                extern "system" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-            >,
-            arg: *mut c_void,
-            errmsg: *mut *mut c_char,
-        ) -> c_int;
-        fn sqlite3_free(ptr: *mut c_void);
-        fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
-        fn sqlite3_prepare_v2(
-            db: *mut Sqlite3,
-            z_sql: *const c_char,
-            n_byte: c_int,
-            pp_stmt: *mut *mut Sqlite3Stmt,
-            pz_tail: *mut *const c_char,
-        ) -> c_int;
-        fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
-        fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
-        fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
-        fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
-        fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
-    }
+    use crate::journal::journal_sqlite::imp::{
+        sqlite3_busy_timeout, sqlite3_close, sqlite3_column_bytes, sqlite3_column_int64,
+        sqlite3_column_text, sqlite3_errmsg, sqlite3_exec, sqlite3_finalize, sqlite3_free,
+        sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_step, Sqlite3, Sqlite3Stmt,
+    };
 
     pub struct Conn(*mut Sqlite3);
 
@@ -713,18 +680,20 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
 
         let db_path = root.join("cache.sqlite");
-        #[allow(clashing_extern_declarations)]
-        #[link(name = "winsqlite3")]
-        extern "system" {
-            fn sqlite3_open(
-                filename: *const std::ffi::c_char,
-                pp_db: *mut *mut std::ffi::c_void,
-            ) -> std::ffi::c_int;
-            fn sqlite3_close(db: *mut std::ffi::c_void) -> std::ffi::c_int;
-        }
+        use crate::journal::journal_sqlite::imp::{sqlite3_close, sqlite3_open_v2, Sqlite3};
         let c_db = std::ffi::CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
-        let mut raw = std::ptr::null_mut();
-        assert_eq!(unsafe { sqlite3_open(c_db.as_ptr(), &mut raw) }, 0);
+        let mut raw: *mut Sqlite3 = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                sqlite3_open_v2(
+                    c_db.as_ptr(),
+                    &mut raw,
+                    0x0000_0002 | 0x0000_0004,
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
         unsafe { sqlite3_close(raw) };
 
         let conn = sqlite_ffi::Conn::open(&db_path, false).unwrap();
