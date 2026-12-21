@@ -10,6 +10,10 @@ pub const CONTEXT_MENU_LABEL: &str = "Analyze Folder with ATLAS";
 pub const DIRECTORY_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell\ATLAS";
 pub const DIRECTORY_BG_SHELL_SUBKEY: &str = r"Software\Classes\Directory\Background\shell\ATLAS";
 
+pub const LOCKS_CONTEXT_MENU_LABEL: &str = "Check File Locks with ATLAS";
+pub const FILE_LOCKS_SHELL_SUBKEY: &str = r"Software\Classes\*\shell\ATLAS_Locks";
+pub const DIR_LOCKS_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell\ATLAS_Locks";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextMenuStatus {
     pub supported: bool,
@@ -103,9 +107,108 @@ mod win_impl {
         Ok(())
     }
 
+    pub fn register_locks_under(
+        file_subkey: &str,
+        dir_subkey: &str,
+        exe_path: &Path,
+    ) -> Result<(), String> {
+        if !exe_path.is_absolute() {
+            return Err("Executable path must be absolute for Explorer registration".to_string());
+        }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let icon_val = format!("{},0", exe_path.to_string_lossy());
+        for (subkey, placeholder, is_dir) in
+            [(file_subkey, "%1", false), (dir_subkey, "%1", true)]
+        {
+            let (key, _) = hkcu
+                .create_subkey(subkey)
+                .map_err(|e| format!("Failed to create HKCU\\{subkey}: {e}"))?;
+            key.set_value("", LOCKS_CONTEXT_MENU_LABEL)
+                .map_err(|e| format!("Failed to set locks menu label: {e}"))?;
+            key.set_value("Icon", &icon_val)
+                .map_err(|e| format!("Failed to set locks menu icon: {e}"))?;
+            let (cmd_key, _) = key
+                .create_subkey("command")
+                .map_err(|e| format!("Failed to create command subkey: {e}"))?;
+            let cmd = format_locks_command(exe_path, placeholder, is_dir);
+            cmd_key
+                .set_value("", &cmd)
+                .map_err(|e| format!("Failed to set locks menu command: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn is_registered_under(dir_subkey: &str) -> bool {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         hkcu.open_subkey_with_flags(dir_subkey, KEY_READ).is_ok()
+    }
+}
+
+/// Builds the quoted Explorer command for "Check File Locks with ATLAS".
+/// Appends `\.` ONLY for directories (`is_directory == true`) so drive roots like `C:\`
+/// never escape the closing quote, while regular files keep `"%1"` intact.
+pub fn format_locks_command(exe_path: &Path, placeholder: &str, is_directory: bool) -> String {
+    if is_directory {
+        format!(
+            "\"{}\" --check-locks \"{}\\.\"",
+            exe_path.to_string_lossy(),
+            placeholder
+        )
+    } else {
+        format!(
+            "\"{}\" --check-locks \"{}\"",
+            exe_path.to_string_lossy(),
+            placeholder
+        )
+    }
+}
+
+/// Registers the HKCU "Check File Locks with ATLAS" context menu entry on files and folders.
+pub fn register_locks_context_menu(exe_path: &Path) -> Result<ContextMenuStatus, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::register_locks_under(FILE_LOCKS_SHELL_SUBKEY, DIR_LOCKS_SHELL_SUBKEY, exe_path)?;
+        Ok(locks_context_menu_status())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe_path;
+        Err("Windows Explorer context menu integration is only available on Windows".to_string())
+    }
+}
+
+/// Removes the HKCU "Check File Locks with ATLAS" context menu entries.
+pub fn unregister_locks_context_menu() -> Result<ContextMenuStatus, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::unregister_under(FILE_LOCKS_SHELL_SUBKEY, DIR_LOCKS_SHELL_SUBKEY)?;
+        Ok(locks_context_menu_status())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows Explorer context menu integration is only available on Windows".to_string())
+    }
+}
+
+/// Reports whether the HKCU "Check File Locks with ATLAS" menu entry is registered.
+pub fn locks_context_menu_status() -> ContextMenuStatus {
+    #[cfg(target_os = "windows")]
+    {
+        ContextMenuStatus {
+            supported: true,
+            registered: win_impl::is_registered_under(FILE_LOCKS_SHELL_SUBKEY),
+            registry_path: format!("HKCU\\{}", FILE_LOCKS_SHELL_SUBKEY),
+            label: LOCKS_CONTEXT_MENU_LABEL.to_string(),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ContextMenuStatus {
+            supported: false,
+            registered: false,
+            registry_path: String::new(),
+            label: LOCKS_CONTEXT_MENU_LABEL.to_string(),
+        }
     }
 }
 
@@ -128,6 +231,7 @@ pub fn unregister_context_menu() -> Result<ContextMenuStatus, String> {
     #[cfg(target_os = "windows")]
     {
         win_impl::unregister_under(DIRECTORY_SHELL_SUBKEY, DIRECTORY_BG_SHELL_SUBKEY)?;
+        let _ = win_impl::unregister_under(FILE_LOCKS_SHELL_SUBKEY, DIR_LOCKS_SHELL_SUBKEY);
         Ok(context_menu_status())
     }
     #[cfg(not(target_os = "windows"))]

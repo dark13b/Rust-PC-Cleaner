@@ -1208,4 +1208,391 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn space_story_builds_deterministic_plain_language_breakdown() {
+        let storage = json!({
+            "summary": {
+                "total_capacity_bytes": 1_000_000_000_000u64,
+                "total_used_bytes": 500_000_000_000u64,
+                "categories": [
+                    { "id": "apps", "label": "Apps & Games", "bytes": 200_000_000_000u64 },
+                    { "id": "media", "label": "Photos & Videos", "bytes": 150_000_000_000u64 },
+                    { "id": "dev", "label": "Dev Caches", "bytes": 50_000_000_000u64 }
+                ]
+            }
+        });
+        let dups = json!({ "summary": { "reclaimable_bytes": 10_000_000_000u64 } });
+        let story = build_space_story(Some(&storage), Some(&dups));
+        assert!(story.headline.contains("50%"));
+        assert!(!story.summary_sentences.is_empty());
+        assert_eq!(story.reclaimable_bytes, 10_000_000_000u64);
+        assert!(story.slices.iter().any(|s| s.id == "apps"
+            && s.target_page == "applications"
+            && (s.pct_of_used - 40.0).abs() < 0.1));
+        assert!(story.slices.iter().any(|s| s.id == "dev" && s.target_page == "cleaners"));
+
+        // Real ATLAS storage.json & duplicates.json schema fallbacks
+        let real_storage = json!({
+            "summary": { "total_capacity_gb": 500.0, "total_used_gb": 250.0 },
+            "category_breakdown": {
+                "Videos": { "bytes": 100_000_000_000u64 },
+                "Developer": 40_000_000_000u64
+            }
+        });
+        let real_dups = json!({ "summary": { "total_wasted_bytes": 5_000_000_000u64 } });
+        let real_story = build_space_story(Some(&real_storage), Some(&real_dups));
+        assert!(real_story.total_capacity_bytes > 500_000_000_000);
+        assert!(real_story.total_used_bytes > 250_000_000_000);
+        assert_eq!(real_story.reclaimable_bytes, 5_000_000_000u64);
+        assert!(real_story.slices.iter().all(|s| matches!(
+            s.target_page.as_str(),
+            "applications" | "storage" | "cleaners" | "duplicates"
+        )));
+    }
+
+    #[test]
+    fn local_ollama_query_rejects_unconfirmed_and_non_loopback() {
+        assert!(query_local_ollama_only("http://127.0.0.1:11434/api/chat", "llama3.2", "hi", false).is_err());
+        assert!(query_local_ollama_only("https://api.openai.com/v1/chat/completions", "gpt-4o", "hi", true).is_err());
+        assert!(query_local_ollama_only("http://192.168.1.5:11434/api/chat", "llama3.2", "hi", true).is_err());
+    }
+}
+
+// ============================================================================
+// Phase 5: Deterministic Plain-Language "Space Story" + Local-Only Ollama Auditor
+// ============================================================================
+
+pub const LOCAL_OLLAMA_BASE: &str = "http://127.0.0.1:11434";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpaceStorySlice {
+    pub id: String,
+    pub label: String,
+    pub bytes: u64,
+    pub pct_of_used: f64,
+    pub plain_explanation: String,
+    pub target_page: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpaceStory {
+    pub headline: String,
+    pub summary_sentences: Vec<String>,
+    pub total_used_bytes: u64,
+    pub total_capacity_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub slices: Vec<SpaceStorySlice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OllamaLocalStatus {
+    pub available: bool,
+    pub endpoint: String,
+    pub models: Vec<String>,
+    pub local_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OllamaLocalAuditOutcome {
+    pub ok: bool,
+    pub local_only: bool,
+    pub model: String,
+    pub prompt_preview: String,
+    pub advisory: String,
+}
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+}
+
+fn explanation_for_slice(id: &str) -> (&'static str, &'static str) {
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("app") || lower.contains("game") || lower.contains("program") {
+        ("Installed software, runtimes, and games.", "applications")
+    } else if lower.contains("media") || lower.contains("video") || lower.contains("photo") || lower.contains("image") || lower.contains("audio") {
+        ("Photos, videos, and large media libraries.", "storage")
+    } else if lower.contains("dev") || lower.contains("project") || lower.contains("build") || lower.contains("code") {
+        ("Source builds, package caches, and toolchains.", "cleaners")
+    } else if lower.contains("dup") {
+        ("Exact duplicate files that can be deduplicated or recycled.", "duplicates")
+    } else if lower.contains("temp") || lower.contains("cache") {
+        ("Temporary files and browser/app caches safe to review.", "cleaners")
+    } else {
+        ("General files and folders stored on your drives.", "storage")
+    }
+}
+
+fn gb_to_bytes(gb: f64) -> u64 {
+    (gb.max(0.0) * 1_073_741_824.0).round() as u64
+}
+
+/// Builds a deterministic, zero-network plain-language "Space Story" from scan JSON datasets.
+pub fn build_space_story(storage_json: Option<&Value>, duplicates_json: Option<&Value>) -> SpaceStory {
+    let summary = storage_json.and_then(|v| v.get("summary")).unwrap_or(&Value::Null);
+
+    let mut total_capacity_bytes = summary
+        .get("total_capacity_bytes")
+        .or_else(|| summary.get("total_bytes"))
+        .and_then(Value::as_u64)
+        .or_else(|| summary.get("total_capacity_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .unwrap_or(0);
+    let mut total_used_bytes = summary
+        .get("total_used_bytes")
+        .or_else(|| summary.get("used_bytes"))
+        .and_then(Value::as_u64)
+        .or_else(|| summary.get("total_used_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .unwrap_or(0);
+
+    if (total_capacity_bytes == 0 || total_used_bytes == 0)
+        && storage_json.and_then(|v| v.get("drives")).and_then(Value::as_array).is_some()
+    {
+        if let Some(drives) = storage_json.and_then(|v| v.get("drives")).and_then(Value::as_array) {
+            let mut cap_sum = 0u64;
+            let mut used_sum = 0u64;
+            for d in drives {
+                let c = d.get("total_bytes").and_then(Value::as_u64)
+                    .or_else(|| d.get("total_gb").and_then(Value::as_f64).map(gb_to_bytes))
+                    .unwrap_or(0);
+                let u = d.get("used_bytes").and_then(Value::as_u64)
+                    .or_else(|| d.get("used_gb").and_then(Value::as_f64).map(gb_to_bytes))
+                    .unwrap_or(0);
+                cap_sum = cap_sum.saturating_add(c);
+                used_sum = used_sum.saturating_add(u);
+            }
+            if total_capacity_bytes == 0 {
+                total_capacity_bytes = cap_sum;
+            }
+            if total_used_bytes == 0 {
+                total_used_bytes = used_sum;
+            }
+        }
+    }
+
+    let dup_summary = duplicates_json.and_then(|v| v.get("summary")).unwrap_or(&Value::Null);
+    let reclaimable_bytes = dup_summary
+        .get("reclaimable_bytes")
+        .or_else(|| dup_summary.get("total_wasted_bytes"))
+        .and_then(Value::as_u64)
+        .or_else(|| dup_summary.get("total_recoverable_gb").and_then(Value::as_f64).map(gb_to_bytes))
+        .unwrap_or_else(|| {
+            summary
+                .get("reclaimable_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        });
+
+    let mut slices = Vec::new();
+    let push_slice = |slices: &mut Vec<SpaceStorySlice>, id: String, label: String, bytes: u64| {
+        if bytes == 0 {
+            return;
+        }
+        let pct_of_used = if total_used_bytes > 0 {
+            ((bytes as f64 / total_used_bytes as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let (plain_explanation, target_page) = explanation_for_slice(&id);
+        slices.push(SpaceStorySlice {
+            id,
+            label,
+            bytes,
+            pct_of_used,
+            plain_explanation: plain_explanation.to_string(),
+            target_page: target_page.to_string(),
+        });
+    };
+
+    if let Some(cats) = summary.get("categories").and_then(Value::as_array) {
+        for c in cats.iter().take(6) {
+            let id = c.get("id").and_then(Value::as_str).unwrap_or("other").to_string();
+            let label = c.get("label").and_then(Value::as_str).unwrap_or(&id).to_string();
+            let bytes = c.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            push_slice(&mut slices, id, label, bytes);
+        }
+    } else if let Some(breakdown) = storage_json.and_then(|v| v.get("category_breakdown")) {
+        if let Some(map) = breakdown.as_object() {
+            let mut entries: Vec<(String, u64)> = map
+                .iter()
+                .map(|(k, v)| {
+                    let b = v.as_u64()
+                        .or_else(|| v.get("bytes").and_then(Value::as_u64))
+                        .or_else(|| v.get("size_bytes").and_then(Value::as_u64))
+                        .or_else(|| v.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
+                        .unwrap_or(0);
+                    (k.clone(), b)
+                })
+                .collect();
+            entries.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+            for (k, b) in entries.into_iter().take(6) {
+                push_slice(&mut slices, k.to_ascii_lowercase(), k, b);
+            }
+        } else if let Some(arr) = breakdown.as_array() {
+            for c in arr.iter().take(6) {
+                let label = c.get("category").or_else(|| c.get("name")).and_then(Value::as_str).unwrap_or("Other").to_string();
+                let bytes = c.get("bytes").or_else(|| c.get("size_bytes")).and_then(Value::as_u64)
+                    .or_else(|| c.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
+                    .unwrap_or(0);
+                push_slice(&mut slices, label.to_ascii_lowercase(), label, bytes);
+            }
+        }
+    } else if let Some(dirs) = storage_json.and_then(|v| v.get("largest_dirs")).and_then(Value::as_array) {
+        for d in dirs.iter().take(5) {
+            let path = d.get("path").and_then(Value::as_str).unwrap_or("Folder");
+            let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
+            let bytes = d.get("size_bytes").and_then(Value::as_u64)
+                .or_else(|| d.get("size_gb").and_then(Value::as_f64).map(gb_to_bytes))
+                .unwrap_or(0);
+            push_slice(&mut slices, label.to_ascii_lowercase(), label, bytes);
+        }
+    }
+
+    if reclaimable_bytes > 0 && !slices.iter().any(|s| s.id == "duplicates") {
+        let pct_of_used = if total_used_bytes > 0 {
+            ((reclaimable_bytes as f64 / total_used_bytes as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        slices.push(SpaceStorySlice {
+            id: "duplicates".to_string(),
+            label: "Duplicate Files".to_string(),
+            bytes: reclaimable_bytes,
+            pct_of_used,
+            plain_explanation: "Exact duplicate files that can be hardlinked or recycled safely."
+                .to_string(),
+            target_page: "duplicates".to_string(),
+        });
+    }
+
+    let used_pct = if total_capacity_bytes > 0 {
+        ((total_used_bytes as f64 / total_capacity_bytes as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+
+    let headline = if total_capacity_bytes == 0 {
+        "Run a quick scan to generate your plain-language Space Story.".to_string()
+    } else {
+        format!(
+            "Your drives are {used_pct}% full ({} of {} used).",
+            format_gb(total_used_bytes),
+            format_gb(total_capacity_bytes)
+        )
+    };
+
+    let mut summary_sentences = Vec::new();
+    if let Some(top) = slices.iter().max_by_key(|s| s.bytes) {
+        summary_sentences.push(format!(
+            "Largest category: {} at {} ({:.1}% of used space).",
+            top.label,
+            format_gb(top.bytes),
+            top.pct_of_used
+        ));
+    }
+    if reclaimable_bytes > 0 {
+        summary_sentences.push(format!(
+            "Estimated safely reclaimable from duplicates/caches: {} (dry-run preview first).",
+            format_gb(reclaimable_bytes)
+        ));
+    } else if total_capacity_bytes > 0 {
+        summary_sentences.push(
+            "No immediate duplicate bloat detected in the latest snapshot.".to_string(),
+        );
+    }
+
+    SpaceStory {
+        headline,
+        summary_sentences,
+        total_used_bytes,
+        total_capacity_bytes,
+        reclaimable_bytes,
+        slices,
+    }
+}
+
+/// Probes strictly localhost `127.0.0.1:11434/api/tags` with a short timeout (zero cloud calls).
+pub fn probe_local_ollama_status() -> OllamaLocalStatus {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr: SocketAddr = "127.0.0.1:11434".parse().expect("valid loopback addr");
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return OllamaLocalStatus {
+            available: false,
+            endpoint: LOCAL_OLLAMA_BASE.to_string(),
+            models: Vec::new(),
+            local_only: true,
+        };
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let req = "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req.as_bytes()).is_err() {
+        return OllamaLocalStatus {
+            available: false,
+            endpoint: LOCAL_OLLAMA_BASE.to_string(),
+            models: Vec::new(),
+            local_only: true,
+        };
+    }
+    let mut raw = Vec::new();
+    let _ = stream.take(128 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let models = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("models")?.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    OllamaLocalStatus {
+        available: text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200"),
+        endpoint: LOCAL_OLLAMA_BASE.to_string(),
+        models,
+        local_only: true,
+    }
+}
+
+/// Strictly loopback-only (`http://127.0.0.1:11434/api/chat`) opt-in Ollama auditor.
+/// Rejects ANY non-loopback endpoint and requires `confirmed == true`.
+pub fn query_local_ollama_only(
+    endpoint: &str,
+    model: &str,
+    prompt_text: &str,
+    confirmed: bool,
+) -> Result<OllamaLocalAuditOutcome, String> {
+    if !confirmed {
+        return Err("Explicit confirmation (confirmed: true) required before querying local Ollama".to_string());
+    }
+    let trimmed = endpoint.trim();
+    if trimmed != "http://127.0.0.1:11434/api/chat" {
+        return Err(
+            "Local Ollama Auditor strictly allows http://127.0.0.1:11434/api/chat (loopback only, zero cloud calls)"
+                .to_string(),
+        );
+    }
+    let valid_model = validate_model_name(model)?;
+    let body = json!({
+        "model": valid_model,
+        "stream": false,
+        "messages": [
+            { "role": "system", "content": READONLY_SYSTEM_PROMPT },
+            { "role": "user", "content": prompt_text }
+        ]
+    });
+    let raw = send_json_post_via_stdin(trimmed, &body, None, LlmProvider::Ollama)?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse local Ollama response: {e}"))?;
+    let advisory = extract_provider_reply(LlmProvider::Ollama, &parsed)?;
+    Ok(OllamaLocalAuditOutcome {
+        ok: true,
+        local_only: true,
+        model: valid_model,
+        prompt_preview: prompt_text.to_string(),
+        advisory,
+    })
 }

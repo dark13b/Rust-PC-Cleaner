@@ -5,6 +5,8 @@ pub mod dev_env;
 pub mod hygiene;
 pub mod packages;
 pub mod perceptual;
+pub mod phase5_storage;
+pub mod privacy_blueprints;
 pub mod pro_apps;
 pub mod rule_signing;
 pub mod rules_engine;

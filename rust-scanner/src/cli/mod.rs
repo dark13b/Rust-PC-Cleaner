@@ -6,11 +6,14 @@ mod plan_store;
 mod selftest;
 #[cfg(test)]
 mod tests;
+pub mod tui;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use commands::{execute_cli_command, generate_completions, run_cli_from_args};
+pub use commands::{
+    execute_cli_command, generate_completions, render_plan_powershell, run_cli_from_args,
+};
 pub use mcp::{handle_mcp_request, mcp_resources_schema, mcp_tools_schema, run_mcp_stdio};
 pub use parser::{is_cli_invocation, parse_cli_args, usage_text, CliCommand, ParsedCli};
 pub use plan_store::{

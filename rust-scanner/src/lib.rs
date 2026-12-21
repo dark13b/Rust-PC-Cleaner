@@ -17,6 +17,7 @@ pub mod scanner;
 pub mod search;
 pub mod server;
 pub mod settings;
+pub mod settings_profile;
 pub mod snapshots;
 pub mod startup;
 pub mod sync;

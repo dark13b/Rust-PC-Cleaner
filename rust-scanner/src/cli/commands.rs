@@ -59,6 +59,7 @@ pub fn run_cli_from_args(args: &[String]) -> i32 {
             | CliCommand::RulesTest { .. }
             | CliCommand::Digest { .. }
             | CliCommand::Audit { .. }
+            | CliCommand::CheckLocks { .. }
     );
 
     let data_dir = match parsed.data_dir_override {
@@ -261,7 +262,26 @@ pub fn execute_cli_command(cmd: &CliCommand, data_dir: &Path, json_mode: bool) -
             section,
             filter,
             min_age_days,
-        } => cmd_plan(data_dir, section, filter, *min_age_days, json_mode),
+            export_ps1,
+        } => cmd_plan(
+            data_dir,
+            section,
+            filter,
+            *min_age_days,
+            export_ps1.as_deref(),
+            json_mode,
+        ),
+        CliCommand::Tui { path } => {
+            let start = path
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| data_dir.to_path_buf());
+            match super::tui::run_tui(&start, data_dir) {
+                Ok(()) => CliOutcome::ok(json!({ "ok": true }), "Exited ATLAS TUI.".to_string(), json_mode),
+                Err(e) => CliOutcome::err(EXIT_ERROR, "TUI_ERROR", e, json_mode),
+            }
+        }
+        CliCommand::CheckLocks { path } => cmd_check_locks(path, json_mode),
         CliCommand::Clean {
             plan_id,
             item_ids,
@@ -309,6 +329,87 @@ fn cmd_bench(target: &str, json_mode: bool) -> CliOutcome {
     let report = crate::scanner::benchmark_drive(target);
     let data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     CliOutcome::ok(data, report.format_report(), json_mode)
+}
+
+fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(r"\.");
+    let target = Path::new(trimmed);
+    let Ok(meta) = std::fs::symlink_metadata(crate::safety::to_win32_path(target)) else {
+        return CliOutcome::err(
+            EXIT_NOT_FOUND,
+            "PATH_NOT_FOUND",
+            format!("Path does not exist: '{}'", target.display()),
+            json_mode,
+        );
+    };
+
+    let mut inspected: Vec<(String, Vec<crate::platform::file_locks::LockingProcess>)> = Vec::new();
+    if meta.is_dir() {
+        let mut stack = vec![target.to_path_buf()];
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            if checked >= 64 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(crate::safety::to_win32_path(&dir)) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if checked >= 64 {
+                    break;
+                }
+                let p = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
+                    continue;
+                };
+                if crate::platform::is_reparse_or_symlink(&m) {
+                    continue;
+                }
+                if m.is_dir() {
+                    stack.push(p);
+                } else {
+                    checked += 1;
+                    let locks = crate::platform::file_locks::inspect_locking_processes(&p);
+                    if !locks.is_empty() {
+                        inspected.push((p.to_string_lossy().to_string(), locks));
+                    }
+                }
+            }
+        }
+    } else {
+        let locks = crate::platform::file_locks::inspect_locking_processes(target);
+        if !locks.is_empty() {
+            inspected.push((target.to_string_lossy().to_string(), locks));
+        }
+    }
+
+    let items: Vec<Value> = inspected
+        .iter()
+        .map(|(p, procs)| json!({ "path": p, "locked_by": procs }))
+        .collect();
+    let human = if inspected.is_empty() {
+        format!("No active file locks detected for '{}'.", target.display())
+    } else {
+        let mut lines = vec![format!("Active file locks under '{}':", target.display())];
+        for (p, procs) in &inspected {
+            let names: Vec<String> = procs
+                .iter()
+                .map(|pr| format!("{} (PID {})", pr.app_name, pr.pid))
+                .collect();
+            lines.push(format!("  - {} -> {}", p, names.join(", ")));
+        }
+        lines.join("\n")
+    };
+    CliOutcome::ok(
+        json!({
+            "path": target.to_string_lossy(),
+            "locked_count": items.len(),
+            "locks": items,
+        }),
+        human,
+        json_mode,
+    )
 }
 
 fn cmd_verify_backup(src: &Path, dst: &Path, json_mode: bool) -> CliOutcome {
@@ -438,11 +539,46 @@ pub(super) fn filter_plan_items_by_min_age(
     });
 }
 
+/// Renders a Recycle-Bin-only PowerShell cleanup script (dry-run by default unless `-Apply` is passed).
+/// Never emits `Remove-Item -Force` or permanent deletes.
+pub fn render_plan_powershell(paths: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("# ATLAS Safe Cleanup Plan (Recycle Bin Only)\r\n");
+    out.push_str("# Dry-run by default. Pass -Apply to move listed items to the Windows Recycle Bin.\r\n");
+    out.push_str("param([switch]$Apply)\r\n");
+    out.push_str("$ErrorActionPreference = 'Stop'\r\n");
+    out.push_str("Add-Type -AssemblyName Microsoft.VisualBasic\r\n\r\n");
+    out.push_str("$Targets = @(\r\n");
+    for p in paths {
+        let escaped = p.replace('\'', "''");
+        out.push_str(&format!("    '{escaped}'\r\n"));
+    }
+    out.push_str(")\r\n\r\n");
+    out.push_str("foreach ($item in $Targets) {\r\n");
+    out.push_str("    if (-not (Test-Path -LiteralPath $item)) {\r\n");
+    out.push_str("        Write-Host \"[SKIP missing] $item\"\r\n");
+    out.push_str("        continue\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    if (-not $Apply) {\r\n");
+    out.push_str("        Write-Host \"[DRY-RUN Recycle] $item\"\r\n");
+    out.push_str("        continue\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    if (Test-Path -LiteralPath $item -PathType Container) {\r\n");
+    out.push_str("        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($item, 'OnlyErrorDialogs', 'SendToRecycleBin')\r\n");
+    out.push_str("    } else {\r\n");
+    out.push_str("        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($item, 'OnlyErrorDialogs', 'SendToRecycleBin')\r\n");
+    out.push_str("    }\r\n");
+    out.push_str("    Write-Host \"[RECYCLED] $item\"\r\n");
+    out.push_str("}\r\n");
+    out
+}
+
 fn cmd_plan(
     data_dir: &Path,
     section: &str,
     filter: &str,
     min_age_days: Option<u64>,
+    export_ps1: Option<&Path>,
     json_mode: bool,
 ) -> CliOutcome {
     let effective_filter = filter;
@@ -515,6 +651,22 @@ fn cmd_plan(
         "Apply (human confirm): atlas clean --plan {} --items <id1,id2> --apply",
         stored.plan_id
     ));
+
+    if let Some(ps1_path) = export_ps1 {
+        let actionable_paths: Vec<String> = stored
+            .items
+            .iter()
+            .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+            .map(|i| i.target.clone())
+            .collect();
+        let script = render_plan_powershell(&actionable_paths);
+        if let Err(e) = super::audit_digest::atomic_write_text(ps1_path, &script) {
+            return CliOutcome::err(EXIT_ERROR, "PS1_EXPORT_FAILED", e, json_mode);
+        }
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("exported_ps1".to_string(), json!(ps1_path.to_string_lossy()));
+        }
+    }
 
     CliOutcome::ok(response, lines.join("\n"), json_mode)
 }

@@ -1,6 +1,7 @@
 mod approval;
 pub mod cold_archive;
 mod danger;
+pub mod delete_on_reboot;
 pub mod duplicate_proof;
 mod executor;
 mod git_safety;
@@ -9,6 +10,7 @@ pub mod organizer_exec;
 mod plan_types;
 mod planner;
 mod prompt_parser;
+pub mod quarantine;
 pub(crate) mod receipts;
 pub mod recovery_center;
 mod recycle;
