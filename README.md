@@ -1,31 +1,163 @@
-# ATLAS — Rust Windows PC Cleaner, Disk Space Analyzer & Storage Intelligence Center
+<div align="center">
+
+# ATLAS
+
+### Local-First Windows PC Cleaner, Disk Space Analyzer & Storage Intelligence Center
 
 [![CI](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/dark13b/Rust-PC-Cleaner/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/dark13b/Rust-PC-Cleaner?color=blue)](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](#prerequisites)
-[![Languages](https://img.shields.io/badge/Languages-8_%28Full_Arabic_RTL%29-6366F1.svg)](#languages--full-rtl-support)
+[![Release](https://img.shields.io/github/v/release/dark13b/Rust-PC-Cleaner?color=1d4ed8&label=release)](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache%202.0-1d4ed8.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6.svg)](#quick-start)
+[![Languages](https://img.shields.io/badge/languages-8%20(Full%20Arabic%20RTL)-0f766e.svg)](#languages--full-rtl-support)
+[![Telemetry](https://img.shields.io/badge/telemetry-zero-15803d.svg)](#architecture--security-model)
 
-**ATLAS** is a 100% local, privacy-first **Windows PC cleaner**, **Rust disk space analyzer**, and **storage intelligence center** with fail-closed Recycle Bin safety. It ships as a **single portable Rust executable (`atlas-windows-x64.exe`)** with an embedded 19-view React + TypeScript dashboard, **8 languages including full Arabic RTL**, NTFS MFT/USN scanning, BLAKE3 duplicate file & Merkle-tree duplicate folder detection, reversible NTFS LZX compression, a scriptable JSON CLI, and a **inspection and planning MCP server** for AI coding assistants.
+**100% local · Fail-closed Recycle Bin & Quarantine Vault · Zero upsells · Zero dark patterns · Single portable Rust `.exe`**
 
-**Free, Apache-2.0 licensed, zero upsells, zero dark patterns, zero telemetry, single portable `.exe`.**
+[What's New in v1.4](#-whats-new-in-v140--phase-5-qol--100-gpui-parity) · [Screenshots](#-dashboard-preview) · [Comparison](#-comparison-with-other-tools) · [Quick Start](#-quick-start) · [CLI & TUI](#-cli-interactive-tui--mcp-server) · [Security](#-architecture--security-model) · [Honest Limits](#-honest-limits)
 
-![ATLAS Command Center Dashboard (English)](docs/screenshots/command-center-en.png)
-
-### Dashboard Preview
-
-| Storage Explorer & Interactive Treemap | Full Arabic RTL Interface (`العربية`) |
-| :---: | :---: |
-| ![ATLAS Storage Explorer Treemap](docs/screenshots/storage-cleanup.png) | ![ATLAS Arabic RTL Dashboard](docs/screenshots/arabic-rtl.png) |
+</div>
 
 ---
 
-## Languages & Full RTL Support
+**ATLAS** is a privacy-first, open-source **Windows PC cleaner**, **NTFS disk space analyzer**, and **storage intelligence center** built in Rust. It ships as a **single portable executable** with an embedded 20-view React + TypeScript dashboard, an **opt-in native GPU-accelerated Rust desktop app (`desktop-gpui`) at 100% feature parity**, **8 languages including full Arabic RTL**, NTFS MFT/USN incremental scanning, BLAKE3 + byte-for-byte duplicate verification, NTFS Hardlink deduplication, reversible `XPRESS`/`LZX` compression, a keyboard-driven `atlas tui`, a scriptable JSON CLI, and **an inspection and planning MCP server** for AI coding assistants.
 
-ATLAS includes a built-in **8-language interface** with one-click switching from the top bar (persisted locally in your browser) and **first-class Right-to-Left (RTL) layout mirroring** for Arabic (`dir="rtl"`, mirrored navigation, cards, tables, and filters).
+![ATLAS Command Center Dashboard (English)](docs/screenshots/command-center-en.png)
+
+---
+
+## 📸 Dashboard Preview
+
+| Plain-Language Space Story & Local Ollama Auditor | Full Arabic RTL Interface (`العربية`) |
+| :---: | :---: |
+| ![Space Story & Local Ollama Auditor](docs/screenshots/space-story-ollama.png) | ![ATLAS Arabic RTL Dashboard](docs/screenshots/arabic-rtl.png) |
+
+<details>
+<summary><b>Explore more v1.4.0 screens</b> — Deep Hygiene Cleaners, Reversible Privacy Blueprints, Quarantine Vault &amp; Storage Explorer</summary>
+<br/>
+
+| Deep Hygiene, SQLite VACUUM, VSS/WSL2 &amp; Safe `winapp2.ini` | Reversible Privacy Blueprints (Code Preview + 1-Click Revert) |
+| :---: | :---: |
+| ![Cleaners & Deep Hygiene](docs/screenshots/cleaners-phase5.png) | ![Reversible Privacy Blueprints](docs/screenshots/privacy-blueprints.png) |
+
+| Same-Volume Quarantine Vault (TTL) &amp; Delete-on-Reboot | Interactive Storage Explorer (Treemap, Sunburst &amp; Flame Graph) |
+| :---: | :---: |
+| ![Quarantine Vault & Delete-on-Reboot](docs/screenshots/quarantine-vault.png) | ![ATLAS Storage Explorer](docs/screenshots/storage-cleanup.png) |
+
+</details>
+
+---
+
+## ✨ What's New in v1.4.0 — Phase 5 QoL & 100% GPUI Parity
+
+v1.4.0 adds **15 safe Quality-of-Life engines**, **33 hardened `/api/phase5/*` endpoints**, an anti-slop UI polish pass, and **100% visual & feature parity in the native GPUI desktop client (`desktop-gpui`)** — with **zero new external Rust or npm dependencies**.
+
+| Area | Capabilities |
+| :--- | :--- |
+| **Zero-Loss Deduplication** | **NTFS Hardlink Deduplication** (`CreateHardLinkW` + 1-click Undo), **Paranoia Byte-for-Byte Proof**, **Merkle-Tree Duplicate Folders**, and **Similar Audio/Music Finder** (keep-at-least-one invariant). |
+| **Deep Hygiene & Storage** | **Broken/Corrupt Files & Bad Extensions** magic-byte detector, **Automated Safe `SQLite VACUUM`** (via Windows `winsqlite3.dll`, lock checks, `.atlas-bak` backup & `PRAGMA quick_check`), **VSS Shadow Storage Audit**, **WSL2 `.vhdx` Shrink Workflow**, and **Safe `winapp2.ini` → `rules.d/*.toml` Importer** (rejects all `RegKey*` and auth/system paths). |
+| **Smarter Compression** | **Shannon Entropy Estimator** (10 MiB sample predicts savings before compressing) + **`XPRESS4K` / `XPRESS8K` / `XPRESS16K` / `LZX`** selector for both cold folders and Steam/Epic/Xbox games (excluding Anti-Cheat & DirectStorage). |
+| **Safety & Recovery** | **Same-Volume Local Quarantine Vault** (atomic `MoveFileExW`, 7/14/30-day TTL, 1-click Restore — solves Recycle Bin quota blocks safely), **Delete-on-Reboot Queue** (strictly gated to locked temp/cache files), **Exportable Recycle-Bin PowerShell Plan (`--export-ps1`)**, and **Explorer Context Menu Lock Inspector (`--check-locks`)**. |
+| **System, Privacy & Dev** | **Reversible Privacy Blueprints** (HKCU-only with exact code preview, mandatory `.reg` backup & 1-click Revert), **Real-Time Uninstall Sentinel** (`RegNotifyChangeKeyValue`), **Unified Package Audit + WinGet Bundle Export**, **Portable `atlas-profile.toml`**, **ADB CorpseFinder**, **Flame Graph** disk map, **Plain-Language Space Story**, **Local-Only Ollama Auditor (`127.0.0.1:11434`)**, and **`atlas tui`**. |
+| **100% Native GPUI Parity** | `atlas-desktop-windows-x64.exe` (`atlas --gpui`) now mirrors all 5 sidebar groups (13 tabs), all 15 Phase 5 engines directly against `atlas_scanner`, flat `#1D4ED8` Bento styling, Warm Light / Dark / High-Contrast, and all 8 languages with full Arabic RTL. |
+
+See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) for the full technical architecture and verification breakdown.
+
+---
+
+## 🎯 Who ATLAS Is Built For
+
+- **Windows 10 & 11 Power Users** who want a fast, transparent, zero-telemetry alternative to WizTree, BleachBit, Czkawka, CompactGUI, and BCUninstaller — with fail-closed Recycle Bin & Quarantine undo.
+- **Architects, Engineers & 3D/Media Creators** cleaning Revit (`*.NNNN.rvt` keeping newest 3), AutoCAD (`.bak`/`.sv$`/`.dwl`), Blender (`.blend1`–`.blend32`), Adobe, DaVinci Resolve, Cinema 4D, and Houdini caches while strictly protecting master project files.
+- **Developers & Local AI Builders** reclaiming gigabytes from `node_modules`, Cargo targets, Docker/WSL2 `.vhdx` disks, inactive Git worktrees, and local AI model caches (Ollama, Hugging Face, LM Studio, ComfyUI) without touching dirty repos or AI-agent configs (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`).
+- **Arabic-Speaking & Multilingual Users** who want a first-class native RTL PC intelligence center rather than a broken LTR port.
+- **Automation & AI Agent Workflows** needing a deterministic JSON CLI, interactive `atlas tui`, or a safe, read-only MCP server (`atlas mcp`).
+
+---
+
+## ⚖️ Comparison with Other Tools
+
+| Capability | ATLAS v1.4 | BleachBit | Czkawka | WizTree | CompactGUI | BCUninstaller |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| License & Cost | Apache-2.0 (Free) | GPL-3.0 | MIT | Freeware / Pro | GPL-3.0 | Apache-2.0 |
+| Single portable Windows `.exe` + Native GPUI | **Yes (Both)** | Portable | Yes | Portable | Yes | Portable |
+| Fail-closed Recycle Bin + Same-Volume Quarantine TTL | **Yes** | Permanent default | Optional trash | Recycle / Perm | N/A | Recycle / Perm |
+| Operations journal + non-overwriting 1-Click Undo | **Yes** | No | No | No | Undo compress | Registry backup |
+| Hardlink dedup + Paranoia byte-verify + Similar Audio/Media | **Yes** | No | Yes (Media/HL) | No | No | No |
+| Multi-algo `XPRESS`/`LZX` + Shannon Entropy Estimator | **Yes** | No | No | No | Yes | No |
+| Safe `SQLite VACUUM` + `winapp2.ini` safety-gated importer | **Yes** | Yes | No | No | No | No |
+| Pro-app CAD/BIM/3D master protection + Git/AI-agent guards | **Yes** | No | No | No | No | No |
+| MFT + USN incremental scan + Treemap/Sunburst/Flame Graph | **Yes** | No | No | MFT + Treemap | No | No |
+| Reversible Privacy Blueprints + Uninstall Sentinel | **Yes** | No | No | No | No | Leftover scan |
+| Interactive `atlas tui`, JSON CLI & Read-Only MCP server | **Yes** | CLI | CLI | CLI export | CLI | CLI |
+| 8 languages + Full Arabic RTL + `axe-core` verified a11y | **Yes** | Partial | Partial | Partial | No | Partial |
+
+---
+
+## 🚀 Quick Start
+
+### Three Ways to Run ATLAS
+
+| Binary | Experience | Best For |
+| :--- | :--- | :--- |
+| **`atlas-gui-windows-x64.exe`** | Console-free desktop app hosting the embedded 20-view dashboard | Daily Windows desktop use (Recommended) |
+| **`atlas-desktop-windows-x64.exe`** | Native GPU-accelerated Rust UI (`desktop-gpui`) at 100% parity (`atlas --gpui`) | Zero-browser-overhead native performance |
+| **`atlas-windows-x64.exe`** | Portable server + JSON CLI + `atlas tui` + `atlas mcp` | Power users, scripts, CI & AI agents |
+
+### Option A: Zero-Install Release Binary (Recommended)
+
+1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
+2. Verify checksum, SLSA provenance, and signature in PowerShell:
+   ```powershell
+   Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256
+   gh attestation verify .\atlas-windows-x64.exe --owner dark13b
+   Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCertificate
+   ```
+3. Double-click **`atlas-gui-windows-x64.exe`** (or run `.\atlas-windows-x64.exe`).
+   - Binds strictly to `http://127.0.0.1:8742`, bootstraps into `%LOCALAPPDATA%\ATLAS\data`, and opens the dashboard.
+   - Useful flags: `--portable` (store data in `./atlas-data`), `--gpui`, `--no-browser`, `--port <PORT>`.
+
+### Option B: Package Managers (WinGet & Scoop)
+
+Manifests are maintained in [`packaging/`](packaging/README.md):
+- **WinGet**: [`packaging/winget/manifests/d/dark13b/ATLAS/`](packaging/winget/manifests/d/dark13b/ATLAS/)
+- **Scoop**: [`packaging/scoop/atlas.json`](packaging/scoop/atlas.json)
+
+---
+
+## 💻 CLI, Interactive TUI & MCP Server
+
+`atlas.exe` exposes scriptable subcommands with a stable JSON envelope (`{ "ok", "data", "error" }`) and exit codes (`0` OK, `1` error, `2` usage, `3` not found/expired, `4` blocked/forged ID, `5` partial failure):
+
+```powershell
+atlas scan --json                                      # Run storage + system audit
+atlas status --json                                    # Read current summary
+atlas tui C:\                                          # Launch interactive keyboard-driven TUI
+atlas plan duplicates "size > 100MB" --json            # Build a 15-minute server-validated plan
+atlas plan duplicates "size > 100MB" --export-ps1      # Export auditable Recycle-Bin .ps1 script
+atlas clean --plan <plan_id> --items <id1,id2> --json  # Dry-run by default!
+atlas clean --plan <plan_id> --items <id1,id2> --apply # Explicit apply -> Recycle Bin
+atlas --check-locks C:\path\to\locked.dll              # Inspect processes holding a file lock
+atlas history --json                                   # List operations journal sessions
+atlas restore --last                                   # Undo last cleanup session
+atlas selftest                                         # Verify 16 safety invariants on temp dirs
+atlas --bench C:\                                      # Benchmark MFT+USN vs rayon walker
+atlas mcp                                              # Start read-only inspection & planning MCP server
+```
+
+> **MCP Server (`atlas mcp`)**: Exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search` and resources `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state — **no MCP tool executes cleanup or restore**. See [`docs/AGENTS.md`](docs/AGENTS.md), [`docs/skills/atlas/SKILL.md`](docs/skills/atlas/SKILL.md), and [`llms.txt`](llms.txt).
+
+---
+
+## 🌍 Languages & Full RTL Support
+
+<details>
+<summary><b>8 built-in languages (1,442 keys each) with full Arabic RTL mirroring</b></summary>
+<br/>
+
+One-click language switching in the top bar (synced across both Web Dashboard and Native GPUI) with full Right-to-Left layout mirroring for Arabic (`dir="rtl"`, mirrored navigation, cards, tables, tooltips, and isolated LTR paths/numbers):
 
 | Code | Language | Native Name | Layout Direction |
-| :---: | --- | --- | :---: |
+| :---: | :--- | :--- | :---: |
 | `en` | English | English | LTR |
 | `ar` | Arabic | العربية | **RTL (Full mirrored layout)** |
 | `de` | German | Deutsch | LTR |
@@ -35,104 +167,85 @@ ATLAS includes a built-in **8-language interface** with one-click switching from
 | `ja` | Japanese | 日本語 | LTR |
 | `ko` | Korean | 한국어 | LTR |
 
-All 19 views also support HiDPI font scaling (`90%–150%`), `prefers-reduced-motion`, full keyboard navigation, accessible table fallbacks for charts, and CI-verified `axe-core` accessibility checks.
+All views support Light / Dark / WCAG AAA High-Contrast themes, HiDPI font scaling (`90%–150%`), `prefers-reduced-motion`, full keyboard navigation, accessible table fallbacks for charts, and CI-verified `axe-core` accessibility tests.
+
+</details>
 
 ---
 
-## Who ATLAS Is Built For
+## 🛡️ Architecture & Security Model
 
-- **Windows 10 & 11 Power Users** looking for a fast, open-source alternative to WizTree, BleachBit, Czkawka, Mole, or RCleaner — with safe Recycle Bin undo and zero telemetry.
-- **Architects, Engineers & 3D/Media Creators** cleaning Revit, AutoCAD, Blender, and Adobe Photoshop/Premiere/After Effects caches and backups without ever risking master project files.
-- **Developers & Local AI Builders** reclaiming gigabytes from stale build artifacts, `node_modules`, Cargo targets, inactive Git worktrees, and large AI caches (such as Ollama and Hugging Face model directories) while keeping active repos and AI-agent configs protected.
-- **Arabic-Speaking & Multilingual Windows Users** who want a native RTL PC maintenance and storage analysis tool rather than a broken LTR port.
-- **Automation & AI Agent Workflows** needing a deterministic JSON CLI (`atlas scan`, `atlas plan`, `atlas clean`) or a safe, read-only MCP server (`atlas mcp`) for Claude Code and Gemini CLI.
+ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via a checked `include_bytes!` table, paired with an optional native GPUI crate (`desktop-gpui`) linking `atlas_scanner` directly. **No Python backend, no cloud service, and zero outbound telemetry.**
 
----
-
-## What Makes ATLAS Different
-
-- **Pro-App Junk vs. Master Protection**: Cleans Revit numbered backups (`*.NNNN.rvt` / `*.NNNN.rfa`, keeping the newest 3 per model), Revit journals (>30 days), AutoCAD `.bak` / `.sv$` / `.dwl` / `.dwl2` (only when a newer sibling `.dwg` exists), Blender `.blend1`–`.blend32`, and Adobe Photoshop/Premiere/After Effects media caches — while strictly refusing to delete master `.rvt`, `.dwg`, `.ifc`, `.blend`, `.psd`, `.uproject`, and related engineering/creative files (even when buried inside a selected parent folder).
-- **Free Space with Zero Data Loss (NTFS LZX Compression)**: Reversibly compresses cold folders (`node_modules`, old project trees, archives untouched for 90+ days) via `compact.exe /C /S /EXE:LZX` with estimated vs. measured space savings and one-click `compact /U` undo — no competitor offers this.
-- **Git Worktree & AI-Agent Data Protection**: Refuses to recycle paths inside dirty or unpushed Git worktrees or untracked non-ignored files, guards active project build caches (default 14 days inactive), and blocks cleanup of AI-agent user data (`~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.cursor/`, `~/.continue/`, `.aider*`, `~/.ollama/` config, and `memory` directories).
-- **Fail-Closed Recycle Bin + Append-Only Undo**: Uses COM `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) so items that would be permanently deleted are refused instead of silently nuked. Check the operation receipt in `<data_dir>/journal.jsonl` for recovery options. Exceptional permanent operations cannot be undone.
-- **Fast MFT + USN Incremental Scanning & Live Treemap**: Uses Windows NTFS MFT + USN journal deltas when elevated (second scan in seconds on NVMe) with a zero-admin `rayon` parallel fallback, hardlink-aware deduplicated totals (WinSxS, pnpm-store), Merkle-tree duplicate folder detection, cloud placeholder protection, and live SSE treemap updates.
-- **Arabic RTL & Accessible UI**: Full English + Arabic (RTL) interface (plus DE, ES, ZH, TR, JA, KO), HiDPI font scaling (`90%–150%`), `prefers-reduced-motion` support, keyboard navigation, table fallbacks for charts, and CI-verified `axe-core` accessibility.
-- **MCP** — ATLAS exposes `scan_summary`, `top_folders`, `duplicates`, `plan_cleanup`, `history`, `cleaners_scan`, `what_grew`, `compare_snapshots`, `explain_blocked_path`, `storage_search`. Resources include `atlas://summary`, `atlas://storage`, `atlas://history`. Only `plan_cleanup` writes local plan state. No MCP tool executes cleanup or restore.
-
----
-
-## Comparison with Other Tools
-
-| Capability | ATLAS v1.3 | Mole | BleachBit | Czkawka | WizTree | RCleaner |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| License & Cost | Apache-2.0 (Free, no upsell) | MIT (Free) | GPL-3.0 (Free) | MIT (Free) | Freeware / Paid Pro | MIT / Open Source |
-| Single portable Windows `.exe` | Yes | Yes | Installer / Portable | Yes | Installer / Portable | Yes |
-| Localhost token + CSRF/Host hardening | Yes (32B token, zero CORS) | N/A (CLI) | N/A (Desktop) | N/A (Desktop) | N/A (Desktop) | N/A (Desktop) |
-| Fail-closed Recycle Bin (refuses permanent delete) | Yes (`IFileOperation` + quota check) | Partial (mixed) | Permanent delete by default | Optional trash | Permanent / Recycle | Recycle / Permanent |
-| Operations journal + non-overwriting Undo | Yes (`journal.jsonl` + restore) | History log | No | No | No | No |
-| Pro-app junk vs. master protection (CAD/BIM/3D) | Yes (Revit, AutoCAD, Blender, Adobe) | No | No | No | No | No |
-| NTFS LZX cold-folder compression + Undo | Yes (`compact /EXE:LZX` + `/U`) | No | No | No | No | No |
-| Git dirty/unpushed & AI-agent data guard | Yes | Partial (active projects) | No | No | No | No |
-| Hardlink-aware totals & duplicate exclusion | Yes (`GetFileInformationByHandle`) | Partial | No | Yes | Yes | Yes |
-| Duplicate folders (Merkle tree) | Yes | No | No | Requested / Partial | No | No |
-| MFT + USN incremental scan | Yes (elevated) + rayon fallback | No | No | No | Yes (MFT) | No |
-| Reversible Startup (`StartupApproved`) + Leftovers | Yes | Uninstall leftovers | No | No | No | No |
-| "What Grew?" snapshot diff | Yes (12 compact snapshots) | No | No | No | No | No |
-| Read-only MCP + JSON dry-run CLI | Yes (`atlas mcp`, `atlas clean`) | Skill / CLI | CLI | CLI | CLI export | CLI |
-| Arabic RTL + `axe-core` verified a11y | Yes (8 langs, RTL, 90–150% scale) | No | Partial i18n | Partial i18n | Partial i18n | No |
-
----
-
-## Quick Start
-
-### Option A: Download `atlas-windows-x64.exe` (Zero-Install — Recommended)
-
-No runtime dependencies required. Download and run a single portable executable:
-
-1. Download **`atlas-windows-x64.exe`** and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
-2. Verify the SHA-256 checksum, SLSA build provenance, and Authenticode signature in PowerShell:
-   ```powershell
-   Get-FileHash .\atlas-windows-x64.exe -Algorithm SHA256
-   gh attestation verify .\atlas-windows-x64.exe --owner dark13b
-   Get-AuthenticodeSignature .\atlas-windows-x64.exe | Format-List Status, SignerCertificate
-   ```
-3. Double-click **`atlas-windows-x64.exe`** or run it from PowerShell.
-   - Binds strictly to `http://127.0.0.1:8742`, runs an instant bootstrap into `%LOCALAPPDATA%\ATLAS\data`, and opens the dashboard in your default browser.
-   - Click **Start Full PC Scan** on the Command Center to run your first read-only deep scan.
-   - Optional flags: `--portable` (store data in `./atlas-data`), `--no-browser`, `--port <PORT>` (or `ATLAS_PORT` / `ATLAS_DATA_DIR`).
-
-### Option B: Package Managers (WinGet & Scoop)
-
-Manifests are maintained in [`packaging/`](packaging/README.md):
-
-- **WinGet**: manifests live under [`packaging/winget/manifests/d/dark13b/ATLAS/1.3.0/`](packaging/winget/manifests/d/dark13b/ATLAS/1.3.0/).
-- **Scoop**: manifest lives at [`packaging/scoop/atlas.json`](packaging/scoop/atlas.json).
-
-### Option C: CLI & Read-Only MCP Server
-
-`atlas.exe` exposes scriptable subcommands with a stable JSON envelope (`{ "ok", "data", "error" }`) and exit codes (`0` OK, `1` error, `2` usage, `3` not found/expired, `4` blocked/forged ID, `5` partial failure):
-
-```powershell
-atlas scan --json                                      # Run storage + system audit
-atlas status --json                                    # Read current summary
-atlas plan duplicates "size > 100MB" --json            # Build a 15-minute server-validated plan
-atlas clean --plan <plan_id> --items <id1,id2> --json  # Dry-run by default!
-atlas clean --plan <plan_id> --items <id1,id2> --apply # Explicit apply -> Recycle Bin
-atlas history --json                                   # List operations journal sessions
-atlas restore --last                                   # Undo last cleanup session
-atlas selftest                                         # Verify safety invariants on temp dirs
-atlas --bench C:\                                      # Benchmark MFT+USN vs rayon walker
-atlas mcp                                              # Start inspection and planning MCP server
+```text
++-------------------------------------------------------------------+
+|  dashboard/   React 18 + TypeScript + Vite + Tailwind             |
+|  20 views · Flame Graph · Space Story · 8 languages + Arabic RTL  |
++-------------------------------+-----------------------------------+
+                                | Same-origin HTTP (127.0.0.1:8742)
+                                | X-Atlas-Token + strict Host/Origin
++-------------------------------v-----------------------------------+
+|  rust-scanner/src/server/     Hardened localhost axum server      |
+|  32B CSPRNG token · zero CORS · 1 MiB limit · 15-min PlanStore    |
++-------+-------------------------+-------------------------+-------+
+        |                         |                         |
++-------v--------+     +----------v----------+     +--------v-------+
+| safety.rs +    |     | scanner/ + mft.rs   |     | cleaners/ +    |
+| project_guard  |     | + index.rs + sync   |     | privacy + tui  |
+| + action/      |     | MFT/USN, BLAKE3,    |     | + quarantine + |
+| IFileOperation |     | Merkle + Audio/Img  |     | journal.jsonl  |
++-------+--------+     +----------+----------+     +--------+-------+
+        +-------------------------+-------------------------+
+                                  | Direct Rust crate link (zero HTTP)
++---------------------------------v---------------------------------+
+|  desktop-gpui/   Native GPU-Accelerated Rust UI (`atlas --gpui`)  |
+|  5 groups / 13 tabs · 100% Phase 5 & 8-language RTL parity        |
++-------------------------------------------------------------------+
 ```
 
-See [`docs/AGENTS.md`](docs/AGENTS.md), [`docs/skills/atlas/SKILL.md`](docs/skills/atlas/SKILL.md), and [`llms.txt`](llms.txt) for Claude Code and Gemini CLI integration.
+<details>
+<summary><b>Full Security &amp; Safety Guarantees</b> (Host/Origin hardening, COM Recycle Bin, TOCTOU PlanStore, Formal Verification)</summary>
+<br/>
 
-### Option D: Build from Source (Developers)
+| Guarantee | Enforced Mechanism |
+| :--- | :--- |
+| **Hardened Localhost Server** | Binds exclusively to `127.0.0.1:<port>`. Rejects (`403`) any `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, rejects foreign `Origin` and `Sec-Fetch-Site: cross-site`, enforces a `1 MiB` request body limit, and ships with **zero CORS headers**. |
+| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, bootstraps the browser session via a one-time `#atlas-bootstrap=<nonce>` fragment exchanged at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie, and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
+| **Fail-Closed Deletion Refusals** | Every destructive path calls `safety::check_deletable`: canonicalizes with `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives, checks `SHQueryRecycleBinW`, dynamically blocks OS/drive/profile/known-folder/ATLAS roots, recursively guards CAD/BIM/creative masters, protects AI-agent data, blocks dirty/unpushed git trees and active projects, and enforces user exclusions. |
+| **Two-Step Server-Side Plans** | Cleanup builds a server-side `Plan` (`plan_id`, 15-minute TTL). Execution accepts only `{plan_id, item_ids}`, re-verifies existence, size, mtime, and `check_deletable` before acting, enforces keep-one-copy on duplicates server-side, and isolates per-item failures. |
+| **COM Recycle Bin + Quarantine + Undo** | Uses `IFileOperation` (`FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`) and same-volume atomic `MoveFileExW` Quarantine Vault with TTL. Records all operations in `<data_dir>/journal.jsonl` + SQLite WAL mirror. Restore never overwrites existing files. |
+| **Formal & Automated Verification** | Backed by 600+ automated tests (412 Rust scanner + 76 GPUI + 117 Dashboard/axe-core + Playwright RTL audit), TLA+ recovery specification (`verification/cleanup_recovery.tla`), Z3 arithmetic proofs (`verification/size.smt2`), and `proptest` security fuzzing. |
 
-#### Prerequisites
-- **OS:** Windows 10 or Windows 11 (x64)
-- **Rust:** Stable toolchain (`rustup` / `cargo`, Rust 1.75+)
-- **Node.js:** Node.js 20 LTS and `npm`
+See [SECURITY.md](SECURITY.md) for the full localhost threat model and vulnerability disclosure process.
+
+</details>
+
+---
+
+## 🧭 Honest Limits
+
+We believe PC utilities should be transparent about what they do **not** do and where OS constraints apply:
+
+1. **No Registry Cleaners, Prefetch Wipe, Browser Password/Cookie Cleaners, or "RAM Boosters"**:
+   - ATLAS intentionally refuses to run registry cleaners, wipe Windows Prefetch, touch browser passwords/cookies/sessions, or run "RAM booster" tricks. Those features are either ineffective on modern Windows or actively harmful.
+   - The only registry-adjacent operations are (a) reversible startup toggling via Windows' own `StartupApproved\Run` keys, (b) opt-in orphaned `Uninstall` key cleanup with mandatory `.reg` backup, and (c) curated HKCU-only **Reversible Privacy Blueprints** with code preview, `.reg` backup, and 1-click Revert.
+2. **Non-Elevated vs. Elevated Scanning**:
+   - ATLAS **never requires administrator privileges** to run. Without elevation, storage scans use the multi-threaded `rayon` filesystem walker, and inaccessible other-user profile folders are explicitly reported.
+   - When elevated on local NTFS volumes, ATLAS reads the MFT and USN journal (`FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL`) for near-instant rescans. `DISM`, `pnputil /delete-driver`, and machine-wide (`HKLM`) startup toggles are always explicit opt-in with command previews.
+3. **Recycle Bin Quota & Quarantine Vault**:
+   - For ordinary recycling, items exceeding your volume's Recycle Bin quota or on non-fixed drives are **blocked and reported** rather than silently permanently deleted. For large local items that exceed Recycle Bin quota, you can explicitly stage them into the **Same-Volume Quarantine Vault** (with 7/14/30-day TTL and 1-click Restore).
+4. **Cloud Placeholders**:
+   - OneDrive, Dropbox, and iCloud online-only placeholders (`FILE_ATTRIBUTE_RECALL_ON_*`) are skipped and never hydrated during scans.
+5. **Local-Only AI (Optional)**:
+   - The **Smart Filter** bar and **Space Story** are 100% deterministic with zero LLM calls. The optional **Local Ollama Auditor** connects strictly to loopback `http://127.0.0.1:11434` with metadata-only summaries — never file contents, never cloud APIs.
+
+---
+
+## 🛠️ Build from Source
+
+<details>
+<summary><b>Developer Build Instructions (Windows 10/11 x64 · Rust 1.75+ · Node.js 20+)</b></summary>
+<br/>
 
 ```powershell
 git clone https://github.com/dark13b/Rust-PC-Cleaner.git
@@ -144,76 +257,23 @@ npm ci
 npm run build
 cd ..
 
-# 2. Build standalone Rust binary (embeds dashboard/dist via build.rs)
+# 2. Build standalone Rust server / CLI / GUI shim (embeds dashboard/dist)
 cd rust-scanner
-cargo build --release --bin atlas
-.\target\release\atlas.exe
+cargo build --release --bin atlas --bin atlas-gui
+cd ..
+
+# 3. (Optional) Build native GPU-accelerated GPUI desktop app
+cd desktop-gpui
+cargo build --release --bin atlas-desktop
 ```
 
----
-
-## Architecture & Security Model
-
-ATLAS is a single Rust binary (`axum` + `tokio`) with the React dashboard compiled into it via a checked `include_bytes!` table. There is no Python backend, no cloud service, and no outbound telemetry.
-
-```text
-+-------------------------------------------------------------------+
-|  dashboard/   React 18 + TypeScript + Vite + Tailwind + Recharts  |
-|  19 views, Smart Filter Bar, History & Undo, What Grew?, EN / AR  |
-+-------------------------------+-----------------------------------+
-                                | Same-origin HTTP (127.0.0.1:8742)
-                                | X-Atlas-Token + strict Host/Origin
-+-------------------------------v-----------------------------------+
-|  rust-scanner/src/server/     Hardened localhost axum server      |
-|  32B CSPRNG token · zero CORS · 1 MiB limit · 15-min PlanStore    |
-+-------+-------------------------+-------------------------+-------+
-        |                         |                         |
-+-------v--------+     +----------v----------+     +--------v-------+
-| safety.rs +    |     | scanner/ + mft.rs   |     | cleaners/ +    |
-| project_guard  |     | + index.rs + sync   |     | startup/ +     |
-| + action/      |     | MFT/USN, BLAKE3,    |     | journal.rs +   |
-| IFileOperation |     | Merkle folders, SSE |     | snapshots.rs   |
-+----------------+     +---------------------+     +----------------+
-```
-
-### Security & Safety Guarantees
-
-| Guarantee | Enforced Mechanism |
-| --- | --- |
-| **Hardened Localhost Server** | Binds exclusively to `127.0.0.1:<port>`. Rejects (`403`) any `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, rejects foreign `Origin` and `Sec-Fetch-Site: cross-site`, enforces a `1 MiB` request body limit, and ships with **zero CORS headers**. |
-| **Per-Launch Session Token** | Generates 32 random bytes (`getrandom`) at startup, bootstraps the browser session via a one-time `#atlas-bootstrap=<nonce>` fragment exchanged at `POST /api/auth/bootstrap` for an `HttpOnly; SameSite=Strict` `atlas_session` cookie (leaving `<meta name="atlas-token">` empty on `GET /`), and requires `X-Atlas-Token` (constant-time `subtle` comparison) on every `/api/*` route except `/api/health`. |
-| **Fail-Closed Deletion Refusals** | Every destructive path calls `safety::check_deletable`: canonicalizes with `GetFinalPathNameByHandleW`, rejects reparse points/junctions, blocks non-fixed drives (`GetDriveTypeW != DRIVE_FIXED`), checks `SHQueryRecycleBinW` (blocks if Recycle Bin is disabled or item exceeds bin quota), dynamically blocks OS/drive/profile/known-folder/ATLAS roots, recursively scans directories (capped at 200k entries / 10s, fail-closed) to protect CAD/BIM/creative masters, protects AI-agent data (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.continue`, `.aider*`, `~/.ollama` config), blocks dirty/unpushed git trees and active projects, and enforces user exclusions from `settings.json`. |
-| **Two-Step Server-Side Plans** | Cleanup builds a server-side `Plan` (`plan_id`, 15-minute TTL). Execution accepts only `{plan_id, item_ids}` (no client-supplied paths/sizes), re-verifies existence, size, mtime, and `check_deletable` before acting, enforces keep-one-copy on duplicates server-side, and isolates per-item failures so one error never aborts a batch. |
-| **COM Recycle Bin + Undo** | Uses `IFileOperation` with `FOFX_RECYCLEONDELETE` and `IFileOperationProgressSink` (aborts if Windows would permanently delete). Records recycling results in `<data_dir>/journal.jsonl`. Restore enumerates `FOLDERID_RecycleBinFolder` and never overwrites existing files. |
-| **Honest Metrics & Risk Tiers** | Every cleanable item carries a `safe`, `moderate`, or `advanced` risk tier (only `safe` is preselected). Results report both **estimated** and **measured** free-space deltas (`GetDiskFreeSpaceExW`). |
-
-See [SECURITY.md](SECURITY.md) for the full localhost threat model and vulnerability disclosure process.
+</details>
 
 ---
 
-## Honest Limits
-
-We believe PC utilities should be transparent about what they do **not** do and where OS constraints apply:
-
-1. **No Registry Cleaners, Prefetch Wipe, Browser Password/Cookie Cleaners, or "RAM Boosters"**:
-   - ATLAS intentionally does **not** run registry cleaners, clear Windows Prefetch, touch browser passwords/cookies/sessions, or run "RAM booster" tricks. Those features are either ineffective on modern Windows or actively harmful.
-   - The only registry-adjacent operations are (a) reversible startup toggling via Windows' own `StartupApproved\Run` keys (identical to Task Manager, never deleting `Run` entries) and (b) reporting orphaned `Uninstall` keys after an app uninstall, where removal is opt-in per key and writes a `.reg` backup first.
-2. **Non-Elevated vs. Elevated Scanning**:
-   - ATLAS **never requires administrator privileges** to run. Without elevation, storage scans use the multi-threaded `rayon` filesystem walker, and other users' profile folders are skipped and explicitly reported as `"N folders inaccessible (other user profiles)"`.
-   - When run elevated on local NTFS volumes, ATLAS reads the MFT and USN journal (`FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL`) for much faster rescans and live treemap deltas.
-   - `DISM /Online /Cleanup-Image /StartComponentCleanup` and machine-wide (`HKLM`) startup toggles require elevation and are always explicit opt-in with command previews.
-3. **Recycle Bin Quota & Non-Fixed Volumes**:
-   - For ordinary recycling, any item that exceeds your volume's configured Recycle Bin max size, resides on a volume with the Recycle Bin disabled, or resides on a removable/network drive will be **blocked and reported** rather than permanently deleted.
-4. **Cloud Placeholders**:
-   - OneDrive, Dropbox, and iCloud online-only placeholders (`FILE_ATTRIBUTE_RECALL_ON_*`) are skipped and never opened or hydrated during scans.
-5. **Smart Filter Is Deterministic, Not an LLM**:
-   - The dashboard's **Smart Filter** bar uses a local keyword, extension, age, and size-threshold parser — no remote AI API calls and no hidden LLM prompts.
-
----
-
-## Contributing & License
+## 🤝 Contributing & License
 
 - Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and review the non-negotiable safety rules before opening a PR.
 - Release history is maintained in [CHANGELOG.md](CHANGELOG.md).
-- Packaging and Windows code-signing guidance live in [packaging/README.md](packaging/README.md).
+- Packaging and Windows code-signing guidance live in [`packaging/README.md`](packaging/README.md).
 - Licensed under the [Apache License 2.0](LICENSE).
