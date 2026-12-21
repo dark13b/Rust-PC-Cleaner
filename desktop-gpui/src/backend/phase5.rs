@@ -30,7 +30,7 @@ use atlas_scanner::cleaners::privacy_blueprints::{
     apply_privacy_blueprint, list_privacy_blueprints, revert_privacy_blueprint,
 };
 use atlas_scanner::cleaners::sqlite_vacuum::{
-    execute_sqlite_vacuum, scan_sqlite_vacuum_candidates,
+    execute_sqlite_vacuum, scan_sqlite_vacuum_candidates, SqliteVacuumExecItem,
 };
 use atlas_scanner::cleaners::winapp2_import::import_winapp2_ini;
 use atlas_scanner::cli::render_plan_powershell;
@@ -50,7 +50,8 @@ use atlas_scanner::settings::AtlasSettings;
 use atlas_scanner::settings_profile::{export_profile_toml, import_profile_toml};
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use atlas_scanner::action::delete_on_reboot::ScheduledRebootDeletion;
 pub use atlas_scanner::action::duplicate_proof::GroupParanoiaReport;
@@ -120,13 +121,17 @@ fn validate_local_path(path: &Path) -> Result<PathBuf, String> {
         } else if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
             return Err("Path must be an absolute local drive path (e.g. C:\\...)".to_string());
         }
-        if s.contains('?') {
+        if s.contains(['?', '*']) {
             return Err("Path contains invalid wildcard characters".to_string());
         }
         while s.len() > 3 && s.ends_with('\\') {
             s.pop();
         }
-        Ok(PathBuf::from(s))
+        let pb = PathBuf::from(s);
+        if pb.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Parent directory traversal ('..') is not permitted".to_string());
+        }
+        Ok(pb)
     }
 
     #[cfg(not(windows))]
@@ -134,7 +139,14 @@ fn validate_local_path(path: &Path) -> Result<PathBuf, String> {
         if !trimmed.starts_with('/') || trimmed.starts_with("//") {
             return Err("Path must be an absolute local path".to_string());
         }
-        Ok(PathBuf::from(trimmed))
+        if trimmed.contains(['?', '*']) {
+            return Err("Path contains invalid wildcard characters".to_string());
+        }
+        let pb = PathBuf::from(trimmed);
+        if pb.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Parent directory traversal ('..') is not permitted".to_string());
+        }
+        Ok(pb)
     }
 }
 
@@ -164,12 +176,15 @@ fn require_confirmed(confirmed: bool, action: &str) -> Result<(), String> {
     Ok(())
 }
 
+static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_export_text(data_dir: &Path, filename: &str, content: &str) -> Result<PathBuf, String> {
     let exports_dir = data_dir.join("exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Failed to create exports directory: {e}"))?;
     let target = exports_dir.join(filename);
-    let tmp = exports_dir.join(format!(".{filename}.{}.tmp", std::process::id()));
+    let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = exports_dir.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, content).map_err(|e| format!("Failed to write export temp file: {e}"))?;
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -218,16 +233,22 @@ pub fn p5_verify_duplicate_bytes(paths: &[PathBuf]) -> Result<GroupParanoiaRepor
 }
 
 pub fn p5_scan_corrupt_files(roots: Option<&[PathBuf]>, min_age_days: u64) -> CorruptFilesReport {
-    let target_roots = match roots {
-        Some(r) if !r.is_empty() => validate_local_paths(r).unwrap_or_default(),
+    let target_roots: Vec<PathBuf> = match roots {
+        Some(r) if !r.is_empty() => r
+            .iter()
+            .filter_map(|p| validate_local_path(p).ok())
+            .collect(),
         _ => default_user_roots(&["Downloads", "Documents", "Pictures", "Music", "Videos"]),
     };
     scan_corrupt_and_bad_extensions(&target_roots, min_age_days)
 }
 
 pub fn p5_scan_similar_audio(roots: Option<&[PathBuf]>, min_age_days: u64) -> AudioDupReport {
-    let target_roots = match roots {
-        Some(r) if !r.is_empty() => validate_local_paths(r).unwrap_or_default(),
+    let target_roots: Vec<PathBuf> = match roots {
+        Some(r) if !r.is_empty() => r
+            .iter()
+            .filter_map(|p| validate_local_path(p).ok())
+            .collect(),
         _ => default_user_roots(&["Music", "Downloads"]),
     };
     scan_similar_audio(&target_roots, min_age_days)
@@ -313,9 +334,40 @@ pub fn p5_execute_sqlite_vacuum(
     dry_run: bool,
     confirmed: bool,
 ) -> SqliteVacuumExecReport {
-    let clean_paths = validate_local_paths(paths).unwrap_or_default();
     let effective_dry_run = dry_run || !confirmed;
-    execute_sqlite_vacuum(&clean_paths, effective_dry_run, Some(data_dir))
+    let mut valid_paths = Vec::with_capacity(paths.len());
+    let mut rejected_items = Vec::new();
+    for p in paths {
+        match validate_local_path(p) {
+            Ok(clean) => valid_paths.push(clean),
+            Err(err) => rejected_items.push(SqliteVacuumExecItem {
+                path: p.to_string_lossy().into_owned(),
+                ok: false,
+                before_bytes: 0,
+                after_bytes: 0,
+                saved_bytes: 0,
+                error: Some(err),
+            }),
+        }
+    }
+
+    let mut report = if valid_paths.is_empty() {
+        SqliteVacuumExecReport {
+            ok: rejected_items.is_empty(),
+            dry_run: effective_dry_run,
+            session_id: String::new(),
+            vacuumed_count: 0,
+            reclaimed_bytes: 0,
+            items: Vec::new(),
+        }
+    } else {
+        execute_sqlite_vacuum(&valid_paths, effective_dry_run, Some(data_dir))
+    };
+    if !rejected_items.is_empty() {
+        report.ok = false;
+        report.items.extend(rejected_items);
+    }
+    report
 }
 
 // ============================================================================
@@ -698,15 +750,39 @@ RegKey1=HKCU\Software\Example\ShouldDrop
             p5_export_plan_ps1(&dir, &[r"C:\Windows\System32\kernel32.dll".to_string()]).is_err()
         );
 
-        // Path validation rejects UNC and quotes, and entropy fails closed.
+        // Path validation rejects UNC, quotes, wildcards, and traversal; entropy fails closed.
         #[cfg(windows)]
         {
             assert!(validate_local_path(Path::new(r"\\server\share\file.txt")).is_err());
             assert!(validate_local_path(Path::new(r#"C:\bad"quote.txt"#)).is_err());
+            assert!(validate_local_path(Path::new(r"C:\Temp\*.db")).is_err());
+            assert!(
+                validate_local_path(Path::new(r"C:\Temp\..\..\Windows\System32\kernel32.dll"))
+                    .is_err()
+            );
             let ent = p5_estimate_entropy(Path::new(r"\\server\share\big.bin"));
             assert_eq!(ent.sampled_bytes, 0);
             assert!(!ent.compressible);
         }
+
+        // SQLite vacuum rejects invalid paths individually instead of reporting ok: true.
+        #[cfg(windows)]
+        {
+            let bad = PathBuf::from(r"C:\Temp\..\evil.db");
+            let report = p5_execute_sqlite_vacuum(&dir, &[bad], true, false);
+            assert!(!report.ok);
+            assert_eq!(report.vacuumed_count, 0);
+            assert_eq!(report.items.len(), 1);
+            assert!(!report.items[0].ok);
+            assert!(report.items[0].error.is_some());
+        }
+
+        // Export temp-file sequence counter produces distinct names within the same process.
+        let s1 = EXPORT_TEMP_SEQ.load(Ordering::Relaxed);
+        let _ = write_export_text(&dir, "seq_test.txt", "a").expect("write a");
+        let _ = write_export_text(&dir, "seq_test.txt", "b").expect("write b");
+        let s2 = EXPORT_TEMP_SEQ.load(Ordering::Relaxed);
+        assert!(s2 >= s1 + 2);
 
         // Dataset loader blocks traversal stems.
         assert!(p5_load_dataset_json(&dir, "../secret").is_null());
