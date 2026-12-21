@@ -19,9 +19,10 @@ use crate::backend::{
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
-    DismissModal, NavAppsStartup, NavCleaners, NavDuplicates, NavFiles, NavForgotten, NavHistory,
-    NavOverview, NavPlanner, NavSettings, NavStorage, NavTab, QuitApp, ReloadData,
-    ToggleCommandPalette, ToggleDarkMode, ToggleHighContrast, TreemapUp,
+    DismissModal, NavAppsStartup, NavCleaners, NavDevWorkspace, NavDuplicates, NavFiles,
+    NavForgotten, NavHistory, NavOverview, NavPlanner, NavSecurityPrivacy, NavSettings, NavStorage,
+    NavSystemHealth, NavTab, QuitApp, ReloadData, ToggleCommandPalette, ToggleDarkMode,
+    ToggleHighContrast, TreemapUp,
 };
 use crate::theme::{ChartPaletteId, ThemeMode, ThemePalette};
 use crate::views::primitives::rtl_row;
@@ -31,15 +32,40 @@ use crate::views::{
     OrganizerCachedScan, PaletteAction, PrecisionFilterState, ToastNotification, ToastVariant,
     TreemapEnterAction,
 };
+use atlas_scanner::action::delete_on_reboot::{
+    list_scheduled_reboot_deletions, schedule_delete_on_reboot, ScheduledRebootDeletion,
+};
+use atlas_scanner::action::quarantine::{
+    list_quarantine_entries, purge_expired_quarantine, quarantine_paths, restore_quarantine_by_id,
+    QuarantineListing,
+};
+use atlas_scanner::adb::{scan_android_corpses, CorpseReport};
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
 use atlas_scanner::cleaners::perceptual::{PerceptualAlgo, PerceptualConfig, PerceptualGroup};
+use atlas_scanner::cleaners::privacy_blueprints::{
+    apply_privacy_blueprint, list_privacy_blueprints, revert_privacy_blueprint,
+    PrivacyBlueprintView,
+};
 use atlas_scanner::cleaners::AllCleanersReport;
+use atlas_scanner::collectors::package_audit::{
+    audit_installed_packages, build_winget_export_json, PackageAuditReport,
+};
 use atlas_scanner::journal::RestoreSummary;
-use atlas_scanner::platform::context_menu::ContextMenuStatus;
+use atlas_scanner::paths::safe_read_json;
+use atlas_scanner::platform::context_menu::{
+    locks_context_menu_status, register_locks_context_menu, unregister_locks_context_menu,
+    ContextMenuStatus,
+};
 use atlas_scanner::platform::tray::GrowthAlertReport;
+use atlas_scanner::platform::uninstall_sentinel::{
+    check_now as sentinel_check_now, sentinel_status, start_sentinel, stop_sentinel,
+    UninstallSentinelStatus,
+};
+use atlas_scanner::safety::{check_deletable_with_context, SafetyContext};
 use atlas_scanner::search::{SearchIndex, SearchQuery, SearchRow};
 use atlas_scanner::settings::load_settings;
+use atlas_scanner::settings_profile::{export_profile_toml, import_profile_toml};
 use atlas_scanner::snapshots::{DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
     LeftoverRegistryKey, LeftoverScanResult, RegBackupResult, StartupOverview, StartupToggleResult,
@@ -289,9 +315,60 @@ pub struct AtlasDesktopApp {
 
     // Settings & Integrations
     pub context_menu_status: ContextMenuStatus,
+    pub locks_menu_status: ContextMenuStatus,
     pub last_growth_report: Option<GrowthAlertReport>,
     pub confirm_clear_last_exclusion: bool,
     pub ai_metadata_preview: Option<MetadataPreview>,
+
+    // Advanced Mode navigation & Phase 5 System state
+    pub dev_sub_tab: u8,
+    pub health_sub_tab: u8,
+    pub privacy_blueprints: Vec<PrivacyBlueprintView>,
+    pub privacy_preview_open: HashSet<String>,
+    pub sentinel_status: Option<UninstallSentinelStatus>,
+    pub package_audit: Option<(PackageAuditReport, serde_json::Value)>,
+    pub adb_corpse_report: Option<CorpseReport>,
+    pub quarantine_listing: Option<QuarantineListing>,
+    pub quarantine_ttl_days: u64,
+    pub reboot_delete_queue: Vec<ScheduledRebootDeletion>,
+
+    // Cached Advanced Mode dataset JSONs loaded off-thread via safe_read_json
+    pub projects_json: serde_json::Value,
+    pub git_repos_json: serde_json::Value,
+    pub worktrees_json: serde_json::Value,
+    pub ai_workspaces_json: serde_json::Value,
+    pub hardware_health_json: serde_json::Value,
+    pub os_health_json: serde_json::Value,
+    pub system_inventory_json: serde_json::Value,
+    pub performance_json: serde_json::Value,
+    pub security_json: serde_json::Value,
+}
+
+struct AdvancedJsonBundle {
+    projects: serde_json::Value,
+    git_repos: serde_json::Value,
+    worktrees: serde_json::Value,
+    ai_workspaces: serde_json::Value,
+    hardware_health: serde_json::Value,
+    os_health: serde_json::Value,
+    system_inventory: serde_json::Value,
+    performance: serde_json::Value,
+    security: serde_json::Value,
+}
+
+fn load_advanced_json_bundle(data_dir: &Path) -> AdvancedJsonBundle {
+    let read = |name: &str| safe_read_json(&data_dir.join(name)).unwrap_or(serde_json::Value::Null);
+    AdvancedJsonBundle {
+        projects: read("projects.json"),
+        git_repos: read("git_repos.json"),
+        worktrees: read("worktrees.json"),
+        ai_workspaces: read("ai_workspaces.json"),
+        hardware_health: read("hardware_health.json"),
+        os_health: read("os_health.json"),
+        system_inventory: read("system_inventory.json"),
+        performance: read("performance.json"),
+        security: read("security.json"),
+    }
 }
 
 #[allow(dead_code)]
@@ -317,17 +394,23 @@ impl AtlasDesktopApp {
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
                         let ctx_menu = get_context_menu_status();
-                        (snap, diff, ctx_menu)
+                        let locks_menu = locks_context_menu_status();
+                        let adv = load_advanced_json_bundle(&data_dir);
+                        let bps = list_privacy_blueprints(&data_dir);
+                        (snap, diff, ctx_menu, locks_menu, adv, bps)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
                 match outcome {
-                    Ok((fresh, diff, ctx_menu)) => {
+                    Ok((fresh, diff, ctx_menu, locks_menu, adv, bps)) => {
                         app.apply_loaded_snapshot(fresh, focus_path_boot.as_deref());
                         app.what_grew_diff = Some(diff);
                         app.context_menu_status = ctx_menu;
+                        app.locks_menu_status = locks_menu;
+                        app.apply_advanced_json_bundle(adv);
+                        app.privacy_blueprints = bps;
                         app.rebuild_search_index_async(cx);
                     }
                     Err(panic_err) => {
@@ -441,10 +524,47 @@ impl AtlasDesktopApp {
                 registry_path: String::new(),
                 label: "Analyze Folder with ATLAS".to_string(),
             },
+            locks_menu_status: ContextMenuStatus {
+                supported: cfg!(target_os = "windows"),
+                registered: false,
+                registry_path: String::new(),
+                label: "Inspect Locks with ATLAS".to_string(),
+            },
             last_growth_report: None,
             confirm_clear_last_exclusion: false,
             ai_metadata_preview: None,
+            dev_sub_tab: 0,
+            health_sub_tab: 0,
+            privacy_blueprints: Vec::new(),
+            privacy_preview_open: HashSet::new(),
+            sentinel_status: None,
+            package_audit: None,
+            adb_corpse_report: None,
+            quarantine_listing: None,
+            quarantine_ttl_days: 14,
+            reboot_delete_queue: Vec::new(),
+            projects_json: serde_json::Value::Null,
+            git_repos_json: serde_json::Value::Null,
+            worktrees_json: serde_json::Value::Null,
+            ai_workspaces_json: serde_json::Value::Null,
+            hardware_health_json: serde_json::Value::Null,
+            os_health_json: serde_json::Value::Null,
+            system_inventory_json: serde_json::Value::Null,
+            performance_json: serde_json::Value::Null,
+            security_json: serde_json::Value::Null,
         }
+    }
+
+    fn apply_advanced_json_bundle(&mut self, adv: AdvancedJsonBundle) {
+        self.projects_json = adv.projects;
+        self.git_repos_json = adv.git_repos;
+        self.worktrees_json = adv.worktrees;
+        self.ai_workspaces_json = adv.ai_workspaces;
+        self.hardware_health_json = adv.hardware_health;
+        self.os_health_json = adv.os_health;
+        self.system_inventory_json = adv.system_inventory;
+        self.performance_json = adv.performance;
+        self.security_json = adv.security;
     }
 
     fn apply_loaded_snapshot(&mut self, fresh: AtlasSnapshot, focus_path: Option<&str>) {
@@ -804,8 +924,20 @@ impl AtlasDesktopApp {
         }
         self.active_tab = tab;
         self.lang_menu_open = false;
-        if tab == NavTab::AppsStartup && self.startup_overview.is_none() {
-            self.refresh_startup_overview(cx);
+        if tab == NavTab::AppsStartup {
+            if self.startup_overview.is_none() {
+                self.refresh_startup_overview(cx);
+            }
+            if self.sentinel_status.is_none() {
+                self.refresh_sentinel_status(cx);
+            }
+        }
+        if tab == NavTab::SecurityPrivacy && self.privacy_blueprints.is_empty() {
+            self.refresh_privacy_blueprints(cx);
+        }
+        if tab == NavTab::History && self.history_sub_tab == 3 && self.quarantine_listing.is_none()
+        {
+            self.refresh_quarantine_and_reboot(cx);
         }
         if tab == NavTab::Duplicates {
             let paths: Vec<String> = self
@@ -1430,16 +1562,18 @@ impl AtlasDesktopApp {
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
-                        (snap, diff)
+                        let adv = load_advanced_json_bundle(&data_dir);
+                        (snap, diff, adv)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
                 match outcome {
-                    Ok((fresh, diff)) => {
+                    Ok((fresh, diff, adv)) => {
                         app.apply_loaded_snapshot(fresh, None);
                         app.what_grew_diff = Some(diff);
+                        app.apply_advanced_json_bundle(adv);
                         app.clear_stale_selections_on_reload();
                         app.rebuild_search_index_async(cx);
                         let msg = t(app.lang, "toast.reloaded");
@@ -3185,6 +3319,550 @@ impl AtlasDesktopApp {
         }
         cx.notify();
     }
+
+    // --- Phase 5 System Views & Settings Async Handlers ---
+
+    pub fn refresh_privacy_blueprints(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| list_privacy_blueprints(&data_dir)))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(bps) => app.privacy_blueprints = bps,
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_apply_privacy_blueprint(&mut self, id: String, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        apply_privacy_blueprint(&data_dir, &id, true)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            t(app.lang, "p5.privacyAppliedToast"),
+                            cx,
+                        );
+                        app.refresh_privacy_blueprints(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_revert_privacy_blueprint(&mut self, id: String, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        revert_privacy_blueprint(&data_dir, &id, true)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            t(app.lang, "p5.privacyRevertedToast"),
+                            cx,
+                        );
+                        app.refresh_privacy_blueprints(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_sentinel_status(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { catch_unwind(AssertUnwindSafe(sentinel_status)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(st) => app.sentinel_status = Some(st),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_sentinel_toggle(&mut self, enable: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        if enable {
+                            start_sentinel()
+                        } else {
+                            stop_sentinel()
+                        }
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(st) => {
+                        let key = if st.enabled {
+                            "p5.sentinelEnabledToast"
+                        } else {
+                            "p5.sentinelDisabledToast"
+                        };
+                        app.sentinel_status = Some(st);
+                        app.push_toast(ToastVariant::Success, t(app.lang, key), cx);
+                    }
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_sentinel_check_now(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let (tracked, events) = sentinel_check_now();
+                        (tracked, events, sentinel_status())
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok((tracked, events, mut st)) => {
+                        st.tracked_apps_count = tracked;
+                        st.events = events;
+                        let count = st.events.len();
+                        app.sentinel_status = Some(st);
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Sentinel checked {tracked} app(s); {count} alert(s)."),
+                            cx,
+                        );
+                    }
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_package_audit(&mut self, cx: &mut Context<Self>) {
+        self.push_toast(ToastVariant::Success, "Auditing installed packages...", cx);
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let report = audit_installed_packages();
+                        let bundle = build_winget_export_json(&report);
+                        (report, bundle)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok((report, bundle)) => {
+                        let total = report.total_packages;
+                        app.package_audit = Some((report, bundle));
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Package audit complete: {total} package(s) detected."),
+                            cx,
+                        );
+                    }
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_winget_bundle(&mut self, cx: &mut Context<Self>) {
+        let Some((_, bundle)) = &self.package_audit else {
+            self.push_toast(
+                ToastVariant::Warning,
+                "Run package audit first before exporting apps-bundle.json.",
+                cx,
+            );
+            return;
+        };
+        let out_path = self.config.data_dir.join("apps-bundle.json");
+        match std::fs::write(
+            &out_path,
+            serde_json::to_string_pretty(bundle).unwrap_or_default(),
+        ) {
+            Ok(()) => self.push_toast(
+                ToastVariant::Success,
+                format!("Exported WinGet bundle: {}", out_path.display()),
+                cx,
+            ),
+            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_adb_corpse_scan(&mut self, serial: String, cx: &mut Context<Self>) {
+        let serial_trim = serial.trim().to_string();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| scan_android_corpses(&serial_trim)))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(rep)) => {
+                        let cnt = rep.corpses.len();
+                        app.adb_corpse_report = Some(rep);
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("ADB CorpseFinder found {cnt} orphan folder(s)."),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_quarantine_and_reboot(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let q = list_quarantine_entries(&data_dir, None);
+                        let rb = list_scheduled_reboot_deletions(&data_dir);
+                        (q, rb)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok((q, rb)) => {
+                        app.quarantine_listing = Some(q);
+                        app.reboot_delete_queue = rb;
+                    }
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_quarantine_stage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        let ttl = self.quarantine_ttl_days;
+        let path_bufs: Vec<std::path::PathBuf> =
+            paths.into_iter().map(std::path::PathBuf::from).collect();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        quarantine_paths(&data_dir, &path_bufs, ttl, None)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(res)) => {
+                        let moved = res.moved.len();
+                        let skipped = res.skipped.len();
+                        app.push_toast(
+                            if res.errors.is_empty() {
+                                ToastVariant::Success
+                            } else {
+                                ToastVariant::Warning
+                            },
+                            format!("Quarantined {moved} item(s) ({skipped} skipped)."),
+                            cx,
+                        );
+                        app.refresh_quarantine_and_reboot(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_quarantine_restore(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        restore_quarantine_by_id(&data_dir, &item_id)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(res)) => {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Restored item to {}", res.restored_to),
+                            cx,
+                        );
+                        app.refresh_quarantine_and_reboot(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_quarantine_purge_expired(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        purge_expired_quarantine(&data_dir, true, None)
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(res)) => {
+                        app.push_toast(
+                            if res.ok {
+                                ToastVariant::Success
+                            } else {
+                                ToastVariant::Warning
+                            },
+                            format!("Purged {} expired item(s).", res.purged_count),
+                            cx,
+                        );
+                        app.refresh_quarantine_and_reboot(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_queue_reboot_delete(&mut self, path: String, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        schedule_delete_on_reboot(
+                            &data_dir,
+                            Path::new(&path),
+                            true,
+                            "Queued via ATLAS GPUI",
+                        )
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(entry)) => {
+                        app.push_toast(
+                            ToastVariant::Success,
+                            format!("Queued for delete on reboot: {}", entry.path),
+                            cx,
+                        );
+                        app.refresh_quarantine_and_reboot(cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_ps1_plan(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        let safety_ctx = SafetyContext::for_data_dir(Some(&data_dir));
+        let mut target_paths = Vec::new();
+        if let Some(plan_json) = safe_read_json(&data_dir.join("cleanup_plan.json")) {
+            if let Some(actions) = plan_json
+                .get("actions")
+                .and_then(serde_json::Value::as_array)
+            {
+                for act in actions {
+                    let risk = act
+                        .get("risk")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(risk.as_str(), "safe" | "low") {
+                        continue;
+                    }
+                    if let Some(raw) = act
+                        .get("path")
+                        .or_else(|| act.get("target"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if check_deletable_with_context(Path::new(raw), &safety_ctx).is_ok() {
+                            target_paths.push(raw.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let script = atlas_scanner::cli::render_plan_powershell(&target_paths);
+        let out_path = data_dir.join("atlas-cleanup-plan.ps1");
+        match std::fs::write(&out_path, script) {
+            Ok(()) => self.push_toast(
+                ToastVariant::Success,
+                format!(
+                    "Exported PowerShell plan ({} safe path(s)): {}",
+                    target_paths.len(),
+                    out_path.display()
+                ),
+                cx,
+            ),
+            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_locks_context_menu(&mut self, enable: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        if enable {
+                            let exe = std::env::current_exe()
+                                .map_err(|e| format!("Failed to locate executable: {e}"))?;
+                            register_locks_context_menu(&exe)
+                        } else {
+                            unregister_locks_context_menu()
+                        }
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(status)) => {
+                        let key = if status.registered {
+                            "p5.lockMenuToastOn"
+                        } else {
+                            "p5.lockMenuToastOff"
+                        };
+                        app.locks_menu_status = status;
+                        app.push_toast(ToastVariant::Success, t(app.lang, key), cx);
+                    }
+                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
+                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_profile_toml(&mut self, cx: &mut Context<Self>) {
+        let toml = export_profile_toml(&self.config.data_dir);
+        let out_path = self.config.data_dir.join("atlas-profile.toml");
+        match std::fs::write(&out_path, toml) {
+            Ok(()) => self.push_toast(
+                ToastVariant::Success,
+                format!("Exported profile: {}", out_path.display()),
+                cx,
+            ),
+            Err(e) => self.push_toast(ToastVariant::Error, format!("Export failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_import_profile_toml(&mut self, raw_path: String, cx: &mut Context<Self>) {
+        let trimmed = raw_path.trim();
+        let target = if trimmed.is_empty() {
+            self.config.data_dir.join("atlas-profile.toml")
+        } else {
+            std::path::PathBuf::from(trimmed)
+        };
+        let toml = match std::fs::read_to_string(&target) {
+            Ok(s) => s,
+            Err(e) => {
+                self.push_toast(
+                    ToastVariant::Error,
+                    format!("Could not read {}: {e}", target.display()),
+                    cx,
+                );
+                return;
+            }
+        };
+        match import_profile_toml(&self.config.data_dir, &toml) {
+            Ok(saved) => {
+                let count = saved.exclusions.len();
+                self.snapshot.settings = saved;
+                self.push_toast(
+                    ToastVariant::Success,
+                    format!("Imported atlas-profile.toml ({count} exclusion rule(s))."),
+                    cx,
+                );
+            }
+            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
+        }
+        cx.notify();
+    }
 }
 
 impl Render for AtlasDesktopApp {
@@ -3216,8 +3894,17 @@ impl Render for AtlasDesktopApp {
             .on_action(cx.listener(|this, _: &NavForgotten, _, cx| {
                 this.set_tab(NavTab::Forgotten, cx);
             }))
+            .on_action(cx.listener(|this, _: &NavDevWorkspace, _, cx| {
+                this.set_tab(NavTab::DevWorkspace, cx);
+            }))
             .on_action(cx.listener(|this, _: &NavAppsStartup, _, cx| {
                 this.set_tab(NavTab::AppsStartup, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavSystemHealth, _, cx| {
+                this.set_tab(NavTab::SystemHealth, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavSecurityPrivacy, _, cx| {
+                this.set_tab(NavTab::SecurityPrivacy, cx);
             }))
             .on_action(cx.listener(|this, _: &NavPlanner, _, cx| {
                 this.set_tab(NavTab::Planner, cx);

@@ -1,6 +1,7 @@
 use super::primitives::{
-    bento_card, card_header, disabled_button, mono_text, pill_badge, primary_button, rtl_row,
-    secondary_button, subtle_button, tab_bar_container, tab_pill, BadgeTone,
+    bento_card, card_header, danger_button, disabled_button, ltr_isolate, mono_path_text,
+    mono_text, pill_badge, primary_button, rtl_row, secondary_button, subtle_button,
+    tab_bar_container, tab_pill, text_input, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
@@ -41,6 +42,12 @@ fn render_undo_journal_tab(
                             p,
                         ))
                     })
+                    .child(
+                        secondary_button("hist-export-ps1", t(lang, "p5.exportPs1Btn"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_export_ps1_plan(cx);
+                            })),
+                    )
                     .child(
                         secondary_button("hist-reload", t(lang, "topbar.reload"), p).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -633,6 +640,314 @@ fn render_audit_snapshots_tab(
         .child(snapshots_card)
 }
 
+fn render_quarantine_vault_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let stage_draft = app.input_value("quarantine.stage_path").to_string();
+    let reboot_draft = app.input_value("reboot.queue_path").to_string();
+
+    let (active_items, expired_items, active_bytes, expired_bytes) = match &app.quarantine_listing {
+        Some(q) => (
+            q.active.as_slice(),
+            q.expired.as_slice(),
+            q.total_active_bytes,
+            q.total_expired_bytes,
+        ),
+        None => (&[][..], &[][..], 0u64, 0u64),
+    };
+
+    let mut ttl_row = rtl_row(is_rtl).flex_wrap().items_center().gap(px(6.0));
+    for days in [7u64, 14, 30] {
+        let active = app.quarantine_ttl_days == days;
+        ttl_row = ttl_row.child(
+            tab_pill(format!("q-ttl-{days}"), format!("{days}d"), active, p).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.quarantine_ttl_days = days;
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let mut vault_body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w(px(220.0)).child(text_input(
+                    app,
+                    "quarantine.stage_path",
+                    t(lang, "p5.quarantineStagePlaceholder"),
+                    p,
+                    cx,
+                )))
+                .child(ttl_row)
+                .child({
+                    let target = stage_draft.clone();
+                    primary_button("q-stage-btn", t(lang, "p5.quarantineStageBtn"), p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let p_trim = target.trim().to_string();
+                            if !p_trim.is_empty() {
+                                this.trigger_quarantine_stage(vec![p_trim], cx);
+                                this.clear_input("quarantine.stage_path", cx);
+                            }
+                        }),
+                    )
+                }),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(pill_badge(
+                    ltr_isolate(format!(
+                        "{} active ({})",
+                        active_items.len(),
+                        format_bytes(active_bytes)
+                    )),
+                    BadgeTone::Blue,
+                    p,
+                ))
+                .when(!expired_items.is_empty(), |el| {
+                    el.child(pill_badge(
+                        ltr_isolate(format!(
+                            "{} expired ({})",
+                            expired_items.len(),
+                            format_bytes(expired_bytes)
+                        )),
+                        BadgeTone::Amber,
+                        p,
+                    ))
+                }),
+        );
+
+    if active_items.is_empty() && expired_items.is_empty() {
+        vault_body = vault_body.child(
+            div()
+                .py(px(8.0))
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(t(lang, "p5.quarantineEmpty")),
+        );
+    } else {
+        for (idx, it) in active_items
+            .iter()
+            .chain(expired_items.iter())
+            .take(60)
+            .enumerate()
+        {
+            let is_expired = idx >= active_items.len();
+            let iid = it.item_id.clone();
+            vault_body = vault_body.child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(if is_expired {
+                        p.warning_border
+                    } else {
+                        p.border_subtle
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(mono_path_text(&it.original_path, p).text_color(p.text_primary))
+                            .child(
+                                rtl_row(is_rtl)
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(pill_badge(
+                                        ltr_isolate(format!(
+                                            "{} · {}d TTL",
+                                            it.volume_root, it.ttl_days
+                                        )),
+                                        BadgeTone::Neutral,
+                                        p,
+                                    ))
+                                    .child(pill_badge(
+                                        if is_expired { "Expired" } else { "Active" },
+                                        if is_expired {
+                                            BadgeTone::Amber
+                                        } else {
+                                            BadgeTone::Blue
+                                        },
+                                        p,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                mono_text(p)
+                                    .text_color(p.text_secondary)
+                                    .child(ltr_isolate(format_bytes(it.size_bytes))),
+                            )
+                            .child(
+                                secondary_button(
+                                    format!("q-rest-{idx}"),
+                                    t(lang, "history.restoreItem"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.trigger_quarantine_restore(iid.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let vault_card = bento_card(p)
+        .child(card_header(
+            t(lang, "p5.quarantineTitle"),
+            Some(t(lang, "p5.quarantineSub")),
+            Some(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(!expired_items.is_empty(), |el| {
+                        el.child(
+                            danger_button(
+                                "q-purge-exp",
+                                format!("Purge Expired ({})", expired_items.len()),
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_quarantine_purge_expired(cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        secondary_button("q-refresh", t(lang, "p5.refreshBtn"), p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.refresh_quarantine_and_reboot(cx);
+                            }),
+                        ),
+                    ),
+            ),
+            p,
+        ))
+        .child(vault_body);
+
+    let mut reboot_body = div().flex().flex_col().gap(px(10.0)).child(
+        rtl_row(is_rtl)
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().flex_1().min_w(px(220.0)).child(text_input(
+                app,
+                "reboot.queue_path",
+                t(lang, "p5.rebootPlaceholder"),
+                p,
+                cx,
+            )))
+            .child({
+                let target = reboot_draft.clone();
+                secondary_button("rb-queue-btn", t(lang, "p5.rebootQueueBtn"), p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let p_trim = target.trim().to_string();
+                        if !p_trim.is_empty() {
+                            this.trigger_queue_reboot_delete(p_trim, cx);
+                            this.clear_input("reboot.queue_path", cx);
+                        }
+                    }),
+                )
+            }),
+    );
+
+    if app.reboot_delete_queue.is_empty() {
+        reboot_body = reboot_body.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(t(lang, "p5.rebootEmpty")),
+        );
+    } else {
+        for rb in app.reboot_delete_queue.iter().take(30) {
+            reboot_body = reboot_body.child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg_surface_alt)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(mono_path_text(&rb.path, p).text_color(p.text_primary))
+                            .when(!rb.locked_by.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .text_color(p.text_muted)
+                                        .child(rb.locked_by.join(", ")),
+                                )
+                            }),
+                    )
+                    .child(
+                        mono_text(p)
+                            .text_color(p.text_secondary)
+                            .child(ltr_isolate(format_bytes(rb.size_bytes))),
+                    ),
+            );
+        }
+    }
+
+    let reboot_card = bento_card(p)
+        .child(card_header(
+            t(lang, "p5.rebootTitle"),
+            Some(t(lang, "p5.rebootSub")),
+            Some(div().child(
+                secondary_button("rb-export-ps1", t(lang, "p5.exportPs1Btn"), p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.trigger_export_ps1_plan(cx);
+                    }),
+                ),
+            )),
+            p,
+        ))
+        .child(reboot_body);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(vault_card)
+        .child(reboot_card)
+}
+
 pub(super) fn render_history(
     app: &AtlasDesktopApp,
     p: ThemePalette,
@@ -673,6 +988,19 @@ pub(super) fn render_history(
                 this.history_sub_tab = 1;
                 cx.notify();
             })),
+        )
+        .child(
+            tab_pill(
+                "hist-tab-quarantine",
+                t(lang, "p5.quarantineTab"),
+                app.history_sub_tab == 3,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.history_sub_tab = 3;
+                this.refresh_quarantine_and_reboot(cx);
+                cx.notify();
+            })),
         );
 
     if !app.advanced_mode {
@@ -692,6 +1020,8 @@ pub(super) fn render_history(
 
     let body = if !app.advanced_mode && app.history_sub_tab == 2 {
         super::settings::render_settings(app, p, cx)
+    } else if app.history_sub_tab == 3 {
+        render_quarantine_vault_tab(app, p, cx)
     } else if app.history_sub_tab == 1 {
         render_audit_snapshots_tab(app, p, cx)
     } else {
