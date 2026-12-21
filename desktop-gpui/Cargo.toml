@@ -1,6 +1,6 @@
 [package]
 name = "atlas-desktop"
-version = "1.4.0"
+version = "0.1.4"
 edition = "2021"
 description = "Native GPU-accelerated desktop UI for ATLAS built with Zed's GPUI framework"
 
