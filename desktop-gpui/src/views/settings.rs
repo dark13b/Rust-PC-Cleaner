@@ -453,6 +453,7 @@ pub(super) fn render_settings(
 
     // 4. Windows OS Integrations Card
     let ctx_reg = app.context_menu_status.registered;
+    let locks_ctx_reg = app.locks_menu_status.registered;
     let mut thresh_chips = rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
@@ -558,6 +559,68 @@ pub(super) fn render_settings(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_context_menu(true, cx);
                         }))
+                }),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .p(px(12.0))
+                .rounded(px(14.0))
+                .bg(p.bg_surface_alt)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(t(lang, "p5.lockMenuLabel")),
+                                )
+                                .child(pill_badge(
+                                    if locks_ctx_reg {
+                                        "Registered"
+                                    } else {
+                                        "Not registered"
+                                    },
+                                    if locks_ctx_reg {
+                                        BadgeTone::Blue
+                                    } else {
+                                        BadgeTone::Neutral
+                                    },
+                                    p,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_muted)
+                                .child(t(lang, "p5.lockMenuHint")),
+                        ),
+                )
+                .child(if locks_ctx_reg {
+                    secondary_button("set-locks-ctx-off", t(lang, "p5.disableBtn"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_locks_context_menu(false, cx);
+                        }),
+                    )
+                } else {
+                    primary_button("set-locks-ctx-on", t(lang, "p5.enableBtn"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_locks_context_menu(true, cx);
+                        }),
+                    )
                 }),
         )
         .child(
@@ -795,6 +858,43 @@ pub(super) fn render_settings(
                         })),
                 ),
         );
+
+    // 6C. Declarative Profile (`atlas-profile.toml`) Export / Import Card
+    let profile_path_draft = app.input_value("settings.profile_path").to_string();
+    let profile_card =
+        bento_card(p)
+            .child(card_header(
+                t(lang, "p5.profileTitle"),
+                Some(t(lang, "p5.profileSub")),
+                Some(pill_badge("atlas-profile.toml", BadgeTone::Blue, p)),
+                p,
+            ))
+            .child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        primary_button("set-prof-export", t(lang, "p5.profileExportBtn"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_export_profile_toml(cx);
+                            })),
+                    )
+                    .child(div().flex_1().min_w(px(220.0)).child(text_input(
+                        app,
+                        "settings.profile_path",
+                        "Path to atlas-profile.toml (blank = data dir)...",
+                        p,
+                        cx,
+                    )))
+                    .child({
+                        let path_val = profile_path_draft.clone();
+                        secondary_button("set-prof-import", t(lang, "p5.profileImportBtn"), p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.trigger_import_profile_toml(path_val.clone(), cx);
+                            }))
+                    }),
+            );
 
     // 7. Pinned Favorites Card
     let favs = &app.snapshot.ui_prefs.favorites;
@@ -1092,6 +1192,7 @@ pub(super) fn render_settings(
                 .child(lang_card)
                 .child(exports_card),
         )
+        .child(profile_card)
         .child(favorites_card)
         .child(safety_card)
         .child(ai_card)
