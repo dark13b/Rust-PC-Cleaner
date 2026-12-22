@@ -4,7 +4,7 @@ use super::models::{
 };
 use atlas_scanner::action::{
     build_duplicate_recycle_plan, build_recycle_plan_for_paths_with_data_dir,
-    execute_approved_selection, PlanRoute, StoredPlan,
+    execute_approved_selection_with_progress, CleanupProgress, PlanRoute, StoredPlan,
 };
 use atlas_scanner::cleaners::perceptual::{
     find_perceptual_groups, PerceptualConfig, PerceptualGroup,
@@ -233,7 +233,7 @@ pub fn execute_recycle_preview(
     data_dir: &Path,
     preview: &RecyclePreview,
 ) -> Result<RecycleExecutionOutcome, String> {
-    let outcome = execute_recycle_preview_with_report(data_dir, preview)?;
+    let outcome = execute_recycle_preview_with_report(data_dir, preview, &|_| {})?;
     if outcome.succeeded_count == 0 {
         let detail = outcome
             .logs
@@ -261,6 +261,7 @@ pub fn execute_recycle_preview(
 pub fn execute_recycle_preview_with_report(
     data_dir: &Path,
     preview: &RecyclePreview,
+    report: &dyn Fn(CleanupProgress),
 ) -> Result<RecycleExecutionOutcome, String> {
     let item_ids: Vec<_> = preview
         .stored_plan
@@ -284,7 +285,7 @@ pub fn execute_recycle_preview_with_report(
             data_dir,
         )
         .map_err(|err| err.message)?;
-    let result = execute_approved_selection(approval);
+    let result = execute_approved_selection_with_progress(approval, report);
     if let Some(message) = result["error"].as_str() {
         return Err(message.to_string());
     }

@@ -39,6 +39,7 @@ use crate::views::{
     OrganizerCachedScan, PaletteAction, PrecisionFilterState, ToastNotification, ToastVariant,
     TreemapEnterAction,
 };
+use atlas_scanner::action::CleanupProgress;
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
 use atlas_scanner::cleaners::perceptual::{PerceptualAlgo, PerceptualConfig, PerceptualGroup};
@@ -210,6 +211,7 @@ pub struct AtlasDesktopApp {
 
     // Modals & Inspector Drawer
     pub pending_preview: Option<RecyclePreview>,
+    pub recycle_progress: Option<CleanupProgress>,
     pub last_recycle_outcome: Option<RecycleExecutionOutcome>,
     pub recycle_modal_open: bool,
     pub recycle_logs_expanded: bool,
@@ -431,6 +433,7 @@ impl AtlasDesktopApp {
             selected_dup_paths: HashMap::new(),
             selected_perceptual_paths: HashMap::new(),
             pending_preview: None,
+            recycle_progress: None,
             last_recycle_outcome: None,
             recycle_modal_open: false,
             recycle_logs_expanded: false,
@@ -2175,6 +2178,9 @@ impl AtlasDesktopApp {
     // --- Recycle Preview & Execution (stays open post-execution) ---
 
     pub fn close_recycle_modal(&mut self, cx: &mut Context<Self>) {
+        if self.recycle_progress.is_some() {
+            return;
+        }
         self.recycle_modal_open = false;
         self.pending_preview = None;
         self.last_recycle_outcome = None;
@@ -2349,7 +2355,38 @@ impl AtlasDesktopApp {
         let Some(preview) = self.pending_preview.take() else {
             return;
         };
-        self.busy_label = Some("Moving approved items to Recycle Bin...".into());
+        let initial = CleanupProgress {
+            total: preview.allowed_count,
+            ..Default::default()
+        };
+        self.recycle_progress = Some(initial);
+        self.busy_label =
+            Some(crate::i18n::progress_text(self.lang, "modal.progressMoving", &[]).into());
+
+        // Coalesce updates without queuing a UI event per path. Only the worker owns
+        // the slot, so completion (including a panic) also stops this timer.
+        let progress = Arc::new(Mutex::new(initial));
+        let slot = Arc::downgrade(&progress);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let Some(latest) = slot.upgrade().and_then(|v| v.lock().ok().map(|p| *p)) else {
+                break;
+            };
+            if this
+                .update(cx, |app, cx| {
+                    if app.recycle_progress.is_some() && app.recycle_progress != Some(latest) {
+                        app.recycle_progress = Some(latest);
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
         let ipc_pipe = self.config.ipc_pipe.clone();
@@ -2360,7 +2397,12 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let res = execute_recycle_preview_with_report(&data_dir, &preview);
+                        let res =
+                            execute_recycle_preview_with_report(&data_dir, &preview, &|event| {
+                                if let Ok(mut slot) = progress.lock() {
+                                    *slot = event;
+                                }
+                            });
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         (res, snap)
@@ -2369,6 +2411,7 @@ impl AtlasDesktopApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
+                app.recycle_progress = None;
                 match outcome {
                     Ok((res, snap)) => {
                         app.snapshot = snap;

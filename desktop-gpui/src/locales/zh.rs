@@ -347,6 +347,17 @@ pub const STRINGS: &[(&str, &str)] = &[
         "modal.dryRunPolicy",
         "文件将移入 Windows 回收站（绝不永久删除），并记录在 journal.jsonl 中以支持一键撤销。",
     ),
+    ("modal.progressChecking", "安全检查 {checked} / {total}"),
+    ("modal.progressMoving", "正在移至回收站"),
+    ("modal.progressFinishing", "正在更新结果…"),
+    (
+        "modal.progressCount",
+        "已处理 {done} / {total} 项 · 剩余 {left} 项",
+    ),
+    (
+        "modal.progressResults",
+        "已移动 {moved} 项 · 未移动 {failed} 项",
+    ),
     ("modal.moveItems", "将 {count} 项移至回收站"),
     ("modal.execComplete", "已移至回收站"),
     ("modal.execPartial", "已完成，但有部分失败"),

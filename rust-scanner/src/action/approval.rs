@@ -1,8 +1,6 @@
 use super::plan_types::{PlanEvidence, PlannedItem, StoredPlan};
 use super::PLAN_TTL;
-use crate::safety::{
-    check_deletable_for_permanent_delete, check_deletable_with_context, SafetyContext,
-};
+use crate::safety::{check_deletable_for_permanent_delete, PreviewBins, SafetyContext};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -283,6 +281,14 @@ impl ApprovedSelection {
         &self,
         ctx: &SafetyContext,
     ) -> Result<Vec<PlannedItem>, ApprovalError> {
+        self.revalidate_with_progress(ctx, &|_| {})
+    }
+
+    fn revalidate_with_progress(
+        &self,
+        ctx: &SafetyContext,
+        report: &dyn Fn(CleanupProgress),
+    ) -> Result<Vec<PlannedItem>, ApprovalError> {
         if Instant::now() >= self.deadline {
             return Err(error("PLAN_EXPIRED", "Plan expired; build a new preview"));
         }
@@ -303,12 +309,21 @@ impl ApprovedSelection {
                 "Safety settings changed; build a new preview",
             ));
         }
+        // Preflight only. The executor always queries live bin state for every effect.
+        let mut bins = PreviewBins::default();
+        let total = self.rows.len();
         Ok(self
             .rows
             .iter()
-            .map(|(item, proof, action)| {
+            .enumerate()
+            .map(|(index, (item, proof, action))| {
                 let mut item = item.clone();
-                item.blocked_reason = live_block(&item, proof, *action, ctx);
+                item.blocked_reason = live_block(&item, proof, *action, ctx, &mut bins);
+                report(CleanupProgress {
+                    total,
+                    checked: index + 1,
+                    ..Default::default()
+                });
                 item
             })
             .collect())
@@ -324,6 +339,7 @@ fn live_block(
     proof: &PlanEvidence,
     action: Action,
     ctx: &SafetyContext,
+    bins: &mut PreviewBins,
 ) -> Option<String> {
     if let Some(reason) = &item.blocked_reason {
         return Some(reason.clone());
@@ -354,7 +370,8 @@ fn live_block(
                     .map(|reason| reason.message);
             }
             if !matches!(action, Action::Compress) {
-                return check_deletable_with_context(Path::new(&item.target), ctx)
+                return bins
+                    .check(Path::new(&item.target), ctx)
                     .err()
                     .map(|reason| reason.message);
             }
@@ -404,12 +421,28 @@ fn live_block(
     None
 }
 
+/// Transient UI counters only. The recorded outcome remains authoritative.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CleanupProgress {
+    pub total: usize,
+    pub checked: usize,
+    pub processed: usize,
+    pub failed: usize,
+}
+
 pub fn execute_approved_selection(selection: ApprovedSelection) -> Value {
+    execute_approved_selection_with_progress(selection, &|_| {})
+}
+
+pub fn execute_approved_selection_with_progress(
+    selection: ApprovedSelection,
+    report: &dyn Fn(CleanupProgress),
+) -> Value {
     if selection.is_danger_delete() {
         return super::danger::execute_approved_danger_delete(selection, None);
     }
     let ctx = SafetyContext::for_data_dir(Some(&selection.data_dir));
-    let items = match selection.revalidate(&ctx) {
+    let items = match selection.revalidate_with_progress(&ctx, report) {
         Ok(items) => items,
         Err(err) => return json!({"error": err.message, "code": err.code}),
     };
@@ -446,6 +479,7 @@ pub fn execute_approved_selection(selection: ApprovedSelection) -> Value {
         Some(&selection.data_dir),
         Some(&selection.plan_id),
         Some(&check_immediate),
+        report,
     )
 }
 

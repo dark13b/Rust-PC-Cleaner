@@ -16,7 +16,7 @@ pub mod winapp2_import;
 pub mod windows;
 
 use crate::action::{generate_plan_id, PlannedItem, StoredPlan, PLAN_TTL};
-use crate::safety::{check_deletable_with_context, SafetyContext};
+use crate::safety::SafetyContext;
 use ::windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -515,6 +515,7 @@ pub fn build_cleaner_plan(
     let plan_id = generate_plan_id();
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
+    let mut bins = crate::safety::PreviewBins::default();
     let mut planned_items: Vec<PlannedItem> = Vec::new();
     let mut excluded_by_rules_count = 0usize;
 
@@ -532,7 +533,7 @@ pub fn build_cleaner_plan(
                             .as_ref()
                             .and_then(|m| m.modified().ok())
                             .and_then(system_time_to_unix_secs);
-                        match check_deletable_with_context(p, &safety_ctx) {
+                        match bins.check(p, &safety_ctx) {
                             Ok(_) => (
                                 sz,
                                 mtime,

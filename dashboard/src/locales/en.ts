@@ -129,6 +129,11 @@ export const en = {
   'modal.recycleSubtitle': 'Only eligible items will move after confirmation.',
   'modal.recycleMoved': 'Moved {moved} item(s) to Recycle Bin (freed {freed} MB).',
   'modal.recycleFailed': '({failed} skipped/failed)',
+  'modal.progressChecking': 'Safety checks {checked} of {total}',
+  'modal.progressMoving': 'Moving to the Recycle Bin',
+  'modal.progressFinishing': 'Updating results…',
+  'modal.progressCount': 'Processed {done} of {total} · {left} remaining',
+  'modal.progressResults': 'Moved {moved} · Not moved {failed}',
   'modal.moving': 'Moving...',
   'modal.moveItemsBtn': 'Move to Recycle Bin ({count})',
 

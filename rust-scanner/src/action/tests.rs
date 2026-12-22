@@ -734,7 +734,13 @@ fn one_item_failure_does_not_abort_remaining_items_in_batch() {
     ];
 
     let data_dir = dir.join("data");
-    let res = super::executor::execute_plan_items_with_journal(items, Some(&data_dir), None, None);
+    let res = super::executor::execute_plan_items_with_journal(
+        items,
+        Some(&data_dir),
+        None,
+        None,
+        &|_| {},
+    );
     assert_eq!(res["failed"].as_u64(), Some(1), "{res}");
     assert_eq!(res["succeeded"].as_u64(), Some(1), "{res}");
     let receipts = data_dir.join("operation-receipts");
@@ -963,6 +969,51 @@ fn danger_mode_plan_requires_setting_random_challenge_and_executes_handle_verifi
     assert!(!target.exists());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn progress_counts_rejected_items_without_recycling_changed_files() {
+    let dir = env::temp_dir().join(crate::journal::new_item_id());
+    fs::create_dir(&dir).unwrap();
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            dir.join(format!("item-{i}.tmp"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    for p in &paths {
+        fs::write(p, b"initial").unwrap();
+    }
+    let (plan, _) = build_recycle_plan_for_paths_with_data_dir(&paths, Some(&dir));
+    let ids = plan.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+    let selection = plan
+        .approve(plan.plan_id(), &ids, PlanRoute::Recycle, &dir)
+        .unwrap();
+    for p in &paths {
+        fs::write(p, b"changed contents").unwrap();
+    }
+    let events = std::cell::RefCell::new(Vec::new());
+    let result = execute_approved_selection_with_progress(selection, &|event| {
+        events.borrow_mut().push(event)
+    });
+    assert_eq!(result["succeeded"], 0);
+    assert_eq!(result["failed"], 3);
+    let events = events.into_inner();
+    assert!(events
+        .iter()
+        .all(|p| p.total == 3 && p.processed <= p.checked && p.failed == p.processed));
+    assert_eq!(
+        events
+            .iter()
+            .map(|p| (p.checked, p.processed))
+            .collect::<Vec<_>>(),
+        [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2), (3, 3)]
+    );
+    for p in paths {
+        assert_eq!(fs::read(p).unwrap(), b"changed contents");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

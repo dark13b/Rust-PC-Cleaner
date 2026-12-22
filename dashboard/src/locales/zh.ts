@@ -131,6 +131,11 @@ export const zh: Partial<TranslationDict> = {
   'modal.recycleSubtitle': '确认后仅移动符合条件的项目。',
   'modal.recycleMoved': '已将 {moved} 项移至回收站（释放 {freed} MB）。',
   'modal.recycleFailed': '（{failed} 项跳过/失败）',
+  'modal.progressChecking': '安全检查 {checked} / {total}',
+  'modal.progressMoving': '正在移至回收站',
+  'modal.progressFinishing': '正在更新结果…',
+  'modal.progressCount': '已处理 {done} / {total} 项 · 剩余 {left} 项',
+  'modal.progressResults': '已移动 {moved} 项 · 未移动 {failed} 项',
   'modal.moving': '正在移动...',
   'modal.moveItemsBtn': '移至回收站（{count}）',
 

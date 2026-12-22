@@ -131,6 +131,11 @@ export const ko: Partial<TranslationDict> = {
   'modal.recycleSubtitle': '확인 후 대상 항목만 이동합니다.',
   'modal.recycleMoved': '{moved}개 항목을 휴지통으로 이동했습니다({freed} MB 확보).',
   'modal.recycleFailed': '({failed}개 건너뜀/실패)',
+  'modal.progressChecking': '안전 확인 {checked} / {total}',
+  'modal.progressMoving': '휴지통으로 이동 중',
+  'modal.progressFinishing': '결과 업데이트 중…',
+  'modal.progressCount': '{total}개 중 {done}개 처리 · {left}개 남음',
+  'modal.progressResults': '이동 {moved}개 · 이동 실패 {failed}개',
   'modal.moving': '이동 중...',
   'modal.moveItemsBtn': '휴지통으로 이동({count})',
 

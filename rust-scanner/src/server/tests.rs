@@ -73,6 +73,46 @@ async fn bad_host_returns_403() {
 }
 
 #[tokio::test]
+async fn progress_is_authenticated_and_scoped_to_exact_operation() {
+    let (app, state) = test_app();
+    state.recycle_progress.insert(
+        "plan-a".into(),
+        crate::action::CleanupProgress {
+            total: 4,
+            checked: 4,
+            processed: 2,
+            failed: 1,
+        },
+    );
+    let request = |id: &str, auth: bool| {
+        let mut req = HttpRequest::builder()
+            .uri(format!("/api/operations/{id}/progress"))
+            .header(header::HOST, "127.0.0.1:8742");
+        if auth {
+            req = req.header(&ATLAS_TOKEN_HEADER, state.session_token.as_str());
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    let denied = app.clone().oneshot(request("plan-a", false)).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    for (id, expected) in [
+        ("plan-b", serde_json::Value::Null),
+        (
+            "plan-a",
+            serde_json::json!({"total":4,"checked":4,"processed":2,"failed":1}),
+        ),
+    ] {
+        let res = app.clone().oneshot(request(id, true)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn missing_token_returns_401() {
     let (app, _state) = test_app();
     let req = HttpRequest::builder()

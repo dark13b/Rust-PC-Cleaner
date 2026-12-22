@@ -1,6 +1,6 @@
 use crate::paths::resolve_data_dir_path;
 use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -1374,6 +1374,29 @@ pub(crate) mod bin_fixture {
     }
 
     #[test]
+    fn preview_bin_queries_are_local_to_a_pass_and_never_cache_errors() {
+        let mut bins = super::PreviewBins::default();
+        assert!(bins
+            .usage("a", || Err(super::BlockReason::new("test", "unavailable")))
+            .is_err());
+        assert_eq!(bins.usage("a", || Ok(19)).unwrap(), 19);
+        assert_eq!(
+            bins.usage("a", || panic!("same mount queried twice"))
+                .unwrap(),
+            19
+        );
+        assert_eq!(bins.usage("b", || Ok(42)).unwrap(), 42);
+        bins.0.get_mut("a").unwrap().0 -= std::time::Duration::from_secs(2);
+        assert!(bins
+            .usage("a", || Err(super::BlockReason::new("test", "unavailable")))
+            .is_err());
+        assert_eq!(
+            super::PreviewBins::default().usage("a", || Ok(23)).unwrap(),
+            23
+        );
+    }
+
+    #[test]
     fn capacity_is_scoped_and_rejects_oversize_items() {
         assert_eq!(CAPACITY.get(), None);
         {
@@ -1405,6 +1428,49 @@ pub fn check_recycle_bin_capacity(
     volume_root: &str,
     item_size_bytes: u64,
 ) -> Result<(), BlockReason> {
+    check_bin_capacity(volume_root, item_size_bytes, None)
+}
+
+// Scoped to one read-only pass. Never pass a snapshot to the executor.
+#[derive(Default)]
+pub(crate) struct PreviewBins(HashMap<String, (Instant, u64)>);
+
+impl PreviewBins {
+    pub(crate) fn check(
+        &mut self,
+        path: &Path,
+        ctx: &SafetyContext,
+    ) -> Result<CanonicalTarget, BlockReason> {
+        check_deletable_inner(path, ctx, BinCheck::Preview(self))
+    }
+
+    fn usage(
+        &mut self,
+        root: &str,
+        query: impl FnOnce() -> Result<u64, BlockReason>,
+    ) -> Result<u64, BlockReason> {
+        if let Some((at, bytes)) = self.0.get(root) {
+            if at.elapsed() < Duration::from_secs(1) {
+                return Ok(*bytes);
+            }
+        }
+        let bytes = query()?;
+        self.0.insert(root.to_owned(), (Instant::now(), bytes));
+        Ok(bytes)
+    }
+}
+
+enum BinCheck<'a> {
+    Preview(&'a mut PreviewBins),
+    Live,
+    PermanentDelete,
+}
+
+fn check_bin_capacity(
+    volume_root: &str,
+    item_size_bytes: u64,
+    preview: Option<&mut PreviewBins>,
+) -> Result<(), BlockReason> {
     #[cfg(test)]
     if let Some(bytes) = bin_fixture::CAPACITY.get() {
         require_bin_available(volume_root, bytes > 0)?;
@@ -1434,15 +1500,22 @@ pub fn check_recycle_bin_capacity(
         }
     }
 
-    // 2. Query Recycle Bin via SHQueryRecycleBinW
+    // Only shell usage is common to the volume. Evaluate policy, quota and size per item.
     let wide = to_wide_null(OsStr::new(volume_root));
-    let mut rb_info = SHQUERYRBINFO {
-        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
-        i64Size: 0,
-        i64NumItems: 0,
+    let query = || {
+        let mut rb_info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        let hr = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut rb_info) };
+        require_bin_available(volume_root, hr.is_ok())?;
+        Ok(rb_info.i64Size.max(0) as u64)
     };
-    let hr = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut rb_info) };
-    require_bin_available(volume_root, hr.is_ok())?;
+    let current_rb_bytes = match preview {
+        Some(bins) => bins.usage(volume_root, query)?,
+        None => query()?,
+    };
 
     // 3. Check per-volume BitBucket registry settings (NukeOnDelete & MaxCapacity).
     // If MaxCapacity is not explicitly configured in the registry (fresh Windows default),
@@ -1513,7 +1586,6 @@ pub fn check_recycle_bin_capacity(
         ));
     }
 
-    let current_rb_bytes = rb_info.i64Size.max(0) as u64;
     if item_size_bytes >= 64 * 1_048_576
         && current_rb_bytes.saturating_add(item_size_bytes) > max_bytes
     {
@@ -1739,7 +1811,7 @@ pub fn check_deletable_with_context(
     path: &Path,
     ctx: &SafetyContext,
 ) -> Result<CanonicalTarget, BlockReason> {
-    check_deletable_inner(path, ctx, true)
+    check_deletable_inner(path, ctx, BinCheck::Live)
 }
 
 /// Runs ALL safety checks (protected roots, Known Folders, junctions/reparse points, VCS/Git/CAD/AI
@@ -1752,13 +1824,13 @@ pub fn check_deletable_for_permanent_delete(
     path: &Path,
     ctx: &SafetyContext,
 ) -> Result<CanonicalTarget, BlockReason> {
-    check_deletable_inner(path, ctx, false)
+    check_deletable_inner(path, ctx, BinCheck::PermanentDelete)
 }
 
 fn check_deletable_inner(
     path: &Path,
     ctx: &SafetyContext,
-    require_recycle_bin: bool,
+    bin_check: BinCheck<'_>,
 ) -> Result<CanonicalTarget, BlockReason> {
     let raw_str = path.to_string_lossy();
     let trimmed = raw_str.trim();
@@ -1838,8 +1910,10 @@ fn check_deletable_inner(
     };
 
     // 7. Recycle Bin check (policy, SHQueryRecycleBinW, and volume max capacity)
-    if require_recycle_bin {
-        check_recycle_bin_capacity(&volume_root, size_bytes)?;
+    match bin_check {
+        BinCheck::Live => check_recycle_bin_capacity(&volume_root, size_bytes)?,
+        BinCheck::Preview(bins) => check_bin_capacity(&volume_root, size_bytes, Some(bins))?,
+        BinCheck::PermanentDelete => {}
     }
 
     // 8. WS4 project- and git-aware guard (dirty/unpushed/untracked git trees & build-artifact age)

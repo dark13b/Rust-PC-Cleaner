@@ -563,6 +563,22 @@ async fn lookup_idempotent_non_danger_replay(
     .flatten()
 }
 
+// Live counts contain no file names and never replace the persisted operation status.
+pub(super) async fn api_recycle_progress(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Option<crate::action::CleanupProgress>> {
+    Json(state.recycle_progress.get(&id).map(|slot| *slot))
+}
+
+struct ActiveRecycle<'a>(&'a AppState, &'a str);
+
+impl Drop for ActiveRecycle<'_> {
+    fn drop(&mut self) {
+        self.0.recycle_progress.remove(self.1);
+    }
+}
+
 pub(super) async fn api_recycle(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RecycleRequest>,
@@ -613,7 +629,11 @@ pub(super) async fn api_recycle(
 
         let data_dir = state.data_dir.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut exec_res = execute_approved_selection(approval);
+            let _active = ActiveRecycle(&state, &plan_id);
+            let mut exec_res =
+                crate::action::execute_approved_selection_with_progress(approval, &|progress| {
+                    state.recycle_progress.insert(plan_id.clone(), progress);
+                });
             let recycled_ok: Vec<String> = exec_res["recycled_paths"]
                 .as_array()
                 .map(|arr| {

@@ -583,6 +583,50 @@ export function WhyProtectedModal({
   );
 }
 
+function RecycleProgress({ planId, total }: { planId: string; total: number }) {
+  const { t } = useI18n();
+  const [{ checked, processed, failed }, setCounts] = useState({ checked: 0, processed: 0, failed: 0 });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const res = await apiFetch(`/api/operations/${encodeURIComponent(planId)}/progress`,
+          { signal, cache: 'no-store' });
+        const next = res.ok ? await res.json() : null;
+        if (!signal.aborted && next?.total === total &&
+            [next.checked, next.processed, next.failed].every(Number.isSafeInteger) &&
+            next.failed >= 0 && next.failed <= next.processed &&
+            next.processed <= next.checked && next.checked <= total) {
+          setCounts(next);
+        }
+      } catch {
+        // Only the original POST determines the outcome. Never repeat it on a polling error.
+      }
+      if (!signal.aborted) timer = window.setTimeout(poll, 350);
+    };
+    timer = window.setTimeout(poll, 150);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [planId, total]);
+
+  const phase = checked < total ? t('modal.progressChecking', { checked, total })
+    : processed === total ? t('modal.progressFinishing') : t('modal.progressMoving');
+  const label = t('modal.progressCount', { done: processed, total, left: total - processed });
+  return (
+    <div className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-sm text-blue-900 tabular-nums">
+      <div className="flex items-center justify-between gap-2 font-semibold">
+        <span>{phase}</span><bdi>{Math.floor(100 * processed / total)}%</bdi>
+      </div>
+      <progress className="block h-2.5 w-full accent-blue-700" max={total} value={processed}
+        aria-label={t('modal.progressMoving')} aria-valuetext={label} />
+      <div role="status" aria-atomic="true" className="font-semibold">{label}</div>
+      <div className="text-xs">{t('modal.progressResults', { moved: processed - failed, failed })}</div>
+    </div>
+  );
+}
+
 export function RecycleConfirmModal({
   paths,
   groupHash,
@@ -756,6 +800,9 @@ export function RecycleConfirmModal({
               {currentPreview?.error && <div role="alert" className="text-rose-700">{currentPreview.error}</div>}
             </div>
 
+            {busy && currentPreview?.plan && eligibleItems.length > 0 && (
+              <RecycleProgress key={currentPreview.plan.plan_id} planId={currentPreview.plan.plan_id} total={eligibleItems.length} />
+            )}
             {currentPreview?.plan && !eligibleItems.length && (
               <p role="status" className="text-sm font-semibold text-slate-700">{t('quickClean.heroHeadlineClean')}</p>
             )}

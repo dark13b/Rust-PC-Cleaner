@@ -184,6 +184,7 @@ fn build_recycle_plan(
     let mut excluded_by_rules_count = 0usize;
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
 
+    let mut bins = crate::safety::PreviewBins::default();
     for (idx, raw) in paths.iter().enumerate() {
         let p = raw.trim().to_string();
         let path_obj = Path::new(&p);
@@ -191,33 +192,32 @@ fn build_recycle_plan(
         let exists = meta_opt.is_some();
         let is_dir = meta_opt.as_ref().is_some_and(|m| m.is_dir());
         let (snap_sz, snap_mtime) = capture_live_snapshot(&p);
-        let (size_mb, blocked_meta, excluded_by_rule) =
-            match check_deletable_with_context(path_obj, &safety_ctx) {
-                Ok(target) => (
-                    ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
-                    (None, None, None, None),
-                    false,
-                ),
-                Err(reason) => {
-                    let is_user_ex = reason.code == "user_excluded";
-                    if is_user_ex {
-                        excluded_by_rules_count += 1;
-                    }
-                    let hint = reason.resolved_remediation_hint();
-                    (
-                        snap_sz
-                            .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
-                            .unwrap_or(0.0),
-                        (
-                            Some(reason.message),
-                            Some(reason.code.to_string()),
-                            reason.offending_path,
-                            Some(hint),
-                        ),
-                        is_user_ex,
-                    )
+        let (size_mb, blocked_meta, excluded_by_rule) = match bins.check(path_obj, &safety_ctx) {
+            Ok(target) => (
+                ((target.size_bytes as f64) / 1_048_576.0 * 100.0).round() / 100.0,
+                (None, None, None, None),
+                false,
+            ),
+            Err(reason) => {
+                let is_user_ex = reason.code == "user_excluded";
+                if is_user_ex {
+                    excluded_by_rules_count += 1;
                 }
-            };
+                let hint = reason.resolved_remediation_hint();
+                (
+                    snap_sz
+                        .map(|b| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0)
+                        .unwrap_or(0.0),
+                    (
+                        Some(reason.message),
+                        Some(reason.code.to_string()),
+                        reason.offending_path,
+                        Some(hint),
+                    ),
+                    is_user_ex,
+                )
+            }
+        };
         let label = path_obj
             .file_name()
             .map(|n| n.to_string_lossy().to_string())

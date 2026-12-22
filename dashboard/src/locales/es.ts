@@ -131,6 +131,11 @@ export const es: Partial<TranslationDict> = {
   'modal.recycleSubtitle': 'Solo se moverán elementos aptos tras la confirmación.',
   'modal.recycleMoved': 'Se movieron {moved} elemento(s) a la Papelera ({freed} MB liberados).',
   'modal.recycleFailed': '({failed} omitidos/fallidos)',
+  'modal.progressChecking': 'Verificación de seguridad {checked} de {total}',
+  'modal.progressMoving': 'Moviendo a la papelera',
+  'modal.progressFinishing': 'Actualizando resultados…',
+  'modal.progressCount': 'Procesados {done} de {total} · Quedan {left}',
+  'modal.progressResults': 'Movidos {moved} · Sin mover {failed}',
   'modal.moving': 'Moviendo...',
   'modal.moveItemsBtn': 'Mover a la papelera ({count})',
 

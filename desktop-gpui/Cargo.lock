@@ -78,6 +78,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arabic_reshaper"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb963411bc62b3888e69ad0d821ac03a3176ec7d74c2096bb5555a4cc419545b"
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,11 +421,13 @@ dependencies = [
 name = "atlas-desktop"
 version = "0.1.5"
 dependencies = [
+ "arabic_reshaper",
  "atlas-scanner",
  "gpui",
  "image",
  "serde",
  "serde_json",
+ "unicode-bidi",
 ]
 
 [[package]]
