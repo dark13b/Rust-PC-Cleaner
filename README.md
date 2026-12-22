@@ -47,6 +47,10 @@
 
 ---
 
+## What's new in v0.1.5
+
+The native Windows desktop now starts on systems where v0.1.4 reported a missing `TaskDialogIndirect` entry point. Download the [updated desktop executable](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest/download/atlas-desktop-windows-x64.exe). It requests Windows Common Controls v6 through its embedded manifest. No separate DLL download is required.
+
 ## ✨ What's New in v0.1.4 — Phase 5 QoL & 100% GPUI Parity
 
 v0.1.4 adds **15 safe Quality-of-Life engines**, **33 hardened `/api/phase5/*` endpoints**, an anti-slop UI polish pass, and **100% visual & feature parity in the native GPUI desktop client (`desktop-gpui`)** — with **zero new external Rust or npm dependencies**.
@@ -105,7 +109,7 @@ See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) f
 
 ### Option A: Zero-Install Release Binary (Recommended)
 
-**Updating from 1.x?** This release uses the version number `0.1.4`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
+**Updating from 1.x?** This release uses the version number `0.1.5`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
 
 1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
 2. Verify checksum, SLSA provenance, and signature in PowerShell:
