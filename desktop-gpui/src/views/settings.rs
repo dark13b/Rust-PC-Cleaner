@@ -786,6 +786,10 @@ pub(super) fn render_settings(
                 }))
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(p.text_xs_px())
                         .font_weight(if active {
                             FontWeight::BOLD
@@ -797,7 +801,8 @@ pub(super) fn render_settings(
                         } else {
                             p.text_primary
                         })
-                        .child(format!("{} ({})", l.label(), l.code().to_uppercase())),
+                        .child(l.display_label())
+                        .child(format!("({})", l.code().to_uppercase())),
                 )
                 .when(l.is_rtl(), |el| {
                     el.child(pill_badge("RTL", BadgeTone::Violet, p))
@@ -811,7 +816,7 @@ pub(super) fn render_settings(
         .child(card_header(
             t(lang, "settings.language"),
             Some("Instant switching across all 8 locales with full Arabic RTL layout mirroring."),
-            Some(pill_badge(app.lang.label(), BadgeTone::Blue, p)),
+            Some(pill_badge(app.lang.display_label(), BadgeTone::Blue, p)),
             p,
         ))
         .child(lang_grid);

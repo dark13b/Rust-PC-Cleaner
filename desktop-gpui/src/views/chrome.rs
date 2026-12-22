@@ -536,7 +536,7 @@ pub fn render_language_popover(
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .w(px(210.0))
+        .w(px(230.0))
         .p(px(8.0))
         .rounded(px(14.0))
         .bg(p.bg_surface)
@@ -573,11 +573,22 @@ pub fn render_language_popover(
                     this.lang_menu_open = false;
                     this.set_lang(l, cx);
                 }))
-                .child(format!(
-                    "{}{}",
-                    l.label(),
-                    if l.is_rtl() { " · RTL" } else { "" }
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(l.display_label())
+                        .when(l.is_rtl(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(p.text_xs_px())
+                                    .text_color(p.text_muted)
+                                    .child("· RTL"),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .text_size(p.text_xs_px())

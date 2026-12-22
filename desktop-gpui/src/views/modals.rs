@@ -918,7 +918,7 @@ pub fn render_command_palette_modal(
                                     } else {
                                         p.text_primary
                                     })
-                                    .child(cmd.label),
+                                    .child(crate::arabic::shape_for_gpui(&cmd.label, false)),
                             ),
                     )
                     .when(!cmd.hint.is_empty(), |el| {

@@ -1,4 +1,5 @@
 mod app;
+mod arabic;
 mod backend;
 mod i18n;
 mod locales;

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **High-Throughput Win32 Directory Walker (`fs_meta.rs`, `walk.rs`)**: Non-elevated scans now enumerate directories with `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), eliminate per-file `CreateFileW` hardlink opens on small non-hardlink files while preserving full hardlink deduplication across `WinSxS`/`System32`/`pnpm`/`node_modules`/files ≥ 1 MiB, combine hardlink + compressed-size queries into a single metadata handle, batch per-directory and per-thread stats to eliminate `DashMap` lock contention, and parallelize recursion down to depth 5.
 - **Parallel Multi-Drive Scans & Faster Duplicate Verification (`mod.rs`, `duplicates.rs`)**: Multiple fixed volumes now scan concurrently while preserving deterministic drive ordering; BLAKE3 duplicate verification now deduplicates hardlinks up-front via the already-open file handle, reuses a thread-local 1 MiB read buffer, and switches `HashCache` to an `RwLock` for concurrent cache reads.
 
+### Fixed
+- **Native Desktop Arabic RTL Text Shaping (`desktop-gpui`)**: Added a pure-Rust Arabic Presentation Forms-B contextual shaper and visual BiDi reorderer (`arabic.rs`) to work around `gpui 0.2.2`'s Windows DirectWrite `DrawGlyphRun` ignoring `bidiLevel`, fixing reversed Arabic text (e.g. `ةيبرعلا` -> `العربية`) across the language menu, Command Palette, Settings, and all Arabic UI strings.
+- **Simplified Chinese Label Clarity**: Updated the Simplified Chinese (`zh`) selector label from `中文` to `简体中文` across both the native GPUI desktop and web dashboard.
+
 ## [0.1.5] - 2026-12-22
 
 ### Fixed

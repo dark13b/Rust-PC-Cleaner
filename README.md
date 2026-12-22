@@ -54,6 +54,7 @@ Storage scanning is substantially faster across both standard and elevated modes
 - **Elevated scans (Administrator)** now stream the raw NTFS `$MFT` sequentially in 4 MiB chunks with zero per-file Win32 syscalls (falling back cleanly to `FSCTL_ENUM_USN_DATA` when needed), while subsequent rescans continue using incremental USN deltas.
 - **Standard scans (non-elevated)** now use Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), skip unnecessary per-file `CreateFileW` handles on small files outside hardlink-heavy trees, combine hardlink + allocated-size lookups into one handle, batch stats per directory/thread, and scan multiple fixed drives concurrently.
 - **Duplicate verification** now deduplicates hardlinks up-front using the already-open file handle, reuses thread-local read buffers, and reads `HashCache` concurrently via `RwLock`.
+- **Native Desktop Localization**: Fixed reversed Arabic rendering in GPUI on Windows (proper connected RTL shaping across all Arabic views and the language picker) and updated the Simplified Chinese (`zh`) picker label to **`简体中文`**.
 
 ## What's new in v0.1.5
 
