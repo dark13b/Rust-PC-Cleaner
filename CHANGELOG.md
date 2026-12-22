@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+### Fixed
+- The Windows GPUI desktop requests Common Controls v6 so Windows can resolve `TaskDialogIndirect` at startup.
+- Desktop builds fail if Windows resources cannot be embedded. Packaging runs the staged executable with `--version` to catch loader errors before publication.
+
 ## [0.1.4] - 2026-12-21
 
 ### Added
@@ -150,7 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.3.0...v0.1.4
 [1.3.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.1.0...v1.2.0

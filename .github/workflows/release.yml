@@ -107,6 +107,15 @@ jobs:
           Copy-Item rust-scanner/target/release/atlas-gui.exe dist/atlas-gui-windows-x64.exe
           Copy-Item desktop-gpui/target/release/atlas-desktop.exe dist/atlas-desktop-windows-x64.exe
 
+      - name: Verify Windows can load the packaged GPUI executable
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $version = & ./dist/atlas-desktop-windows-x64.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^atlas-desktop [0-9]') {
+            throw "Desktop startup failed (exit $LASTEXITCODE). Check the Common Controls v6 manifest."
+          }
+
       - name: Check SignPath configuration
         id: signpath-config
         shell: pwsh

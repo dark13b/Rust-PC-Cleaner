@@ -117,21 +117,19 @@ fn compile_windows_resources(out_dir: &Path) {
     );
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
-    if !assets_dir.join("atlas.ico").is_file() || !assets_dir.join("atlas.manifest").is_file() {
-        println!(
-            "cargo:warning=Missing ../rust-scanner/assets/atlas.ico or atlas.manifest; Windows PE resources will not be embedded."
+    // Without the manifest Windows cannot resolve GPUI's TaskDialogIndirect import.
+    for asset in ["atlas.ico", "atlas.manifest"] {
+        let path = assets_dir.join(asset);
+        assert!(
+            path.is_file(),
+            "Missing Windows resource: {}",
+            path.display()
         );
-        return;
     }
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
-    let rc_path = match generate_windows_rc(out_dir, &pkg_version) {
-        Ok(p) => p,
-        Err(e) => {
-            println!("cargo:warning=Failed to generate Windows resource script in OUT_DIR: {e}");
-            return;
-        }
-    };
+    let rc_path = generate_windows_rc(out_dir, &pkg_version)
+        .expect("Failed to generate the ATLAS desktop Windows resource script");
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
@@ -158,8 +156,8 @@ fn compile_windows_resources(out_dir: &Path) {
                 }
             }
         }
-        println!(
-            "cargo:warning=Windows PE resource compilation failed (tried Windows Kits rc.exe, rc.exe, llvm-rc); built binary will lack embedded icon, version info, and longPathAware/PerMonitorV2 manifest."
+        panic!(
+            "Cannot embed the required desktop manifest. Install Windows SDK rc.exe or llvm-rc."
         );
     } else {
         let obj_out = out_dir.join("atlas_desktop_resources.o");
@@ -179,9 +177,7 @@ fn compile_windows_resources(out_dir: &Path) {
                 }
             }
         }
-        println!(
-            "cargo:warning=Windows PE resource compilation failed (tried windres, x86_64-w64-mingw32-windres, llvm-windres); built binary will lack embedded icon, version info, and longPathAware/PerMonitorV2 manifest."
-        );
+        panic!("Cannot embed the required desktop manifest. Install windres or llvm-windres.");
     }
 }
 
