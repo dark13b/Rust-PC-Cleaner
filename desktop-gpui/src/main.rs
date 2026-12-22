@@ -51,6 +51,11 @@ fn main() {
     harden_dll_search_order();
 
     let args: Vec<String> = env::args().collect();
+    // Let packaging exercise the Windows loader without starting a tray or GPU session.
+    if args.len() == 2 && args[1] == "--version" {
+        println!("atlas-desktop {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let config = LaunchConfig::from_args(&args);
 
     let seed = config.data_dir.to_string_lossy().to_ascii_lowercase();
