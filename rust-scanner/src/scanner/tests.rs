@@ -724,3 +724,55 @@ fn storage_scan_cancellation_aborts_promptly_without_overwriting_storage_json() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics() {
+    use super::fs_meta::{query_hardlink_and_allocated, read_dir_fast};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_fast_walk_test_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let sub = root.join("empty_sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let payload = vec![0x77u8; 300_000];
+    let f1 = root.join("orig.bin");
+    let f2 = root.join("link.bin");
+    let f3 = root.join("copy.bin");
+    fs::write(&f1, &payload).unwrap();
+    fs::hard_link(&f1, &f2).unwrap();
+    fs::write(&f3, &payload).unwrap();
+
+    let entries = read_dir_fast(&root).expect("read_dir_fast root");
+    assert_eq!(entries.len(), 4);
+    let sub_entries = read_dir_fast(&sub).expect("read_dir_fast empty_sub");
+    assert!(sub_entries.is_empty());
+
+    let (vs1, fi1, n1, alloc1) =
+        query_hardlink_and_allocated(&f1, true, payload.len() as u64).expect("f1 handle");
+    let (vs2, fi2, n2, _) =
+        query_hardlink_and_allocated(&f2, false, payload.len() as u64).expect("f2 handle");
+    assert_eq!((vs1, fi1), (vs2, fi2));
+    assert!(n1 >= 2 && n2 >= 2);
+    assert!(alloc1 > 0 && alloc1 <= payload.len() as u64);
+
+    // Verify duplicate verifier deduplicates hardlinks up-front while keeping real copy.
+    let dup_candidates: DupCandidatesMap = DashMap::new();
+    dup_candidates.insert(
+        payload.len() as u64,
+        Mutex::new(vec![
+            (f1.to_string_lossy().to_string(), 100, 100),
+            (f2.to_string_lossy().to_string(), 100, 100),
+            (f3.to_string_lossy().to_string(), 100, 100),
+        ]),
+    );
+    let (groups, rec_bytes, dup_files) = verify_exact_duplicates(dup_candidates, None, &|_| {});
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["copies"], 2);
+    assert_eq!(dup_files, 1);
+    assert_eq!(rec_bytes, payload.len() as u64);
+
+    let _ = fs::remove_dir_all(&root);
+}

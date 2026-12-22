@@ -9,6 +9,7 @@ pub mod index_children;
 mod index_delta;
 pub mod journal;
 pub mod mft;
+mod mft_raw;
 pub mod paths;
 pub mod platform;
 pub mod project_guard;

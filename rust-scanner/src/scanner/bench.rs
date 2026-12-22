@@ -1,9 +1,7 @@
-use super::fs_meta::{should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT};
+use super::fs_meta::{read_dir_fast, should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::mft;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -75,30 +73,37 @@ fn bench_rayon_walk(root: &Path) -> BenchmarkBackendStats {
     let bytes = AtomicU64::new(0);
 
     fn walk(dir: PathBuf, depth: usize, files: &AtomicU64, dirs: &AtomicU64, bytes: &AtomicU64) {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(entries) = read_dir_fast(&dir) else {
             return;
         };
         let mut subdirs = Vec::new();
-        for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let attrs = meta.file_attributes();
+        let mut local_files = 0u64;
+        let mut local_dirs = 0u64;
+        let mut local_bytes = 0u64;
+        for entry in entries {
+            let attrs = entry.attributes;
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
-            if meta.is_dir() {
-                dirs.fetch_add(1, Ordering::Relaxed);
-                subdirs.push(entry.path());
-            } else if meta.is_file() {
+            if entry.is_dir() {
+                local_dirs += 1;
+                subdirs.push(dir.join(&entry.file_name));
+            } else {
                 if should_skip_cloud_placeholder(attrs) {
                     continue;
                 }
-                files.fetch_add(1, Ordering::Relaxed);
-                bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                local_files += 1;
+                local_bytes += entry.size;
             }
         }
-        if depth < 3 {
+        if local_files > 0 {
+            files.fetch_add(local_files, Ordering::Relaxed);
+            bytes.fetch_add(local_bytes, Ordering::Relaxed);
+        }
+        if local_dirs > 0 {
+            dirs.fetch_add(local_dirs, Ordering::Relaxed);
+        }
+        if depth < 5 && subdirs.len() > 1 {
             subdirs.into_par_iter().for_each(|sd| {
                 walk(sd, depth + 1, files, dirs, bytes);
             });
