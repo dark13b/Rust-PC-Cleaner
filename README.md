@@ -47,6 +47,14 @@
 
 ---
 
+## What's new in v0.1.6
+
+Storage scanning is substantially faster across both standard and elevated modes:
+
+- **Elevated scans (Administrator)** now stream the raw NTFS `$MFT` sequentially in 4 MiB chunks with zero per-file Win32 syscalls (falling back cleanly to `FSCTL_ENUM_USN_DATA` when needed), while subsequent rescans continue using incremental USN deltas.
+- **Standard scans (non-elevated)** now use Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), skip unnecessary per-file `CreateFileW` handles on small files outside hardlink-heavy trees, combine hardlink + allocated-size lookups into one handle, batch stats per directory/thread, and scan multiple fixed drives concurrently.
+- **Duplicate verification** now deduplicates hardlinks up-front using the already-open file handle, reuses thread-local read buffers, and reads `HashCache` concurrently via `RwLock`.
+
 ## What's new in v0.1.5
 
 The native Windows desktop now starts on systems where v0.1.4 reported a missing `TaskDialogIndirect` entry point. Download the [updated desktop executable](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest/download/atlas-desktop-windows-x64.exe). It requests Windows Common Controls v6 through its embedded manifest. No separate DLL download is required.
@@ -109,7 +117,7 @@ See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) f
 
 ### Option A: Zero-Install Release Binary (Recommended)
 
-**Updating from 1.x?** This release uses the version number `0.1.5`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
+**Updating from 1.x?** This release uses the version number `0.1.6`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
 
 1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
 2. Verify checksum, SLSA provenance, and signature in PowerShell:

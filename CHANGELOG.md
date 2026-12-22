@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Performance
+- **Direct Raw NTFS `$MFT` Reader (`mft_raw.rs`)**: Elevated full-volume scans now stream `$MFT` cluster extents sequentially in 4 MiB chunks via `FSCTL_GET_NTFS_VOLUME_DATA`, extracting paths, allocated/compressed sizes, timestamps, and reparse/cloud flags directly from MFT records with zero per-file Win32 syscalls (with transparent fallback to `FSCTL_ENUM_USN_DATA` on unusual `$MFT` layouts).
+- **High-Throughput Win32 Directory Walker (`fs_meta.rs`, `walk.rs`)**: Non-elevated scans now enumerate directories with `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), eliminate per-file `CreateFileW` hardlink opens on small non-hardlink files while preserving full hardlink deduplication across `WinSxS`/`System32`/`pnpm`/`node_modules`/files ≥ 1 MiB, combine hardlink + compressed-size queries into a single metadata handle, batch per-directory and per-thread stats to eliminate `DashMap` lock contention, and parallelize recursion down to depth 5.
+- **Parallel Multi-Drive Scans & Faster Duplicate Verification (`mod.rs`, `duplicates.rs`)**: Multiple fixed volumes now scan concurrently while preserving deterministic drive ordering; BLAKE3 duplicate verification now deduplicates hardlinks up-front via the already-open file handle, reuses a thread-local 1 MiB read buffer, and switches `HashCache` to an `RwLock` for concurrent cache reads.
+
 ## [0.1.5] - 2026-12-22
 
 ### Fixed
@@ -156,7 +163,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.3.0...v0.1.4
 [1.3.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...v1.3.0
