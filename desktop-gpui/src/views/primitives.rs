@@ -3,7 +3,7 @@
 use crate::app::AtlasDesktopApp;
 use crate::backend::DriveItem;
 use crate::i18n::{t, t_fmt, Lang};
-use crate::theme::{format_gb, ThemePalette};
+use crate::theme::{format_gb, ThemePalette, RADIUS, RADIUS_SM};
 use atlas_scanner::action::duplicate_proof::GroupParanoiaReport;
 use atlas_scanner::ai_advisor::{OllamaLocalAuditOutcome, OllamaLocalStatus, SpaceStory};
 use atlas_scanner::cleaners::audio_dups::AudioDupReport;
@@ -406,15 +406,15 @@ pub fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, p: ThemePalet
         .child(label.into())
 }
 
-/// `.bento-card` equivalent matching `dashboard/src/index.css`: `16px` (`1rem`) radius,
-/// flat rest surface in Light/HC (subtle shadow only in Dark), crisp hover border shift.
+/// RustyFiles-inspired Fluent surface card: crisp 8px radius, hairline border,
+/// translucent elevation in Light/Dark and 2px crisp border in High Contrast.
 pub fn bento_card(p: ThemePalette) -> Div {
     let base = div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .p(px(20.0))
-        .rounded(px(16.0))
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(RADIUS)
         .bg(p.bg_surface)
         .border_color(p.border)
         .shadow(p.bento_shadows())
@@ -467,9 +467,9 @@ pub fn primary_button(
     div()
         .id(id.into())
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
-        .rounded(px(12.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(RADIUS_SM)
         .bg(p.accent)
         .text_color(p.accent_fg)
         .border_1()
@@ -488,10 +488,10 @@ pub fn secondary_button(
     div()
         .id(id.into())
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(8.0))
-        .rounded(px(12.0))
-        .bg(p.bg_surface)
+        .px(px(11.0))
+        .py(px(6.0))
+        .rounded(RADIUS_SM)
+        .bg(p.bg_surface_alt)
         .text_color(p.text_primary)
         .border_1()
         .border_color(p.border_input)
@@ -505,9 +505,9 @@ pub fn secondary_button(
 pub fn disabled_button(label: impl Into<SharedString>, p: ThemePalette) -> Div {
     div()
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(8.0))
-        .rounded(px(12.0))
+        .px(px(11.0))
+        .py(px(6.0))
+        .rounded(RADIUS_SM)
         .bg(p.bg_surface_alt)
         .text_color(p.text_muted)
         .border_1()
@@ -530,9 +530,9 @@ pub fn danger_button(
     div()
         .id(id.into())
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
-        .rounded(px(12.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(RADIUS_SM)
         .bg(bg)
         .text_color(fg)
         .border_1()
@@ -554,8 +554,8 @@ pub fn subtle_button(
         .id(id.into())
         .flex_shrink_0()
         .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(10.0))
+        .py(px(5.0))
+        .rounded(RADIUS_SM)
         .bg(bg)
         .text_color(fg)
         .border_1()
@@ -605,8 +605,8 @@ pub fn text_input(
         .w_full()
         .min_w(px(64.0))
         .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(12.0))
+        .py(px(6.0))
+        .rounded(RADIUS_SM)
         .bg(p.bg_input)
         .border_color(border_col)
         .cursor_text()
@@ -690,16 +690,16 @@ pub fn tab_pill(
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
     let (bg, fg, border) = if active {
-        (p.accent_soft, p.accent_text, p.border_strong)
+        (p.bg_selection, p.text_primary, p.border_strong)
     } else {
-        (p.bg_surface, p.text_secondary, p.border)
+        (p.bg_sidebar, p.text_secondary, p.bg_sidebar)
     };
     div()
         .id(id.into())
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(7.0))
-        .rounded(px(12.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(RADIUS_SM)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -720,9 +720,9 @@ pub fn tab_bar_container(is_rtl: bool, p: ThemePalette) -> Div {
     rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
-        .p(px(4.0))
-        .rounded(px(14.0))
+        .gap(px(4.0))
+        .p(px(3.0))
+        .rounded(RADIUS)
         .bg(p.bg_surface_alt)
         .border_1()
         .border_color(p.border)
@@ -789,10 +789,10 @@ pub fn drive_usage_card(
         .flex_1()
         .min_w(px(210.0))
         .gap(px(8.0))
-        .p(px(14.0))
-        .rounded(px(16.0))
+        .p(px(12.0))
+        .rounded(RADIUS)
         .bg(if is_focused {
-            p.accent_soft
+            p.bg_selection
         } else {
             p.bg_surface_alt
         })
@@ -871,8 +871,8 @@ pub fn render_precision_filter_bar(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .p(px(14.0))
-        .rounded(px(16.0))
+        .p(px(12.0))
+        .rounded(RADIUS)
         .bg(p.bg_surface_alt)
         .border_color(p.border)
         .child(

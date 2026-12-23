@@ -183,6 +183,10 @@ pub struct AtlasDesktopApp {
     pub chart_palette: ChartPaletteId,
     pub advanced_mode: bool,
     pub lang_menu_open: bool,
+    pub sidebar_collapsed: bool,
+    pub open_tabs: Vec<NavTab>,
+    pub nav_history: Vec<NavTab>,
+    pub nav_history_idx: usize,
 
     // Native text input state (usable across all views & modals)
     pub active_input: Option<String>,
@@ -413,6 +417,10 @@ impl AtlasDesktopApp {
             chart_palette: ChartPaletteId::Default,
             advanced_mode: false,
             lang_menu_open: false,
+            sidebar_collapsed: false,
+            open_tabs: vec![initial_tab],
+            nav_history: vec![initial_tab],
+            nav_history_idx: 0,
             active_input: None,
             input_values: HashMap::new(),
             snapshot: AtlasSnapshot::empty(),
@@ -892,18 +900,100 @@ impl AtlasDesktopApp {
 
     // --- Navigation, Mode, Language & Theme controls ---
 
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.nav_history_idx > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.nav_history_idx + 1 < self.nav_history.len()
+    }
+
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.nav_history_idx > 0 {
+            self.nav_history_idx -= 1;
+            let target = self.nav_history[self.nav_history_idx];
+            self.activate_tab_internal(target, false, cx);
+        }
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.nav_history_idx + 1 < self.nav_history.len() {
+            self.nav_history_idx += 1;
+            let target = self.nav_history[self.nav_history_idx];
+            self.activate_tab_internal(target, false, cx);
+        }
+    }
+
+    pub fn open_new_tab(&mut self, cx: &mut Context<Self>) {
+        let visible = NavTab::visible_tabs(self.advanced_mode);
+        let next = visible
+            .iter()
+            .copied()
+            .find(|t| !self.open_tabs.contains(t))
+            .unwrap_or_else(|| {
+                let pos = visible
+                    .iter()
+                    .position(|&t| t == self.active_tab)
+                    .unwrap_or(0);
+                visible[(pos + 1) % visible.len()]
+            });
+        self.set_tab(next, cx);
+    }
+
+    pub fn close_workspace_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        if self.open_tabs.len() <= 1 {
+            return;
+        }
+        if let Some(pos) = self.open_tabs.iter().position(|&t| t == tab) {
+            self.open_tabs.remove(pos);
+            if self.active_tab == tab {
+                let next_idx = pos.min(self.open_tabs.len().saturating_sub(1));
+                let next_tab = self.open_tabs[next_idx];
+                self.activate_tab_internal(next_tab, true, cx);
+                return;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn set_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        self.activate_tab_internal(tab, true, cx);
+    }
+
+    fn activate_tab_internal(&mut self, tab: NavTab, record_history: bool, cx: &mut Context<Self>) {
         if !self.advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&tab) {
             // In Simple Mode, Settings lives inside "Undo & Settings" (History sub-tab 2).
             if tab == NavTab::Settings {
                 self.active_tab = NavTab::History;
                 self.history_sub_tab = 2;
+                if !self.open_tabs.contains(&NavTab::History) {
+                    self.open_tabs.push(NavTab::History);
+                }
                 self.lang_menu_open = false;
                 cx.notify();
             }
             return;
         }
+        let changed = self.active_tab != tab;
         self.active_tab = tab;
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        if record_history && changed {
+            self.nav_history.truncate(self.nav_history_idx + 1);
+            if self.nav_history.last().copied() != Some(tab) {
+                self.nav_history.push(tab);
+                if self.nav_history.len() > 64 {
+                    self.nav_history.remove(0);
+                }
+                self.nav_history_idx = self.nav_history.len().saturating_sub(1);
+            }
+        }
         self.lang_menu_open = false;
         if tab == NavTab::AppsStartup {
             if self.startup_overview.is_none() {
@@ -952,6 +1042,20 @@ impl AtlasDesktopApp {
             }
         } else if advanced && self.history_sub_tab == 2 {
             self.history_sub_tab = 0;
+        }
+        if !advanced {
+            self.open_tabs
+                .retain(|t| NavTab::SIMPLE_MODE_TABS.contains(t));
+            self.nav_history
+                .retain(|t| NavTab::SIMPLE_MODE_TABS.contains(t));
+            self.nav_history.dedup();
+            if self.nav_history.is_empty() {
+                self.nav_history.push(self.active_tab);
+            }
+            self.nav_history_idx = self.nav_history.len().saturating_sub(1);
+        }
+        if !self.open_tabs.contains(&self.active_tab) {
+            self.open_tabs.push(self.active_tab);
         }
         let mut next_settings = self.snapshot.settings.clone();
         next_settings.advanced_mode = advanced;
@@ -3870,11 +3974,47 @@ impl AtlasDesktopApp {
 }
 
 impl Render for AtlasDesktopApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let is_rtl = self.lang.is_rtl();
 
-        rtl_row(is_rtl)
+        let content_pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(palette.bg_content)
+            .border_color(palette.border)
+            .when(!is_rtl, |d| {
+                d.rounded_tl(crate::theme::RADIUS_PANE)
+                    .when(palette.high_contrast, |d| d.border_t_2().border_l_2())
+                    .when(!palette.high_contrast, |d| d.border_t_1().border_l_1())
+            })
+            .when(is_rtl, |d| {
+                d.rounded_tr(crate::theme::RADIUS_PANE)
+                    .when(palette.high_contrast, |d| d.border_t_2().border_r_2())
+                    .when(!palette.high_contrast, |d| d.border_t_1().border_r_1())
+            })
+            .child(views::render_status_banners(self, palette, cx))
+            .child(
+                div()
+                    .id("atlas-main-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p(px(20.0))
+                    .child(views::render_active_view(self, palette, cx)),
+            )
+            .when_some(
+                views::render_selection_action_bar(self, palette, cx),
+                |el, bar| el.child(bar),
+            )
+            .child(views::render_status_bar(self, palette));
+
+        div()
+            .flex()
+            .flex_col()
             .key_context("AtlasDesktop")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -3981,30 +4121,20 @@ impl Render for AtlasDesktopApp {
             }))
             .relative()
             .size_full()
-            .bg(palette.bg_app)
+            .bg(palette.bg_window)
             .text_color(palette.text_primary)
-            .child(views::render_sidebar(self, palette, cx))
+            .child(views::render_titlebar(self, window, palette, cx))
+            .child(views::render_topbar(self, palette, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                rtl_row(is_rtl)
                     .flex_1()
-                    .h_full()
+                    .min_h_0()
+                    .w_full()
                     .overflow_hidden()
-                    .child(views::render_topbar(self, palette, cx))
-                    .child(views::render_status_banners(self, palette, cx))
-                    .child(
-                        div()
-                            .id("atlas-main-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .p(px(24.0))
-                            .child(views::render_active_view(self, palette, cx)),
-                    )
-                    .when_some(
-                        views::render_selection_action_bar(self, palette, cx),
-                        |el, bar| el.child(bar),
-                    ),
+                    .when(!self.sidebar_collapsed, |row| {
+                        row.child(views::render_sidebar(self, palette, cx))
+                    })
+                    .child(content_pane),
             )
             .when_some(
                 views::render_language_popover(self, palette, cx),

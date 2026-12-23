@@ -19,7 +19,7 @@ mod what_grew;
 
 pub use chrome::{
     render_language_popover, render_selection_action_bar, render_sidebar, render_status_banners,
-    render_topbar,
+    render_status_bar, render_titlebar, render_topbar,
 };
 pub use cleaners::OrganizerCachedScan;
 pub use modals::{

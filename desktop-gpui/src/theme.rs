@@ -1,6 +1,15 @@
 #![allow(dead_code)]
 
-use gpui::{point, px, rgb, rgba, BoxShadow, Hsla, Pixels, Rgba};
+use gpui::{div, point, px, rgb, rgba, BoxShadow, Div, Hsla, Pixels, Rgba, Styled};
+
+/// RustyFiles-inspired Windows 11 Fluent geometry constants.
+pub const RADIUS: Pixels = px(8.0);
+pub const RADIUS_SM: Pixels = px(6.0);
+pub const RADIUS_PANE: Pixels = px(10.0);
+pub const TITLEBAR_H: Pixels = px(40.0);
+pub const ADDRESS_BAR_H: Pixels = px(44.0);
+pub const STATUS_BAR_H: Pixels = px(28.0);
+pub const SIDEBAR_W: Pixels = px(224.0);
 
 /// User-selectable color theme mode matching `dashboard/src/types.ts` (`ThemeMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,8 +191,14 @@ pub struct ThemePalette {
     pub font_scale: u16,
     pub chart_palette: ChartPaletteId,
     pub bg_app: Rgba,
+    pub bg_window: Rgba,
+    pub bg_content: Rgba,
     pub bg_sidebar: Rgba,
     pub bg_topbar: Rgba,
+    pub bg_address: Rgba,
+    pub bg_tab_active: Rgba,
+    pub bg_selection: Rgba,
+    pub bg_status_bar: Rgba,
     pub bg_surface: Rgba,
     pub bg_surface_alt: Rgba,
     pub bg_input: Rgba,
@@ -226,7 +241,7 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Signature ATLAS Warm Light Bento palette (`#FAF9F6` app bg, `#FFFFFF` cards, `#ECEAE4` borders).
+    /// RustyFiles-inspired Windows 11 Fluent Light palette over Acrylic/Mica backdrop.
     pub fn atlas_light() -> Self {
         Self {
             is_dark: false,
@@ -234,52 +249,58 @@ impl ThemePalette {
             is_rtl: false,
             font_scale: 100,
             chart_palette: ChartPaletteId::Default,
-            bg_app: rgb(0xfaf9f6),
-            bg_sidebar: rgb(0xffffff),
-            bg_topbar: rgb(0xfaf9f6),
-            bg_surface: rgb(0xffffff),
-            bg_surface_alt: rgb(0xf8fafc),
-            bg_input: rgb(0xffffff),
-            bg_hover: rgb(0xf1f5f9),
-            border: rgb(0xeceae4),
-            border_hover: rgb(0xd8d4cb),
-            border_subtle: rgb(0xf1efea),
-            border_input: rgb(0xe5e2dc),
-            border_strong: rgb(0xbfdbfe),
-            text_primary: rgb(0x0f172a),
-            text_secondary: rgb(0x475569),
-            text_muted: rgb(0x64748b),
-            accent: rgb(0x2563eb),
-            accent_text: rgb(0x1d4ed8),
-            accent_soft: rgb(0xeff6ff),
+            bg_app: rgba(0xf3f3f3d8),
+            bg_window: rgba(0xf3f3f3d8),
+            bg_content: rgba(0xffffffd9),
+            bg_sidebar: rgba(0xf3f3f300),
+            bg_topbar: rgba(0xf3f3f300),
+            bg_address: rgba(0xffffffa6),
+            bg_tab_active: rgba(0xffffffcc),
+            bg_selection: rgba(0x0000000f),
+            bg_status_bar: rgba(0xf9f9f9d9),
+            bg_surface: rgba(0xffffffeb),
+            bg_surface_alt: rgba(0xf9f9f9e0),
+            bg_input: rgba(0xffffffd9),
+            bg_hover: rgba(0x0000000a),
+            border: rgba(0x00000014),
+            border_hover: rgba(0x00000024),
+            border_subtle: rgba(0x00000012),
+            border_input: rgba(0x0000001f),
+            border_strong: rgba(0x005fb88c),
+            text_primary: rgba(0x000000e6),
+            text_secondary: rgba(0x0000009e),
+            text_muted: rgba(0x00000073),
+            accent: rgb(0x005fb8),
+            accent_text: rgb(0x005fb8),
+            accent_soft: rgba(0x005fb81a),
             accent_fg: rgb(0xffffff),
             violet: rgb(0x7c3aed),
-            violet_soft: rgb(0xf5f3ff),
-            violet_border: rgb(0xddd6fe),
-            success: rgb(0x059669),
-            success_soft: rgb(0xecfdf5),
-            success_border: rgb(0xa7f3d0),
-            warning: rgb(0xf59e0b),
+            violet_soft: rgba(0x7c3aed18),
+            violet_border: rgba(0x7c3aed4d),
+            success: rgb(0x0f7b0f),
+            success_soft: rgba(0x0f7b0f18),
+            success_border: rgba(0x0f7b0f4d),
+            warning: rgb(0x9d5d00),
             warning_text: rgb(0x92400e),
-            warning_soft: rgb(0xfffbeb),
-            warning_border: rgb(0xfde68a),
-            danger: rgb(0xe11d48),
-            danger_text: rgb(0xbe123c),
-            danger_soft: rgb(0xfff1f2),
-            danger_border: rgb(0xfecdd3),
-            track_bg: rgb(0xf1efea),
-            brand_bg: rgb(0x1d4ed8),
+            warning_soft: rgba(0xf59e0b1f),
+            warning_border: rgba(0xf59e0b59),
+            danger: rgb(0xc42b1c),
+            danger_text: rgb(0xb42318),
+            danger_soft: rgba(0xc42b1c18),
+            danger_border: rgba(0xc42b1c4d),
+            track_bg: rgba(0x00000014),
+            brand_bg: rgb(0x005fb8),
             brand_fg: rgb(0xffffff),
-            hero_start: rgb(0x1d4ed8),
-            hero_mid: rgb(0x1d4ed8),
-            hero_end: rgb(0x1d4ed8),
-            modal_backdrop: rgba(0x0f172a4d),
+            hero_start: rgb(0x005fb8),
+            hero_mid: rgb(0x005fb8),
+            hero_end: rgb(0x005fb8),
+            modal_backdrop: rgba(0x00000040),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
         }
     }
 
-    /// Standard Dark palette matching `html.dark` in `dashboard/src/index.css` (`#0B1120` bg, `#111827` cards).
+    /// RustyFiles-inspired Windows 11 Fluent Dark palette (`#202020` wash, `#141414` content pane, `#2C2C2C` cards).
     pub fn atlas_dark() -> Self {
         Self {
             is_dark: true,
@@ -287,46 +308,52 @@ impl ThemePalette {
             is_rtl: false,
             font_scale: 100,
             chart_palette: ChartPaletteId::Default,
-            bg_app: rgb(0x0b1120),
-            bg_sidebar: rgb(0x111827),
-            bg_topbar: rgb(0x111827),
-            bg_surface: rgb(0x111827),
-            bg_surface_alt: rgb(0x1e293b),
-            bg_input: rgb(0x0f172a),
-            bg_hover: rgb(0x1e293b),
-            border: rgb(0x334155),
-            border_hover: rgb(0x475569),
-            border_subtle: rgb(0x1e293b),
-            border_input: rgb(0x334155),
-            border_strong: rgb(0x3b82f6),
-            text_primary: rgb(0xf1f5f9),
-            text_secondary: rgb(0xcbd5e1),
-            text_muted: rgb(0x94a3b8),
-            accent: rgb(0x2563eb),
-            accent_text: rgb(0x93c5fd),
-            accent_soft: rgba(0x1e3a8a47),
-            accent_fg: rgb(0xffffff),
+            bg_app: rgba(0x202020d6),
+            bg_window: rgba(0x202020d6),
+            bg_content: rgba(0x141414db),
+            bg_sidebar: rgba(0x00000000),
+            bg_topbar: rgba(0x00000000),
+            bg_address: rgba(0xffffff0f),
+            bg_tab_active: rgba(0xffffff14),
+            bg_selection: rgba(0xffffff16),
+            bg_status_bar: rgba(0x141414e6),
+            bg_surface: rgba(0x2c2c2ce6),
+            bg_surface_alt: rgba(0xffffff0d),
+            bg_input: rgba(0x141414cc),
+            bg_hover: rgba(0xffffff10),
+            border: rgba(0xffffff14),
+            border_hover: rgba(0xffffff26),
+            border_subtle: rgba(0xffffff12),
+            border_input: rgba(0xffffff1f),
+            border_strong: rgba(0x60cdff8c),
+            text_primary: rgba(0xffffffef),
+            text_secondary: rgba(0xffffffb3),
+            text_muted: rgba(0xffffff75),
+            accent: rgb(0x60cdff),
+            accent_text: rgb(0x60cdff),
+            accent_soft: rgba(0x60cdff20),
+            accent_fg: rgba(0x000000e6),
             violet: rgb(0xc4b5fd),
-            violet_soft: rgba(0x4c1d9552),
-            violet_border: rgb(0x5b21b6),
-            success: rgb(0x6ee7b7),
-            success_soft: rgba(0x064e3b52),
-            success_border: rgb(0x047857),
-            warning: rgb(0xf59e0b),
+            violet_soft: rgba(0x7c3aed2e),
+            violet_border: rgba(0xc4b5fd59),
+            success: rgb(0x6ccb5f),
+            success_soft: rgba(0x6ccb5f24),
+            success_border: rgba(0x6ccb5f59),
+            warning: rgb(0xfce100),
             warning_text: rgb(0xfcd34d),
-            warning_soft: rgba(0x78350f59),
-            warning_border: rgb(0xb45309),
-            danger: rgb(0xe11d48),
-            danger_text: rgb(0xfda4af),
-            danger_soft: rgba(0x88133752),
-            danger_border: rgb(0x9f1239),
-            track_bg: rgb(0x1e293b),
-            brand_bg: rgb(0x1d4ed8),
-            brand_fg: rgb(0xffffff),
-            hero_start: rgb(0x1d4ed8),
-            hero_mid: rgb(0x1d4ed8),
-            hero_end: rgb(0x1d4ed8),
-            modal_backdrop: rgba(0x020617a6),
+            warning_soft: rgba(0xf59e0b29),
+            warning_border: rgba(0xf59e0b59),
+            danger: rgb(0xc42b1c),
+            danger_text: rgb(0xff99a4),
+            danger_soft: rgba(0xc42b1c2e),
+            danger_border: rgba(0xff99a459),
+            track_bg: rgba(0xffffff18),
+            brand_bg: rgb(0x60cdff),
+            brand_fg: rgba(0x000000e6),
+            hero_start: rgb(0x1b3a54),
+            hero_mid: rgb(0x1b3a54),
+            hero_end: rgb(0x1b3a54),
+            modal_backdrop: rgba(0x00000099),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
         }
@@ -342,8 +369,14 @@ impl ThemePalette {
             font_scale: 100,
             chart_palette: ChartPaletteId::OkabeIto,
             bg_app: rgb(0x000000),
+            bg_window: rgb(0x000000),
+            bg_content: rgb(0x000000),
             bg_sidebar: rgb(0x0a0a0a),
             bg_topbar: rgb(0x0a0a0a),
+            bg_address: rgb(0x0a0a0a),
+            bg_tab_active: rgb(0x111827),
+            bg_selection: rgb(0x1f2937),
+            bg_status_bar: rgb(0x0a0a0a),
             bg_surface: rgb(0x0a0a0a),
             bg_surface_alt: rgb(0x111827),
             bg_input: rgb(0x0a0a0a),
@@ -531,6 +564,23 @@ impl ThemePalette {
     }
 }
 
+/// Signature RustyFiles left-edge (or right-edge in RTL) rounded 3px accent selection pill.
+/// The parent row must be `.relative()`.
+pub fn selection_pill(p: ThemePalette) -> Div {
+    let pill = div()
+        .absolute()
+        .top(px(6.0))
+        .bottom(px(6.0))
+        .w(px(3.0))
+        .rounded(px(1.5))
+        .bg(p.accent);
+    if p.is_rtl {
+        pill.right(px(0.0))
+    } else {
+        pill.left(px(0.0))
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -575,28 +625,28 @@ mod tests {
     }
 
     #[test]
-    fn atlas_light_matches_dashboard_css_tokens() {
+    fn atlas_light_matches_fluent_light_tokens() {
         let light = ThemePalette::atlas_light();
         assert!(!light.high_contrast);
         assert!(!light.is_dark);
-        assert_eq!(light.bg_app, rgb(0xfaf9f6));
-        assert_eq!(light.bg_surface, rgb(0xffffff));
-        assert_eq!(light.border, rgb(0xeceae4));
-        assert_eq!(light.accent_text, rgb(0x1d4ed8));
+        assert_eq!(light.bg_app, rgba(0xf3f3f3d8));
+        assert_eq!(light.bg_content, rgba(0xffffffd9));
+        assert_eq!(light.accent, rgb(0x005fb8));
+        assert_eq!(light.accent_text, rgb(0x005fb8));
         assert_eq!(light.treemap_bars[0], rgb(0x3b82f6));
         assert_eq!(light.card_shadows().len(), 2);
     }
 
     #[test]
-    fn atlas_dark_matches_dashboard_dark_tokens() {
+    fn atlas_dark_matches_fluent_dark_tokens() {
         let dark = ThemePalette::atlas_dark();
         assert!(dark.is_dark);
         assert!(!dark.high_contrast);
-        assert_eq!(dark.bg_app, rgb(0x0b1120));
-        assert_eq!(dark.bg_surface, rgb(0x111827));
-        assert_eq!(dark.border, rgb(0x334155));
-        assert_eq!(dark.text_primary, rgb(0xf1f5f9));
-        assert_eq!(dark.accent_text, rgb(0x93c5fd));
+        assert_eq!(dark.bg_app, rgba(0x202020d6));
+        assert_eq!(dark.bg_content, rgba(0x141414db));
+        assert_eq!(dark.bg_surface, rgba(0x2c2c2ce6));
+        assert_eq!(dark.accent, rgb(0x60cdff));
+        assert_eq!(dark.accent_text, rgb(0x60cdff));
         assert_eq!(dark.card_shadows().len(), 1);
     }
 
@@ -635,20 +685,19 @@ mod tests {
     }
 
     #[test]
-    fn flat_blue_hero_and_calm_bento_shadows_match_index_css() {
+    fn fluent_hero_and_calm_bento_shadows_are_consistent() {
         let light = ThemePalette::atlas_light();
         let dark = ThemePalette::atlas_dark();
         let hc = ThemePalette::high_contrast();
 
-        assert_eq!(light.hero_start, rgb(0x1d4ed8));
-        assert_eq!(light.hero_mid, rgb(0x1d4ed8));
-        assert_eq!(light.hero_end, rgb(0x1d4ed8));
-        assert_eq!(light.brand_bg, rgb(0x1d4ed8));
-        assert_eq!(light.border_hover, rgb(0xd8d4cb));
+        assert_eq!(light.hero_start, rgb(0x005fb8));
+        assert_eq!(light.hero_mid, rgb(0x005fb8));
+        assert_eq!(light.hero_end, rgb(0x005fb8));
+        assert_eq!(light.brand_bg, rgb(0x005fb8));
 
-        assert_eq!(dark.hero_start, rgb(0x1d4ed8));
-        assert_eq!(dark.hero_end, rgb(0x1d4ed8));
-        assert_eq!(dark.brand_bg, rgb(0x1d4ed8));
+        assert_eq!(dark.hero_start, rgb(0x1b3a54));
+        assert_eq!(dark.hero_end, rgb(0x1b3a54));
+        assert_eq!(dark.brand_bg, rgb(0x60cdff));
 
         assert!(light.bento_shadows().is_empty());
         assert_eq!(dark.bento_shadows().len(), 1);

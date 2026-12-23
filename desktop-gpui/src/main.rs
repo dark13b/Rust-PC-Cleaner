@@ -10,8 +10,8 @@ mod views;
 use app::AtlasDesktopApp;
 use backend::LaunchConfig;
 use gpui::{
-    prelude::*, px, size, App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds,
-    WindowOptions,
+    prelude::*, px, size, App, Application, Bounds, KeyBinding, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use nav::{
     DismissModal, NavAppsStartup, NavCleaners, NavDuplicates, NavFiles, NavForgotten, NavHistory,
@@ -99,8 +99,10 @@ fn main() {
         let win_handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
                     title: Some("ATLAS — System Intelligence".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
