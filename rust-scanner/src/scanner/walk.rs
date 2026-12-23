@@ -3,17 +3,15 @@ use super::classify::{
 };
 use super::duplicates::DupCandidatesMap;
 use super::fs_meta::{
-    allocated_file_size, fmt_mb, query_hardlink_identity, should_skip_cloud_placeholder,
-    sys_time_to_unix, win32_long_path, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
+    allocated_file_size, fmt_mb, query_hardlink_and_allocated, read_dir_fast,
+    should_skip_cloud_placeholder, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::index_delta::JournalPatch;
 use crate::mft::{self, MftError, DEFAULT_MAX_USN_DELTAS};
 use dashmap::DashMap;
 use rayon::prelude::*;
-use std::collections::HashSet;
-use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -25,22 +23,217 @@ pub(super) type ProAssetsMap = DashMap<String, Mutex<ProAssetBucket>>;
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_BUFFERED_TOP_ITEMS: usize = 2000;
 const MAX_DUP_SIZE_BUCKETS: usize = 200_000;
+/// Files at or above 1 MiB always have hardlink identity checked during directory walks
+/// so large hardlinked files are never double-counted; smaller files are checked in known
+/// hardlink-heavy trees (WinSxS, System32, pnpm, node_modules, scoop, etc.).
+const HARDLINK_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+const PARALLEL_WALK_MAX_DEPTH: usize = 5;
 
-fn has_uproject_sibling(dir: &Path) -> bool {
-    let long_dir = win32_long_path(dir);
-    let Ok(rd) = fs::read_dir(&long_dir) else {
-        return false;
-    };
-    for entry in rd.flatten().take(256) {
-        if entry
-            .path()
-            .extension()
-            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("uproject"))
-        {
-            return true;
+#[inline]
+fn is_hardlink_heavy_dir(dir_lower_slash: &str) -> bool {
+    dir_lower_slash.contains("\\windows\\winsxs\\")
+        || dir_lower_slash.contains("\\windows\\system32\\")
+        || dir_lower_slash.contains("\\windows\\syswow64\\")
+        || dir_lower_slash.contains("\\windows\\servicing\\")
+        || dir_lower_slash.contains("\\pnpm")
+        || dir_lower_slash.contains("\\.pnpm")
+        || dir_lower_slash.contains("\\node_modules\\")
+        || dir_lower_slash.contains("\\scoop\\")
+        || dir_lower_slash.contains("\\.cargo\\")
+        || dir_lower_slash.contains("\\.git\\objects\\")
+        || dir_lower_slash.contains("\\nix\\")
+}
+
+#[inline]
+fn extract_ext_lower(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 64 => {
+            let mut out = String::with_capacity(ext.len() + 1);
+            out.push('.');
+            for b in ext.bytes() {
+                if b.is_ascii() {
+                    out.push((b as char).to_ascii_lowercase());
+                } else {
+                    return format!(".{}", ext.to_lowercase());
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+#[derive(Default)]
+struct LocalStats {
+    d_files: u64,
+    d_dirs: u64,
+    d_bytes: u64,
+    recycle_files: u64,
+    recycle_bytes: u64,
+    cloud_skipped: u64,
+    reparse_skipped: u64,
+    hardlinks_dedup: u64,
+    cat_stats: HashMap<&'static str, (u64, u64)>,
+    ext_stats: HashMap<String, (u64, u64)>,
+    special_stats: HashMap<&'static str, (u64, u64)>,
+    age_buckets: HashMap<&'static str, (u64, u64)>,
+    folder_totals: HashMap<String, (u64, u64)>,
+    large_files: Vec<FileEntryRec>,
+    forgotten_files: Vec<ForgottenFileEntry>,
+    temp_stats: (u64, u64),
+    dump_stats: (u64, u64),
+    installer_stats: (u64, u64),
+    incomplete_stats: (u64, u64),
+    large_log_stats: (u64, u64),
+    old_arch_stats: (u64, u64),
+}
+
+impl LocalStats {
+    fn flush_into(self, ctx: &WalkCtx) {
+        if self.d_files > 0 {
+            ctx.d_files.fetch_add(self.d_files, Ordering::Relaxed);
+            ctx.total_files.fetch_add(self.d_files, Ordering::Relaxed);
+        }
+        if self.d_dirs > 0 {
+            ctx.d_dirs.fetch_add(self.d_dirs, Ordering::Relaxed);
+            ctx.total_dirs.fetch_add(self.d_dirs, Ordering::Relaxed);
+        }
+        if self.d_bytes > 0 {
+            ctx.d_bytes.fetch_add(self.d_bytes, Ordering::Relaxed);
+            ctx.total_alloc_bytes
+                .fetch_add(self.d_bytes, Ordering::Relaxed);
+        }
+        if self.recycle_files > 0 {
+            ctx.recycle_bin_files
+                .fetch_add(self.recycle_files, Ordering::Relaxed);
+            ctx.recycle_bin_bytes
+                .fetch_add(self.recycle_bytes, Ordering::Relaxed);
+        }
+        if self.cloud_skipped > 0 {
+            ctx.cloud_skipped
+                .fetch_add(self.cloud_skipped, Ordering::Relaxed);
+        }
+        if self.reparse_skipped > 0 {
+            ctx.reparse_skipped
+                .fetch_add(self.reparse_skipped, Ordering::Relaxed);
+        }
+        if self.hardlinks_dedup > 0 {
+            ctx.hardlinks_deduplicated
+                .fetch_add(self.hardlinks_dedup, Ordering::Relaxed);
+        }
+        for (k, (c, b)) in self.cat_stats {
+            ctx.cat_stats
+                .entry(k)
+                .and_modify(|v| {
+                    v.0 += c;
+                    v.1 += b;
+                })
+                .or_insert((c, b));
+        }
+        for (k, (c, b)) in self.ext_stats {
+            ctx.ext_stats
+                .entry(k)
+                .and_modify(|v| {
+                    v.0 += c;
+                    v.1 += b;
+                })
+                .or_insert((c, b));
+        }
+        for (k, (c, b)) in self.special_stats {
+            ctx.special_stats
+                .entry(k)
+                .and_modify(|v| {
+                    v.0 += c;
+                    v.1 += b;
+                })
+                .or_insert((c, b));
+        }
+        for (k, (c, b)) in self.age_buckets {
+            ctx.age_buckets
+                .entry(k)
+                .and_modify(|v| {
+                    v.0 += c;
+                    v.1 += b;
+                })
+                .or_insert((c, b));
+        }
+        for (k, (b, f)) in self.folder_totals {
+            ctx.folder_bytes
+                .entry(k.clone())
+                .and_modify(|v| *v += b)
+                .or_insert(b);
+            ctx.folder_files
+                .entry(k)
+                .and_modify(|v| *v += f)
+                .or_insert(f);
+        }
+        if !self.large_files.is_empty() {
+            if let Ok(mut lf) = ctx.large_files.lock() {
+                lf.extend(self.large_files);
+                if lf.len() >= MAX_BUFFERED_TOP_ITEMS {
+                    lf.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    lf.truncate(400);
+                }
+            }
+        }
+        if !self.forgotten_files.is_empty() {
+            if let Ok(mut fg) = ctx.forgotten_files.lock() {
+                fg.extend(self.forgotten_files);
+                if fg.len() >= MAX_BUFFERED_TOP_ITEMS {
+                    fg.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    fg.truncate(300);
+                }
+            }
+        }
+        if self.temp_stats.0 > 0 {
+            ctx.temp_stats
+                .0
+                .fetch_add(self.temp_stats.0, Ordering::Relaxed);
+            ctx.temp_stats
+                .1
+                .fetch_add(self.temp_stats.1, Ordering::Relaxed);
+        }
+        if self.dump_stats.0 > 0 {
+            ctx.dump_stats
+                .0
+                .fetch_add(self.dump_stats.0, Ordering::Relaxed);
+            ctx.dump_stats
+                .1
+                .fetch_add(self.dump_stats.1, Ordering::Relaxed);
+        }
+        if self.installer_stats.0 > 0 {
+            ctx.installer_stats
+                .0
+                .fetch_add(self.installer_stats.0, Ordering::Relaxed);
+            ctx.installer_stats
+                .1
+                .fetch_add(self.installer_stats.1, Ordering::Relaxed);
+        }
+        if self.incomplete_stats.0 > 0 {
+            ctx.incomplete_stats
+                .0
+                .fetch_add(self.incomplete_stats.0, Ordering::Relaxed);
+            ctx.incomplete_stats
+                .1
+                .fetch_add(self.incomplete_stats.1, Ordering::Relaxed);
+        }
+        if self.large_log_stats.0 > 0 {
+            ctx.large_log_stats
+                .0
+                .fetch_add(self.large_log_stats.0, Ordering::Relaxed);
+            ctx.large_log_stats
+                .1
+                .fetch_add(self.large_log_stats.1, Ordering::Relaxed);
+        }
+        if self.old_arch_stats.0 > 0 {
+            ctx.old_arch_stats
+                .0
+                .fetch_add(self.old_arch_stats.0, Ordering::Relaxed);
+            ctx.old_arch_stats
+                .1
+                .fetch_add(self.old_arch_stats.1, Ordering::Relaxed);
         }
     }
-    false
 }
 #[derive(Clone, Debug)]
 pub(super) struct FileEntryRec {
@@ -100,7 +293,7 @@ impl WalkCtx<'_> {
     }
 }
 
-// Parallel recursive walker per drive using rayon::scope
+// Parallel recursive walker per drive using Win32 FindFirstFileExW (LARGE_FETCH) + rayon
 pub(super) fn walk_dir(
     dir: PathBuf,
     depth: usize,
@@ -110,9 +303,8 @@ pub(super) fn walk_dir(
     if depth >= MAX_WALK_DEPTH || ctx.is_cancelled() {
         return;
     }
-    let read_dir_path = win32_long_path(&dir);
-    let entries = match fs::read_dir(&read_dir_path) {
-        Ok(rd) => rd,
+    let entries = match read_dir_fast(&dir) {
+        Ok(e) => e,
         Err(_) => {
             ctx.d_inacc.fetch_add(1, Ordering::Relaxed);
             ctx.inaccessible_count.fetch_add(1, Ordering::Relaxed);
@@ -127,51 +319,66 @@ pub(super) fn walk_dir(
 
     let dir_str = dir.to_string_lossy().to_string();
     let dir_lower = dir_str.to_lowercase();
+    let dir_lower_slash = if dir_lower.ends_with('\\') {
+        dir_lower.clone()
+    } else {
+        format!("{dir_lower}\\")
+    };
     let in_recycle = is_recycle_bin(&dir_lower);
+    let dir_is_sys = is_system_path(&dir_lower_slash);
+    let hardlink_tree = is_hardlink_heavy_dir(&dir_lower_slash);
+    let in_downloads = dir_lower_slash.contains("\\downloads\\");
+    let in_temp = dir_lower_slash.contains("\\appdata\\local\\temp\\");
+    let skip_dup_dir = in_temp
+        || dir_lower_slash.contains("\\node_modules\\")
+        || dir_lower_slash.contains("\\.git\\");
+
+    // Check for Unreal `.uproject` sibling directly in the already-fetched directory slice.
     let mut is_unreal_root: Option<bool> = None;
 
     let mut subdirs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut local_bytes: u64 = 0;
     let mut local_files: u64 = 0;
-    let mut entry_count: usize = 0;
+    let mut local_pro_cache_bytes: u64 = 0;
+    let entry_count = entries.len();
+    let mut local = LocalStats::default();
+    let mut child_dirs_for_tree: Vec<String> = Vec::new();
 
-    for entry_res in entries {
+    for entry in &entries {
         if ctx.is_cancelled() {
             return;
         }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        entry_count += 1;
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let attrs = meta.file_attributes();
+        let attrs = entry.attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            ctx.reparse_skipped.fetch_add(1, Ordering::Relaxed);
+            local.reparse_skipped += 1;
             continue;
         }
 
-        // Join onto `dir` rather than `entry.path()` so extended `\\?\` prefixes used for
-        // long-path `read_dir` never leak into rollup keys or reported paths.
-        let path = dir.join(entry.file_name());
-        if meta.is_dir() {
-            ctx.d_dirs.fetch_add(1, Ordering::Relaxed);
-            ctx.total_dirs.fetch_add(1, Ordering::Relaxed);
-            let fname_l = entry.file_name().to_string_lossy().to_lowercase();
+        // Join onto `dir` rather than any extended `\\?\` path so rollup keys stay normalized.
+        let path = dir.join(&entry.file_name);
+        if entry.is_dir() {
+            local.d_dirs += 1;
+            let fname_l = entry.file_name.to_string_lossy().to_lowercase();
             let next_cache = if active_pro_cache.is_some() {
                 active_pro_cache.clone()
-            } else if !is_system_path(&dir_lower) && !in_recycle {
+            } else if !dir_is_sys && !in_recycle {
                 let is_unreal_cache =
                     matches!(fname_l.as_str(), "intermediate" | "deriveddatacache")
-                        && *is_unreal_root.get_or_insert_with(|| has_uproject_sibling(&dir));
+                        && *is_unreal_root.get_or_insert_with(|| {
+                            entries.iter().take(256).any(|sib| {
+                                !sib.is_dir()
+                                    && sib
+                                        .file_name
+                                        .to_string_lossy()
+                                        .to_ascii_lowercase()
+                                        .ends_with(".uproject")
+                            })
+                        });
                 let is_adobe_media_cache =
                     matches!(fname_l.as_str(), "mediacache" | "media cache files")
-                        && (dir_lower.contains("\\adobe\\")
-                            || dir_lower.contains("\\premiere")
-                            || dir_lower.contains("\\after effects"));
+                        && (dir_lower_slash.contains("\\adobe\\")
+                            || dir_lower_slash.contains("\\premiere")
+                            || dir_lower_slash.contains("\\after effects"));
                 if is_unreal_cache || is_adobe_media_cache {
                     Some(path.to_string_lossy().to_string())
                 } else {
@@ -182,135 +389,122 @@ pub(super) fn walk_dir(
             };
 
             if depth < 5 && !in_recycle {
-                ctx.folder_children
-                    .entry(dir_str.clone())
-                    .or_insert_with(|| Mutex::new(HashSet::new()))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(path.to_string_lossy().to_string());
+                child_dirs_for_tree.push(path.to_string_lossy().to_string());
             }
             subdirs.push((path, next_cache));
-        } else if meta.is_file() {
+        } else {
             if (attrs & CLOUD_FLAGS) != 0 {
-                ctx.cloud_skipped.fetch_add(1, Ordering::Relaxed);
+                local.cloud_skipped += 1;
                 continue;
             }
 
-            // Hardlink deduplication via GetFileInformationByHandle:
-            // Collapse paths sharing (volume_serial, file_index) into one entry so we
-            // never double-count storage bytes or report hardlinks as duplicates.
-            if let Some((vol_serial, file_index, n_links)) = query_hardlink_identity(&path) {
-                if n_links > 1
-                    && ctx
-                        .seen_hardlinks
-                        .insert((vol_serial, file_index), ())
-                        .is_some()
-                {
-                    ctx.hardlinks_deduplicated.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-            }
+            let logical_sz = entry.size;
+            let need_alloc =
+                (attrs & 0x800) != 0 || (attrs & 0x200) != 0 || logical_sz >= 5 * 1024 * 1024;
+            let check_hardlink = hardlink_tree || logical_sz >= HARDLINK_CHECK_MIN_BYTES;
 
-            let logical_sz = meta.len();
-            let alloc_sz =
-                if (attrs & 0x800) != 0 || (attrs & 0x200) != 0 || logical_sz >= 5 * 1024 * 1024 {
+            let alloc_sz = if check_hardlink {
+                if let Some((vol_serial, file_index, n_links, alloc)) =
+                    query_hardlink_and_allocated(&path, need_alloc, logical_sz)
+                {
+                    if n_links > 1
+                        && ctx
+                            .seen_hardlinks
+                            .insert((vol_serial, file_index), ())
+                            .is_some()
+                    {
+                        local.hardlinks_dedup += 1;
+                        continue;
+                    }
+                    alloc
+                } else if need_alloc {
                     allocated_file_size(&path, logical_sz)
                 } else {
                     logical_sz
-                };
+                }
+            } else if need_alloc {
+                allocated_file_size(&path, logical_sz)
+            } else {
+                logical_sz
+            };
 
             // Track Recycle Bin separately so deleted files NEVER pollute active files/duplicates!
             if in_recycle {
-                ctx.recycle_bin_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-                ctx.recycle_bin_files.fetch_add(1, Ordering::Relaxed);
-                ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-                ctx.d_files.fetch_add(1, Ordering::Relaxed);
-                ctx.total_files.fetch_add(1, Ordering::Relaxed);
-                ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+                local.recycle_bytes += alloc_sz;
+                local.recycle_files += 1;
+                local.d_bytes += alloc_sz;
+                local.d_files += 1;
                 continue;
             }
 
-            ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-            ctx.d_files.fetch_add(1, Ordering::Relaxed);
-            ctx.total_files.fetch_add(1, Ordering::Relaxed);
-            ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
+            local.d_bytes += alloc_sz;
+            local.d_files += 1;
             local_bytes += alloc_sz;
             local_files += 1;
 
-            if let Some(ref croot) = active_pro_cache {
-                ctx.pro_caches
-                    .entry(croot.clone())
-                    .and_modify(|v| v.1 += alloc_sz)
-                    .or_insert_with(|| ("Project Cache/Autosave".to_string(), alloc_sz));
+            if active_pro_cache.is_some() {
+                local_pro_cache_bytes += alloc_sz;
             }
 
-            let pstr = path.to_string_lossy().to_string();
-            let plower = pstr.to_lowercase();
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let ext = path
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
+            let fname = entry.file_name.to_string_lossy();
+            let ext = extract_ext_lower(&fname);
             let cat = file_category(&ext);
 
-            ctx.cat_stats
-                .entry(cat)
-                .and_modify(|v| {
-                    v.0 += 1;
-                    v.1 += alloc_sz;
-                })
-                .or_insert((1, alloc_sz));
+            let ce = local.cat_stats.entry(cat).or_insert((0, 0));
+            ce.0 += 1;
+            ce.1 += alloc_sz;
 
             if !ext.is_empty() {
-                ctx.ext_stats
-                    .entry(ext.clone())
-                    .and_modify(|v| {
-                        v.0 += 1;
-                        v.1 += alloc_sz;
-                    })
-                    .or_insert((1, alloc_sz));
+                let ee = local.ext_stats.entry(ext.clone()).or_insert((0, 0));
+                ee.0 += 1;
+                ee.1 += alloc_sz;
+            }
+
+            // Build lowercase path using already-lowercased directory prefix + filename.
+            let mut plower = String::with_capacity(dir_lower_slash.len() + fname.len());
+            plower.push_str(&dir_lower_slash);
+            if fname.is_ascii() {
+                for b in fname.bytes() {
+                    plower.push((b as char).to_ascii_lowercase());
+                }
+            } else {
+                plower.push_str(&fname.to_lowercase());
             }
 
             if let Some(sb) = classify_special(&plower, &ext) {
-                ctx.special_stats
-                    .entry(sb)
-                    .and_modify(|v| {
-                        v.0 += 1;
-                        v.1 += alloc_sz;
-                    })
-                    .or_insert((1, alloc_sz));
+                let se = local.special_stats.entry(sb).or_insert((0, 0));
+                se.0 += 1;
+                se.1 += alloc_sz;
             }
 
-            let mtime = sys_time_to_unix(meta.modified());
-            let ctime = sys_time_to_unix(meta.created());
-            let is_sys = is_system_path(&plower);
+            let mtime = entry.mtime_unix;
+            let ctime = entry.ctime_unix;
+
+            // Lazily materialize full path string only when needed by large/pro/dup/forgotten lists.
+            let mut pstr_cache: Option<String> = None;
+            let get_pstr = |cache: &mut Option<String>| -> String {
+                cache
+                    .get_or_insert_with(|| path.to_string_lossy().to_string())
+                    .clone()
+            };
 
             // Top large files (active non-recycle files >= 50 MB), bounded to prevent OOM
             if alloc_sz >= 50 * 1024 * 1024 {
-                if let Ok(mut lf) = ctx.large_files.lock() {
-                    lf.push(FileEntryRec {
-                        path: pstr.clone(),
-                        name: fname.clone(),
-                        size: alloc_sz,
-                        mtime,
-                        ctime,
-                        ext: ext.clone(),
-                        cat,
-                    });
-                    if lf.len() >= MAX_BUFFERED_TOP_ITEMS {
-                        lf.sort_by_key(|a| std::cmp::Reverse(a.size));
-                        lf.truncate(400);
-                    }
-                }
+                local.large_files.push(FileEntryRec {
+                    path: get_pstr(&mut pstr_cache),
+                    name: fname.to_string(),
+                    size: alloc_sz,
+                    mtime,
+                    ctime,
+                    ext: ext.clone(),
+                    cat,
+                });
             }
 
-            if !is_sys {
+            if !dir_is_sys {
                 // Protected Engineering/Creative Source Assets
                 if pro_tool_name(&ext).is_some() {
-                    let parent_dir = path
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
+                    let pstr = get_pstr(&mut pstr_cache);
                     let entry_m = ctx
                         .pro_assets
                         .entry(ext.clone())
@@ -322,7 +516,7 @@ pub(super) fn walk_dir(
                             g.2 = mtime;
                         }
                         if g.3.len() < 100 {
-                            g.3.insert(parent_dir);
+                            g.3.insert(dir_str.clone());
                         }
                         if g.4.len() < 15 {
                             g.4.push(serde_json::json!({
@@ -336,18 +530,17 @@ pub(super) fn walk_dir(
 
                 // Duplicate candidates keyed by logical size (`logical_sz`, not compressed `alloc_sz`)
                 if logical_sz >= 256 * 1024
-                    && !plower.contains("\\node_modules\\")
-                    && !plower.contains("\\.git\\")
-                    && !plower.contains("\\appdata\\local\\temp\\")
+                    && !skip_dup_dir
                     && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
                         || ctx.dup_candidates.contains_key(&logical_sz))
                 {
+                    let pstr = get_pstr(&mut pstr_cache);
                     ctx.dup_candidates
                         .entry(logical_sz)
                         .or_insert_with(|| Mutex::new(Vec::new()))
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push((pstr.clone(), mtime, ctime));
+                        .push((pstr, mtime, ctime));
                 }
 
                 // Age buckets
@@ -371,66 +564,72 @@ pub(super) fn walk_dir(
                 } else {
                     "over_5y"
                 };
-                ctx.age_buckets
-                    .entry(ab)
-                    .and_modify(|v| {
-                        v.0 += 1;
-                        v.1 += alloc_sz;
-                    })
-                    .or_insert((1, alloc_sz));
+                let ae = local.age_buckets.entry(ab).or_insert((0, 0));
+                ae.0 += 1;
+                ae.1 += alloc_sz;
 
                 if age_days >= 180.0 && alloc_sz >= 25 * 1024 * 1024 {
                     let is_prot = pro_tool_name(&ext).is_some();
-                    if let Ok(mut fg) = ctx.forgotten_files.lock() {
-                        fg.push((
-                            alloc_sz,
-                            age_days as u64,
-                            pstr.clone(),
-                            ext.clone(),
-                            mtime,
-                            is_prot,
-                        ));
-                        if fg.len() >= MAX_BUFFERED_TOP_ITEMS {
-                            fg.sort_by_key(|a| std::cmp::Reverse(a.0));
-                            fg.truncate(300);
-                        }
-                    }
+                    local.forgotten_files.push((
+                        alloc_sz,
+                        age_days as u64,
+                        get_pstr(&mut pstr_cache),
+                        ext.clone(),
+                        mtime,
+                        is_prot,
+                    ));
                 }
 
                 // Unnecessary clutter stats
                 if matches!(ext.as_str(), ".crdownload" | ".part" | ".opdownload") {
-                    ctx.incomplete_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.incomplete_stats
-                        .1
-                        .fetch_add(alloc_sz, Ordering::Relaxed);
+                    local.incomplete_stats.0 += 1;
+                    local.incomplete_stats.1 += alloc_sz;
                 } else if matches!(ext.as_str(), ".dmp" | ".mdmp") {
-                    ctx.dump_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.dump_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    local.dump_stats.0 += 1;
+                    local.dump_stats.1 += alloc_sz;
                 } else if ext == ".log" && alloc_sz >= 5 * 1024 * 1024 {
-                    ctx.large_log_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.large_log_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-                } else if plower.contains("\\downloads\\")
+                    local.large_log_stats.0 += 1;
+                    local.large_log_stats.1 += alloc_sz;
+                } else if in_downloads
                     && matches!(ext.as_str(), ".exe" | ".msi" | ".msix")
                     && age_days >= 30.0
                 {
-                    ctx.installer_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.installer_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-                } else if plower.contains("\\downloads\\")
+                    local.installer_stats.0 += 1;
+                    local.installer_stats.1 += alloc_sz;
+                } else if in_downloads
                     && matches!(ext.as_str(), ".zip" | ".rar" | ".7z" | ".iso")
                     && age_days >= 90.0
                     && alloc_sz >= 50 * 1024 * 1024
                 {
-                    ctx.old_arch_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.old_arch_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-                } else if plower.contains("\\appdata\\local\\temp\\") {
-                    ctx.temp_stats.0.fetch_add(1, Ordering::Relaxed);
-                    ctx.temp_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                    local.old_arch_stats.0 += 1;
+                    local.old_arch_stats.1 += alloc_sz;
+                } else if in_temp {
+                    local.temp_stats.0 += 1;
+                    local.temp_stats.1 += alloc_sz;
                 }
             }
         }
     }
 
-    if entry_count == 0 && depth >= 1 && !is_system_path(&dir_lower) && !in_recycle {
+    if !child_dirs_for_tree.is_empty() {
+        let entry_ref = ctx
+            .folder_children
+            .entry(dir_str.clone())
+            .or_insert_with(|| Mutex::new(HashSet::new()));
+        let mut guard = entry_ref.lock().unwrap_or_else(|e| e.into_inner());
+        guard.extend(child_dirs_for_tree);
+    }
+
+    if local_pro_cache_bytes > 0 {
+        if let Some(ref croot) = active_pro_cache {
+            ctx.pro_caches
+                .entry(croot.clone())
+                .and_modify(|v| v.1 += local_pro_cache_bytes)
+                .or_insert_with(|| ("Project Cache/Autosave".to_string(), local_pro_cache_bytes));
+        }
+    }
+
+    if entry_count == 0 && depth >= 1 && !dir_is_sys && !in_recycle {
         ctx.empty_dirs_count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -441,14 +640,9 @@ pub(super) fn walk_dir(
         loop {
             if d <= 5 {
                 let key = cur.to_string_lossy().to_string();
-                ctx.folder_bytes
-                    .entry(key.clone())
-                    .and_modify(|v| *v += local_bytes)
-                    .or_insert(local_bytes);
-                ctx.folder_files
-                    .entry(key)
-                    .and_modify(|v| *v += local_files)
-                    .or_insert(local_files);
+                let fe = local.folder_totals.entry(key).or_insert((0, 0));
+                fe.0 += local_bytes;
+                fe.1 += local_files;
             }
             match cur.parent() {
                 Some(p) if p != cur => {
@@ -460,12 +654,14 @@ pub(super) fn walk_dir(
         }
     }
 
+    local.flush_into(ctx);
+
     if ctx.is_cancelled() {
         return;
     }
 
-    // Recurse in parallel at shallow depths for peak NVMe throughput
-    if depth < 3 {
+    // Recurse in parallel at shallow-to-medium depths when multiple subdirs exist for peak NVMe throughput
+    if depth < PARALLEL_WALK_MAX_DEPTH && subdirs.len() > 1 {
         subdirs.into_par_iter().for_each(|(sd, nc)| {
             if !ctx.is_cancelled() {
                 walk_dir(sd, depth + 1, nc, ctx);
@@ -483,144 +679,121 @@ pub(super) fn walk_dir(
 
 pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
     let root_norm = vol_idx.drive_root.trim_end_matches('\\');
-    vol_idx.entries.par_values().for_each(|entry| {
-        if ctx.is_cancelled() {
-            return;
-        }
-        if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            ctx.reparse_skipped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let path = Path::new(&entry.path);
-        let plower = entry.path.to_lowercase();
-        let in_recycle = entry.in_recycle_bin || is_recycle_bin(&plower);
-
-        // Compute depth relative to drive root
-        let rel = entry
-            .path
-            .strip_prefix(root_norm)
-            .unwrap_or(&entry.path)
-            .trim_start_matches('\\');
-        let depth = if rel.is_empty() {
-            0
-        } else {
-            rel.split('\\').count()
-        };
-
-        if entry.is_dir {
-            ctx.d_dirs.fetch_add(1, Ordering::Relaxed);
-            ctx.total_dirs.fetch_add(1, Ordering::Relaxed);
-            if depth > 0 && depth <= 5 && !in_recycle {
-                if let Some(parent) = path.parent() {
-                    let parent_str = parent.to_string_lossy().to_string();
-                    ctx.folder_children
-                        .entry(parent_str)
-                        .or_insert_with(|| Mutex::new(HashSet::new()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(entry.path.clone());
-                }
+    vol_idx
+        .entries
+        .par_values()
+        .fold(LocalStats::default, |mut local, entry| {
+            if ctx.is_cancelled() {
+                return local;
             }
-            return;
-        }
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                local.reparse_skipped += 1;
+                return local;
+            }
+            let path = Path::new(&entry.path);
+            let plower = entry.path.to_lowercase();
+            let in_recycle = entry.in_recycle_bin || is_recycle_bin(&plower);
 
-        if should_skip_cloud_placeholder(entry.attributes) {
-            ctx.cloud_skipped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+            // Compute depth relative to drive root
+            let rel = entry
+                .path
+                .strip_prefix(root_norm)
+                .unwrap_or(&entry.path)
+                .trim_start_matches('\\');
+            let depth = if rel.is_empty() {
+                0
+            } else {
+                rel.split('\\').count()
+            };
 
-        // Hardlink deduplication: NTFS FRN uniquely identifies the underlying file record.
-        if ctx
-            .seen_hardlinks
-            .insert((vol_idx.volume_serial, entry.frn), ())
-            .is_some()
-        {
-            ctx.hardlinks_deduplicated.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        let alloc_sz = entry.allocated_size;
-        if in_recycle {
-            ctx.recycle_bin_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-            ctx.recycle_bin_files.fetch_add(1, Ordering::Relaxed);
-            ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-            ctx.d_files.fetch_add(1, Ordering::Relaxed);
-            ctx.total_files.fetch_add(1, Ordering::Relaxed);
-            ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-            return;
-        }
-
-        ctx.d_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-        ctx.d_files.fetch_add(1, Ordering::Relaxed);
-        ctx.total_files.fetch_add(1, Ordering::Relaxed);
-        ctx.total_alloc_bytes.fetch_add(alloc_sz, Ordering::Relaxed);
-
-        // Roll up folder sizes to ancestors up to depth 5
-        if let Some(mut cur) = path.parent() {
-            let mut d = depth.saturating_sub(1);
-            loop {
-                if d <= 5 {
-                    let key = cur.to_string_lossy().to_string();
-                    ctx.folder_bytes
-                        .entry(key.clone())
-                        .and_modify(|v| *v += alloc_sz)
-                        .or_insert(alloc_sz);
-                    ctx.folder_files
-                        .entry(key)
-                        .and_modify(|v| *v += 1)
-                        .or_insert(1);
-                }
-                match cur.parent() {
-                    Some(p) if p != cur => {
-                        cur = p;
-                        d = d.saturating_sub(1);
+            if entry.is_dir {
+                local.d_dirs += 1;
+                if depth > 0 && depth <= 5 && !in_recycle {
+                    if let Some(parent) = path.parent() {
+                        let parent_str = parent.to_string_lossy().to_string();
+                        ctx.folder_children
+                            .entry(parent_str)
+                            .or_insert_with(|| Mutex::new(HashSet::new()))
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(entry.path.clone());
                     }
-                    _ => break,
+                }
+                return local;
+            }
+
+            if should_skip_cloud_placeholder(entry.attributes) {
+                local.cloud_skipped += 1;
+                return local;
+            }
+
+            // Hardlink deduplication: NTFS FRN uniquely identifies the underlying file record.
+            if ctx
+                .seen_hardlinks
+                .insert((vol_idx.volume_serial, entry.frn), ())
+                .is_some()
+            {
+                local.hardlinks_dedup += 1;
+                return local;
+            }
+
+            let alloc_sz = entry.allocated_size;
+            if in_recycle {
+                local.recycle_bytes += alloc_sz;
+                local.recycle_files += 1;
+                local.d_bytes += alloc_sz;
+                local.d_files += 1;
+                return local;
+            }
+
+            local.d_bytes += alloc_sz;
+            local.d_files += 1;
+
+            // Roll up folder sizes to ancestors up to depth 5 (in thread-local map, zero DashMap contention!)
+            if let Some(mut cur) = path.parent() {
+                let mut d = depth.saturating_sub(1);
+                loop {
+                    if d <= 5 {
+                        let key = cur.to_string_lossy().to_string();
+                        let fe = local.folder_totals.entry(key).or_insert((0, 0));
+                        fe.0 += alloc_sz;
+                        fe.1 += 1;
+                    }
+                    match cur.parent() {
+                        Some(p) if p != cur => {
+                            cur = p;
+                            d = d.saturating_sub(1);
+                        }
+                        _ => break,
+                    }
                 }
             }
-        }
 
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-            .unwrap_or_default();
-        let cat = file_category(&ext);
+            let ext = extract_ext_lower(&entry.name);
+            let cat = file_category(&ext);
 
-        ctx.cat_stats
-            .entry(cat)
-            .and_modify(|v| {
-                v.0 += 1;
-                v.1 += alloc_sz;
-            })
-            .or_insert((1, alloc_sz));
+            let ce = local.cat_stats.entry(cat).or_insert((0, 0));
+            ce.0 += 1;
+            ce.1 += alloc_sz;
 
-        if !ext.is_empty() {
-            ctx.ext_stats
-                .entry(ext.clone())
-                .and_modify(|v| {
-                    v.0 += 1;
-                    v.1 += alloc_sz;
-                })
-                .or_insert((1, alloc_sz));
-        }
+            if !ext.is_empty() {
+                let ee = local.ext_stats.entry(ext.clone()).or_insert((0, 0));
+                ee.0 += 1;
+                ee.1 += alloc_sz;
+            }
 
-        if let Some(sb) = classify_special(&plower, &ext) {
-            ctx.special_stats
-                .entry(sb)
-                .and_modify(|v| {
-                    v.0 += 1;
-                    v.1 += alloc_sz;
-                })
-                .or_insert((1, alloc_sz));
-        }
+            if let Some(sb) = classify_special(&plower, &ext) {
+                let se = local.special_stats.entry(sb).or_insert((0, 0));
+                se.0 += 1;
+                se.1 += alloc_sz;
+            }
 
-        let mtime = entry.mtime;
-        let ctime = entry.ctime;
-        let is_sys = is_system_path(&plower);
+            let mtime = entry.mtime;
+            let ctime = entry.ctime;
+            let is_sys = is_system_path(&plower);
 
-        if alloc_sz >= 50 * 1024 * 1024 {
-            if let Ok(mut lf) = ctx.large_files.lock() {
-                lf.push(FileEntryRec {
+            if alloc_sz >= 50 * 1024 * 1024 {
+                local.large_files.push(FileEntryRec {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
                     size: alloc_sz,
@@ -629,89 +802,83 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                     ext: ext.clone(),
                     cat,
                 });
-                if lf.len() >= MAX_BUFFERED_TOP_ITEMS {
-                    lf.sort_by_key(|a| std::cmp::Reverse(a.size));
-                    lf.truncate(400);
+                if local.large_files.len() >= MAX_BUFFERED_TOP_ITEMS {
+                    local.large_files.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    local.large_files.truncate(400);
                 }
             }
-        }
 
-        if !is_sys {
-            if pro_tool_name(&ext).is_some() {
-                let parent_dir = path
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let entry_m = ctx
-                    .pro_assets
-                    .entry(ext.clone())
-                    .or_insert_with(|| Mutex::new((0, 0, 0, HashSet::new(), Vec::new())));
-                if let Ok(mut g) = entry_m.lock() {
-                    g.0 += 1;
-                    g.1 += alloc_sz;
-                    if mtime > g.2 {
-                        g.2 = mtime;
-                    }
-                    if g.3.len() < 100 {
-                        g.3.insert(parent_dir);
-                    }
-                    if g.4.len() < 15 {
-                        g.4.push(serde_json::json!({
-                            "path": entry.path,
-                            "size_mb": fmt_mb(alloc_sz),
-                            "mtime": mtime,
-                        }));
-                    }
+            if !is_sys {
+                if pro_tool_name(&ext).is_some() {
+                    let parent_dir = path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let entry_m = ctx
+                        .pro_assets
+                        .entry(ext.clone())
+                        .or_insert_with(|| Mutex::new((0, 0, 0, HashSet::new(), Vec::new())));
+                    if let Ok(mut g) = entry_m.lock() {
+                        g.0 += 1;
+                        g.1 += alloc_sz;
+                        if mtime > g.2 {
+                            g.2 = mtime;
+                        }
+                        if g.3.len() < 100 {
+                            g.3.insert(parent_dir);
+                        }
+                        if g.4.len() < 15 {
+                            g.4.push(serde_json::json!({
+                                "path": entry.path,
+                                "size_mb": fmt_mb(alloc_sz),
+                                "mtime": mtime,
+                            }));
+                        }
+                    };
+                }
+
+                if alloc_sz >= 256 * 1024
+                    && !plower.contains("\\node_modules\\")
+                    && !plower.contains("\\.git\\")
+                    && !plower.contains("\\appdata\\local\\temp\\")
+                    && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
+                        || ctx.dup_candidates.contains_key(&alloc_sz))
+                {
+                    ctx.dup_candidates
+                        .entry(alloc_sz)
+                        .or_insert_with(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((entry.path.clone(), mtime, ctime));
+                }
+
+                let age_days = if ctx.now_unix > mtime {
+                    ((ctx.now_unix - mtime) as f64) / DAY_SECS
+                } else {
+                    0.0
                 };
-            }
+                let ab = if age_days < 30.0 {
+                    "active_under_30d"
+                } else if age_days < 90.0 {
+                    "30d_to_90d"
+                } else if age_days < 180.0 {
+                    "90d_to_180d"
+                } else if age_days < 365.0 {
+                    "180d_to_1y"
+                } else if age_days < 730.0 {
+                    "1y_to_2y"
+                } else if age_days < 1825.0 {
+                    "2y_to_5y"
+                } else {
+                    "over_5y"
+                };
+                let ae = local.age_buckets.entry(ab).or_insert((0, 0));
+                ae.0 += 1;
+                ae.1 += alloc_sz;
 
-            if alloc_sz >= 256 * 1024
-                && !plower.contains("\\node_modules\\")
-                && !plower.contains("\\.git\\")
-                && !plower.contains("\\appdata\\local\\temp\\")
-                && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
-                    || ctx.dup_candidates.contains_key(&alloc_sz))
-            {
-                ctx.dup_candidates
-                    .entry(alloc_sz)
-                    .or_insert_with(|| Mutex::new(Vec::new()))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((entry.path.clone(), mtime, ctime));
-            }
-
-            let age_days = if ctx.now_unix > mtime {
-                ((ctx.now_unix - mtime) as f64) / DAY_SECS
-            } else {
-                0.0
-            };
-            let ab = if age_days < 30.0 {
-                "active_under_30d"
-            } else if age_days < 90.0 {
-                "30d_to_90d"
-            } else if age_days < 180.0 {
-                "90d_to_180d"
-            } else if age_days < 365.0 {
-                "180d_to_1y"
-            } else if age_days < 730.0 {
-                "1y_to_2y"
-            } else if age_days < 1825.0 {
-                "2y_to_5y"
-            } else {
-                "over_5y"
-            };
-            ctx.age_buckets
-                .entry(ab)
-                .and_modify(|v| {
-                    v.0 += 1;
-                    v.1 += alloc_sz;
-                })
-                .or_insert((1, alloc_sz));
-
-            if age_days >= 180.0 && alloc_sz >= 25 * 1024 * 1024 {
-                let is_prot = pro_tool_name(&ext).is_some();
-                if let Ok(mut fg) = ctx.forgotten_files.lock() {
-                    fg.push((
+                if age_days >= 180.0 && alloc_sz >= 25 * 1024 * 1024 {
+                    let is_prot = pro_tool_name(&ext).is_some();
+                    local.forgotten_files.push((
                         alloc_sz,
                         age_days as u64,
                         entry.path.clone(),
@@ -719,43 +886,44 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                         mtime,
                         is_prot,
                     ));
-                    if fg.len() >= MAX_BUFFERED_TOP_ITEMS {
-                        fg.sort_by_key(|a| std::cmp::Reverse(a.0));
-                        fg.truncate(300);
+                    if local.forgotten_files.len() >= MAX_BUFFERED_TOP_ITEMS {
+                        local
+                            .forgotten_files
+                            .sort_by_key(|a| std::cmp::Reverse(a.0));
+                        local.forgotten_files.truncate(300);
                     }
                 }
-            }
 
-            if matches!(ext.as_str(), ".crdownload" | ".part" | ".opdownload") {
-                ctx.incomplete_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.incomplete_stats
-                    .1
-                    .fetch_add(alloc_sz, Ordering::Relaxed);
-            } else if matches!(ext.as_str(), ".dmp" | ".mdmp") {
-                ctx.dump_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.dump_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-            } else if ext == ".log" && alloc_sz >= 5 * 1024 * 1024 {
-                ctx.large_log_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.large_log_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-            } else if plower.contains("\\downloads\\")
-                && matches!(ext.as_str(), ".exe" | ".msi" | ".msix")
-                && age_days >= 30.0
-            {
-                ctx.installer_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.installer_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-            } else if plower.contains("\\downloads\\")
-                && matches!(ext.as_str(), ".zip" | ".rar" | ".7z" | ".iso")
-                && age_days >= 90.0
-                && alloc_sz >= 50 * 1024 * 1024
-            {
-                ctx.old_arch_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.old_arch_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
-            } else if plower.contains("\\appdata\\local\\temp\\") {
-                ctx.temp_stats.0.fetch_add(1, Ordering::Relaxed);
-                ctx.temp_stats.1.fetch_add(alloc_sz, Ordering::Relaxed);
+                if matches!(ext.as_str(), ".crdownload" | ".part" | ".opdownload") {
+                    local.incomplete_stats.0 += 1;
+                    local.incomplete_stats.1 += alloc_sz;
+                } else if matches!(ext.as_str(), ".dmp" | ".mdmp") {
+                    local.dump_stats.0 += 1;
+                    local.dump_stats.1 += alloc_sz;
+                } else if ext == ".log" && alloc_sz >= 5 * 1024 * 1024 {
+                    local.large_log_stats.0 += 1;
+                    local.large_log_stats.1 += alloc_sz;
+                } else if plower.contains("\\downloads\\")
+                    && matches!(ext.as_str(), ".exe" | ".msi" | ".msix")
+                    && age_days >= 30.0
+                {
+                    local.installer_stats.0 += 1;
+                    local.installer_stats.1 += alloc_sz;
+                } else if plower.contains("\\downloads\\")
+                    && matches!(ext.as_str(), ".zip" | ".rar" | ".7z" | ".iso")
+                    && age_days >= 90.0
+                    && alloc_sz >= 50 * 1024 * 1024
+                {
+                    local.old_arch_stats.0 += 1;
+                    local.old_arch_stats.1 += alloc_sz;
+                } else if plower.contains("\\appdata\\local\\temp\\") {
+                    local.temp_stats.0 += 1;
+                    local.temp_stats.1 += alloc_sz;
+                }
             }
-        }
-    });
+            local
+        })
+        .for_each(|local| local.flush_into(ctx));
 }
 
 /// Attempts an elevated local-NTFS MFT + USN incremental scan for `drive_root`.

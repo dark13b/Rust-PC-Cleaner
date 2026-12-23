@@ -41,6 +41,7 @@ export function SectionPromptBar({
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [execResult, setExecResult] = useState<any>(null);
   const [explainTarget, setExplainTarget] = useState<WhyProtectedTarget | null>(null);
+  const [emptyCue, setEmptyCue] = useState<string | null>(null);
 
   const pending = useRef<AbortController | null>(null);
   const submitting = useRef(false);
@@ -49,6 +50,7 @@ export function SectionPromptBar({
     pending.current?.abort();
     setPlanning(false);
     setPrompt(value);
+    setEmptyCue(null);
     setPlan(null);
     setSelectedIds({});
     setExecResult(null);
@@ -71,8 +73,13 @@ export function SectionPromptBar({
 
   const runPlan = async (customPrompt?: string) => {
     if (submitting.current) return;
-    const q = (customPrompt ?? prompt).trim() || (presets[0] || 'Inspect section live');
+    const rawInput = (customPrompt ?? prompt).trim();
+    const fallbackPrompt = presets[0] || 'Inspect section live';
+    const q = rawInput || fallbackPrompt;
     editPrompt(q);
+    if (customPrompt === undefined && !rawInput) {
+      setEmptyCue(fallbackPrompt);
+    }
     const controller = new AbortController();
     pending.current = controller;
     const started = Date.now();
@@ -177,11 +184,11 @@ export function SectionPromptBar({
   return (
     <section
       aria-label={t('prompt.title')}
-      className="prompt-bar bento-card mb-5 p-4"
+      className="prompt-bar border-b border-[#E6E4DF] pb-4 mb-5"
     >
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex flex-1 basis-64 min-w-0 items-center gap-3">
-          <div className="shrink-0 h-8 w-8 rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-white flex items-center justify-center shadow-xs">
+          <div className="shrink-0 h-8 w-8 rounded-xl bg-blue-600 text-white flex items-center justify-center">
             <Filter className="h-4 w-4" aria-hidden="true" />
           </div>
           <div className="leading-tight">
@@ -199,13 +206,13 @@ export function SectionPromptBar({
             onChange={(e) => editPrompt(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !planning && runPlan()}
             placeholder={t('prompt.placeholder')}
-            className="flex-1 basis-44 min-w-0 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-800 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            className="flex-1 basis-44 min-w-0 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-800 focus:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-600"
           />
           <button
             type="button"
             disabled={planning || executing}
             onClick={() => runPlan()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shrink-0 shadow-xs"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer shrink-0"
           >
             {planning ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -216,6 +223,12 @@ export function SectionPromptBar({
           </button>
         </div>
       </div>
+
+      {emptyCue && (
+        <p role="status" aria-live="polite" className="mt-2 text-xs text-blue-700">
+          {t('prompt.quickPrompts')} <strong className="font-semibold">{emptyCue}</strong>
+        </p>
+      )}
 
       {/* Quick Section-Specific Filter Chips */}
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
@@ -236,14 +249,14 @@ export function SectionPromptBar({
       {/* Live Dry-Run Plan Preview & Safe Execution Panel */}
       {plan && (
         <div className="state-in mt-3">
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+            <div className="border-t border-[#E6E4DF] pt-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <Terminal className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
                   <span role={plan.error ? "alert" : "status"} className={plan.error ? "font-semibold text-rose-700" : "font-semibold text-slate-900"}>{plan.summary || plan.error}</span>
-                  {plan.elapsed_ms !== undefined && <Badge tone="violet">Rust {plan.elapsed_ms}ms</Badge>}
+                  {plan.elapsed_ms !== undefined && <Badge tone="blue">Rust {plan.elapsed_ms}ms</Badge>}
                   {/* WS12 #3: Always echo user exclusions count in every plan */}
-                  {!plan.error && <Badge tone={(plan.excluded_by_rules_count ?? 0) > 0 ? 'violet' : 'neutral'}>
+                  {!plan.error && <Badge tone={(plan.excluded_by_rules_count ?? 0) > 0 ? 'blue' : 'neutral'}>
                     {t('prompt.excludedByRules', { count: plan.excluded_by_rules_count ?? 0 })}
                   </Badge>}
                   {plan.already_deleted_skipped > 0 && (
@@ -375,7 +388,7 @@ export function SectionPromptBar({
                         key={it.id}
                         className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition-colors ${
                           blocked
-                            ? 'border-violet-200 bg-violet-50/50'
+                            ? 'border-slate-300 bg-slate-50/80'
                             : isInfo
                             ? 'border-slate-100 bg-slate-50/60'
                             : checked
@@ -395,14 +408,14 @@ export function SectionPromptBar({
                               className="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer shrink-0"
                             />
                           )}
-                          {blocked && <ShieldCheck className="mt-0.5 h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />}
+                          {blocked && <ShieldCheck className="mt-0.5 h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />}
                           <label htmlFor={!isInfo && !blocked ? cbId : undefined} className={`min-w-0 flex-1 ${!isInfo && !blocked ? 'cursor-pointer' : ''}`}>
                             {it.kind === 'git_branch_delete' && <strong className="text-rose-700">{t('prompt.deleteBranch')}</strong>}
                             {it.kind === 'git_worktree_remove' && <strong className="text-rose-700">{t('prompt.removeTree')}</strong>}
                             <div className="font-semibold text-slate-900 break-all">{it.label}</div>
                             <div className="font-mono text-xs text-slate-600 break-all" dir="ltr">{it.target}</div>
                             {blocked ? (
-                              <div className="text-[11px] font-medium text-violet-800 mt-0.5 flex flex-wrap items-center gap-1.5">
+                              <div className="text-[11px] font-medium text-slate-700 mt-0.5 flex flex-wrap items-center gap-1.5">
                                 <span>
                                   <strong>{t('prompt.blockReasonLabel')}</strong> {it.blocked_reason || t(!it.exists_live ? 'modal.notFound' : 'prompt.unsupported')}
                                 </span>
@@ -418,7 +431,7 @@ export function SectionPromptBar({
                                     })
                                   }
                                   aria-label={t('whyProtected.buttonAria', { path: it.target })}
-                                  className="rounded-md border border-violet-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                  className="inline-flex items-center min-h-6 rounded-md border border-blue-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-50 cursor-pointer"
                                 >
                                   {t('whyProtected.button')}
                                 </button>}
@@ -431,11 +444,11 @@ export function SectionPromptBar({
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
                           <RiskBadge risk={it.risk} />
                           {it.size_mb > 0 && (
-                            <Badge tone={blocked ? 'violet' : 'blue'}>
+                            <Badge tone={blocked ? 'neutral' : 'blue'}>
                               {fmtMbOrGb(it.size_mb)}
                             </Badge>
                           )}
-                          {blocked && <Badge tone="violet">{t('common.protected')}</Badge>}
+                          {blocked && <Badge tone="neutral">{t('common.protected')}</Badge>}
                         </div>
                       </div>
                     );

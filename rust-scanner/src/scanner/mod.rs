@@ -42,6 +42,7 @@ use walk::{
 use crate::paths::atomic_write_json;
 use chrono::Utc;
 use dashmap::DashMap;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -240,10 +241,15 @@ pub fn run_storage_scan_with_summary_and_cancel(
     let old_arch_stats = (AtomicU64::new(0), AtomicU64::new(0));
     let empty_dirs_count = AtomicU64::new(0);
 
-    let mut drive_summaries = Vec::new();
-
-    for (root, d_total, d_used, d_free) in &drives {
-        check_cancelled()?;
+    let scan_one_drive = |root: &String,
+                          d_total: &u64,
+                          d_used: &u64,
+                          d_free: &u64,
+                          emit_log: &dyn Fn(String)|
+     -> Result<serde_json::Value, String> {
+        if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Scan cancelled by user".to_string());
+        }
         let d_files = AtomicU64::new(0);
         let d_dirs = AtomicU64::new(0);
         let d_bytes = AtomicU64::new(0);
@@ -288,23 +294,27 @@ pub fn run_storage_scan_with_summary_and_cancel(
             cancel: cancel.as_deref(),
         };
 
-        let used_backend: &'static str = match try_scan_drive_mft_or_usn(root, data_dir, &on_log) {
-            Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
-                cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
-                reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
-                ingest_volume_index(&vol_idx, &ctx);
-                backend_label
-            }
-            Err(reason) => {
-                on_log(format!(
-                    "[RUST] {} using rayon walker fallback ({})",
-                    root, reason
-                ));
-                walk_dir(PathBuf::from(root), 0, None, &ctx);
-                "rayon_walk"
-            }
-        };
-        check_cancelled()?;
+        let log_bridge = |msg: String| emit_log(msg);
+        let used_backend: &'static str =
+            match try_scan_drive_mft_or_usn(root, data_dir, &log_bridge) {
+                Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
+                    cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
+                    reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
+                    ingest_volume_index(&vol_idx, &ctx);
+                    backend_label
+                }
+                Err(reason) => {
+                    emit_log(format!(
+                        "[RUST] {} using rayon walker fallback ({})",
+                        root, reason
+                    ));
+                    walk_dir(PathBuf::from(root), 0, None, &ctx);
+                    "rayon_walk"
+                }
+            };
+        if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Scan cancelled by user".to_string());
+        }
 
         let df = d_files.load(Ordering::Relaxed);
         let db = d_bytes.load(Ordering::Relaxed);
@@ -314,7 +324,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
         } else {
             0.0
         };
-        on_log(format!(
+        emit_log(format!(
             "[RUST] Scanned {} [{}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
             root,
             used_backend,
@@ -323,7 +333,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
             di
         ));
 
-        drive_summaries.push(serde_json::json!({
+        Ok(serde_json::json!({
             "drive": root.trim_end_matches('\\'),
             "mountpoint": root,
             "fstype": "NTFS",
@@ -342,8 +352,41 @@ pub fn run_storage_scan_with_summary_and_cancel(
             "inaccessible_dirs_count": di,
             "inaccessible_folders": di,
             "inaccessible_notice": format_inaccessible_notice(di),
-        }));
-    }
+        }))
+    };
+
+    let drive_summaries: Vec<serde_json::Value> = if drives.len() <= 1 {
+        let mut summaries = Vec::with_capacity(drives.len());
+        for (root, d_total, d_used, d_free) in &drives {
+            summaries.push(scan_one_drive(root, d_total, d_used, d_free, &on_log)?);
+        }
+        summaries
+    } else {
+        // Scan multiple fixed drives concurrently while preserving deterministic drive order.
+        let results: Vec<Result<(serde_json::Value, Vec<String>), String>> = drives
+            .par_iter()
+            .map(|(root, d_total, d_used, d_free)| {
+                let logs = Mutex::new(Vec::new());
+                let emit = |msg: String| {
+                    if let Ok(mut g) = logs.lock() {
+                        g.push(msg);
+                    }
+                };
+                let summary = scan_one_drive(root, d_total, d_used, d_free, &emit)?;
+                let collected = logs.into_inner().unwrap_or_else(|e| e.into_inner());
+                Ok((summary, collected))
+            })
+            .collect();
+        let mut summaries = Vec::with_capacity(drives.len());
+        for res in results {
+            let (summary, logs) = res?;
+            for line in logs {
+                on_log(line);
+            }
+            summaries.push(summary);
+        }
+        summaries
+    };
 
     // Add Recycle Bin explicitly to special buckets
     let rb_f = recycle_bin_files.load(Ordering::Relaxed);
@@ -487,7 +530,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
 
     let storage_out = serde_json::json!({
         "generated_at": now_iso,
-        "scanner_engine": "ATLAS Rust Scanner v1.2 (MFT+USN + rayon fallback + BLAKE3 + Windows Allocated Size)",
+        "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
         "scan_duration_seconds": elapsed,
         "summary": {
             "drives_scanned": drives.len(),

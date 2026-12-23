@@ -1,4 +1,5 @@
 mod app;
+mod arabic;
 mod backend;
 mod i18n;
 mod locales;
@@ -14,9 +15,9 @@ use gpui::{
     WindowOptions,
 };
 use nav::{
-    DismissModal, NavAppsStartup, NavCleaners, NavDuplicates, NavFiles, NavForgotten, NavHistory,
-    NavOverview, NavSettings, NavStorage, QuitApp, ReloadData, ToggleCommandPalette,
-    ToggleDarkMode, ToggleHighContrast, TreemapUp,
+    ActivateFocused, DismissModal, FocusNext, FocusPrev, NavAppsStartup, NavCleaners,
+    NavDuplicates, NavFiles, NavForgotten, NavHistory, NavOverview, NavSettings, NavStorage,
+    QuitApp, ReloadData, ToggleCommandPalette, ToggleDarkMode, ToggleHighContrast, TreemapUp,
 };
 use std::env;
 
@@ -86,6 +87,10 @@ fn main() {
             KeyBinding::new("ctrl-h", ToggleHighContrast, None),
             KeyBinding::new("ctrl-r", ReloadData, None),
             KeyBinding::new("alt-left", TreemapUp, None),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+            KeyBinding::new("enter", ActivateFocused, Some("AtlasChromeFocus")),
+            KeyBinding::new("space", ActivateFocused, Some("AtlasChromeFocus")),
             KeyBinding::new("escape", DismissModal, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ]);

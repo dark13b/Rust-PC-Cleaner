@@ -25,6 +25,9 @@ import { HistoryAndUndoPage } from './pages/HistoryAndUndo';
 import { CleanersAndOrganizerPage } from './pages/CleanersAndOrganizer';
 import { SectionPromptBar } from './components/SectionPromptBar';
 import { InspectorDrawer, RecycleConfirmModal } from './components/InteractiveModals';
+import { ToastBanner } from './components/ToastBanner';
+import { PrecisionFilterBar, EMPTY_PRECISION_FILTER } from './components/PrecisionFilterBar';
+import { DonutChart, HorizontalBarChart, VerticalBarChart, SquarifiedTreemap } from './components/Charts';
 
 // Polyfill ResizeObserver for Recharts ResponsiveContainer in jsdom
 class MockResizeObserver {
@@ -175,11 +178,7 @@ const commonProps = {
 };
 
 async function assertNoSeriousOrCriticalViolations(container: HTMLElement) {
-  const results = await axe.run(container, {
-    rules: {
-      'color-contrast': { enabled: false },
-    },
-  });
+  const results = await axe.run(container);
   const bad = results.violations.filter(
     (v) => v.impact === 'serious' || v.impact === 'critical'
   );
@@ -248,9 +247,17 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
 
     const tableButtons = getAllByRole('button', { name: /Table view/i });
     tableButtons.forEach((btn) => fireEvent.click(btn));
-    expect(container.querySelectorAll('table').length).toBeGreaterThanOrEqual(2);
-
+    expect(container.querySelectorAll('table').length).toBeGreaterThanOrEqual(1);
     await assertNoSeriousOrCriticalViolations(container);
+
+    const largestTab = getAllByRole('tab', { name: /Largest|Categories/i })[0];
+    if (largestTab) {
+      fireEvent.click(largestTab);
+      const tabTableButtons = getAllByRole('button', { name: /Table view/i });
+      tabTableButtons.forEach((btn) => fireEvent.click(btn));
+      expect(container.querySelectorAll('table').length).toBeGreaterThanOrEqual(1);
+      await assertNoSeriousOrCriticalViolations(container);
+    }
   });
 
   it.each([
@@ -352,5 +359,159 @@ describe('ATLAS Dashboard Accessibility (#37 — full axe-core & focus trap)', (
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(queryByRole('dialog')).toBeNull();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('index.css enforces WCAG AAA dark/HC color overrides, flat #1D4ED8 clean-summary, and reduced-motion-safe :active feedback', async () => {
+    const fsMod = (await import(/* @vite-ignore */ ['node', 'fs'].join(':'))) as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const pathMod = (await import(/* @vite-ignore */ ['node', 'path'].join(':'))) as {
+      resolve: (...parts: string[]) => string;
+    };
+    const cwd = (globalThis as { process?: { cwd?: () => string } }).process?.cwd?.() ?? '.';
+    const css = fsMod.readFileSync(pathMod.resolve(cwd, 'src', 'index.css'), 'utf8');
+
+    // Dark mode 600-series contrast overrides
+    expect(css).toContain('html.dark:not(.high-contrast) .text-blue-600');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-rose-600');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-amber-600');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-violet-600');
+    expect(css).toContain('html.dark:not(.high-contrast) .text-indigo-600');
+    // High-contrast emerald overrides
+    expect(css).toContain('.high-contrast .text-emerald-600');
+    expect(css).toContain('.high-contrast .text-emerald-900');
+    expect(css).toContain('#86EFAC');
+    // Flat clean-summary surface (no linear-gradient)
+    expect(css).not.toContain('linear-gradient(');
+    expect(css).toMatch(/\.clean-summary\s*\{[^}]*background:\s*#1D4ED8;/);
+    // Reduced-motion-safe pressed feedback
+    expect(css).toContain('button:not(:disabled):active');
+    expect(css).toContain('.clean-item:has(:enabled):active');
+
+    const relLum = (r: number, g: number, b: number) => {
+      const c = [r, g, b].map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+    const contrast = (fg: [number, number, number], bg: [number, number, number]) => {
+      const l1 = relLum(...fg);
+      const l2 = relLum(...bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    // Dark mode overrides on #111827 all exceed 7:1
+    for (const rgb of [
+      [147, 197, 253], // #93C5FD
+      [253, 164, 175], // #FDA4AF
+      [252, 211, 77],  // #FCD34D
+      [196, 181, 253], // #C4B5FD
+      [165, 180, 252], // #A5B4FC
+    ] as [number, number, number][]) {
+      expect(contrast(rgb, [17, 24, 39])).toBeGreaterThanOrEqual(7);
+    }
+    // HC emerald #86EFAC on #0A0A0A and #111827 exceeds 7:1
+    expect(contrast([134, 239, 172], [10, 10, 10])).toBeGreaterThanOrEqual(7);
+    expect(contrast([134, 239, 172], [17, 24, 39])).toBeGreaterThanOrEqual(7);
+    // White on flat #1D4ED8 >= 6.7:1
+    expect(contrast([255, 255, 255], [29, 78, 216])).toBeGreaterThanOrEqual(6.7);
+  });
+
+  it('ToastBanner renders optional inline action button and keeps default calls backwards-compatible', () => {
+    const onAction = vi.fn();
+    const { getByRole, rerender, queryByRole } = render(
+      <I18nProvider>
+        <ToastBanner
+          message="Moved 2 files"
+          variant="success"
+          action={{ label: 'Undo', onClick: onAction }}
+        />
+      </I18nProvider>
+    );
+    const btn = getByRole('button', { name: 'Undo' });
+    fireEvent.click(btn);
+    expect(onAction).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nProvider>
+        <ToastBanner message="Moved 2 files" variant="success" />
+      </I18nProvider>
+    );
+    expect(queryByRole('button', { name: 'Undo' })).toBeNull();
+  });
+
+  it('PrecisionFilterBar renders visible labels and sets aria-invalid on invalid regex pattern', async () => {
+    const { container, getByLabelText } = render(
+      <I18nProvider>
+        <main>
+          <PrecisionFilterBar
+            items={[{ id: '1', path: 'C:\\a.log', sizeBytes: 1024 }]}
+            selectedIds={new Set()}
+            filter={{ ...EMPTY_PRECISION_FILTER, patternMode: 'regex', includePattern: '(a+)+$' }}
+            onChangeFilter={vi.fn()}
+            onSelectMatching={vi.fn()}
+            onDeselectMatching={vi.fn()}
+          />
+        </main>
+      </I18nProvider>
+    );
+    expect(container.querySelectorAll('label').length).toBeGreaterThanOrEqual(8);
+    const patternInput = getByLabelText('Include pattern');
+    expect(patternInput.getAttribute('aria-invalid')).toBe('true');
+    await assertNoSeriousOrCriticalViolations(container);
+  });
+
+  it('Charts expose keyboard focus tooltips, visible treemap focus, logical end-2 positioning, and custom labels', () => {
+    const { container, getByRole, queryByRole } = render(
+      <div>
+        <DonutChart data={[{ name: 'Docs', value: 12 }]} colors={['#2563EB']} />
+        <HorizontalBarChart data={[{ name: 'Temp', gb: 4 }]} labelKey="name" valueKey="gb" unit="GB" />
+        <VerticalBarChart data={[{ name: 'Old', gb: 8 }]} labelKey="name" valueKey="gb" colors={['#2563EB']} unit="GB" />
+        <SquarifiedTreemap
+          data={[{ name: 'Projects', size: 10, node: { name: 'Projects', files: 42, children: [{ name: 'Sub', gb: 2 }] } }]}
+          colors={['#2563EB']}
+          onTileClick={vi.fn()}
+          filesLabel="items"
+          drillDownHint="Press Enter to open"
+        />
+      </div>
+    );
+
+    const tile = getByRole('button', { name: /Projects/i });
+    expect(tile.getAttribute('style') || '').not.toContain('outline: none');
+    fireEvent.focus(tile);
+    const tooltip = getByRole('tooltip');
+    expect(tooltip.textContent).toContain('42 items');
+    expect(tooltip.textContent).toContain('Press Enter to open');
+    fireEvent.blur(tile);
+    expect(queryByRole('tooltip')).toBeNull();
+
+    const barImg = getByRole('img', { name: /Temp:.*4 GB/i });
+    fireEvent.focus(barImg);
+    expect(container.querySelector('.end-2')).toBeTruthy();
+    expect(container.querySelector('.right-2')).toBeNull();
+  });
+
+  it('SectionPromptBar shows live inline status cue when submitted empty', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ plan_id: 'P-EMPTY', summary: 'Checked', items: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
+    const { getByRole, getAllByRole } = render(
+      <I18nProvider>
+        <SectionPromptBar section="cleanup" onExecuted={vi.fn()} onToast={vi.fn()} />
+      </I18nProvider>
+    );
+    fireEvent.click(getByRole('button', { name: /Run Smart Filter/i }));
+    await waitFor(() => {
+      const statuses = getAllByRole('status');
+      expect(statuses.some((el) => /Prepare safe low-risk cache & temp cleanup/i.test(el.textContent || ''))).toBe(true);
+    });
   });
 });

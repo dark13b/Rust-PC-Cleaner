@@ -142,7 +142,7 @@ it('keeps a saved cleaner profile when the shell changes theme and reloads', asy
     const view = render(<App />);
     await screen.findByText('3.00 GB selected');
     change('Cleanup profile name', 'Design caches');
-    fireEvent.click(button(/^Save$/));
+    fireEvent.click(button(/^Save( profile)?$/));
     await screen.findByRole('button', { name: 'Design caches' });
     fireEvent.click(button(/^Dark$/));
     await screen.findByRole('button', { name: 'Warm Light' });
@@ -168,10 +168,10 @@ it('keeps the draft profile and the previous selection when a save is rejected',
   const save = vi.fn().mockResolvedValue(false);
   const fetch = vi.fn().mockResolvedValueOnce(Response.json(report));
   vi.stubGlobal('fetch', fetch);
-  render(<I18nProvider><CleanersPanel simpleMode initialSettings={DEFAULT_ATLAS_SETTINGS} onSaveSettings={save} /></I18nProvider>);
+  render(<I18nProvider><CleanersPanel initialSettings={DEFAULT_ATLAS_SETTINGS} onSaveSettings={save} /></I18nProvider>);
   await screen.findByText('3.00 GB selected');
   change('Cleanup profile name', 'Pending review');
-  await act(async () => { fireEvent.click(button(/^Save$/)); });
+  await act(async () => { fireEvent.click(button(/^Save( profile)?$/)); });
   expect(save).toHaveBeenCalledOnce();
   expect(screen.queryByRole('button', { name: 'Pending review' })).toBeNull();
   expect((screen.getByLabelText('Cleanup profile name') as HTMLInputElement).value).toBe('Pending review');

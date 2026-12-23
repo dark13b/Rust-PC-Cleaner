@@ -24,10 +24,11 @@ pub(crate) fn relative_luminance(c: Rgba) -> f32 {
     0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
 }
 
-/// Picks crisp dark (`#0f172a` / `#1e293b`) labels on bright tiles (e.g. yellow Okabe-Ito/Viridis/Cividis)
-/// and crisp white (`#ffffff` / `#f8fafc`) labels on darker tiles.
+/// Picks crisp dark (`#0f172a` / `#1e293b`) labels on medium-to-bright tiles (amber, sky, rose,
+/// yellow, lime — guaranteeing >= 4.6:1 contrast) and crisp white (`#ffffff` / `#f8fafc`) labels
+/// on darker tiles.
 pub(crate) fn treemap_label_colors(fill: Rgba) -> (Rgba, Rgba) {
-    if relative_luminance(fill) > 0.45 {
+    if relative_luminance(fill) > 0.22 {
         (rgb(0x0f172a), rgb(0x1e293b))
     } else {
         (rgb(0xffffff), rgb(0xf8fafc))
@@ -532,7 +533,11 @@ pub(super) fn render_squarified_treemap(
             if p.high_contrast {
                 p.accent
             } else if is_kbd_focused && !is_hovered {
-                rgb(0x1e293b)
+                if p.is_dark {
+                    rgb(0x93c5fd)
+                } else {
+                    rgb(0x0f172a)
+                }
             } else {
                 rgb(0xffffff)
             }
@@ -572,6 +577,7 @@ pub(super) fn render_squarified_treemap(
         if clickable {
             tile_el = tile_el
                 .cursor_pointer()
+                .active(|s| s.opacity(0.86))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if click_is_dir {
                         this.focus_storage_path(click_path.clone(), cx);
@@ -611,7 +617,7 @@ pub(super) fn render_squarified_treemap(
             };
             tile_el = tile_el.child(
                 div()
-                    .text_size(p.font_px(10.0))
+                    .text_size(p.text_xs_px())
                     .text_color(sub_fg)
                     .child(format!("{size_label}{suffix}")),
             );
@@ -679,7 +685,7 @@ pub(super) fn render_squarified_treemap(
             if tile.files > 0 {
                 tip = tip.child(
                     div()
-                        .text_size(p.font_px(10.0))
+                        .text_size(p.text_xs_px())
                         .text_color(rgb(0xcbd5e1))
                         .child(t_fmt(
                             lang,
@@ -691,7 +697,7 @@ pub(super) fn render_squarified_treemap(
             if !tile.is_other && tile.is_dir {
                 tip = tip.child(
                     div()
-                        .text_size(p.font_px(10.0))
+                        .text_size(p.text_xs_px())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if p.high_contrast {
                             p.accent
@@ -703,7 +709,7 @@ pub(super) fn render_squarified_treemap(
             } else if !tile.is_other && !tile.path.is_empty() {
                 tip = tip.child(
                     div()
-                        .text_size(p.font_px(10.0))
+                        .text_size(p.text_xs_px())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if p.high_contrast {
                             p.accent
@@ -979,6 +985,7 @@ pub(super) fn render_flame_graph(
         if clickable {
             el = el
                 .cursor_pointer()
+                .active(|s| s.opacity(0.86))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if click_is_dir {
                         this.focus_storage_path(click_path.clone(), cx);
@@ -1005,7 +1012,7 @@ pub(super) fn render_flame_graph(
             };
             el = el.child(
                 div()
-                    .text_size(p.font_px(10.0))
+                    .text_size(p.text_xs_px())
                     .text_color(sub_fg)
                     .child(ltr_isolate(format!("{size_label} · {:.1}%", rect.pct))),
             );
@@ -1199,6 +1206,14 @@ mod tests {
         assert_eq!(dark_blue_title, rgb(0xffffff));
         assert_eq!(dark_purple_title, rgb(0xffffff));
         assert_eq!(dark_navy_title, rgb(0xffffff));
+
+        // Amber & sky tiles now pick crisp dark ink (>= 4.6:1) instead of low-contrast white
+        let (amber_title, _) = treemap_label_colors(rgb(0xf59e0b));
+        let (sky_title, _) = treemap_label_colors(rgb(0x56b4e9));
+        assert_eq!(amber_title, rgb(0x0f172a));
+        assert_eq!(sky_title, rgb(0x0f172a));
+        assert!(crate::theme::wcag_contrast_ratio(amber_title, rgb(0xf59e0b)) >= 4.5);
+        assert!(crate::theme::wcag_contrast_ratio(sky_title, rgb(0x56b4e9)) >= 4.5);
     }
 
     #[test]

@@ -77,7 +77,7 @@ export function DonutChart({
     return (
       <div className="relative h-full w-full flex items-center justify-center">
         <svg viewBox="0 0 200 200" className="h-full w-full max-w-[220px]">
-          <circle cx={cx} cy={cy} r={(innerRadius + outerRadius) / 2} fill="none" stroke="#E2E8F0" strokeWidth={outerRadius - innerRadius} />
+          <circle cx={cx} cy={cy} r={(innerRadius + outerRadius) / 2} fill="none" stroke="var(--atlas-border, #E2E8F0)" strokeWidth={outerRadius - innerRadius} />
         </svg>
       </div>
     );
@@ -141,9 +141,14 @@ export function DonutChart({
             d={s.d}
             fill={s.color}
             fillRule="evenodd"
+            role="img"
+            tabIndex={0}
+            aria-label={`${s.name}: ${s.value}`}
             className="transition-opacity duration-150 cursor-pointer hover:opacity-85"
             onMouseEnter={() => setHovered({ name: s.name, value: s.value, x: s.mid.x, y: s.mid.y })}
             onMouseLeave={() => setHovered(null)}
+            onFocus={() => setHovered({ name: s.name, value: s.value, x: s.mid.x, y: s.mid.y })}
+            onBlur={() => setHovered(null)}
           />
         ))}
       </svg>
@@ -173,7 +178,7 @@ export function HorizontalBarChart({
   valueKey,
   bars,
   colors,
-  fill = '#7C3AED',
+  fill = '#2563EB',
   labelWidth = 135,
   unit = '',
   tooltipLabel = '',
@@ -221,41 +226,48 @@ export function HorizontalBarChart({
           const x = padLeft + (tk / domainMax) * plotW;
           return (
             <g key={tk}>
-              <line x1={x} y1={padTop} x2={x} y2={padTop + plotH} stroke="#F1F5F9" strokeWidth={1} />
-              <text x={x} y={padTop + plotH + 14} textAnchor="middle" fill="#64748B" fontSize={11}>
+              <line x1={x} y1={padTop} x2={x} y2={padTop + plotH} stroke="var(--atlas-border, #E2E8F0)" strokeWidth={1} />
+              <text x={x} y={padTop + plotH + 14} textAnchor="middle" fill="var(--atlas-muted, #475569)" fontSize={11}>
                 {formatTick(tk)}
               </text>
             </g>
           );
         })}
 
-        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
-        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
 
         {data.map((row, idx) => {
           const yCenter = padTop + idx * rowStep + rowStep / 2;
           const yBar = yCenter - barH / 2;
           let accX = padLeft;
           const label = String(row[labelKey] ?? '');
+          const ariaSummary = series
+            .map((s) => `${s.name || tooltipLabel || s.dataKey} ${row[s.dataKey]}${unit ? ` ${unit}` : ''}`)
+            .join(', ');
 
           return (
             <g
               key={`${label}-${idx}`}
+              role="img"
+              tabIndex={0}
+              aria-label={`${label}: ${ariaSummary}`}
               onMouseEnter={() => setHoveredIdx(idx)}
               onMouseLeave={() => setHoveredIdx(null)}
+              onFocus={() => setHoveredIdx(idx)}
+              onBlur={() => setHoveredIdx(null)}
               className="cursor-pointer"
             >
-              <rect x={0} y={padTop + idx * rowStep} width={width} height={rowStep} fill={hoveredIdx === idx ? '#F8FAFC' : 'transparent'} />
-              <text x={padLeft - 8} y={yCenter + 4} textAnchor="end" fill="#475569" fontSize={11}>
+              <rect x={0} y={padTop + idx * rowStep} width={width} height={rowStep} fill={hoveredIdx === idx ? 'var(--atlas-surface-alt, #F1F5F9)' : 'transparent'} />
+              <text x={padLeft - 8} y={yCenter + 4} textAnchor="end" fill="var(--atlas-text, #1E293B)" fontSize={11}>
                 {truncateLabel(label, maxLabelChars)}
               </text>
-              {series.map((s, sIdx) => {
+              {series.map((s) => {
                 const val = Math.max(0, Number(row[s.dataKey]) || 0);
                 const w = (val / domainMax) * plotW;
                 const x = accX;
                 accX += w;
                 const barFill = bars ? s.fill : colors ? colors[idx % colors.length] : s.fill;
-                const isLast = sIdx === series.length - 1;
                 return (
                   <rect
                     key={s.dataKey}
@@ -263,8 +275,8 @@ export function HorizontalBarChart({
                     y={yBar}
                     width={Math.max(0, w)}
                     height={barH}
-                    rx={isLast ? 5 : 0}
-                    ry={isLast ? 5 : 0}
+                    rx={0}
+                    ry={0}
                     fill={barFill}
                   />
                 );
@@ -286,7 +298,7 @@ export function HorizontalBarChart({
       )}
 
       {hoveredIdx !== null && data[hoveredIdx] && (
-        <div className="pointer-events-none absolute top-1 right-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
+        <div className="pointer-events-none absolute top-1 end-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
           <div className="font-semibold text-slate-800">{String(data[hoveredIdx][labelKey] ?? '')}</div>
           {series.map((s) => (
             <div key={s.dataKey} className="flex items-center justify-between gap-3 text-slate-600">
@@ -344,16 +356,16 @@ export function VerticalBarChart({
           const y = padTop + plotH - (tk / domainMax) * plotH;
           return (
             <g key={tk}>
-              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="#F1F5F9" strokeWidth={1} />
-              <text x={padLeft - 6} y={y + 4} textAnchor="end" fill="#64748B" fontSize={11}>
+              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="var(--atlas-border, #E2E8F0)" strokeWidth={1} />
+              <text x={padLeft - 6} y={y + 4} textAnchor="end" fill="var(--atlas-muted, #475569)" fontSize={11}>
                 {formatTick(tk)}
               </text>
             </g>
           );
         })}
 
-        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
-        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
 
         {data.map((row, idx) => {
           const val = Math.max(0, Number(row[valueKey]) || 0);
@@ -366,8 +378,13 @@ export function VerticalBarChart({
           return (
             <g
               key={`${label}-${idx}`}
+              role="img"
+              tabIndex={0}
+              aria-label={`${label}: ${row[valueKey]}${unit ? ` ${unit}` : ''}`}
               onMouseEnter={() => setHoveredIdx(idx)}
               onMouseLeave={() => setHoveredIdx(null)}
+              onFocus={() => setHoveredIdx(idx)}
+              onBlur={() => setHoveredIdx(null)}
               className="cursor-pointer"
             >
               <rect
@@ -375,18 +392,18 @@ export function VerticalBarChart({
                 y={padTop}
                 width={colStep}
                 height={plotH}
-                fill={hoveredIdx === idx ? '#F8FAFC' : 'transparent'}
+                fill={hoveredIdx === idx ? 'var(--atlas-surface-alt, #F1F5F9)' : 'transparent'}
               />
               <rect
                 x={xBar}
                 y={yBar}
                 width={barW}
                 height={Math.max(0, h)}
-                rx={6}
-                ry={6}
+                rx={0}
+                ry={0}
                 fill={colors[idx % colors.length]}
               />
-              <text x={xCenter} y={padTop + plotH + 16} textAnchor="middle" fill="#475569" fontSize={11}>
+              <text x={xCenter} y={padTop + plotH + 16} textAnchor="middle" fill="var(--atlas-text, #1E293B)" fontSize={11}>
                 {truncateLabel(label, Math.max(6, Math.floor(colStep / 7)))}
               </text>
             </g>
@@ -395,7 +412,7 @@ export function VerticalBarChart({
       </svg>
 
       {hoveredIdx !== null && data[hoveredIdx] && (
-        <div className="pointer-events-none absolute top-1 right-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
+        <div className="pointer-events-none absolute top-1 end-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
           <div className="font-semibold text-slate-800">{String(data[hoveredIdx][labelKey] ?? '')}</div>
           <div className="text-slate-600">
             {tooltipLabel || valueKey}:{' '}
@@ -461,23 +478,23 @@ export function MultiLineChart({
           const y = yPos(tk);
           return (
             <g key={tk}>
-              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="#F1EFEA" strokeDasharray="3 3" strokeWidth={1} />
-              <text x={padLeft - 6} y={y + 4} textAnchor="end" fill="#64748B" fontSize={11}>
+              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="var(--atlas-border, #E2E8F0)" strokeDasharray="3 3" strokeWidth={1} />
+              <text x={padLeft - 6} y={y + 4} textAnchor="end" fill="var(--atlas-muted, #475569)" fontSize={11}>
                 {formatTick(tk)}
               </text>
             </g>
           );
         })}
 
-        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
-        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="#CBD5E1" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
+        <line x1={padLeft} y1={padTop + plotH} x2={padLeft + plotW} y2={padTop + plotH} stroke="var(--atlas-border, #CBD5E1)" strokeWidth={1} />
 
         {data.map((row, idx) => {
           if (idx % labelStep !== 0 && idx !== data.length - 1) return null;
           const raw = row[xKey];
           const label = xTickFormatter ? xTickFormatter(raw) : String(raw ?? '');
           return (
-            <text key={idx} x={xPos(idx)} y={padTop + plotH + 16} textAnchor="middle" fill="#64748B" fontSize={11}>
+            <text key={idx} x={xPos(idx)} y={padTop + plotH + 16} textAnchor="middle" fill="var(--atlas-muted, #475569)" fontSize={11}>
               {label}
             </text>
           );
@@ -486,25 +503,41 @@ export function MultiLineChart({
         {series.map((s) => {
           if (!data.length) return null;
           const pts = data.map((row, i) => `${xPos(i).toFixed(1)},${yPos(Number(row[s.dataKey]) || 0).toFixed(1)}`).join(' ');
+          const showSquareMarkers = s.showDots || data.length === 1;
           return (
             <g key={s.dataKey}>
-              <polyline fill="none" stroke={s.stroke} strokeWidth={s.strokeWidth ?? 2} points={pts} strokeLinejoin="round" strokeLinecap="round" />
-              {s.showDots &&
-                data.map((row, i) => (
-                  <circle
-                    key={i}
-                    cx={xPos(i)}
-                    cy={yPos(Number(row[s.dataKey]) || 0)}
-                    r={hoveredIdx === i ? 4.5 : 3}
-                    fill={s.stroke}
-                  />
-                ))}
+              {data.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke={s.stroke}
+                  strokeWidth={s.strokeWidth ?? 2}
+                  points={pts}
+                  strokeLinejoin="miter"
+                  strokeLinecap="square"
+                />
+              )}
+              {showSquareMarkers &&
+                data.map((row, i) => {
+                  const cx = xPos(i);
+                  const cy = yPos(Number(row[s.dataKey]) || 0);
+                  const size = hoveredIdx === i ? 8 : 6;
+                  return (
+                    <rect
+                      key={i}
+                      x={cx - size / 2}
+                      y={cy - size / 2}
+                      width={size}
+                      height={size}
+                      fill={s.stroke}
+                    />
+                  );
+                })}
             </g>
           );
         })}
 
         {hoveredIdx !== null && data[hoveredIdx] && (
-          <line x1={xPos(hoveredIdx)} y1={padTop} x2={xPos(hoveredIdx)} y2={padTop + plotH} stroke="#94A3B8" strokeDasharray="2 2" strokeWidth={1} />
+          <line x1={xPos(hoveredIdx)} y1={padTop} x2={xPos(hoveredIdx)} y2={padTop + plotH} stroke="var(--atlas-muted, #94A3B8)" strokeDasharray="2 2" strokeWidth={1} />
         )}
 
         {data.map((_, idx) => {
@@ -525,14 +558,14 @@ export function MultiLineChart({
       </svg>
 
       {hoveredIdx !== null && data[hoveredIdx] && (
-        <div className="pointer-events-none absolute top-1 right-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
+        <div className="pointer-events-none absolute top-1 end-2 z-10 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-xs shadow-md">
           <div className="font-semibold text-slate-800 mb-0.5">
             {xTickFormatter ? xTickFormatter(data[hoveredIdx][xKey]) : String(data[hoveredIdx][xKey] ?? '')}
           </div>
           {series.map((s) => (
             <div key={s.dataKey} className="flex items-center justify-between gap-3">
               <span className="inline-flex items-center gap-1.5 text-slate-600">
-                <span className="h-2 w-2 rounded-full" style={{ background: s.stroke }} />
+                <span className="h-2 w-2" style={{ background: s.stroke }} />
                 {s.name}
               </span>
               <span className="font-mono font-semibold text-slate-900">{data[hoveredIdx][s.dataKey]}</span>
@@ -639,15 +672,20 @@ export function SquarifiedTreemap({
   colors,
   onTileClick,
   otherLabel = 'Other',
+  filesLabel = 'files',
+  drillDownHint = 'Click to drill down',
   deltaMap,
 }: {
   data: TreemapItem[];
   colors: readonly string[];
   onTileClick?: (node: any) => void;
   otherLabel?: string;
+  filesLabel?: string;
+  drillDownHint?: string;
   deltaMap?: Record<string, TreemapDelta>;
 }) {
   const { ref, width, height } = useContainerSize(800, 288);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hovered, setHovered] = useState<{
     name: string;
     size: number;
@@ -725,9 +763,12 @@ export function SquarifiedTreemap({
             });
           };
 
+          const tileKey = `${r.name}-${r.index}`;
+          const isFocused = focusedKey === tileKey;
+
           return (
             <g
-              key={`${r.name}-${r.index}`}
+              key={tileKey}
               role={clickable ? 'button' : undefined}
               tabIndex={clickable ? 0 : undefined}
               aria-label={`${r.name}: ${fmtGB(r.size)} (${pct.toFixed(1)}%)${deltaLabel ? ` ${deltaLabel}` : ''}`}
@@ -739,21 +780,27 @@ export function SquarifiedTreemap({
                 }
               }}
               onMouseEnter={setTooltipFromRect}
-              onFocus={setTooltipFromRect}
-              onBlur={() => setHovered(null)}
-              style={{ cursor: clickable ? 'pointer' : 'default', outline: 'none' }}
+              onFocus={() => {
+                setFocusedKey(tileKey);
+                setTooltipFromRect();
+              }}
+              onBlur={() => {
+                setFocusedKey(null);
+                setHovered(null);
+              }}
+              style={{ cursor: clickable ? 'pointer' : 'default' }}
             >
               <rect
                 x={r.x}
                 y={r.y}
                 width={r.width}
                 height={r.height}
-                rx={6}
-                ry={6}
+                rx={2}
+                ry={2}
                 fill={fill}
-                fillOpacity={hovered?.name === r.name ? 1 : 0.88}
-                stroke="#FFFFFF"
-                strokeWidth={2}
+                fillOpacity={hovered?.name === r.name || isFocused ? 1 : 0.9}
+                stroke={isFocused ? 'var(--atlas-accent, #1D4ED8)' : 'var(--atlas-surface, #FFFFFF)'}
+                strokeWidth={isFocused ? 3 : 2}
               />
               {showTitle && (
                 <text x={r.x + 8} y={r.y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
@@ -782,14 +829,13 @@ export function SquarifiedTreemap({
           style={{ left: hovered.x, top: Math.max(4, hovered.y - 4) }}
         >
           <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
-          <div className="mt-0.5 flex items-center gap-2 text-slate-200 font-mono" dir="ltr">
+          <div className="mt-0.5 flex items-center gap-2.5 text-slate-200 font-mono" dir="ltr">
             <span>{fmtGB(hovered.size)}</span>
-            <span>·</span>
             <span>{hovered.pct.toFixed(1)}%</span>
           </div>
           {hovered.files !== undefined && hovered.files > 0 && (
             <div className="text-[10px] text-slate-300">
-              {hovered.files.toLocaleString()} files
+              {hovered.files.toLocaleString()} {filesLabel}
             </div>
           )}
           {hovered.delta && (
@@ -799,7 +845,7 @@ export function SquarifiedTreemap({
             </div>
           )}
           {hovered.hasChildren && (
-            <div className="text-[10px] text-blue-300 mt-0.5">Click to drill down</div>
+            <div className="text-[10px] text-blue-300 mt-0.5">{drillDownHint}</div>
           )}
         </div>
       )}
@@ -905,21 +951,32 @@ export function SunburstChart({
   onTileClick?: (node: any) => void;
 }) {
   const [hovered, setHovered] = useState<SunburstArc | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
   const arcs = useMemo(() => buildSunburstArcs(data, colors, 120, 120, 34, 38), [data, colors]);
 
   return (
-    <div className="relative h-full w-full flex items-center justify-center select-none" onMouseLeave={() => setHovered(null)}>
+    <div
+      className="relative h-full w-full flex items-center justify-center select-none"
+      onMouseLeave={() => {
+        setHovered(null);
+        setHoveredIdx(null);
+      }}
+    >
       <svg viewBox="0 0 240 240" className="h-full w-full max-w-[260px]">
         {arcs.map((a, idx) => {
           const clickable = !!(a.node && onTileClick);
+          const isFocused = focusedIdx === idx;
+          const isActive = hoveredIdx === idx || isFocused;
           return (
             <path
               key={`${a.depth}-${a.name}-${idx}`}
               d={a.d}
               fill={a.fill}
-              fillOpacity={a.depth === 0 ? 0.92 : 0.65}
-              stroke="#FFFFFF"
-              strokeWidth={1.5}
+              fillOpacity={isActive ? 1 : a.depth === 0 ? 0.9 : 0.65}
+              stroke={isFocused ? 'var(--atlas-accent, #1D4ED8)' : 'var(--atlas-surface, #FFFFFF)'}
+              strokeWidth={isActive ? 2.5 : 1.5}
+              className="transition-opacity duration-150"
               role={clickable ? 'button' : undefined}
               tabIndex={clickable ? 0 : undefined}
               aria-label={`${a.name}: ${fmtGB(a.size)} (${a.pct.toFixed(1)}%)`}
@@ -930,9 +987,18 @@ export function SunburstChart({
                   onTileClick!(a.node);
                 }
               }}
-              onMouseEnter={() => setHovered(a)}
-              onFocus={() => setHovered(a)}
-              onBlur={() => setHovered(null)}
+              onMouseEnter={() => {
+                setHovered(a);
+                setHoveredIdx(idx);
+              }}
+              onFocus={() => {
+                setHovered(a);
+                setFocusedIdx(idx);
+              }}
+              onBlur={() => {
+                setHovered(null);
+                setFocusedIdx(null);
+              }}
               style={{ cursor: clickable ? 'pointer' : 'default' }}
             />
           );
@@ -941,7 +1007,7 @@ export function SunburstChart({
       {hovered && (
         <div role="tooltip" className="pointer-events-none absolute top-2 inset-x-0 mx-auto w-fit max-w-[220px] rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg">
           <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
-          <div className="font-mono text-slate-200" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+          <div className="font-mono text-slate-200 flex items-center gap-2" dir="ltr"><span>{fmtGB(hovered.size)}</span><span>{hovered.pct.toFixed(1)}%</span></div>
         </div>
       )}
     </div>
@@ -972,6 +1038,8 @@ export function IcicleChart({
 }) {
   const { ref, width, height } = useContainerSize(800, 260);
   const [hovered, setHovered] = useState<IcicleRect | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
 
   const rects = useMemo<IcicleRect[]>(() => {
     const valid = data
@@ -1010,11 +1078,20 @@ export function IcicleChart({
   }, [data, colors, width, height]);
 
   return (
-    <div ref={ref} className="relative h-full w-full select-none" onMouseLeave={() => setHovered(null)}>
+    <div
+      ref={ref}
+      className="relative h-full w-full select-none"
+      onMouseLeave={() => {
+        setHovered(null);
+        setHoveredIdx(null);
+      }}
+    >
       <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`}>
         {rects.map((r, idx) => {
           if (r.w < 2) return null;
           const clickable = !!(r.node && onTileClick);
+          const isFocused = focusedIdx === idx;
+          const isActive = hoveredIdx === idx || isFocused;
           return (
             <g
               key={`${r.y}-${r.name}-${idx}`}
@@ -1028,12 +1105,32 @@ export function IcicleChart({
                   onTileClick!(r.node);
                 }
               }}
-              onMouseEnter={() => setHovered(r)}
-              onFocus={() => setHovered(r)}
-              onBlur={() => setHovered(null)}
+              onMouseEnter={() => {
+                setHovered(r);
+                setHoveredIdx(idx);
+              }}
+              onFocus={() => {
+                setHovered(r);
+                setFocusedIdx(idx);
+              }}
+              onBlur={() => {
+                setHovered(null);
+                setFocusedIdx(null);
+              }}
               style={{ cursor: clickable ? 'pointer' : 'default' }}
             >
-              <rect x={r.x} y={r.y} width={Math.max(1, r.w - 1)} height={Math.max(1, r.h - 1)} rx={4} fill={r.fill} fillOpacity={r.y === 0 ? 0.92 : 0.65} stroke="#FFFFFF" strokeWidth={1.5} />
+              <rect
+                x={r.x}
+                y={r.y}
+                width={Math.max(1, r.w - 1)}
+                height={Math.max(1, r.h - 1)}
+                rx={4}
+                fill={r.fill}
+                fillOpacity={isActive ? 1 : r.y === 0 ? 0.9 : 0.65}
+                stroke={isFocused ? 'var(--atlas-accent, #1D4ED8)' : 'var(--atlas-surface, #FFFFFF)'}
+                strokeWidth={isActive ? 2.5 : 1.5}
+                className="transition-opacity duration-150"
+              />
               {r.w >= 48 && (
                 <text x={r.x + 6} y={r.y + 18} fill="#FFFFFF" fontSize={11} fontWeight={600}>
                   {r.name.slice(0, Math.max(3, Math.floor((r.w - 10) / 6.8)))}
@@ -1049,16 +1146,16 @@ export function IcicleChart({
         })}
       </svg>
       {hovered && (
-        <div role="tooltip" className="pointer-events-none absolute top-2 right-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[220px]">
+        <div role="tooltip" className="pointer-events-none absolute top-2 end-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[220px]">
           <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
-          <div className="font-mono text-slate-200" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+          <div className="font-mono text-slate-200 flex items-center gap-2" dir="ltr"><span>{fmtGB(hovered.size)}</span><span>{hovered.pct.toFixed(1)}%</span></div>
         </div>
       )}
     </div>
   );
 }
 
-/* ==================== 8. FLAME GRAPH CHART (PHASE 5) ==================== */
+/* ==================== 8. FLAME GRAPH CHART ==================== */
 interface FlameRect {
   name: string;
   size: number;
@@ -1085,6 +1182,8 @@ export function FlameGraphChart({
 }) {
   const { ref, width, height } = useContainerSize(800, 260);
   const [hovered, setHovered] = useState<FlameRect | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
 
   const rects = useMemo<FlameRect[]>(() => {
     const valid = data
@@ -1170,11 +1269,20 @@ export function FlameGraphChart({
   }, [data, colors, width, height, rootLabel]);
 
   return (
-    <div ref={ref} className="relative h-full w-full select-none" onMouseLeave={() => setHovered(null)}>
+    <div
+      ref={ref}
+      className="relative h-full w-full select-none"
+      onMouseLeave={() => {
+        setHovered(null);
+        setHoveredIdx(null);
+      }}
+    >
       <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`}>
         {rects.map((r, idx) => {
           if (r.w < 2) return null;
           const clickable = !!(r.node && onTileClick);
+          const isFocused = focusedIdx === idx;
+          const isActive = hoveredIdx === idx || isFocused;
           return (
             <g
               key={`${r.depth}-${r.name}-${idx}`}
@@ -1188,9 +1296,18 @@ export function FlameGraphChart({
                   onTileClick!(r.node);
                 }
               }}
-              onMouseEnter={() => setHovered(r)}
-              onFocus={() => setHovered(r)}
-              onBlur={() => setHovered(null)}
+              onMouseEnter={() => {
+                setHovered(r);
+                setHoveredIdx(idx);
+              }}
+              onFocus={() => {
+                setHovered(r);
+                setFocusedIdx(idx);
+              }}
+              onBlur={() => {
+                setHovered(null);
+                setFocusedIdx(null);
+              }}
               style={{ cursor: clickable ? 'pointer' : 'default' }}
             >
               <rect
@@ -1200,9 +1317,10 @@ export function FlameGraphChart({
                 height={Math.max(1, r.h - 1)}
                 rx={3}
                 fill={r.fill}
-                fillOpacity={r.depth === 0 ? 0.95 : r.depth === 1 ? 0.9 : 0.72}
-                stroke="#FFFFFF"
-                strokeWidth={1}
+                fillOpacity={isActive ? 1 : r.depth === 0 ? 0.92 : r.depth === 1 ? 0.86 : 0.68}
+                stroke={isFocused ? 'var(--atlas-accent, #1D4ED8)' : 'var(--atlas-surface, #FFFFFF)'}
+                strokeWidth={isActive ? 2 : 1}
+                className="transition-opacity duration-150"
               />
               {r.w >= 48 && r.h >= 24 && (
                 <text x={r.x + 6} y={r.y + Math.min(20, r.h / 2 + 4)} fill="#FFFFFF" fontSize={11} fontWeight={600}>
@@ -1221,7 +1339,7 @@ export function FlameGraphChart({
       {hovered && (
         <div role="tooltip" className="pointer-events-none absolute top-2 end-2 z-20 rounded-xl bg-slate-900/95 px-3 py-1.5 text-[11px] text-white shadow-lg max-w-[240px]">
           <div className="font-semibold truncate" dir="ltr">{hovered.name}</div>
-          <div className="font-mono text-slate-200 tabular-nums" dir="ltr">{fmtGB(hovered.size)} · {hovered.pct.toFixed(1)}%</div>
+          <div className="font-mono text-slate-200 tabular-nums flex items-center gap-2" dir="ltr"><span>{fmtGB(hovered.size)}</span><span>{hovered.pct.toFixed(1)}%</span></div>
         </div>
       )}
     </div>

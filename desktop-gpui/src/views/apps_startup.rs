@@ -1,7 +1,7 @@
 use super::primitives::{
     bento_card, card_header, danger_button, ltr_isolate, mono_path_text, mono_text, pill_badge,
     primary_button, render_freshness_bar, rtl_row, secondary_button, static_kpi_tile,
-    subtle_button, switch_toggle, text_input, BadgeTone, ToastVariant,
+    subtle_button, switch_toggle, text_input, BadgeTone,
 };
 use crate::app::{AtlasDesktopApp, PendingStartupToggle};
 use crate::i18n::{t, t_fmt, Lang};
@@ -235,35 +235,35 @@ fn render_startup_manager_card(
                                 .items_end()
                                 .flex_shrink_0()
                                 .gap(px(4.0))
-                                .child(
+                                .child(if protected {
+                                    // Render protected startup switches visually disabled & non-clickable.
+                                    switch_toggle(format!("startup-sw-{idx}"), entry.enabled, p)
+                                        .cursor_not_allowed()
+                                        .opacity(0.45)
+                                        .into_any_element()
+                                } else {
                                     switch_toggle(format!("startup-sw-{idx}"), entry.enabled, p)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if protected {
-                                                this.push_toast(
-                                                    ToastVariant::Warning,
-                                                    "This startup entry is protected by ATLAS safety policy and cannot be toggled.",
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            } else {
-                                                this.open_startup_confirm(
-                                                    PendingStartupToggle {
-                                                        scope: scope_clone.clone(),
-                                                        name: name_clone.clone(),
-                                                        command: command_clone.clone(),
-                                                        next_enable,
-                                                        requires_admin,
-                                                    },
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                )
+                                            this.open_startup_confirm(
+                                                PendingStartupToggle {
+                                                    scope: scope_clone.clone(),
+                                                    name: name_clone.clone(),
+                                                    command: command_clone.clone(),
+                                                    next_enable,
+                                                    requires_admin,
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                        .into_any_element()
+                                })
                                 .child(
                                     div()
                                         .text_size(p.text_xs_px())
                                         .text_color(p.text_muted)
-                                        .child(if entry.enabled {
+                                        .child(if protected {
+                                            t(lang, "common.protected")
+                                        } else if entry.enabled {
                                             t(lang, "apps.startupEnabled")
                                         } else {
                                             t(lang, "apps.startupDisabled")
@@ -474,19 +474,14 @@ fn render_uninstall_leftovers_panel(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Option<Div> {
-    if app.uninstall_modal_app.is_none()
-        && app.leftover_scan.is_none()
-        && app.orphaned_reg_keys.is_empty()
-    {
+    if app.leftover_scan.is_none() && app.orphaned_reg_keys.is_empty() {
         return None;
     }
 
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
 
-    let title = if let Some(sel_app) = &app.uninstall_modal_app {
-        format!("Uninstall & Leftovers — {}", sel_app.name)
-    } else if let Some(scan) = &app.leftover_scan {
+    let title = if let Some(scan) = &app.leftover_scan {
         format!("Leftover Scan — {}", scan.app_name)
     } else {
         "Orphaned Uninstall Registry Keys".to_string()
@@ -494,12 +489,11 @@ fn render_uninstall_leftovers_panel(
 
     let mut panel = bento_card(p).child(card_header(
         &title,
-        Some("Native interactive uninstaller (silent flags stripped), dry-run Recycle Bin leftover cleanup, and verified .reg backup before any key removal."),
+        Some("Dry-run Recycle Bin leftover cleanup and verified .reg backup before any key removal."),
         Some(
             div().child(
                 secondary_button("apps-panel-close", t(lang, "common.close"), p).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.uninstall_modal_app = None;
                         this.leftover_scan = None;
                         this.selected_leftover_paths.clear();
                         this.orphaned_reg_keys.clear();
@@ -511,85 +505,6 @@ fn render_uninstall_leftovers_panel(
         ),
         p,
     ));
-
-    // Explicit Uninstall Confirmation Gate
-    if let Some(sel_app) = &app.uninstall_modal_app {
-        if sel_app.has_uninstall_string
-            && !sel_app.registry_hive.is_empty()
-            && !sel_app.registry_subkey.is_empty()
-        {
-            let hive = sel_app.registry_hive.clone();
-            let subkey = sel_app.registry_subkey.clone();
-            let app_name = sel_app.name.clone();
-            let publisher = Some(sel_app.publisher.clone());
-
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(14.0))
-                    .rounded(px(14.0))
-                    .bg(p.warning_soft)
-                    .border_1()
-                    .border_color(p.warning_border)
-                    .child(
-                        div()
-                            .text_size(p.text_body_px())
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.warning_text)
-                            .child(format!(
-                                "Confirm launching native Windows uninstaller for \"{}\"",
-                                sel_app.name
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(p.text_xs_px())
-                            .text_color(p.warning_text)
-                            .child("ATLAS visibly runs this application's Windows uninstaller with silent flags stripped. Review the registry source before continuing:"),
-                    )
-                    .child(mono_text(p).text_color(p.text_primary).child(format!(
-                        "{}\\...\\Uninstall\\{}",
-                        sel_app.registry_hive, sel_app.registry_subkey
-                    )))
-                    .child(
-                        rtl_row(is_rtl)
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                danger_button(
-                                    "apps-confirm-uninstall",
-                                    "Confirm & Launch Uninstaller",
-                                    p,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_launch_uninstall(
-                                        hive.clone(),
-                                        subkey.clone(),
-                                        cx,
-                                    );
-                                })),
-                            )
-                            .child(
-                                primary_button(
-                                    "apps-scan-leftovers-now",
-                                    "Scan Leftover Files & Registry",
-                                    p,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_scan_leftovers(
-                                        app_name.clone(),
-                                        publisher.clone(),
-                                        cx,
-                                    );
-                                })),
-                            ),
-                    ),
-            );
-        }
-    }
 
     // Last exported .reg backup notice
     if let Some(bak) = &app.last_reg_backup {
@@ -1117,6 +1032,20 @@ fn render_adb_corpse_card(
                     )),
             );
         } else {
+            let shown_corpses = rep.corpses.len().min(40);
+            body = body.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t_fmt(
+                        lang,
+                        "common.showingOf",
+                        &[
+                            ("shown", shown_corpses.to_string()),
+                            ("total", rep.corpses.len().to_string()),
+                        ],
+                    )),
+            );
             for c in rep.corpses.iter().take(40) {
                 body = body.child(
                     rtl_row(is_rtl)
@@ -1401,7 +1330,6 @@ pub(super) fn render_apps_startup(
                                     move |this, _, _, cx| {
                                         let name = app_for_left.name.clone();
                                         let pub_str = Some(app_for_left.publisher.clone());
-                                        this.uninstall_modal_app = Some(app_for_left.clone());
                                         this.trigger_scan_leftovers(name, pub_str, cx);
                                     },
                                 )),

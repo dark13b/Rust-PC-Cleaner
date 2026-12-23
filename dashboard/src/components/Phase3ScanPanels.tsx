@@ -62,9 +62,8 @@ export function SpaceOverheadCard({ drive = 'C:' }: { drive?: string }) {
   return (
     <BentoCard
       title={t('p3.overheadTitle')}
-      subtitle={t('p3.overheadSub', { drive })}
       action={
-        <button type="button" onClick={load} disabled={loading} className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+        <button type="button" onClick={load} disabled={loading} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('p3.analyzeBtn')}
         </button>
@@ -74,32 +73,32 @@ export function SpaceOverheadCard({ drive = 'C:' }: { drive?: string }) {
       {!data && !error && <p className="text-xs text-slate-500">{t('p3.clickToAnalyze')}</p>}
       {data && (
         <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="rounded-xl bg-slate-50 border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-500">{t('p3.visibleBytes')}</div>
-              <div className="font-mono font-bold text-slate-900" dir="ltr">{fmtBytes(data.visible_bytes)}</div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-b border-[#E6E4DF] pb-3">
+            <div>
+              <div className="text-[11px] text-slate-500">{t('p3.visibleBytes')}</div>
+              <div className="font-mono font-medium text-slate-900" dir="ltr">{fmtBytes(data.visible_bytes)}</div>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-500">{t('p3.vssUsed')}</div>
-              <div className="font-mono font-bold text-amber-700" dir="ltr">
+            <div>
+              <div className="text-[11px] text-slate-500">{t('p3.vssUsed')}</div>
+              <div className="font-mono font-medium text-amber-700" dir="ltr">
                 {data.vss_used_bytes != null ? fmtBytes(data.vss_used_bytes) : (data.vss_requires_elevation ? t('common.adminRequired') : '—')}
               </div>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-500">{t('p3.sparseSaved')}</div>
-              <div className="font-mono font-bold text-blue-700" dir="ltr">{fmtBytes(data.sparse_saved_bytes)}</div>
+            <div>
+              <div className="text-[11px] text-slate-500">{t('p3.sparseSaved')}</div>
+              <div className="font-mono font-medium text-slate-900" dir="ltr">{fmtBytes(data.sparse_saved_bytes)}</div>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-100 p-2.5">
-              <div className="text-[10px] text-slate-500">{t('p3.adsTotal')}</div>
-              <div className="font-mono font-bold text-violet-700" dir="ltr">{fmtBytes(data.ads_total_bytes)}</div>
+            <div>
+              <div className="text-[11px] text-slate-500">{t('p3.adsTotal')}</div>
+              <div className="font-mono font-medium text-slate-900" dir="ltr">{fmtBytes(data.ads_total_bytes)}</div>
             </div>
           </div>
           {Array.isArray(data.top_ads_streams) && data.top_ads_streams.length > 0 && (
-            <div className="space-y-1">
+            <div className="divide-y divide-[#E6E4DF]">
               {data.top_ads_streams.slice(0, 6).map((s: any, i: number) => (
-                <div key={i} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-white px-2.5 py-1.5 min-w-0">
+                <div key={i} className="flex flex-wrap items-center justify-between gap-2 py-1.5 min-w-0">
                   <span className="font-mono text-[11px] text-slate-700 truncate min-w-0 flex-1" dir="ltr">{s.path}{s.stream_name}</span>
-                  <span className="font-mono text-[11px] font-semibold text-slate-900 shrink-0" dir="ltr">{fmtBytes(s.size_bytes)}</span>
+                  <span className="font-mono text-[11px] font-medium text-slate-900 shrink-0" dir="ltr">{fmtBytes(s.size_bytes)}</span>
                 </div>
               ))}
             </div>
@@ -156,23 +155,22 @@ export function TimeTravelDiffPanel({
   return (
     <BentoCard
       title={t('p3.timeTravelTitle')}
-      subtitle={t('p3.timeTravelSub')}
       action={
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <select aria-label={t('p3.baseSnapshot')} value={baseId} onChange={(e) => setBaseId(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs min-w-0">
+          <select aria-label={t('p3.baseSnapshot')} value={baseId} onChange={(e) => setBaseId(e.target.value)} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs min-w-0">
             <option value="last_scan">{t('diff.baselineLastScan')}</option>
             <option value="last_week">{t('diff.baselineLastWeek')}</option>
             {snapshots.map((s) => (
               <option key={s.id} value={s.id}>{s.id} ({fmtTime(s.created_at)})</option>
             ))}
           </select>
-          <select aria-label={t('p3.targetSnapshot')} value={targetId} onChange={(e) => setTargetId(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs min-w-0">
+          <select aria-label={t('p3.targetSnapshot')} value={targetId} onChange={(e) => setTargetId(e.target.value)} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs min-w-0">
             <option value="latest">{t('p3.latestSnapshot')}</option>
             {snapshots.map((s) => (
               <option key={s.id} value={s.id}>{s.id} ({fmtTime(s.created_at)})</option>
             ))}
           </select>
-          <button type="button" onClick={compare} disabled={loading} className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer shrink-0">
+          <button type="button" onClick={compare} disabled={loading} className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer shrink-0">
             <Clock className="h-3.5 w-3.5" aria-hidden="true" />
             {t('p3.compareBtn')}
           </button>
@@ -182,21 +180,21 @@ export function TimeTravelDiffPanel({
       {error && <div role="alert" className="text-xs text-rose-700">{error}</div>}
       {diff && (
         <div className="space-y-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-[#E6E4DF]">
             <Badge tone={diff.total_delta_bytes > 0 ? 'coral' : 'blue'}>
               <span dir="ltr">{diff.total_delta_bytes >= 0 ? '+' : ''}{fmtBytes(diff.total_delta_bytes)}</span>
             </Badge>
             <span className="text-slate-600">{t('p3.deltaFoldersCount', { count: diff.entries?.length || 0 })}</span>
           </div>
-          <div className="max-h-56 overflow-y-auto space-y-1">
+          <div className="max-h-56 overflow-y-auto divide-y divide-[#E6E4DF]">
             {(diff.entries || []).slice(0, 100).map((e) => (
-              <div key={e.path} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-white px-2.5 py-1.5 min-w-0">
-                <button type="button" onClick={() => onInspectPath(e.path)} className="font-mono text-[11px] text-slate-800 hover:text-blue-600 truncate min-w-0 flex-1 text-start cursor-pointer" dir="ltr">
+              <div key={e.path} className="flex flex-wrap items-center justify-between gap-2 py-1.5 min-w-0">
+                <button type="button" onClick={() => onInspectPath(e.path)} className="font-mono text-[11px] text-slate-800 hover:text-blue-700 truncate min-w-0 flex-1 text-start cursor-pointer" dir="ltr">
                   {e.path}
                 </button>
-                <Badge tone={e.delta_bytes > 0 ? 'coral' : e.delta_bytes < 0 ? 'blue' : 'neutral'}>
-                  <span dir="ltr">{e.delta_bytes >= 0 ? '+' : ''}{fmtBytes(e.delta_bytes)}</span>
-                </Badge>
+                <span className={`font-mono text-[11px] font-medium ${e.delta_bytes > 0 ? 'text-rose-700' : e.delta_bytes < 0 ? 'text-blue-700' : 'text-slate-600'}`} dir="ltr">
+                  {e.delta_bytes >= 0 ? '+' : ''}{fmtBytes(e.delta_bytes)}
+                </span>
               </div>
             ))}
           </div>
@@ -316,10 +314,11 @@ export function ExternalVolumesCard() {
         <div className="space-y-2 text-xs">
           {volumes.map((v) => (
             <div key={v.root} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2 min-w-0">
-              <div className="min-w-0">
-                <span className="font-mono font-bold text-slate-900" dir="ltr">{v.root}</span>{' '}
-                <Badge tone="neutral">{v.drive_type}</Badge>{' '}
-                <span className="font-mono text-[11px] text-slate-500" dir="ltr">{v.fs_name} · {fmtBytes(v.free_bytes)} free / {fmtBytes(v.total_bytes)}</span>
+              <div className="min-w-0 flex flex-wrap items-center gap-2">
+                <span className="font-mono font-semibold text-slate-900" dir="ltr">{v.root}</span>
+                <span className="text-[11px] text-slate-600">{v.drive_type}</span>
+                <span className="font-mono text-[11px] text-slate-500" dir="ltr">{v.fs_name}</span>
+                <span className="font-mono text-[11px] text-slate-500" dir="ltr">{fmtBytes(v.free_bytes)} free / {fmtBytes(v.total_bytes)}</span>
               </div>
               <button type="button" onClick={() => analyze(v.root)} disabled={loading} className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer shrink-0">
                 {t('p3.analyzeBtn')}
@@ -425,8 +424,10 @@ export function CloudFootprintCard() {
       )}
       {preview && (
         <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-xs space-y-2">
-          <div className="font-semibold text-blue-900">
-            {preview.dry_run ? t('p3.cloudDryRunReady') : t('p3.cloudDone')} ({preview.affected_count} · {fmtBytes(preview.estimated_reclaim_bytes)})
+          <div className="font-semibold text-blue-900 flex flex-wrap items-center gap-2">
+            <span>{preview.dry_run ? t('p3.cloudDryRunReady') : t('p3.cloudDone')}</span>
+            <span className="font-mono text-xs">{preview.affected_count}</span>
+            <span className="font-mono text-xs" dir="ltr">{fmtBytes(preview.estimated_reclaim_bytes)}</span>
           </div>
           {preview.command_preview && (
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -656,8 +657,14 @@ export function NearDuplicatesTab({
                           <span className="font-mono text-[11px] truncate min-w-0" dir="ltr">{it.path}</span>
                           {it.recommended_keep && <Badge tone="blue">{t('duplicates.recommendedKeep')}</Badge>}
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0 font-mono text-[10px] text-slate-600" dir="ltr">
-                          {sec.kind === 'audio' ? `${it.format} · ${it.bitrate_kbps} kbps · ${it.sample_rate_hz} Hz` : (it.page_count ? `${it.page_count}p` : '')}
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono text-[10px] text-slate-600" dir="ltr">
+                          {sec.kind === 'audio' ? (
+                            <>
+                              <span>{it.format}</span>
+                              <span>{it.bitrate_kbps} kbps</span>
+                              <span>{it.sample_rate_hz} Hz</span>
+                            </>
+                          ) : (it.page_count ? <span>{it.page_count}p</span> : null)}
                           <span>{fmtBytes(it.size_bytes)}</span>
                         </div>
                       </label>
@@ -814,12 +821,9 @@ export function InstallerAuditCard() {
       title={t('p3.installerAuditTitle')}
       subtitle={t('p3.installerAuditSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="blue">{t('p3.readOnlyBadge')}</Badge>
-          <button type="button" onClick={load} disabled={loading} className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
-            {t('p3.analyzeBtn')}
-          </button>
-        </div>
+        <button type="button" onClick={load} disabled={loading} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+          {t('p3.analyzeBtn')}
+        </button>
       }
     >
       {error && <div role="alert" className="text-xs text-rose-700">{error}</div>}
@@ -874,7 +878,7 @@ export function ComponentStoreCard() {
           <button type="button" onClick={() => load(false)} disabled={loading} className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
             {t('p3.quickCheckBtn')}
           </button>
-          <button type="button" onClick={() => load(true)} disabled={loading} className="rounded-xl border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer">
+          <button type="button" onClick={() => load(true)} disabled={loading} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
             {t('p3.runDismBtn')}
           </button>
         </div>
@@ -944,7 +948,10 @@ export function SupersededInstallersCard({ onRequestRecycle }: { onRequestRecycl
                 <div key={it.path} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white border border-slate-100 px-2.5 py-1.5 min-w-0">
                   <div className="min-w-0 flex-1">
                     <span className="font-mono text-[11px] truncate block" dir="ltr">{it.path}</span>
-                    <span className="text-[10px] text-slate-500">v{it.version} · {fmtBytes(it.size_bytes)}</span>
+                    <div className="flex items-center gap-2 text-[10px] text-slate-500" dir="ltr">
+                      <span>v{it.version}</span>
+                      <span>{fmtBytes(it.size_bytes)}</span>
+                    </div>
                   </div>
                   {it.recommended_keep ? (
                     <Badge tone="blue">{t('duplicates.recommendedKeep')}</Badge>
@@ -1042,12 +1049,9 @@ export function AutorunsAuditCard() {
       title={t('p3.autorunsTitle')}
       subtitle={t('p3.autorunsSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="blue">{t('p3.readOnlyBadge')}</Badge>
-          <button type="button" onClick={load} disabled={loading} className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
-            {t('p3.scanBtn')}
-          </button>
-        </div>
+        <button type="button" onClick={load} disabled={loading} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+          {t('p3.scanBtn')}
+        </button>
       }
     >
       {entries && (
@@ -1196,13 +1200,10 @@ export function AppxPackagesCard() {
       title={t('p3.appxTitle')}
       subtitle={t('p3.appxSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="blue">{t('p3.readOnlyBadge')}</Badge>
-          <button type="button" onClick={load} disabled={loading} className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
-            <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('p3.loadBtn')}
-          </button>
-        </div>
+        <button type="button" onClick={load} disabled={loading} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+          <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+          {t('p3.loadBtn')}
+        </button>
       }
     >
       {packages && (
@@ -1211,7 +1212,10 @@ export function AppxPackagesCard() {
             <div key={p.package_full_name} className="rounded-lg border border-slate-100 bg-slate-50/60 p-2.5 space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                 <span className="font-semibold text-slate-900">{p.name}</span>
-                <span className="font-mono text-[10px] text-slate-500" dir="ltr">{p.version} · {fmtBytes(p.size_bytes)}</span>
+                <div className="flex items-center gap-2 font-mono text-[10px] text-slate-500" dir="ltr">
+                  <span>{p.version}</span>
+                  <span>{fmtBytes(p.size_bytes)}</span>
+                </div>
               </div>
               {p.removal_preview_cmd && (
                 <div className="flex flex-wrap items-center gap-2 min-w-0">

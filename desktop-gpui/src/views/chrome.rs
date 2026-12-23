@@ -1,10 +1,11 @@
 use super::primitives::{
-    danger_button, finite_clamp_f32, finite_clamp_f64, ltr_isolate, pill_badge, primary_button,
-    rtl_row, score_color, secondary_button, subtle_button, tab_pill, BadgeTone,
+    danger_button, disabled_button, finite_clamp_f32, finite_clamp_f64, focus_ring, ltr_isolate,
+    pill_badge, pressed_neutral_bg, primary_button, rtl_row, score_color, secondary_button,
+    subtle_button, tab_pill, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
-use crate::nav::NavTab;
+use crate::nav::{clear_chrome_focus, current_chrome_focus, ChromeFocusTarget, NavTab};
 use crate::theme::{format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 
@@ -16,6 +17,8 @@ pub fn render_sidebar(
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
     let visible = NavTab::visible_tabs(app.advanced_mode);
+    let chrome_focus = current_chrome_focus();
+    let pressed_bg = pressed_neutral_bg(p);
 
     let mut nav_list = div()
         .id("sidebar-nav-scroll")
@@ -62,68 +65,71 @@ pub fn render_sidebar(
         };
         let icon_color = if active { p.accent } else { p.text_muted };
         let shortcut = tab.shortcut();
+        let is_kbd_focused = chrome_focus == Some(ChromeFocusTarget::NavTab(tab));
 
-        nav_list = nav_list.child(
-            div()
-                .id(SharedString::from(format!("nav-{tab:?}")))
-                .flex()
-                .when(is_rtl, |d| d.flex_row_reverse())
-                .when(!is_rtl, |d| d.flex_row())
-                .items_center()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_color(fg)
-                .cursor_pointer()
-                .hover(move |s| {
-                    if active {
-                        s
+        let nav_item = div()
+            .id(SharedString::from(format!("nav-{tab:?}")))
+            .flex()
+            .when(is_rtl, |d| d.flex_row_reverse())
+            .when(!is_rtl, |d| d.flex_row())
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(12.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| {
+                if active {
+                    s.border_color(p.accent)
+                } else {
+                    s.bg(p.bg_hover).text_color(p.text_primary)
+                }
+            })
+            .active(move |s| s.bg(pressed_bg).border_color(p.border_strong))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                clear_chrome_focus();
+                this.set_tab(tab, cx);
+            }))
+            .child(
+                rtl_row(is_rtl)
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
+                        p.accent
                     } else {
-                        s.bg(p.bg_hover).text_color(p.text_primary)
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_tab(tab, cx);
-                }))
-                .child(
-                    rtl_row(is_rtl)
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
-                            p.accent
-                        } else {
-                            p.bg_sidebar
-                        }))
-                        .child(
-                            div()
-                                .text_size(p.text_xs_px())
-                                .text_color(icon_color)
-                                .child(tab.icon_glyph()),
-                        )
-                        .child(
-                            div()
-                                .text_size(p.text_sm_px())
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .child(tab.label_for(lang, app.advanced_mode)),
-                        ),
-                )
-                .when(!shortcut.is_empty(), |el| {
-                    el.child(
+                        p.bg_sidebar
+                    }))
+                    .child(
                         div()
                             .text_size(p.text_xs_px())
-                            .text_color(p.text_muted)
-                            .child(shortcut),
+                            .text_color(icon_color)
+                            .child(tab.icon_glyph()),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .text_size(p.text_sm_px())
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(tab.label_for(lang, app.advanced_mode)),
+                    ),
+            )
+            .when(!shortcut.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(shortcut),
+                )
+            });
+
+        nav_list = nav_list.child(focus_ring(nav_item, is_kbd_focused, p));
     }
 
     let c_drive = app
@@ -383,6 +389,8 @@ pub fn render_topbar(
     let is_rtl = lang.is_rtl();
     let is_busy = app.busy_label.is_some();
     let is_cancellable_scan = app.active_scan_cancellable;
+    let chrome_focus = current_chrome_focus();
+    let drive_chevron = if is_rtl { "‹" } else { "›" };
 
     let drive_label = match &app.focused_drive {
         Some(drv) => t_fmt(lang, "app.driveFocus", &[("drive", drv.clone())]),
@@ -443,15 +451,42 @@ pub fn render_topbar(
                                 .child(app.snapshot.summary.machine_name.clone()),
                         ),
                 )
-                .child(
+                .child(focus_ring(
                     div()
                         .id("topbar-drive-focus-pill")
+                        .flex()
+                        .when(is_rtl, |d| d.flex_row_reverse())
+                        .when(!is_rtl, |d| d.flex_row())
+                        .items_center()
+                        .gap(px(5.0))
+                        .flex_shrink_0()
+                        .min_h(px(24.0))
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_text)
                         .cursor_pointer()
+                        .hover(move |s| s.border_color(p.accent).opacity(0.92))
+                        .active(move |s| s.border_color(p.accent).opacity(0.78))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            clear_chrome_focus();
                             this.set_tab(NavTab::Storage, cx);
                         }))
-                        .child(pill_badge(drive_label, BadgeTone::Blue, p)),
-                )
+                        .child(drive_label)
+                        .child(
+                            div()
+                                .text_size(p.text_sm_px())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(drive_chevron),
+                        ),
+                    chrome_focus == Some(ChromeFocusTarget::TopbarDriveFocus),
+                    p,
+                ))
                 .child(pill_badge(priv_label, priv_tone, p)),
         )
         .child(
@@ -460,27 +495,50 @@ pub fn render_topbar(
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    secondary_button("btn-palette", t(lang, "topbar.palette"), p).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.open_command_palette(window, cx);
-                        }),
-                    ),
+                    focus_ring(
+                        secondary_button("btn-palette", t(lang, "topbar.palette"), p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarPalette),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        clear_chrome_focus();
+                        this.open_command_palette(window, cx);
+                    })),
                 )
                 .child(
-                    secondary_button("btn-dark-toggle", dark_label, p)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_dark_mode(cx))),
-                )
-                .child(
-                    secondary_button("btn-hc", hc_label, p)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_high_contrast(cx))),
-                )
-                .child(
-                    secondary_button(
-                        "btn-lang-menu",
-                        format!("🌐 {}", lang.code().to_uppercase()),
+                    focus_ring(
+                        secondary_button("btn-dark-toggle", dark_label, p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarDarkToggle),
                         p,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
+                        clear_chrome_focus();
+                        this.toggle_dark_mode(cx);
+                    })),
+                )
+                .child(
+                    focus_ring(
+                        secondary_button("btn-hc", hc_label, p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarHighContrast),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        clear_chrome_focus();
+                        this.toggle_high_contrast(cx);
+                    })),
+                )
+                .child(
+                    focus_ring(
+                        secondary_button(
+                            "btn-lang-menu",
+                            format!("🌐 {}", lang.code().to_uppercase()),
+                            p,
+                        ),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarLangMenu),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        clear_chrome_focus();
                         this.lang_menu_open = !this.lang_menu_open;
                         cx.notify();
                     })),
@@ -496,18 +554,20 @@ pub fn render_topbar(
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx))),
                     )
                 })
-                .child(
-                    primary_button(
-                        "btn-scan",
-                        if is_busy {
-                            t(lang, "topbar.scanning")
-                        } else {
-                            t(lang, "topbar.refreshAudit")
-                        },
+                .child(if is_busy {
+                    disabled_button(t(lang, "topbar.scanning"), p).into_any_element()
+                } else {
+                    focus_ring(
+                        primary_button("btn-scan", t(lang, "topbar.refreshAudit"), p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarScan),
                         p,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.trigger_storage_scan(cx))),
-                ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        clear_chrome_focus();
+                        this.trigger_storage_scan(cx);
+                    }))
+                    .into_any_element()
+                }),
         );
 
     if p.high_contrast {
@@ -528,6 +588,7 @@ pub fn render_language_popover(
         return None;
     }
     let is_rtl = app.lang.is_rtl();
+    let pressed_bg = pressed_neutral_bg(p);
     let mut menu = div()
         .id("lang-popover-card")
         .on_click(|_, _, cx| {
@@ -536,7 +597,8 @@ pub fn render_language_popover(
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .w(px(210.0))
+        .w(px(230.0))
+        .max_w(px(260.0))
         .p(px(8.0))
         .rounded(px(14.0))
         .bg(p.bg_surface)
@@ -552,6 +614,7 @@ pub fn render_language_popover(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .min_h(px(28.0))
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(10.0))
@@ -569,15 +632,27 @@ pub fn render_language_popover(
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.bg_hover))
+                .active(move |s| s.bg(pressed_bg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.lang_menu_open = false;
                     this.set_lang(l, cx);
                 }))
-                .child(format!(
-                    "{}{}",
-                    l.label(),
-                    if l.is_rtl() { " · RTL" } else { "" }
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(l.display_label())
+                        .when(l.is_rtl(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(p.text_xs_px())
+                                    .text_color(p.text_muted)
+                                    .child("· RTL"),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .text_size(p.text_xs_px())
@@ -592,11 +667,11 @@ pub fn render_language_popover(
     } else {
         menu.border_1()
     };
-    let anchor = div().absolute().top(px(62.0)).child(styled);
+    let anchor = div().absolute().top(px(56.0)).child(styled);
     let positioned = if is_rtl {
-        anchor.left(px(140.0))
+        anchor.left(px(16.0))
     } else {
-        anchor.right(px(140.0))
+        anchor.right(px(16.0))
     };
     Some(
         div()

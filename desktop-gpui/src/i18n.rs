@@ -1,3 +1,4 @@
+use crate::arabic;
 use crate::locales;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -51,8 +52,19 @@ impl Lang {
             Self::Ja => "日本語",
             Self::Ko => "한국어",
             Self::Tr => "Türkçe",
-            Self::Zh => "中文",
+            Self::Zh => "简体中文",
         }
+    }
+
+    /// Display label shaped for GPUI rendering (shapes Arabic into connected visual RTL forms).
+    pub fn display_label(self) -> &'static str {
+        if self == Self::Ar {
+            static SHAPED_AR_LABEL: OnceLock<&'static str> = OnceLock::new();
+            return SHAPED_AR_LABEL.get_or_init(|| {
+                Box::leak(arabic::shape_for_gpui(Self::Ar.label(), true).into_boxed_str())
+            });
+        }
+        self.label()
     }
 
     pub fn english_name(self) -> &'static str {
@@ -139,8 +151,20 @@ pub fn en_keys() -> Vec<&'static str> {
     locales::en::STRINGS.iter().map(|(k, _)| *k).collect()
 }
 
-/// Translates `key` in `lang`, falling back cleanly to English and finally to `key` itself.
-pub fn t(lang: Lang, key: &'static str) -> &'static str {
+fn shaped_ar_map() -> &'static HashMap<&'static str, &'static str> {
+    static AR_SHAPED: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    AR_SHAPED.get_or_init(|| {
+        let mut map = HashMap::with_capacity(locales::ar::STRINGS.len());
+        for &(k, v) in locales::ar::STRINGS {
+            let shaped: &'static str = Box::leak(arabic::shape_for_gpui(v, true).into_boxed_str());
+            map.insert(k, shaped);
+        }
+        map
+    })
+}
+
+/// Raw unshaped logical lookup used internally by `t_fmt` before placeholder substitution.
+fn t_raw(lang: Lang, key: &'static str) -> &'static str {
     if lang != Lang::En {
         if let Some(&val) = locale_map(lang).get(key) {
             if !val.is_empty() {
@@ -151,14 +175,32 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
     locale_map(Lang::En).get(key).copied().unwrap_or(key)
 }
 
-/// Translates `key` and substitutes `{name}` placeholders cleanly without regex overhead.
+/// Translates `key` in `lang`, falling back cleanly to English and finally to `key` itself.
+/// For Arabic (`Lang::Ar`), returns pre-shaped visual Presentation Forms-B for GPUI DirectWrite.
+pub fn t(lang: Lang, key: &'static str) -> &'static str {
+    if lang == Lang::Ar {
+        if let Some(&val) = shaped_ar_map().get(key) {
+            if !val.is_empty() {
+                return val;
+            }
+        }
+    }
+    t_raw(lang, key)
+}
+
+/// Translates `key` and substitutes `{name}` placeholders cleanly without regex overhead,
+/// then applies Arabic visual shaping when `lang == Lang::Ar`.
 pub fn t_fmt(lang: Lang, key: &'static str, params: &[(&str, String)]) -> String {
-    let mut out = t(lang, key).to_string();
+    let mut out = t_raw(lang, key).to_string();
     for (k, v) in params {
         let placeholder = format!("{{{k}}}");
         out = out.replace(&placeholder, v);
     }
-    out
+    if lang == Lang::Ar {
+        arabic::shape_for_gpui(&out, true)
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]

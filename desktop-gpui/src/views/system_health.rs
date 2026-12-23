@@ -1,6 +1,7 @@
 use super::primitives::{
     bento_card, card_header, finite_clamp_f32, ltr_isolate, mono_text, pill_badge,
-    render_freshness_bar, rtl_row, static_kpi_tile, tab_bar_container, tab_pill, BadgeTone,
+    render_freshness_bar, rtl_row, secondary_button, static_kpi_tile, tab_bar_container, tab_pill,
+    BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::t;
@@ -17,7 +18,11 @@ fn severity_tone(sev: &str) -> BadgeTone {
     }
 }
 
-fn render_hardware_tab(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
+fn render_hardware_tab(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
     let is_rtl = app.lang.is_rtl();
     let inv = &app.system_inventory_json;
     let hw = &app.hardware_health_json;
@@ -112,10 +117,23 @@ fn render_hardware_tab(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
     let mut gpu_body = div().flex().flex_col().gap(px(6.0));
     if gpus.is_empty() {
         gpu_body = gpu_body.child(
-            div()
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child("No NVIDIA GPU telemetry reported in hardware_health.json."),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child("No NVIDIA GPU telemetry reported yet."),
+                )
+                .child(
+                    secondary_button("hw-gpu-rescan", t(app.lang, "topbar.refreshAudit"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_category_rescan("hardware", cx);
+                        })),
+                ),
         );
     } else {
         for g in gpus.iter().take(4) {
@@ -241,10 +259,24 @@ fn render_hardware_tab(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
     let mut disk_grid = rtl_row(is_rtl).flex_wrap().gap(px(10.0));
     if disks.is_empty() {
         disk_grid = disk_grid.child(
-            div()
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child("No physical disk SMART telemetry recorded yet."),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child("No physical disk SMART telemetry recorded yet."),
+                )
+                .child(
+                    secondary_button("hw-disk-rescan", t(app.lang, "topbar.refreshAudit"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_category_rescan("hardware", cx);
+                        })),
+                ),
         );
     } else {
         for d in disks.iter().take(12) {
@@ -881,7 +913,7 @@ pub(super) fn render_system_health(
     let body = match app.health_sub_tab {
         1 => render_os_health_tab(app, p),
         2 => render_performance_tab(app, p),
-        _ => render_hardware_tab(app, p),
+        _ => render_hardware_tab(app, p, cx),
     };
 
     div()

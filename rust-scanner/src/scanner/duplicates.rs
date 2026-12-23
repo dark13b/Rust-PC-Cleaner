@@ -1,17 +1,23 @@
 use super::classify::file_category;
 use super::fs_meta::{
-    fmt_mb, iso_from_unix, query_hardlink_identity, should_skip_cloud_placeholder, win32_long_path,
-    CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
+    fmt_mb, iso_from_unix, query_hardlink_from_raw_handle, query_hardlink_identity,
+    should_skip_cloud_placeholder, win32_long_path, CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use dashmap::DashMap;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+
+thread_local! {
+    static FULL_HASH_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 1024 * 1024]);
+}
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -45,8 +51,12 @@ fn open_regular_local_file(path: &str) -> Option<(File, u64)> {
     Some((f, meta.len()))
 }
 
-pub(super) fn quick_blake3(path: &str, _hint_size: u64) -> Option<(String, u64)> {
+pub(super) fn quick_blake3_with_identity(
+    path: &str,
+    _hint_size: u64,
+) -> Option<(String, u64, (u32, u64, u32))> {
     let (mut f, logical_size) = open_regular_local_file(path)?;
+    let identity = query_hardlink_from_raw_handle(f.as_raw_handle())?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 65536];
     let n = f.read(&mut buf).ok()?;
@@ -56,7 +66,11 @@ pub(super) fn quick_blake3(path: &str, _hint_size: u64) -> Option<(String, u64)>
         let n2 = f.read(&mut buf).ok()?;
         hasher.update(&buf[..n2]);
     }
-    Some((hasher.finalize().to_hex().to_string(), logical_size))
+    Some((
+        hasher.finalize().to_hex().to_string(),
+        logical_size,
+        identity,
+    ))
 }
 
 pub(super) fn full_blake3(path: &str) -> Option<String> {
@@ -70,34 +84,41 @@ pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) ->
 pub(super) fn full_blake3_cancelable_cached(
     path: &str,
     cancel: Option<&AtomicBool>,
-    hash_cache: Option<&Mutex<super::hash_cache::HashCache>>,
+    hash_cache: Option<&RwLock<super::hash_cache::HashCache>>,
 ) -> Option<String> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
     }
     let cache_key = hash_cache.and_then(|_| super::hash_cache::file_cache_key(Path::new(path)));
     if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
-        let hit = cache.lock().ok().and_then(|c| c.get(&key));
+        let hit = cache.read().ok().and_then(|c| c.get(&key));
         if let Some(digest) = hit {
             return Some(blake3::Hash::from_bytes(digest).to_hex().to_string());
         }
     }
     let (mut f, _) = open_regular_local_file(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return None;
+    let read_ok = FULL_HASH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return false;
+            }
+            let Ok(n) = f.read(&mut buf) else {
+                return false;
+            };
+            if n == 0 {
+                return true;
+            }
+            hasher.update(&buf[..n]);
         }
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+    });
+    if !read_ok {
+        return None;
     }
     let hash = hasher.finalize();
     if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
-        if let Ok(mut c) = cache.lock() {
+        if let Ok(mut c) = cache.write() {
             c.insert(key, *hash.as_bytes());
         }
     }
@@ -123,7 +144,7 @@ pub(super) fn verify_exact_duplicates_with_cache(
     if is_cancelled() {
         return (Vec::new(), 0, 0);
     }
-    let hash_cache = data_dir.map(|d| Mutex::new(super::hash_cache::HashCache::load(d)));
+    let hash_cache = data_dir.map(|d| RwLock::new(super::hash_cache::HashCache::load(d)));
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
     let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
@@ -152,12 +173,20 @@ pub(super) fn verify_exact_duplicates_with_cache(
             if is_cancelled() {
                 return Vec::new();
             }
+            // Deduplicate hardlinks up-front using the handle already opened by quick_blake3,
+            // avoiding wasted full-file BLAKE3 reads on hardlinked copies.
+            let mut seen_inodes: HashSet<(u32, u64)> = HashSet::new();
             let mut qmap: HashMap<(String, u64), Vec<DupCandidateEntry>> = HashMap::new();
             for item in files.into_iter().take(40) {
                 if is_cancelled() {
                     return Vec::new();
                 }
-                if let Some((qh, logical_sz)) = quick_blake3(&item.0, sz) {
+                if let Some((qh, logical_sz, (vs, fi, n_links))) =
+                    quick_blake3_with_identity(&item.0, sz)
+                {
+                    if n_links > 1 && !seen_inodes.insert((vs, fi)) {
+                        continue;
+                    }
                     qmap.entry((qh, logical_sz)).or_default().push(item);
                 }
             }
@@ -181,18 +210,6 @@ pub(super) fn verify_exact_duplicates_with_cache(
                     }
                 }
                 for (fh, mut fitems) in fmap {
-                    // Re-verify existence, non-reparse identity, and deduplicate hardlinks (fail-closed)
-                    let mut seen_inodes: HashSet<(u32, u64)> = HashSet::new();
-                    fitems.retain(|it| {
-                        let p = Path::new(&it.0);
-                        let Some((vs, fi, n_links)) = query_hardlink_identity(p) else {
-                            return false;
-                        };
-                        if n_links > 1 && !seen_inodes.insert((vs, fi)) {
-                            return false;
-                        }
-                        true
-                    });
                     if fitems.len() < 2 {
                         continue;
                     }

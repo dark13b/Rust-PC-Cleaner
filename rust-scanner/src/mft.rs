@@ -287,7 +287,7 @@ pub(crate) fn query_volume_info_local(drive: &str) -> Result<VolumeInfo, MftErro
     })
 }
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -299,7 +299,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn open_volume_handle(drive_letter: char) -> Result<OwnedHandle, MftError> {
+pub(crate) fn open_volume_handle(drive_letter: char) -> Result<OwnedHandle, MftError> {
     let dev_path = format!(r"\\.\{}:", drive_letter);
     let wide = to_wide(OsStr::new(&dev_path));
     let handle = unsafe {
@@ -326,7 +326,7 @@ fn open_volume_handle(drive_letter: char) -> Result<OwnedHandle, MftError> {
     Ok(OwnedHandle(handle))
 }
 
-fn query_usn_journal_handle(handle: HANDLE) -> Result<UsnJournalInfo, MftError> {
+pub(crate) fn query_usn_journal_handle(handle: HANDLE) -> Result<UsnJournalInfo, MftError> {
     let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut bytes_returned: u32 = 0;
     let ok = unsafe {
@@ -564,7 +564,8 @@ pub(crate) fn resolve_file_metadata_local(path: &Path, attrs: u32) -> Option<(u6
     let long_p = long_path_for_win32(path);
     let meta = fs::symlink_metadata(&long_p).ok()?;
     let logical_sz = meta.len();
-    let alloc_sz = if logical_sz >= 65536 || (attrs & 0x800) != 0 || (attrs & 0x200) != 0 {
+    let alloc_sz = if logical_sz >= 5 * 1024 * 1024 || (attrs & 0x800) != 0 || (attrs & 0x200) != 0
+    {
         let wide = to_wide(long_p.as_os_str());
         let mut high: u32 = 0;
         let (low, last_err) = unsafe {
@@ -697,6 +698,19 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
 }
 
 pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError> {
+    // Fast path: direct sequential Raw NTFS $MFT read (zero per-file syscalls).
+    // Falls back transparently to FSCTL_ENUM_USN_DATA on unusual $MFT layouts.
+    match crate::mft_raw::enumerate_mft_raw_local(drive) {
+        Ok(res) => return Ok(res),
+        Err(
+            e @ (MftError::NotElevated
+            | MftError::NotNtfs(_)
+            | MftError::JournalNotActive
+            | MftError::InvalidDrive(_)),
+        ) => return Err(e),
+        Err(_) => {}
+    }
+
     let t0 = Instant::now();
     let volume = query_volume_info(drive)?;
     if !volume.is_ntfs {
@@ -785,16 +799,18 @@ pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError
 
     let paths_map = reconstruct_paths(&volume.root_path, &raw_records);
 
-    // Enrich file sizes & timestamps in parallel (never opening cloud placeholders or reparse points)
+    // Enrich file sizes & timestamps in parallel (skip directories; never open cloud placeholders or reparse points)
     let entries: Vec<MftEntry> = raw_records
         .into_par_iter()
         .filter_map(|rec| {
             let path = paths_map.get(&rec.frn)?.clone();
             let plower = path.to_lowercase();
             let in_recycle_bin = is_recycle_bin_path(&plower);
-            let (size, mtime, ctime) =
-                resolve_file_metadata(Path::new(&path), rec.attributes).unwrap_or((0, 0, 0));
-            let allocated_size = if rec.is_dir { 0 } else { size };
+            let (allocated_size, mtime, ctime) = if rec.is_dir {
+                (0, 0, 0)
+            } else {
+                resolve_file_metadata(Path::new(&path), rec.attributes).unwrap_or((0, 0, 0))
+            };
             Some(MftEntry {
                 frn: rec.frn,
                 parent_frn: rec.parent_frn,

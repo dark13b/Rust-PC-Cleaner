@@ -1,5 +1,5 @@
 use super::primitives::{
-    danger_button, mono_path_text, mono_text, pill_badge, primary_button, rtl_row,
+    danger_button, disabled_button, mono_path_text, mono_text, pill_badge, primary_button, rtl_row,
     secondary_button, subtle_button, text_input, truncate_str, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
@@ -142,10 +142,11 @@ pub fn render_dry_run_modal(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Option<gpui::Stateful<Div>> {
-    if !app.recycle_modal_open
-        && app.pending_preview.is_none()
-        && app.last_recycle_outcome.is_none()
-    {
+    if !modal_stays_open_during_execution(
+        app.recycle_modal_open,
+        app.pending_preview.is_some() || app.last_recycle_outcome.is_some(),
+        app.recycle_executing,
+    ) {
         return None;
     }
     let lang = app.lang;
@@ -331,7 +332,8 @@ pub fn render_dry_run_modal(
                     ),
             )
     } else if let Some(preview) = &app.pending_preview {
-        let can_confirm = preview.allowed_count > 0 && !is_busy;
+        let is_executing = app.recycle_executing;
+        let can_confirm = preview.allowed_count > 0 && !is_busy && !is_executing;
         let remaining_allowed = preview
             .allowed_count
             .saturating_sub(preview.preview_paths.len());
@@ -422,7 +424,11 @@ pub fn render_dry_run_modal(
                                 .text_size(p.text_xs_px())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_muted)
-                                .child(format!("… and {remaining_allowed} more eligible item(s)")),
+                                .child(t_fmt(
+                                    lang,
+                                    "modal.moreEligible",
+                                    &[("count", remaining_allowed.to_string())],
+                                )),
                         )
                     })
                     .children(preview.blocked_reasons.iter().map(|reason| {
@@ -438,7 +444,11 @@ pub fn render_dry_run_modal(
                                 .text_size(p.text_xs_px())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.danger_text)
-                                .child(format!("… and {remaining_blocked} more blocked item(s)")),
+                                .child(t_fmt(
+                                    lang,
+                                    "modal.moreBlocked",
+                                    &[("count", remaining_blocked.to_string())],
+                                )),
                         )
                     }),
             )
@@ -459,39 +469,54 @@ pub fn render_dry_run_modal(
                     .justify_between()
                     .gap(px(10.0))
                     .pt(px(4.0))
-                    .child(if is_busy {
-                        pill_badge("Operation in progress…", BadgeTone::Amber, p)
+                    .child(if is_executing {
+                        pill_badge(t(lang, "modal.movingToRecycleBin"), BadgeTone::Amber, p)
+                    } else if is_busy {
+                        pill_badge(t(lang, "modal.working"), BadgeTone::Amber, p)
                     } else if preview.allowed_count == 0 {
-                        pill_badge("All selected items blocked", BadgeTone::Coral, p)
+                        pill_badge(t(lang, "modal.allBlockedBadge"), BadgeTone::Coral, p)
                     } else {
                         div()
                     })
                     .child(
                         rtl_row(is_rtl)
                             .gap(px(10.0))
-                            .child(
+                            .child(if is_executing {
+                                disabled_button(t(lang, "common.cancel"), p).into_any_element()
+                            } else {
                                 secondary_button("modal-cancel", t(lang, "common.cancel"), p)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_recycle_modal(cx);
-                                    })),
-                            )
-                            .when(can_confirm, |el| {
-                                el.child(
-                                    danger_button(
-                                        "modal-confirm",
-                                        t_fmt(
-                                            lang,
-                                            "modal.moveItems",
-                                            &[("count", preview.allowed_count.to_string())],
-                                        ),
-                                        p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.confirm_pending_recycle(cx);
-                                        },
-                                    )),
+                                    }))
+                                    .into_any_element()
+                            })
+                            .child(if is_executing {
+                                disabled_button(t(lang, "modal.movingToRecycleBin"), p)
+                                    .into_any_element()
+                            } else if can_confirm {
+                                danger_button(
+                                    "modal-confirm",
+                                    t_fmt(
+                                        lang,
+                                        "modal.moveItems",
+                                        &[("count", preview.allowed_count.to_string())],
+                                    ),
+                                    p,
                                 )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_pending_recycle(cx);
+                                }))
+                                .into_any_element()
+                            } else {
+                                disabled_button(
+                                    t_fmt(
+                                        lang,
+                                        "modal.moveItems",
+                                        &[("count", preview.allowed_count.to_string())],
+                                    ),
+                                    p,
+                                )
+                                .into_any_element()
                             }),
                     ),
             )
@@ -506,7 +531,9 @@ pub fn render_dry_run_modal(
         })
         .flex()
         .flex_col()
-        .w(px(640.0))
+        .w_full()
+        .max_w(px(640.0))
+        .mx(px(16.0))
         .max_h(px(640.0))
         .p(px(24.0))
         .rounded(px(16.0))
@@ -536,7 +563,7 @@ pub fn render_dry_run_modal(
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.busy_label.is_none() {
+                if !this.recycle_executing && this.busy_label.is_none() {
                     this.close_recycle_modal(cx);
                 }
             }))
@@ -556,10 +583,11 @@ pub fn render_restore_confirm_modal(
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Option<gpui::Stateful<Div>> {
-    if !app.restore_modal_open
-        && app.pending_restore.is_none()
-        && app.last_restore_summary.is_none()
-    {
+    if !modal_stays_open_during_execution(
+        app.restore_modal_open,
+        app.pending_restore.is_some() || app.last_restore_summary.is_some(),
+        app.restore_executing,
+    ) {
         return None;
     }
     let lang = app.lang;
@@ -672,6 +700,7 @@ pub fn render_restore_confirm_modal(
             ))
     } else if let Some(req) = &app.pending_restore {
         let count = req.item_paths.len().max(1);
+        let is_executing = app.restore_executing;
         div()
             .flex()
             .flex_col()
@@ -733,38 +762,45 @@ pub fn render_restore_confirm_modal(
                 rtl_row(is_rtl)
                     .justify_between()
                     .items_center()
-                    .child(
+                    .child(if is_executing {
+                        pill_badge(t(lang, "modal.restoringFromRecycleBin"), BadgeTone::Amber, p)
+                    } else {
                         div()
                             .text_size(p.text_xs_px())
                             .text_color(p.text_muted)
-                            .child(format_bytes(req.total_bytes)),
-                    )
+                            .child(format_bytes(req.total_bytes))
+                    })
                     .child(
                         rtl_row(is_rtl)
                             .gap(px(8.0))
-                            .child(
+                            .child(if is_executing {
+                                disabled_button(t(lang, "common.cancel"), p).into_any_element()
+                            } else {
                                 secondary_button("restore-cancel", t(lang, "common.cancel"), p)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_restore_modal(cx);
-                                    })),
-                            )
-                            .when(!is_busy, |el| {
-                                el.child(
-                                    primary_button(
-                                        "restore-confirm",
-                                        t_fmt(
-                                            lang,
-                                            "modal.restoreConfirmBtn",
-                                            &[("count", count.to_string())],
-                                        ),
-                                        p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.confirm_pending_restore(cx);
-                                        },
-                                    )),
+                                    }))
+                                    .into_any_element()
+                            })
+                            .child(if is_executing {
+                                disabled_button(t(lang, "modal.restoringFromRecycleBin"), p)
+                                    .into_any_element()
+                            } else if !is_busy {
+                                primary_button(
+                                    "restore-confirm",
+                                    t_fmt(
+                                        lang,
+                                        "modal.restoreConfirmBtn",
+                                        &[("count", count.to_string())],
+                                    ),
+                                    p,
                                 )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_pending_restore(cx);
+                                }))
+                                .into_any_element()
+                            } else {
+                                disabled_button(t(lang, "modal.working"), p).into_any_element()
                             }),
                     ),
             )
@@ -779,7 +815,9 @@ pub fn render_restore_confirm_modal(
         })
         .flex()
         .flex_col()
-        .w(px(580.0))
+        .w_full()
+        .max_w(px(580.0))
+        .mx(px(16.0))
         .max_h(px(620.0))
         .p(px(24.0))
         .rounded(px(16.0))
@@ -809,7 +847,7 @@ pub fn render_restore_confirm_modal(
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.busy_label.is_none() {
+                if !this.restore_executing && this.busy_label.is_none() {
                     this.close_restore_modal(cx);
                 }
             }))
@@ -851,13 +889,29 @@ pub fn render_command_palette_modal(
         } else {
             t(lang, "modal.paletteNoMatches")
         };
+        let has_query = !app.input_value("palette.query").trim().is_empty();
         list = list.child(
             div()
-                .py(px(24.0))
-                .text_center()
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child(empty_msg),
+                .py(px(22.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(empty_msg),
+                )
+                .when(!app.palette_searching && has_query, |el| {
+                    el.child(
+                        secondary_button("palette-clear-empty", t(lang, "modal.clearQuery"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_input("palette.query", cx);
+                            })),
+                    )
+                }),
         );
     } else {
         if !app.palette_file_results.is_empty() {
@@ -918,7 +972,7 @@ pub fn render_command_palette_modal(
                                     } else {
                                         p.text_primary
                                     })
-                                    .child(cmd.label),
+                                    .child(crate::arabic::shape_for_gpui(&cmd.label, false)),
                             ),
                     )
                     .when(!cmd.hint.is_empty(), |el| {
@@ -941,7 +995,9 @@ pub fn render_command_palette_modal(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .w(px(580.0))
+        .w_full()
+        .max_w(px(580.0))
+        .mx(px(16.0))
         .p(px(18.0))
         .rounded(px(16.0))
         .bg(p.bg_surface)
@@ -1229,7 +1285,8 @@ pub fn render_inspector_drawer(
         .flex()
         .flex_col()
         .gap(px(14.0))
-        .w(px(460.0))
+        .w_full()
+        .max_w(px(460.0))
         .h_full()
         .p(px(22.0))
         .bg(p.bg_surface)
@@ -1344,7 +1401,9 @@ pub fn render_startup_confirm_modal(
         .flex()
         .flex_col()
         .gap(px(14.0))
-        .w(px(520.0))
+        .w_full()
+        .max_w(px(520.0))
+        .mx(px(16.0))
         .p(px(22.0))
         .rounded(px(16.0))
         .bg(p.bg_surface)
@@ -1464,7 +1523,9 @@ pub fn render_compress_confirm_modal(
         .flex()
         .flex_col()
         .gap(px(14.0))
-        .w(px(560.0))
+        .w_full()
+        .max_w(px(560.0))
+        .mx(px(16.0))
         .p(px(22.0))
         .rounded(px(16.0))
         .bg(p.bg_surface)
@@ -1554,4 +1615,381 @@ pub fn render_compress_confirm_modal(
                 card.border_1()
             }),
     )
+}
+
+/// Pure modal execution guard tested by unit tests: modals remain open & non-dismissable while executing.
+pub(crate) fn modal_stays_open_during_execution(
+    modal_open: bool,
+    has_pending: bool,
+    executing: bool,
+) -> bool {
+    modal_open || has_pending || executing
+}
+
+/// Pure Quarantine purge gate state machine (requires explicit confirm before permanent purge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuarantinePurgeGate {
+    pub confirm_open: bool,
+    pub executing: bool,
+}
+
+impl QuarantinePurgeGate {
+    pub fn is_open(&self) -> bool {
+        self.confirm_open || self.executing
+    }
+
+    pub fn request_purge(&mut self, expired_count: usize) -> bool {
+        if expired_count == 0 {
+            return false;
+        }
+        self.confirm_open = true;
+        true
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if self.executing {
+            return false;
+        }
+        self.confirm_open = false;
+        true
+    }
+
+    pub fn confirm(&mut self) -> bool {
+        if !self.confirm_open || self.executing {
+            return false;
+        }
+        self.executing = true;
+        true
+    }
+
+    pub fn finish(&mut self) {
+        self.executing = false;
+        self.confirm_open = false;
+    }
+}
+
+/// Explicit permanent-deletion confirmation gate before purging expired Quarantine Vault items.
+pub fn render_quarantine_purge_confirm_modal(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<gpui::Stateful<Div>> {
+    if !app.quarantine_purge_gate.is_open() {
+        return None;
+    }
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let is_executing = app.quarantine_purge_gate.executing;
+    let (expired_count, expired_bytes) = app
+        .quarantine_listing
+        .as_ref()
+        .map(|q| (q.expired.len(), q.total_expired_bytes))
+        .unwrap_or((0, 0));
+
+    let card = div()
+        .id("quarantine-purge-card")
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .max_w(px(520.0))
+        .mx(px(16.0))
+        .p(px(22.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface)
+        .border_color(p.danger_border)
+        .shadow(p.modal_shadows())
+        .child(
+            rtl_row(is_rtl)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_card_title_px())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(t(lang, "modal.quarantinePurgeTitle")),
+                )
+                .child(pill_badge(
+                    t_fmt(
+                        lang,
+                        "p5.quarantineExpiredBadge",
+                        &[("count", expired_count.to_string())],
+                    ),
+                    BadgeTone::Coral,
+                    p,
+                )),
+        )
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(p.danger_soft)
+                .border_1()
+                .border_color(p.danger_border)
+                .text_size(p.text_sm_px())
+                .text_color(p.danger_text)
+                .child(t_fmt(
+                    lang,
+                    "modal.quarantinePurgeBody",
+                    &[
+                        ("count", expired_count.to_string()),
+                        ("size", format_bytes(expired_bytes)),
+                    ],
+                )),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(if is_executing {
+                    pill_badge(t(lang, "modal.quarantinePurging"), BadgeTone::Amber, p)
+                } else {
+                    div()
+                })
+                .child(
+                    rtl_row(is_rtl)
+                        .gap(px(8.0))
+                        .child(if is_executing {
+                            disabled_button(t(lang, "common.cancel"), p).into_any_element()
+                        } else {
+                            secondary_button("q-purge-cancel", t(lang, "common.cancel"), p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_quarantine_purge_confirm(cx);
+                                }))
+                                .into_any_element()
+                        })
+                        .child(if is_executing {
+                            disabled_button(t(lang, "modal.quarantinePurging"), p)
+                                .into_any_element()
+                        } else {
+                            danger_button(
+                                "q-purge-confirm-ok",
+                                t_fmt(
+                                    lang,
+                                    "modal.quarantinePurgeConfirm",
+                                    &[("count", expired_count.to_string())],
+                                ),
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_quarantine_purge_expired(cx);
+                            }))
+                            .into_any_element()
+                        }),
+                ),
+        );
+
+    Some(
+        div()
+            .id("quarantine-purge-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(p.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.quarantine_purge_gate.executing {
+                    this.close_quarantine_purge_confirm(cx);
+                }
+            }))
+            .child(if p.high_contrast {
+                card.border_2()
+            } else {
+                card.border_1()
+            }),
+    )
+}
+
+/// Root overlay confirmation modal for launching a native Windows uninstaller (`uninstall_modal_app`).
+pub fn render_uninstall_confirm_modal(
+    app: &AtlasDesktopApp,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Option<gpui::Stateful<Div>> {
+    let sel_app = app.uninstall_modal_app.as_ref()?.clone();
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let can_launch = sel_app.has_uninstall_string
+        && !sel_app.registry_hive.is_empty()
+        && !sel_app.registry_subkey.is_empty();
+    let hive = sel_app.registry_hive.clone();
+    let subkey = sel_app.registry_subkey.clone();
+    let app_name = sel_app.name.clone();
+    let publisher = Some(sel_app.publisher.clone());
+
+    let card = div()
+        .id("uninstall-confirm-card")
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .max_w(px(560.0))
+        .mx(px(16.0))
+        .p(px(22.0))
+        .rounded(px(16.0))
+        .bg(p.bg_surface)
+        .border_color(p.border)
+        .shadow(p.modal_shadows())
+        .child(
+            rtl_row(is_rtl)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_card_title_px())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(t_fmt(
+                            lang,
+                            "modal.uninstallTitle",
+                            &[("name", sel_app.name.clone())],
+                        )),
+                )
+                .child(
+                    secondary_button("uninstall-modal-close", t(lang, "common.close"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.uninstall_modal_app = None;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(p.warning_soft)
+                .border_1()
+                .border_color(p.warning_border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.warning_text)
+                        .child(t(lang, "modal.uninstallBody")),
+                )
+                .when(can_launch, |el| {
+                    el.child(mono_path_text(
+                        format!(
+                            "{}\\...\\Uninstall\\{}",
+                            sel_app.registry_hive, sel_app.registry_subkey
+                        ),
+                        p,
+                    ))
+                }),
+        )
+        .child(
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    secondary_button("uninstall-modal-cancel", t(lang, "common.cancel"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.uninstall_modal_app = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    primary_button(
+                        "apps-scan-leftovers-now",
+                        t(lang, "modal.uninstallScanLeftovers"),
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.uninstall_modal_app = None;
+                        this.trigger_scan_leftovers(app_name.clone(), publisher.clone(), cx);
+                    })),
+                )
+                .when(can_launch, |el| {
+                    el.child(
+                        danger_button(
+                            "apps-confirm-uninstall",
+                            t(lang, "modal.uninstallConfirm"),
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.uninstall_modal_app = None;
+                            this.trigger_launch_uninstall(hive.clone(), subkey.clone(), cx);
+                        })),
+                    )
+                }),
+        );
+
+    Some(
+        div()
+            .id("uninstall-confirm-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(p.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.uninstall_modal_app = None;
+                cx.notify();
+            }))
+            .child(if p.high_contrast {
+                card.border_2()
+            } else {
+                card.border_1()
+            }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_stays_open_while_executing_even_before_outcome_arrives() {
+        assert!(modal_stays_open_during_execution(true, true, true));
+        assert!(modal_stays_open_during_execution(false, true, true));
+        assert!(modal_stays_open_during_execution(false, false, true));
+        assert!(!modal_stays_open_during_execution(false, false, false));
+    }
+
+    #[test]
+    fn quarantine_purge_gate_blocks_direct_purge_and_cancel_while_executing() {
+        let mut gate = QuarantinePurgeGate::default();
+        // Cannot confirm before explicit request
+        assert!(!gate.confirm());
+        // Cannot open when 0 expired items
+        assert!(!gate.request_purge(0));
+        // Request opens confirmation gate without executing
+        assert!(gate.request_purge(3));
+        assert!(gate.confirm_open);
+        assert!(!gate.executing);
+        // Cancel before confirm closes gate
+        assert!(gate.cancel());
+        assert!(!gate.confirm_open);
+
+        // Re-request then confirm enters executing state
+        assert!(gate.request_purge(2));
+        assert!(gate.confirm());
+        assert!(gate.executing);
+        // Cancel is blocked while executing
+        assert!(!gate.cancel());
+        // Double-confirm is blocked while executing
+        assert!(!gate.confirm());
+        // Finish resets cleanly
+        gate.finish();
+        assert!(!gate.confirm_open);
+        assert!(!gate.executing);
+    }
 }

@@ -248,7 +248,7 @@ impl ThemePalette {
             border_strong: rgb(0xbfdbfe),
             text_primary: rgb(0x0f172a),
             text_secondary: rgb(0x475569),
-            text_muted: rgb(0x64748b),
+            text_muted: rgb(0x53647c),
             accent: rgb(0x2563eb),
             accent_text: rgb(0x1d4ed8),
             accent_soft: rgb(0xeff6ff),
@@ -256,7 +256,7 @@ impl ThemePalette {
             violet: rgb(0x7c3aed),
             violet_soft: rgb(0xf5f3ff),
             violet_border: rgb(0xddd6fe),
-            success: rgb(0x059669),
+            success: rgb(0x047857),
             success_soft: rgb(0xecfdf5),
             success_border: rgb(0xa7f3d0),
             warning: rgb(0xf59e0b),
@@ -435,6 +435,15 @@ impl ThemePalette {
         self
     }
 
+    /// Keyboard focus ring color: `#2563EB` in Warm Light / Dark, `#FFFF00` in WCAG High Contrast.
+    pub fn focus_ring_color(&self) -> Rgba {
+        if self.high_contrast {
+            rgb(0xffff00)
+        } else {
+            rgb(0x2563eb)
+        }
+    }
+
     /// Live typography scaler (`base * font_scale / 100.0`) so all text scales smoothly
     /// across `90..=150%` HiDPI presets.
     pub fn font_px(&self, base: f32) -> Pixels {
@@ -531,6 +540,53 @@ impl ThemePalette {
     }
 }
 
+/// Computes WCAG 2.1 relative luminance for an sRGB `Rgba` color (`0.0` black .. `1.0` white).
+pub fn srgb_relative_luminance(c: Rgba) -> f32 {
+    let linearize = |v: f32| -> f32 {
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+}
+
+/// Alpha-composites a semi-transparent foreground `fg` over an opaque background `bg`.
+pub fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
+    let a = if fg.a.is_finite() {
+        fg.a.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let inv = 1.0 - a;
+    Rgba {
+        r: fg.r * a + bg.r * inv,
+        g: fg.g * a + bg.g * inv,
+        b: fg.b * a + bg.b * inv,
+        a: 1.0,
+    }
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between `fg` and `bg`.
+/// If `fg` has alpha < 1.0, it is composited over `bg` before computing luminance.
+pub fn wcag_contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
+    let eff_fg = if fg.a < 1.0 {
+        composite_over(fg, bg)
+    } else {
+        fg
+    };
+    let l1 = srgb_relative_luminance(eff_fg);
+    let l2 = srgb_relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -582,6 +638,8 @@ mod tests {
         assert_eq!(light.bg_app, rgb(0xfaf9f6));
         assert_eq!(light.bg_surface, rgb(0xffffff));
         assert_eq!(light.border, rgb(0xeceae4));
+        assert_eq!(light.text_muted, rgb(0x53647c));
+        assert_eq!(light.success, rgb(0x047857));
         assert_eq!(light.accent_text, rgb(0x1d4ed8));
         assert_eq!(light.treemap_bars[0], rgb(0x3b82f6));
         assert_eq!(light.card_shadows().len(), 2);
@@ -653,5 +711,66 @@ mod tests {
         assert!(light.bento_shadows().is_empty());
         assert_eq!(dark.bento_shadows().len(), 1);
         assert!(hc.bento_shadows().is_empty());
+    }
+
+    #[test]
+    fn wcag_aa_contrast_passes_across_warm_light_dark_and_high_contrast() {
+        let light = ThemePalette::atlas_light();
+        let dark = ThemePalette::atlas_dark();
+        let hc = ThemePalette::high_contrast();
+
+        let assert_pair = |mode: &str, name: &str, fg: Rgba, bg: Rgba, min_ratio: f32| {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= min_ratio,
+                "{mode} {name} contrast {ratio:.2}:1 is below {min_ratio:.1}:1"
+            );
+        };
+
+        // Warm Light (WCAG AA >= 4.5:1; text_muted >= 4.9 on bg_app & >= 4.7 on bg_hover; success >= 4.9 on success_soft)
+        assert_pair("light", "text_primary/bg_app", light.text_primary, light.bg_app, 4.5);
+        assert_pair("light", "text_secondary/bg_app", light.text_secondary, light.bg_app, 4.5);
+        assert_pair("light", "text_muted/bg_app", light.text_muted, light.bg_app, 4.9);
+        assert_pair("light", "text_muted/bg_surface", light.text_muted, light.bg_surface, 4.9);
+        assert_pair("light", "text_muted/bg_hover", light.text_muted, light.bg_hover, 4.7);
+        assert_pair("light", "accent_text/accent_soft", light.accent_text, light.accent_soft, 4.5);
+        assert_pair("light", "accent_fg/accent", light.accent_fg, light.accent, 4.5);
+        assert_pair("light", "success/success_soft", light.success, light.success_soft, 4.9);
+        assert_pair("light", "success/bg_surface", light.success, light.bg_surface, 4.9);
+        assert_pair("light", "warning_text/warning_soft", light.warning_text, light.warning_soft, 4.5);
+        assert_pair("light", "danger_text/danger_soft", light.danger_text, light.danger_soft, 4.5);
+        assert_pair("light", "white/danger", rgb(0xffffff), light.danger, 4.5);
+        assert_pair("light", "brand_fg/brand_bg", light.brand_fg, light.brand_bg, 4.5);
+
+        // Standard Dark (alpha-composited soft chips over bg_surface)
+        let dark_accent_soft = composite_over(dark.accent_soft, dark.bg_surface);
+        let dark_success_soft = composite_over(dark.success_soft, dark.bg_surface);
+        let dark_warning_soft = composite_over(dark.warning_soft, dark.bg_surface);
+        let dark_danger_soft = composite_over(dark.danger_soft, dark.bg_surface);
+
+        assert_pair("dark", "text_primary/bg_app", dark.text_primary, dark.bg_app, 4.5);
+        assert_pair("dark", "text_secondary/bg_surface", dark.text_secondary, dark.bg_surface, 4.5);
+        assert_pair("dark", "text_muted/bg_app", dark.text_muted, dark.bg_app, 4.5);
+        assert_pair("dark", "text_muted/bg_surface", dark.text_muted, dark.bg_surface, 4.5);
+        assert_pair("dark", "text_muted/bg_hover", dark.text_muted, dark.bg_hover, 4.5);
+        assert_pair("dark", "accent_text/accent_soft", dark.accent_text, dark_accent_soft, 4.5);
+        assert_pair("dark", "accent_fg/accent", dark.accent_fg, dark.accent, 4.5);
+        assert_pair("dark", "success/success_soft", dark.success, dark_success_soft, 4.5);
+        assert_pair("dark", "warning_text/warning_soft", dark.warning_text, dark_warning_soft, 4.5);
+        assert_pair("dark", "danger_text/danger_soft", dark.danger_text, dark_danger_soft, 4.5);
+        assert_pair("dark", "white/danger", rgb(0xffffff), dark.danger, 4.5);
+
+        // High Contrast (WCAG AAA >= 7.0:1 across text and semantic chips)
+        assert_pair("hc", "text_primary/bg_app", hc.text_primary, hc.bg_app, 7.0);
+        assert_pair("hc", "text_secondary/bg_surface", hc.text_secondary, hc.bg_surface, 7.0);
+        assert_pair("hc", "text_muted/bg_hover", hc.text_muted, hc.bg_hover, 7.0);
+        assert_pair("hc", "accent_fg/accent", hc.accent_fg, hc.accent, 7.0);
+        assert_pair("hc", "accent_text/accent_soft", hc.accent_text, hc.accent_soft, 7.0);
+        assert_pair("hc", "success/success_soft", hc.success, hc.success_soft, 7.0);
+        assert_pair("hc", "warning_text/warning_soft", hc.warning_text, hc.warning_soft, 7.0);
+        assert_pair("hc", "danger_text/danger_soft", hc.danger_text, hc.danger_soft, 7.0);
+        assert_eq!(light.focus_ring_color(), rgb(0x2563eb));
+        assert_eq!(dark.focus_ring_color(), rgb(0x2563eb));
+        assert_eq!(hc.focus_ring_color(), rgb(0xffff00));
     }
 }
