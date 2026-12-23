@@ -11,7 +11,7 @@ use crate::backend::{
     p5_privacy_apply, p5_privacy_list, p5_privacy_revert, p5_profile_export_file,
     p5_profile_import_toml, p5_quarantine_list, p5_quarantine_purge_expired, p5_quarantine_restore,
     p5_quarantine_stage, p5_reboot_delete_list, p5_reboot_delete_queue, p5_sentinel_check_now,
-    p5_sentinel_status, p5_sentinel_toggle, persist_settings, preview_cleaners_plan,
+    p5_sentinel_status, p5_sentinel_toggle, p5_space_story, persist_settings, preview_cleaners_plan,
     preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
     preview_planner_selection, preview_recycle_paths, prune_cleaners_report,
     remove_reg_key_with_backup, run_category_rescan, run_cleaners_scan_with_age,
@@ -22,17 +22,19 @@ use crate::backend::{
     toggle_ai_advisor, toggle_startup_item, undo_session, undo_single_item, undo_startup_item,
     unignore_dup_group, AtlasSnapshot, CorpseReport, InstalledAppItem, LaunchConfig,
     LivePathInspection, PackageAuditReport, PrivacyBlueprintView, QuarantineListing,
-    RecycleExecutionOutcome, RecyclePreview, ScheduledRebootDeletion, UninstallSentinelStatus,
+    RecycleExecutionOutcome, RecyclePreview, ScheduledRebootDeletion, SpaceStory,
+    UninstallSentinelStatus,
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
-    DismissModal, NavAppsStartup, NavCleaners, NavDevWorkspace, NavDuplicates, NavFiles,
-    NavForgotten, NavHistory, NavOverview, NavPlanner, NavSecurityPrivacy, NavSettings, NavStorage,
-    NavSystemHealth, NavTab, QuitApp, ReloadData, ToggleCommandPalette, ToggleDarkMode,
-    ToggleHighContrast, TreemapUp,
+    clear_chrome_focus, current_chrome_focus, step_chrome_focus, ActivateFocused,
+    ChromeFocusTarget, DismissModal, FocusNext, FocusPrev, NavAppsStartup, NavCleaners,
+    NavDevWorkspace, NavDuplicates, NavFiles, NavForgotten, NavHistory, NavOverview, NavPlanner,
+    NavSecurityPrivacy, NavSettings, NavStorage, NavSystemHealth, NavTab, QuitApp, ReloadData,
+    ToggleCommandPalette, ToggleDarkMode, ToggleHighContrast, TreemapUp,
 };
 use crate::theme::{ChartPaletteId, ThemeMode, ThemePalette};
-use crate::views::primitives::{core_p5, rtl_row};
+use crate::views::primitives::{clear_input_cursor, core_p5, rtl_row, set_input_cursor};
 use crate::views::{
     self, aggregate_and_layout_treemap, filtered_palette_commands, resolve_current_entries,
     resolve_treemap_enter_action, step_treemap_index, step_treemap_zoom, treemap_layout_height,
@@ -63,6 +65,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(crate) const TEXT_INPUT_MAX_CHARS: usize = 512;
+pub(crate) const WINAPP2_INPUT_MAX_CHARS: usize = 16 * 1024;
+
+pub(crate) fn is_multiline_input(field_id: &str) -> bool {
+    field_id == "winapp2.ini"
+}
+
+pub(crate) fn max_chars_for_input(field_id: &str) -> usize {
+    if is_multiline_input(field_id) {
+        WINAPP2_INPUT_MAX_CHARS
+    } else {
+        TEXT_INPUT_MAX_CHARS
+    }
+}
+
+/// Converts a character index (`0..=s.chars().count()`) to a valid UTF-8 byte offset.
+pub(crate) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(s.len())
+}
 
 /// Allows normal printable keys AND Windows AltGr (`control && alt`) so DE/TR/ES/AR keyboards
 /// can type `\`, `@`, `{`, `}`, `|` in GPUI text inputs while still blocking `Ctrl+<key>` shortcuts.
@@ -73,18 +96,215 @@ pub(crate) fn should_accept_text_input_char(control: bool, alt: bool, key_char: 
 
 /// Appends printable characters into `buf` enforcing a strict total character cap (`max_chars`).
 /// Returns `true` if at least one character was appended.
+#[cfg(test)]
 pub(crate) fn append_capped_chars(buf: &mut String, addition: &str, max_chars: usize) -> bool {
-    let current = buf.chars().count();
-    if current >= max_chars {
+    let mut cursor = buf.chars().count();
+    let mut sel_all = false;
+    insert_text_at_cursor(buf, &mut cursor, &mut sel_all, addition, max_chars, false)
+}
+
+/// Inserts filtered characters at `cursor` (character index) enforcing `max_chars`.
+/// When `allow_newlines` is true (e.g. `winapp2.ini`), normalizes `\r\n`/`\r` to `\n` and preserves `\n`.
+/// UTF-8 char-boundary safe across Arabic, CJK, and emoji.
+pub(crate) fn insert_text_at_cursor(
+    buf: &mut String,
+    cursor: &mut usize,
+    selected_all: &mut bool,
+    addition: &str,
+    max_chars: usize,
+    allow_newlines: bool,
+) -> bool {
+    let normalized;
+    let src = if allow_newlines {
+        normalized = addition.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        addition
+    };
+    let filtered: String = src
+        .chars()
+        .filter(|&c| !c.is_control() || (allow_newlines && c == '\n'))
+        .collect();
+    if filtered.is_empty() {
         return false;
     }
-    let remaining = max_chars - current;
-    let mut added = false;
-    for ch in addition.chars().filter(|c| !c.is_control()).take(remaining) {
-        buf.push(ch);
-        added = true;
+
+    if *selected_all {
+        buf.clear();
+        *cursor = 0;
+        *selected_all = false;
     }
-    added
+
+    let current_chars = buf.chars().count();
+    if current_chars >= max_chars {
+        *cursor = (*cursor).min(current_chars);
+        return false;
+    }
+    let remaining = max_chars - current_chars;
+    let to_insert: String = filtered.chars().take(remaining).collect();
+    let inserted_chars = to_insert.chars().count();
+    if inserted_chars == 0 {
+        return false;
+    }
+    let clamped_cursor = (*cursor).min(current_chars);
+    let byte_idx = char_to_byte_idx(buf, clamped_cursor);
+    buf.insert_str(byte_idx, &to_insert);
+    *cursor = clamped_cursor + inserted_chars;
+    true
+}
+
+/// Deletes the character immediately before `cursor` (Backspace), or clears all when `selected_all`.
+pub(crate) fn delete_before_cursor(
+    buf: &mut String,
+    cursor: &mut usize,
+    selected_all: &mut bool,
+) -> bool {
+    if *selected_all {
+        *selected_all = false;
+        if buf.is_empty() {
+            *cursor = 0;
+            return false;
+        }
+        buf.clear();
+        *cursor = 0;
+        return true;
+    }
+    let len = buf.chars().count();
+    let pos = (*cursor).min(len);
+    if pos == 0 {
+        *cursor = 0;
+        return false;
+    }
+    let start = char_to_byte_idx(buf, pos - 1);
+    let end = char_to_byte_idx(buf, pos);
+    buf.replace_range(start..end, "");
+    *cursor = pos - 1;
+    true
+}
+
+/// Deletes the character at `cursor` (Delete key), or clears all when `selected_all`.
+pub(crate) fn delete_at_cursor(
+    buf: &mut String,
+    cursor: &mut usize,
+    selected_all: &mut bool,
+) -> bool {
+    if *selected_all {
+        *selected_all = false;
+        if buf.is_empty() {
+            *cursor = 0;
+            return false;
+        }
+        buf.clear();
+        *cursor = 0;
+        return true;
+    }
+    let len = buf.chars().count();
+    let pos = (*cursor).min(len);
+    if pos >= len {
+        *cursor = len;
+        return false;
+    }
+    let start = char_to_byte_idx(buf, pos);
+    let end = char_to_byte_idx(buf, pos + 1);
+    buf.replace_range(start..end, "");
+    *cursor = pos;
+    true
+}
+
+pub(crate) fn move_cursor_left(cursor: &mut usize, len: usize, selected_all: &mut bool) {
+    if *selected_all {
+        *selected_all = false;
+        *cursor = 0;
+    } else {
+        *cursor = (*cursor).min(len).saturating_sub(1);
+    }
+}
+
+pub(crate) fn move_cursor_right(cursor: &mut usize, len: usize, selected_all: &mut bool) {
+    if *selected_all {
+        *selected_all = false;
+        *cursor = len;
+    } else {
+        *cursor = ((*cursor).min(len) + 1).min(len);
+    }
+}
+
+pub(crate) fn move_cursor_home(cursor: &mut usize, selected_all: &mut bool) {
+    *selected_all = false;
+    *cursor = 0;
+}
+
+pub(crate) fn move_cursor_end(cursor: &mut usize, len: usize, selected_all: &mut bool) {
+    *selected_all = false;
+    *cursor = len;
+}
+
+/// Deterministic navigation transition when a user clicks a tab or deep link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabTransition {
+    /// Navigate directly to `target` without changing mode.
+    Navigate(NavTab),
+    /// Simple Mode routes Settings inside "Undo & Settings" (History sub-tab 2).
+    SimpleSettingsInHistory,
+    /// Deep-link targets an Advanced-only tab while in Simple Mode: auto-enable Advanced Mode and navigate.
+    AutoSwitchToAdvanced(NavTab),
+}
+
+pub(crate) fn resolve_tab_transition(advanced_mode: bool, target: NavTab) -> TabTransition {
+    if !advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&target) {
+        if target == NavTab::Settings {
+            TabTransition::SimpleSettingsInHistory
+        } else {
+            TabTransition::AutoSwitchToAdvanced(target)
+        }
+    } else {
+        TabTransition::Navigate(target)
+    }
+}
+
+/// Validates a new exclusion path or glob before persisting to `settings.json`.
+pub(crate) fn validate_exclusion_rule(
+    raw: &str,
+    existing: &[String],
+) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a folder path or glob pattern (e.g. D:\\Work or *.psd).");
+    }
+    if trimmed.len() < 2 {
+        return Err("Exclusion rule must be at least 2 characters.");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|'))
+    {
+        return Err("Exclusion contains invalid path characters (< > \" |).");
+    }
+    if existing
+        .iter()
+        .any(|rule| rule.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Err("This exclusion rule is already configured.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an optional `atlas-profile.toml` path before attempting import.
+pub(crate) fn validate_profile_import_path(raw: &str) -> Result<(), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err("Profile path contains invalid characters.");
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".toml") {
+        return Err("Profile file must use a .toml extension (e.g. atlas-profile.toml).");
+    }
+    Ok(())
 }
 
 /// Extracts a valid Windows drive root (e.g. `C:\`) strictly requiring `<ASCII-letter>:\` or `<ASCII-letter>:/`.
@@ -187,8 +407,16 @@ pub struct AtlasDesktopApp {
     // Native text input state (usable across all views & modals)
     pub active_input: Option<String>,
     pub input_values: HashMap<String, String>,
+    pub input_cursors: HashMap<String, usize>,
+    pub input_selected_all: Option<String>,
+    pub input_errors: HashMap<String, String>,
 
     // Core data snapshot & scan lifecycle
+    pub initial_loading: bool,
+    pub simple_tip_dismissed: bool,
+    pub space_story: Option<SpaceStory>,
+    pub os_high_contrast: bool,
+    pub has_explicit_hc_pref: bool,
     pub snapshot: AtlasSnapshot,
     pub cleaners_report: Option<AllCleanersReport>,
     pub busy_label: Option<SharedString>,
@@ -212,10 +440,13 @@ pub struct AtlasDesktopApp {
     pub pending_preview: Option<RecyclePreview>,
     pub last_recycle_outcome: Option<RecycleExecutionOutcome>,
     pub recycle_modal_open: bool,
+    pub recycle_executing: bool,
     pub recycle_logs_expanded: bool,
     pub pending_restore: Option<PendingRestoreRequest>,
     pub last_restore_summary: Option<RestoreSummary>,
     pub restore_modal_open: bool,
+    pub restore_executing: bool,
+    pub quarantine_purge_gate: views::modals::QuarantinePurgeGate,
     pub command_palette_open: bool,
     pub command_palette_selected: usize,
     pub search_index: Option<Arc<SearchIndex>>,
@@ -378,14 +609,45 @@ impl AtlasDesktopApp {
                         let locks_menu = p5_locks_context_menu_status();
                         let adv = load_advanced_json_bundle(&data_dir);
                         let bps = p5_privacy_list(&data_dir);
-                        (snap, diff, ctx_menu, locks_menu, adv, bps)
+                        let story = p5_space_story(&data_dir);
+                        let os_hc = crate::single_instance::detect_windows_high_contrast();
+                        let explicit_hc = atlas_scanner::paths::safe_read_json(
+                            &data_dir.join("settings.json"),
+                        )
+                        .and_then(|v| v.get("high_contrast").cloned())
+                        .is_some();
+                        (
+                            snap,
+                            diff,
+                            ctx_menu,
+                            locks_menu,
+                            adv,
+                            bps,
+                            story,
+                            os_hc,
+                            explicit_hc,
+                        )
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.initial_loading = false;
                 app.busy_label = None;
                 match outcome {
-                    Ok((fresh, diff, ctx_menu, locks_menu, adv, bps)) => {
+                    Ok((
+                        fresh,
+                        diff,
+                        ctx_menu,
+                        locks_menu,
+                        adv,
+                        bps,
+                        story,
+                        os_hc,
+                        explicit_hc,
+                    )) => {
+                        app.os_high_contrast = os_hc;
+                        app.has_explicit_hc_pref = explicit_hc;
+                        app.space_story = Some(story);
                         app.apply_loaded_snapshot(fresh, focus_path_boot.as_deref());
                         app.what_grew_diff = Some(diff);
                         app.context_menu_status = ctx_menu;
@@ -415,6 +677,14 @@ impl AtlasDesktopApp {
             lang_menu_open: false,
             active_input: None,
             input_values: HashMap::new(),
+            input_cursors: HashMap::new(),
+            input_selected_all: None,
+            input_errors: HashMap::new(),
+            initial_loading: true,
+            simple_tip_dismissed: false,
+            space_story: None,
+            os_high_contrast: false,
+            has_explicit_hc_pref: false,
             snapshot: AtlasSnapshot::empty(),
             cleaners_report: None,
             busy_label: Some("Loading ATLAS datasets...".into()),
@@ -433,10 +703,13 @@ impl AtlasDesktopApp {
             pending_preview: None,
             last_recycle_outcome: None,
             recycle_modal_open: false,
+            recycle_executing: false,
             recycle_logs_expanded: false,
             pending_restore: None,
             last_restore_summary: None,
             restore_modal_open: false,
+            restore_executing: false,
+            quarantine_purge_gate: views::modals::QuarantinePurgeGate::default(),
             command_palette_open: false,
             command_palette_selected: 0,
             search_index: None,
@@ -552,7 +825,11 @@ impl AtlasDesktopApp {
         let lang_code = load_persisted_lang_code(&self.config.data_dir, &fresh.ui_prefs);
         self.lang = Lang::from_code(&lang_code);
         self.theme_mode = ThemeMode::from_str_lossy(&fresh.ui_prefs.theme_mode);
-        self.high_contrast = fresh.settings.high_contrast;
+        self.high_contrast = if self.has_explicit_hc_pref {
+            fresh.settings.high_contrast
+        } else {
+            self.os_high_contrast || fresh.settings.high_contrast
+        };
         self.chart_palette = fresh
             .settings
             .chart_palette
@@ -598,16 +875,19 @@ impl AtlasDesktopApp {
 
     pub fn any_modal_open(&self) -> bool {
         self.recycle_modal_open
+            || self.recycle_executing
             || self.pending_preview.is_some()
             || self.last_recycle_outcome.is_some()
             || self.restore_modal_open
+            || self.restore_executing
             || self.pending_restore.is_some()
             || self.last_restore_summary.is_some()
+            || self.quarantine_purge_gate.is_open()
             || self.command_palette_open
             || self.inspector_path.is_some()
             || self.pending_startup_toggle.is_some()
             || self.compress_confirm_open
-            || (self.active_tab == NavTab::AppsStartup && self.uninstall_modal_app.is_some())
+            || self.uninstall_modal_app.is_some()
     }
 
     // --- Toast & Notice helpers ---
@@ -630,9 +910,18 @@ impl AtlasDesktopApp {
             is_error: matches!(variant, ToastVariant::Error),
             message,
         });
+        // Keep Error toasts sticky until explicitly dismissed by the user (or Esc).
+        if matches!(variant, ToastVariant::Error) {
+            return;
+        }
+        let duration_ms = match variant {
+            ToastVariant::Warning => 6000,
+            ToastVariant::Success => 3600,
+            ToastVariant::Error => return,
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(3600))
+                .timer(Duration::from_millis(duration_ms))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.toast.as_ref().is_some_and(|t| t.id == seq) {
@@ -665,25 +954,62 @@ impl AtlasDesktopApp {
         self.input_values.get(id).map(String::as_str).unwrap_or("")
     }
 
+    pub fn input_cursor(&self, id: &str) -> usize {
+        let len = self.input_value(id).chars().count();
+        self.input_cursors.get(id).copied().unwrap_or(len).min(len)
+    }
+
+    pub fn input_error(&self, id: &str) -> Option<&str> {
+        self.input_errors.get(id).map(String::as_str)
+    }
+
+    pub fn set_input_error(&mut self, id: &str, err: impl Into<String>, cx: &mut Context<Self>) {
+        self.input_errors.insert(id.to_string(), err.into());
+        cx.notify();
+    }
+
+    pub fn clear_input_error(&mut self, id: &str) {
+        self.input_errors.remove(id);
+    }
+
     pub fn set_input_value(&mut self, id: &str, value: String, cx: &mut Context<Self>) {
+        let end = value.chars().count();
         self.input_values.insert(id.to_string(), value);
+        self.input_cursors.insert(id.to_string(), end);
+        set_input_cursor(id, Some(end));
+        self.input_errors.remove(id);
+        if self.input_selected_all.as_deref() == Some(id) {
+            self.input_selected_all = None;
+        }
         cx.notify();
     }
 
     pub fn focus_input(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.input_value(id).chars().count();
         self.active_input = Some(id.to_string());
+        let cursor = *self.input_cursors.entry(id.to_string()).or_insert(len);
+        set_input_cursor(id, Some(cursor.min(len)));
+        self.input_selected_all = None;
+        clear_chrome_focus();
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
     pub fn blur_input(&mut self, cx: &mut Context<Self>) {
         if self.active_input.take().is_some() {
+            self.input_selected_all = None;
             cx.notify();
         }
     }
 
     pub fn clear_input(&mut self, id: &str, cx: &mut Context<Self>) {
         self.input_values.remove(id);
+        self.input_cursors.remove(id);
+        clear_input_cursor(id);
+        self.input_errors.remove(id);
+        if self.input_selected_all.as_deref() == Some(id) {
+            self.input_selected_all = None;
+        }
         if id == "palette.query" {
             self.command_palette_selected = 0;
             self.schedule_palette_file_search(cx);
@@ -775,15 +1101,53 @@ impl AtlasDesktopApp {
         }
 
         if let Some(field_id) = self.active_input.clone() {
+            let max_chars = max_chars_for_input(&field_id);
+            let multiline = is_multiline_input(&field_id);
+            let mut sel_all = self.input_selected_all.as_deref() == Some(field_id.as_str());
+
+            if ks.modifiers.control && !ks.modifiers.alt && key_lower == "a" {
+                let len = self.input_value(&field_id).chars().count();
+                self.input_cursors.insert(field_id.clone(), len);
+                set_input_cursor(&field_id, Some(len));
+                self.input_selected_all = if len > 0 { Some(field_id) } else { None };
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if ks.modifiers.control && !ks.modifiers.alt && key_lower == "c" {
+                let val = self.input_value(&field_id).to_string();
+                if !val.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(val));
+                }
+                cx.stop_propagation();
+                return;
+            }
             if ks.modifiers.control && !ks.modifiers.alt && key_lower == "v" {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(text) = item.text() {
-                        let entry = self.input_values.entry(field_id).or_default();
-                        if append_capped_chars(entry, &text, TEXT_INPUT_MAX_CHARS)
-                            && self.command_palette_open
-                        {
-                            self.command_palette_selected = 0;
-                            self.schedule_palette_file_search(cx);
+                        let entry = self.input_values.entry(field_id.clone()).or_default();
+                        let mut cursor = self
+                            .input_cursors
+                            .get(&field_id)
+                            .copied()
+                            .unwrap_or_else(|| entry.chars().count());
+                        let changed = insert_text_at_cursor(
+                            entry,
+                            &mut cursor,
+                            &mut sel_all,
+                            &text,
+                            max_chars,
+                            multiline,
+                        );
+                        self.input_cursors.insert(field_id.clone(), cursor);
+                        set_input_cursor(&field_id, Some(cursor));
+                        self.input_selected_all = if sel_all { Some(field_id.clone()) } else { None };
+                        if changed {
+                            self.input_errors.remove(&field_id);
+                            if self.command_palette_open {
+                                self.command_palette_selected = 0;
+                                self.schedule_palette_file_search(cx);
+                            }
                         }
                         cx.notify();
                     }
@@ -796,6 +1160,10 @@ impl AtlasDesktopApp {
                 && (key_lower == "u" || key_lower == "backspace")
             {
                 self.input_values.remove(&field_id);
+                self.input_cursors.insert(field_id.clone(), 0);
+                set_input_cursor(&field_id, Some(0));
+                self.input_selected_all = None;
+                self.input_errors.remove(&field_id);
                 if self.command_palette_open {
                     self.command_palette_selected = 0;
                     self.schedule_palette_file_search(cx);
@@ -805,23 +1173,112 @@ impl AtlasDesktopApp {
                 return;
             }
             match key_lower.as_str() {
+                "left" => {
+                    let len = self.input_value(&field_id).chars().count();
+                    let mut cursor = self.input_cursors.get(&field_id).copied().unwrap_or(len);
+                    move_cursor_left(&mut cursor, len, &mut sel_all);
+                    self.input_cursors.insert(field_id.clone(), cursor);
+                    set_input_cursor(&field_id, Some(cursor));
+                    self.input_selected_all = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    let len = self.input_value(&field_id).chars().count();
+                    let mut cursor = self.input_cursors.get(&field_id).copied().unwrap_or(len);
+                    move_cursor_right(&mut cursor, len, &mut sel_all);
+                    self.input_cursors.insert(field_id.clone(), cursor);
+                    set_input_cursor(&field_id, Some(cursor));
+                    self.input_selected_all = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    let mut cursor = self.input_cursor(&field_id);
+                    move_cursor_home(&mut cursor, &mut sel_all);
+                    self.input_cursors.insert(field_id.clone(), cursor);
+                    set_input_cursor(&field_id, Some(cursor));
+                    self.input_selected_all = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    let len = self.input_value(&field_id).chars().count();
+                    let mut cursor = self.input_cursor(&field_id);
+                    move_cursor_end(&mut cursor, len, &mut sel_all);
+                    self.input_cursors.insert(field_id.clone(), cursor);
+                    set_input_cursor(&field_id, Some(cursor));
+                    self.input_selected_all = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
                 "backspace" => {
                     if let Some(val) = self.input_values.get_mut(&field_id) {
-                        val.pop();
-                        if self.command_palette_open {
-                            self.command_palette_selected = 0;
-                            self.schedule_palette_file_search(cx);
+                        let mut cursor = self
+                            .input_cursors
+                            .get(&field_id)
+                            .copied()
+                            .unwrap_or_else(|| val.chars().count());
+                        let changed = delete_before_cursor(val, &mut cursor, &mut sel_all);
+                        self.input_cursors.insert(field_id.clone(), cursor);
+                        set_input_cursor(&field_id, Some(cursor));
+                        self.input_selected_all = None;
+                        if changed {
+                            self.input_errors.remove(&field_id);
+                            if self.command_palette_open {
+                                self.command_palette_selected = 0;
+                                self.schedule_palette_file_search(cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "delete" => {
+                    if let Some(val) = self.input_values.get_mut(&field_id) {
+                        let mut cursor = self
+                            .input_cursors
+                            .get(&field_id)
+                            .copied()
+                            .unwrap_or_else(|| val.chars().count());
+                        let changed = delete_at_cursor(val, &mut cursor, &mut sel_all);
+                        self.input_cursors.insert(field_id.clone(), cursor);
+                        set_input_cursor(&field_id, Some(cursor));
+                        self.input_selected_all = None;
+                        if changed {
+                            self.input_errors.remove(&field_id);
+                            if self.command_palette_open {
+                                self.command_palette_selected = 0;
+                                self.schedule_palette_file_search(cx);
+                            }
                         }
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "enter" => {
-                    if field_id == "settings.exclusion" {
+                    if multiline {
+                        let entry = self.input_values.entry(field_id.clone()).or_default();
+                        let mut cursor = self
+                            .input_cursors
+                            .get(&field_id)
+                            .copied()
+                            .unwrap_or_else(|| entry.chars().count());
+                        insert_text_at_cursor(
+                            entry,
+                            &mut cursor,
+                            &mut sel_all,
+                            "\n",
+                            max_chars,
+                            true,
+                        );
+                        self.input_cursors.insert(field_id.clone(), cursor);
+                        set_input_cursor(&field_id, Some(cursor));
+                        self.input_selected_all = None;
+                    } else if field_id == "settings.exclusion" {
                         let rule = self.input_value("settings.exclusion").to_string();
-                        if !rule.trim().is_empty() {
-                            self.add_exclusion_rule(rule, cx);
-                            self.input_values.remove("settings.exclusion");
+                        if self.add_exclusion_rule(rule, cx) {
+                            self.clear_input("settings.exclusion", cx);
                         }
                     } else if field_id == "compress.folder" {
                         let folder = self.input_value("compress.folder").to_string();
@@ -831,12 +1288,29 @@ impl AtlasDesktopApp {
                     cx.stop_propagation();
                 }
                 "space" if !ks.modifiers.control && !ks.modifiers.alt => {
-                    let entry = self.input_values.entry(field_id).or_default();
-                    if append_capped_chars(entry, " ", TEXT_INPUT_MAX_CHARS)
-                        && self.command_palette_open
-                    {
-                        self.command_palette_selected = 0;
-                        self.schedule_palette_file_search(cx);
+                    let entry = self.input_values.entry(field_id.clone()).or_default();
+                    let mut cursor = self
+                        .input_cursors
+                        .get(&field_id)
+                        .copied()
+                        .unwrap_or_else(|| entry.chars().count());
+                    let changed = insert_text_at_cursor(
+                        entry,
+                        &mut cursor,
+                        &mut sel_all,
+                        " ",
+                        max_chars,
+                        multiline,
+                    );
+                    self.input_cursors.insert(field_id.clone(), cursor);
+                    set_input_cursor(&field_id, Some(cursor));
+                    self.input_selected_all = None;
+                    if changed {
+                        self.input_errors.remove(&field_id);
+                        if self.command_palette_open {
+                            self.command_palette_selected = 0;
+                            self.schedule_palette_file_search(cx);
+                        }
                     }
                     cx.notify();
                     cx.stop_propagation();
@@ -845,12 +1319,29 @@ impl AtlasDesktopApp {
                     if let Some(ch) = &ks.key_char {
                         if should_accept_text_input_char(ks.modifiers.control, ks.modifiers.alt, ch)
                         {
-                            let entry = self.input_values.entry(field_id).or_default();
-                            if append_capped_chars(entry, ch, TEXT_INPUT_MAX_CHARS)
-                                && self.command_palette_open
-                            {
-                                self.command_palette_selected = 0;
-                                self.schedule_palette_file_search(cx);
+                            let entry = self.input_values.entry(field_id.clone()).or_default();
+                            let mut cursor = self
+                                .input_cursors
+                                .get(&field_id)
+                                .copied()
+                                .unwrap_or_else(|| entry.chars().count());
+                            let changed = insert_text_at_cursor(
+                                entry,
+                                &mut cursor,
+                                &mut sel_all,
+                                ch,
+                                max_chars,
+                                multiline,
+                            );
+                            self.input_cursors.insert(field_id.clone(), cursor);
+                            set_input_cursor(&field_id, Some(cursor));
+                            self.input_selected_all = None;
+                            if changed {
+                                self.input_errors.remove(&field_id);
+                                if self.command_palette_open {
+                                    self.command_palette_selected = 0;
+                                    self.schedule_palette_file_search(cx);
+                                }
                             }
                             cx.notify();
                             cx.stop_propagation();
@@ -858,7 +1349,10 @@ impl AtlasDesktopApp {
                     }
                 }
             }
-        } else if self.active_tab == NavTab::Storage && !self.any_modal_open() {
+        } else if self.active_tab == NavTab::Storage
+            && !self.any_modal_open()
+            && current_chrome_focus().is_none()
+        {
             if key_lower == "backspace" && !ks.modifiers.control && !ks.modifiers.alt {
                 self.drill_storage_up(cx);
                 cx.stop_propagation();
@@ -890,18 +1384,115 @@ impl AtlasDesktopApp {
         }
     }
 
+    pub fn step_focus(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.any_modal_open() {
+            return;
+        }
+        if self.active_input.take().is_some() {
+            self.input_selected_all = None;
+        }
+        let _ = step_chrome_focus(self.advanced_mode, forward);
+        cx.notify();
+    }
+
+    pub fn activate_chrome_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.any_modal_open() {
+            return;
+        }
+        let Some(target) = current_chrome_focus() else {
+            return;
+        };
+        match target {
+            ChromeFocusTarget::NavTab(tab) => self.set_tab(tab, cx),
+            ChromeFocusTarget::TopbarDriveFocus => {
+                let drives: Vec<String> = self
+                    .snapshot
+                    .drives
+                    .iter()
+                    .map(|d| d.root.clone())
+                    .collect();
+                if drives.is_empty() {
+                    self.set_focused_drive(None, cx);
+                } else {
+                    let next = match &self.focused_drive {
+                        None => Some(drives[0].clone()),
+                        Some(cur) => {
+                            let idx = drives
+                                .iter()
+                                .position(|d| d.eq_ignore_ascii_case(cur))
+                                .unwrap_or(0);
+                            if idx + 1 < drives.len() {
+                                Some(drives[idx + 1].clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    self.set_focused_drive(next, cx);
+                }
+            }
+            ChromeFocusTarget::TopbarPalette => self.open_command_palette(window, cx),
+            ChromeFocusTarget::TopbarDarkToggle => self.toggle_dark_mode(cx),
+            ChromeFocusTarget::TopbarHighContrast => self.toggle_high_contrast(cx),
+            ChromeFocusTarget::TopbarLangMenu => {
+                self.lang_menu_open = !self.lang_menu_open;
+                cx.notify();
+            }
+            ChromeFocusTarget::TopbarScan => {
+                if self.busy_label.is_none() {
+                    self.trigger_storage_scan(cx);
+                }
+            }
+        }
+    }
+
     // --- Navigation, Mode, Language & Theme controls ---
 
     pub fn set_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
-        if !self.advanced_mode && !NavTab::SIMPLE_MODE_TABS.contains(&tab) {
-            // In Simple Mode, Settings lives inside "Undo & Settings" (History sub-tab 2).
-            if tab == NavTab::Settings {
+        match resolve_tab_transition(self.advanced_mode, tab) {
+            TabTransition::SimpleSettingsInHistory => {
                 self.active_tab = NavTab::History;
                 self.history_sub_tab = 2;
                 self.lang_menu_open = false;
                 cx.notify();
+                return;
             }
-            return;
+            TabTransition::AutoSwitchToAdvanced(target) => {
+                self.advanced_mode = true;
+                if self.history_sub_tab == 2 {
+                    self.history_sub_tab = 0;
+                }
+                let mut persist_err: Option<String> = None;
+                let mut next_settings = self.snapshot.settings.clone();
+                next_settings.advanced_mode = true;
+                match persist_settings(&self.config.data_dir, next_settings) {
+                    Ok(saved) => self.snapshot.settings = saved,
+                    Err(e) => persist_err = Some(e),
+                }
+                let mut prefs = self.snapshot.ui_prefs.clone();
+                prefs.advanced_mode = true;
+                match save_ui_prefs(&self.config.data_dir, &prefs) {
+                    Ok(saved) => self.snapshot.ui_prefs = saved,
+                    Err(e) => {
+                        persist_err = Some(match persist_err {
+                            Some(prev) => format!("{prev}; {e}"),
+                            None => e,
+                        });
+                    }
+                }
+                if let Some(err) = persist_err {
+                    self.push_toast(ToastVariant::Error, err, cx);
+                } else {
+                    let tab_name = target.label_for(self.lang, true).to_string();
+                    let msg = t_fmt(
+                        self.lang,
+                        "toast.switchedAdvancedForTab",
+                        &[("tab", tab_name)],
+                    );
+                    self.push_toast(ToastVariant::Success, msg, cx);
+                }
+            }
+            TabTransition::Navigate(_) => {}
         }
         self.active_tab = tab;
         self.lang_menu_open = false;
@@ -942,6 +1533,31 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_advanced_mode(&mut self, advanced: bool, cx: &mut Context<Self>) {
+        let prev_settings = self.snapshot.settings.clone();
+        let mut next_settings = prev_settings.clone();
+        next_settings.advanced_mode = advanced;
+        let saved_settings = match persist_settings(&self.config.data_dir, next_settings) {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let mut prefs = self.snapshot.ui_prefs.clone();
+        prefs.advanced_mode = advanced;
+        let saved_prefs = match save_ui_prefs(&self.config.data_dir, &prefs) {
+            Ok(saved) => saved,
+            Err(e) => {
+                // Best-effort rollback of settings.json so disk and in-memory state stay aligned.
+                let _ = persist_settings(&self.config.data_dir, prev_settings);
+                self.push_toast(ToastVariant::Error, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+        self.snapshot.settings = saved_settings;
+        self.snapshot.ui_prefs = saved_prefs;
         self.advanced_mode = advanced;
         if !advanced && !NavTab::SIMPLE_MODE_TABS.contains(&self.active_tab) {
             if self.active_tab == NavTab::Settings {
@@ -953,16 +1569,6 @@ impl AtlasDesktopApp {
         } else if advanced && self.history_sub_tab == 2 {
             self.history_sub_tab = 0;
         }
-        let mut next_settings = self.snapshot.settings.clone();
-        next_settings.advanced_mode = advanced;
-        if let Ok(saved) = persist_settings(&self.config.data_dir, next_settings) {
-            self.snapshot.settings = saved;
-        }
-        let mut prefs = self.snapshot.ui_prefs.clone();
-        prefs.advanced_mode = advanced;
-        if let Ok(saved) = save_ui_prefs(&self.config.data_dir, &prefs) {
-            self.snapshot.ui_prefs = saved;
-        }
         let msg = if advanced {
             t(self.lang, "toast.modeAdvanced")
         } else {
@@ -973,14 +1579,26 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
-        self.lang = lang;
         self.lang_menu_open = false;
-        let mut prefs = self.snapshot.ui_prefs.clone();
+        let prev_prefs = self.snapshot.ui_prefs.clone();
+        let mut prefs = prev_prefs.clone();
         prefs.lang = lang.code().to_string();
-        if let Ok(saved) = save_ui_prefs(&self.config.data_dir, &prefs) {
-            self.snapshot.ui_prefs = saved;
+        let saved_prefs = match save_ui_prefs(&self.config.data_dir, &prefs) {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = save_persisted_lang_code(&self.config.data_dir, lang.code()) {
+            let _ = save_ui_prefs(&self.config.data_dir, &prev_prefs);
+            self.push_toast(ToastVariant::Error, e, cx);
+            cx.notify();
+            return;
         }
-        let _ = save_persisted_lang_code(&self.config.data_dir, lang.code());
+        self.lang = lang;
+        self.snapshot.ui_prefs = saved_prefs;
         self.snapshot.settings = load_settings(&self.config.data_dir);
         let msg = t_fmt(
             lang,
@@ -992,18 +1610,23 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        self.theme_mode = mode;
         let mut prefs = self.snapshot.ui_prefs.clone();
         prefs.theme_mode = mode.as_str().to_string();
-        if let Ok(saved) = save_ui_prefs(&self.config.data_dir, &prefs) {
-            self.snapshot.ui_prefs = saved;
+        match save_ui_prefs(&self.config.data_dir, &prefs) {
+            Ok(saved) => {
+                self.theme_mode = mode;
+                self.snapshot.ui_prefs = saved;
+                let msg = match mode {
+                    ThemeMode::Dark => t(self.lang, "toast.darkEnabled").to_string(),
+                    ThemeMode::Light => t(self.lang, "toast.lightEnabled").to_string(),
+                    ThemeMode::System => format!("Theme mode: {}", mode.label()),
+                };
+                self.push_toast(ToastVariant::Success, msg, cx);
+            }
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+            }
         }
-        let msg = match mode {
-            ThemeMode::Dark => t(self.lang, "toast.darkEnabled").to_string(),
-            ThemeMode::Light => t(self.lang, "toast.lightEnabled").to_string(),
-            ThemeMode::System => format!("Theme mode: {}", mode.label()),
-        };
-        self.push_toast(ToastVariant::Success, msg, cx);
         cx.notify();
     }
 
@@ -1013,43 +1636,62 @@ impl AtlasDesktopApp {
         } else {
             ThemeMode::Dark
         };
-        self.high_contrast = false;
         let mut st = self.snapshot.settings.clone();
         st.high_contrast = false;
-        if let Ok(saved) = persist_settings(&self.config.data_dir, st) {
-            self.snapshot.settings = saved;
+        match persist_settings(&self.config.data_dir, st) {
+            Ok(saved) => {
+                self.high_contrast = false;
+                self.has_explicit_hc_pref = true;
+                self.snapshot.settings = saved;
+                self.set_theme_mode(next, cx);
+            }
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+                cx.notify();
+            }
         }
-        self.set_theme_mode(next, cx);
     }
 
     pub fn toggle_high_contrast(&mut self, cx: &mut Context<Self>) {
-        self.high_contrast = !self.high_contrast;
+        let next_hc = !self.high_contrast;
         let mut st = self.snapshot.settings.clone();
-        st.high_contrast = self.high_contrast;
-        if let Ok(saved) = persist_settings(&self.config.data_dir, st) {
-            self.snapshot.settings = saved;
+        st.high_contrast = next_hc;
+        match persist_settings(&self.config.data_dir, st) {
+            Ok(saved) => {
+                self.high_contrast = next_hc;
+                self.has_explicit_hc_pref = true;
+                self.snapshot.settings = saved;
+                let msg = if self.high_contrast {
+                    t(self.lang, "toast.hcEnabled")
+                } else {
+                    t(self.lang, "toast.hcDisabled")
+                };
+                self.push_toast(ToastVariant::Success, msg, cx);
+            }
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+            }
         }
-        let msg = if self.high_contrast {
-            t(self.lang, "toast.hcEnabled")
-        } else {
-            t(self.lang, "toast.hcDisabled")
-        };
-        self.push_toast(ToastVariant::Success, msg, cx);
         cx.notify();
     }
 
     pub fn set_chart_palette(&mut self, palette: ChartPaletteId, cx: &mut Context<Self>) {
-        self.chart_palette = palette;
         let mut st = self.snapshot.settings.clone();
         st.chart_palette = Some(palette.as_str().to_string());
-        if let Ok(saved) = persist_settings(&self.config.data_dir, st) {
-            self.snapshot.settings = saved;
+        match persist_settings(&self.config.data_dir, st) {
+            Ok(saved) => {
+                self.chart_palette = palette;
+                self.snapshot.settings = saved;
+                self.push_toast(
+                    ToastVariant::Success,
+                    format!("Chart palette: {}", palette.label()),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.push_toast(ToastVariant::Error, e, cx);
+            }
         }
-        self.push_toast(
-            ToastVariant::Success,
-            format!("Chart palette: {}", palette.label()),
-            cx,
-        );
         cx.notify();
     }
 
@@ -1544,14 +2186,16 @@ impl AtlasDesktopApp {
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, DiffBaseline::LastScan);
                         let adv = load_advanced_json_bundle(&data_dir);
-                        (snap, diff, adv)
+                        let story = p5_space_story(&data_dir);
+                        (snap, diff, adv, story)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
                 match outcome {
-                    Ok((fresh, diff, adv)) => {
+                    Ok((fresh, diff, adv, story)) => {
+                        app.space_story = Some(story);
                         app.apply_loaded_snapshot(fresh, None);
                         app.what_grew_diff = Some(diff);
                         app.apply_advanced_json_bundle(adv);
@@ -1623,7 +2267,8 @@ impl AtlasDesktopApp {
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let diff = load_snapshot_diff(&data_dir, baseline);
-                        (res, snap, diff)
+                        let story = p5_space_story(&data_dir);
+                        (res, snap, diff, story)
                     }));
                     done_flag.store(true, Ordering::Relaxed);
                     result
@@ -1634,7 +2279,8 @@ impl AtlasDesktopApp {
                 app.busy_label = None;
                 app.scan_live_log = None;
                 match outcome {
-                    Ok((res, snap, diff)) => {
+                    Ok((res, snap, diff, story)) => {
+                        app.space_story = Some(story);
                         app.apply_loaded_snapshot(snap, None);
                         app.what_grew_diff = Some(diff);
                         app.clear_stale_selections_on_reload();
@@ -1706,7 +2352,8 @@ impl AtlasDesktopApp {
                         });
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
-                        (res, snap)
+                        let story = p5_space_story(&data_dir);
+                        (res, snap, story)
                     }));
                     done_flag.store(true, Ordering::Relaxed);
                     result
@@ -1717,7 +2364,8 @@ impl AtlasDesktopApp {
                 app.busy_label = None;
                 app.scan_live_log = None;
                 match outcome {
-                    Ok((res, snap)) => {
+                    Ok((res, snap, story)) => {
+                        app.space_story = Some(story);
                         app.apply_loaded_snapshot(snap, None);
                         app.clear_stale_selections_on_reload();
                         match res {
@@ -2175,6 +2823,9 @@ impl AtlasDesktopApp {
     // --- Recycle Preview & Execution (stays open post-execution) ---
 
     pub fn close_recycle_modal(&mut self, cx: &mut Context<Self>) {
+        if self.recycle_executing {
+            return;
+        }
         self.recycle_modal_open = false;
         self.pending_preview = None;
         self.last_recycle_outcome = None;
@@ -2337,7 +2988,7 @@ impl AtlasDesktopApp {
     }
 
     pub fn confirm_pending_recycle(&mut self, cx: &mut Context<Self>) {
-        if self.busy_label.is_some() {
+        if self.recycle_executing || self.busy_label.is_some() {
             self.push_toast(
                 ToastVariant::Warning,
                 "Another operation is currently in progress.",
@@ -2346,9 +2997,10 @@ impl AtlasDesktopApp {
             cx.notify();
             return;
         }
-        let Some(preview) = self.pending_preview.take() else {
+        let Some(preview) = self.pending_preview.clone() else {
             return;
         };
+        self.recycle_executing = true;
         self.busy_label = Some("Moving approved items to Recycle Bin...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
@@ -2363,14 +3015,18 @@ impl AtlasDesktopApp {
                         let res = execute_recycle_preview_with_report(&data_dir, &preview);
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
-                        (res, snap)
+                        let story = p5_space_story(&data_dir);
+                        (res, snap, story)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
+                app.recycle_executing = false;
+                app.pending_preview = None;
                 match outcome {
-                    Ok((res, snap)) => {
+                    Ok((res, snap, story)) => {
+                        app.space_story = Some(story);
                         app.snapshot = snap;
                         match res {
                             Ok(exec) => {
@@ -2482,6 +3138,9 @@ impl AtlasDesktopApp {
     }
 
     pub fn close_restore_modal(&mut self, cx: &mut Context<Self>) {
+        if self.restore_executing {
+            return;
+        }
         self.restore_modal_open = false;
         self.pending_restore = None;
         self.last_restore_summary = None;
@@ -2489,12 +3148,13 @@ impl AtlasDesktopApp {
     }
 
     pub fn confirm_pending_restore(&mut self, cx: &mut Context<Self>) {
-        if self.busy_label.is_some() {
+        if self.restore_executing || self.busy_label.is_some() {
             return;
         }
-        let Some(req) = self.pending_restore.take() else {
+        let Some(req) = self.pending_restore.clone() else {
             return;
         };
+        self.restore_executing = true;
         self.busy_label = Some("Restoring files from Recycle Bin...".into());
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
@@ -2515,14 +3175,18 @@ impl AtlasDesktopApp {
                         };
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
-                        (res, snap)
+                        let story = p5_space_story(&data_dir);
+                        (res, snap, story)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
+                app.restore_executing = false;
+                app.pending_restore = None;
                 match outcome {
-                    Ok((res, snap)) => {
+                    Ok((res, snap, story)) => {
+                        app.space_story = Some(story);
                         app.snapshot = snap;
                         match res {
                             Ok(summary) => {
@@ -2774,7 +3438,23 @@ impl AtlasDesktopApp {
         enable: bool,
         cx: &mut Context<Self>,
     ) {
+        // Optimistic UI update: flip the matching startup entry immediately, rolling back on error.
+        let mut prev_enabled: Option<bool> = None;
+        if let Some(ov) = self.startup_overview.as_mut() {
+            if let Some(entry) = ov
+                .entries
+                .iter_mut()
+                .find(|e| e.scope == scope && e.name == name)
+            {
+                prev_enabled = Some(entry.enabled);
+                entry.enabled = enable;
+            }
+        }
+        cx.notify();
+
         let data_dir = self.config.data_dir.clone();
+        let rollback_scope = scope.clone();
+        let rollback_name = name.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -2804,9 +3484,31 @@ impl AtlasDesktopApp {
                     }
                     Ok((Err(e), ov)) => {
                         app.startup_overview = Some(ov);
+                        if let (Some(prev), Some(curr)) = (prev_enabled, app.startup_overview.as_mut())
+                        {
+                            if let Some(entry) = curr
+                                .entries
+                                .iter_mut()
+                                .find(|en| en.scope == rollback_scope && en.name == rollback_name)
+                            {
+                                entry.enabled = prev;
+                            }
+                        }
                         app.push_toast(ToastVariant::Error, e, cx);
                     }
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Err(p) => {
+                        if let (Some(prev), Some(curr)) = (prev_enabled, app.startup_overview.as_mut())
+                        {
+                            if let Some(entry) = curr
+                                .entries
+                                .iter_mut()
+                                .find(|en| en.scope == rollback_scope && en.name == rollback_name)
+                            {
+                                entry.enabled = prev;
+                            }
+                        }
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3036,14 +3738,22 @@ impl AtlasDesktopApp {
 
     // --- Settings, Exclusions, OS Integrations & Exports ---
 
-    pub fn add_exclusion_rule(&mut self, rule: String, cx: &mut Context<Self>) {
-        let trimmed = rule.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
+    pub fn add_exclusion_rule(&mut self, rule: String, cx: &mut Context<Self>) -> bool {
+        let trimmed = match validate_exclusion_rule(&rule, &self.snapshot.settings.exclusions) {
+            Ok(valid) => {
+                self.input_errors.remove("settings.exclusion");
+                valid
+            }
+            Err(err) => {
+                self.input_errors
+                    .insert("settings.exclusion".to_string(), err.to_string());
+                cx.notify();
+                return false;
+            }
+        };
         let mut next = self.snapshot.settings.clone();
         next.exclusions.push(trimmed.clone());
-        match persist_settings(&self.config.data_dir, next) {
+        let ok = match persist_settings(&self.config.data_dir, next) {
             Ok(saved) => {
                 self.snapshot.settings = saved;
                 self.confirm_clear_last_exclusion = false;
@@ -3052,10 +3762,17 @@ impl AtlasDesktopApp {
                     format!("Added exclusion rule: {trimmed}"),
                     cx,
                 );
+                true
             }
-            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
-        }
+            Err(e) => {
+                self.input_errors
+                    .insert("settings.exclusion".to_string(), e.clone());
+                self.push_toast(ToastVariant::Error, e, cx);
+                false
+            }
+        };
         cx.notify();
+        ok
     }
 
     pub fn remove_exclusion_rule(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -3107,8 +3824,9 @@ impl AtlasDesktopApp {
     pub fn set_tray_alert_threshold(&mut self, gb: u32, cx: &mut Context<Self>) {
         let mut next = self.snapshot.settings.clone();
         next.tray_alert_threshold_gb = gb.clamp(1, 500);
-        if let Ok(saved) = persist_settings(&self.config.data_dir, next) {
-            self.snapshot.settings = saved;
+        match persist_settings(&self.config.data_dir, next) {
+            Ok(saved) => self.snapshot.settings = saved,
+            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
         }
         cx.notify();
     }
@@ -3116,8 +3834,9 @@ impl AtlasDesktopApp {
     pub fn set_tray_alert_interval(&mut self, hours: u32, cx: &mut Context<Self>) {
         let mut next = self.snapshot.settings.clone();
         next.tray_alert_interval_hours = hours.clamp(1, 168);
-        if let Ok(saved) = persist_settings(&self.config.data_dir, next) {
-            self.snapshot.settings = saved;
+        match persist_settings(&self.config.data_dir, next) {
+            Ok(saved) => self.snapshot.settings = saved,
+            Err(e) => self.push_toast(ToastVariant::Error, e, cx),
         }
         cx.notify();
     }
@@ -3346,7 +4065,16 @@ impl AtlasDesktopApp {
     }
 
     pub fn trigger_apply_privacy_blueprint(&mut self, id: String, cx: &mut Context<Self>) {
+        // Optimistic UI update + rollback on error
+        let mut prev_applied: Option<bool> = None;
+        if let Some(bp) = self.privacy_blueprints.iter_mut().find(|b| b.id == id) {
+            prev_applied = Some(bp.is_applied);
+            bp.is_applied = true;
+        }
+        cx.notify();
+
         let data_dir = self.config.data_dir.clone();
+        let rollback_id = id.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -3364,8 +4092,30 @@ impl AtlasDesktopApp {
                         );
                         app.refresh_privacy_blueprints(cx);
                     }
-                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Ok(Err(e)) => {
+                        if let Some(prev) = prev_applied {
+                            if let Some(bp) = app
+                                .privacy_blueprints
+                                .iter_mut()
+                                .find(|b| b.id == rollback_id)
+                            {
+                                bp.is_applied = prev;
+                            }
+                        }
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        if let Some(prev) = prev_applied {
+                            if let Some(bp) = app
+                                .privacy_blueprints
+                                .iter_mut()
+                                .find(|b| b.id == rollback_id)
+                            {
+                                bp.is_applied = prev;
+                            }
+                        }
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3374,7 +4124,16 @@ impl AtlasDesktopApp {
     }
 
     pub fn trigger_revert_privacy_blueprint(&mut self, id: String, cx: &mut Context<Self>) {
+        // Optimistic UI update + rollback on error
+        let mut prev_applied: Option<bool> = None;
+        if let Some(bp) = self.privacy_blueprints.iter_mut().find(|b| b.id == id) {
+            prev_applied = Some(bp.is_applied);
+            bp.is_applied = false;
+        }
+        cx.notify();
+
         let data_dir = self.config.data_dir.clone();
+        let rollback_id = id.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -3392,8 +4151,30 @@ impl AtlasDesktopApp {
                         );
                         app.refresh_privacy_blueprints(cx);
                     }
-                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Ok(Err(e)) => {
+                        if let Some(prev) = prev_applied {
+                            if let Some(bp) = app
+                                .privacy_blueprints
+                                .iter_mut()
+                                .find(|b| b.id == rollback_id)
+                            {
+                                bp.is_applied = prev;
+                            }
+                        }
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        if let Some(prev) = prev_applied {
+                            if let Some(bp) = app
+                                .privacy_blueprints
+                                .iter_mut()
+                                .find(|b| b.id == rollback_id)
+                            {
+                                bp.is_applied = prev;
+                            }
+                        }
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3677,6 +4458,31 @@ impl AtlasDesktopApp {
         .detach();
     }
 
+    pub fn open_quarantine_purge_confirm(&mut self, cx: &mut Context<Self>) {
+        let expired_count = self
+            .quarantine_listing
+            .as_ref()
+            .map(|q| q.expired.len())
+            .unwrap_or(0);
+        if self.quarantine_purge_gate.request_purge(expired_count) {
+            cx.notify();
+        }
+    }
+
+    pub fn close_quarantine_purge_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.quarantine_purge_gate.cancel() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_quarantine_purge_expired(&mut self, cx: &mut Context<Self>) {
+        if !self.quarantine_purge_gate.confirm() {
+            return;
+        }
+        cx.notify();
+        self.trigger_quarantine_purge_expired(cx);
+    }
+
     pub fn trigger_quarantine_purge_expired(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.config.data_dir.clone();
         cx.spawn(async move |this, cx| {
@@ -3689,6 +4495,7 @@ impl AtlasDesktopApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.quarantine_purge_gate.finish();
                 match outcome {
                     Ok(Ok(res)) => {
                         app.push_toast(
@@ -3825,6 +4632,13 @@ impl AtlasDesktopApp {
     }
 
     pub fn trigger_import_profile_toml(&mut self, raw_path: String, cx: &mut Context<Self>) {
+        if let Err(err) = validate_profile_import_path(&raw_path) {
+            self.input_errors
+                .insert("settings.profile_path".to_string(), err.to_string());
+            cx.notify();
+            return;
+        }
+        self.input_errors.remove("settings.profile_path");
         let data_dir = self.config.data_dir.clone();
         let trimmed = raw_path.trim().to_string();
         cx.spawn(async move |this, cx| {
@@ -3873,9 +4687,16 @@ impl Render for AtlasDesktopApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let is_rtl = self.lang.is_rtl();
+        let chrome_focus_active =
+            current_chrome_focus().is_some() && self.active_input.is_none() && !self.any_modal_open();
+        let key_ctx = if chrome_focus_active {
+            "AtlasDesktop AtlasChromeFocus"
+        } else {
+            "AtlasDesktop"
+        };
 
         rtl_row(is_rtl)
-            .key_context("AtlasDesktop")
+            .key_context(key_ctx)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
@@ -3943,6 +4764,15 @@ impl Render for AtlasDesktopApp {
                     this.drill_storage_up(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &FocusNext, _, cx| {
+                this.step_focus(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrev, _, cx| {
+                this.step_focus(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ActivateFocused, window, cx| {
+                this.activate_chrome_focus(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &DismissModal, _, cx| {
                 if this.command_palette_open {
                     this.close_command_palette(cx);
@@ -3950,12 +4780,18 @@ impl Render for AtlasDesktopApp {
                     || this.pending_preview.is_some()
                     || this.last_recycle_outcome.is_some()
                 {
-                    this.close_recycle_modal(cx);
+                    if !this.recycle_executing {
+                        this.close_recycle_modal(cx);
+                    }
                 } else if this.restore_modal_open
                     || this.pending_restore.is_some()
                     || this.last_restore_summary.is_some()
                 {
-                    this.close_restore_modal(cx);
+                    if !this.restore_executing {
+                        this.close_restore_modal(cx);
+                    }
+                } else if this.quarantine_purge_gate.is_open() {
+                    this.close_quarantine_purge_confirm(cx);
                 } else if this.inspector_path.is_some() {
                     this.close_inspector(cx);
                 } else if this.pending_startup_toggle.is_some() {
@@ -3970,6 +4806,9 @@ impl Render for AtlasDesktopApp {
                     cx.notify();
                 } else if this.active_input.is_some() {
                     this.blur_input(cx);
+                } else if current_chrome_focus().is_some() {
+                    clear_chrome_focus();
+                    cx.notify();
                 } else {
                     this.toast = None;
                     this.notice = None;
@@ -4030,6 +4869,14 @@ impl Render for AtlasDesktopApp {
             )
             .when_some(
                 views::render_compress_confirm_modal(self, palette, cx),
+                |el, m| el.child(m),
+            )
+            .when_some(
+                views::modals::render_quarantine_purge_confirm_modal(self, palette, cx),
+                |el, m| el.child(m),
+            )
+            .when_some(
+                views::modals::render_uninstall_confirm_modal(self, palette, cx),
                 |el, m| el.child(m),
             )
             .when_some(
@@ -4202,5 +5049,146 @@ mod tests {
         assert!(!pending.requires_admin);
         let cloned = pending.clone();
         assert_eq!(cloned.name, "OneDrive");
+    }
+
+    #[test]
+    fn winapp2_multiline_paste_preserves_newlines_and_allows_16kib() {
+        assert!(is_multiline_input("winapp2.ini"));
+        assert!(!is_multiline_input("settings.exclusion"));
+        assert_eq!(max_chars_for_input("winapp2.ini"), WINAPP2_INPUT_MAX_CHARS);
+        assert_eq!(max_chars_for_input("settings.exclusion"), TEXT_INPUT_MAX_CHARS);
+
+        let mut buf = String::new();
+        let mut cursor = 0usize;
+        let mut sel_all = false;
+        let sample = "[App Cache*]\r\nLangSecRef=3021\r\nFileKey1=%LocalAppData%\\App\\Cache|*.*|RECURSE\n";
+        assert!(insert_text_at_cursor(
+            &mut buf,
+            &mut cursor,
+            &mut sel_all,
+            sample,
+            max_chars_for_input("winapp2.ini"),
+            is_multiline_input("winapp2.ini"),
+        ));
+        assert!(buf.contains('\n'));
+        assert!(!buf.contains('\r'));
+        assert_eq!(buf.lines().count(), 3);
+        assert_eq!(cursor, buf.chars().count());
+
+        // Exceeds 512 chars easily up to 16 KiB cap
+        let mut big = String::new();
+        let mut big_cursor = 0usize;
+        let mut big_sel = false;
+        let payload = "A".repeat(WINAPP2_INPUT_MAX_CHARS + 500);
+        assert!(insert_text_at_cursor(
+            &mut big,
+            &mut big_cursor,
+            &mut big_sel,
+            &payload,
+            WINAPP2_INPUT_MAX_CHARS,
+            true,
+        ));
+        assert_eq!(big.chars().count(), WINAPP2_INPUT_MAX_CHARS);
+    }
+
+    #[test]
+    fn simple_mode_deep_link_auto_switches_to_advanced() {
+        assert_eq!(
+            resolve_tab_transition(false, NavTab::Planner),
+            TabTransition::AutoSwitchToAdvanced(NavTab::Planner)
+        );
+        assert_eq!(
+            resolve_tab_transition(false, NavTab::Cleaners),
+            TabTransition::AutoSwitchToAdvanced(NavTab::Cleaners)
+        );
+        assert_eq!(
+            resolve_tab_transition(false, NavTab::Settings),
+            TabTransition::SimpleSettingsInHistory
+        );
+        assert_eq!(
+            resolve_tab_transition(false, NavTab::Storage),
+            TabTransition::Navigate(NavTab::Storage)
+        );
+        assert_eq!(
+            resolve_tab_transition(true, NavTab::Planner),
+            TabTransition::Navigate(NavTab::Planner)
+        );
+    }
+
+    #[test]
+    fn text_input_cursor_editing_handles_utf8_navigation_delete_and_select_all() {
+        let mut buf = "C:\\مجلد\\日本語".to_string();
+        let mut cursor = buf.chars().count();
+        let mut sel_all = false;
+
+        // Move left twice (before 本語) and insert ASCII + CJK safely on UTF-8 boundary
+        move_cursor_left(&mut cursor, buf.chars().count(), &mut sel_all);
+        move_cursor_left(&mut cursor, buf.chars().count(), &mut sel_all);
+        assert!(insert_text_at_cursor(
+            &mut buf,
+            &mut cursor,
+            &mut sel_all,
+            "_",
+            TEXT_INPUT_MAX_CHARS,
+            false
+        ));
+        assert_eq!(buf, "C:\\مجلد\\日_本語");
+
+        // Delete forward removes '本'
+        assert!(delete_at_cursor(&mut buf, &mut cursor, &mut sel_all));
+        assert_eq!(buf, "C:\\مجلد\\日_語");
+
+        // Backspace removes '_'
+        assert!(delete_before_cursor(&mut buf, &mut cursor, &mut sel_all));
+        assert_eq!(buf, "C:\\مجلد\\日語");
+
+        // Home + Delete removes 'C'
+        move_cursor_home(&mut cursor, &mut sel_all);
+        assert_eq!(cursor, 0);
+        assert!(delete_at_cursor(&mut buf, &mut cursor, &mut sel_all));
+        assert_eq!(buf, ":\\مجلد\\日語");
+
+        // End + insert appends '!'
+        move_cursor_end(&mut cursor, buf.chars().count(), &mut sel_all);
+        assert!(insert_text_at_cursor(
+            &mut buf,
+            &mut cursor,
+            &mut sel_all,
+            "!",
+            TEXT_INPUT_MAX_CHARS,
+            false
+        ));
+        assert_eq!(buf, ":\\مجلد\\日語!");
+
+        // Ctrl+A followed by typing replaces entire text
+        sel_all = true;
+        assert!(insert_text_at_cursor(
+            &mut buf,
+            &mut cursor,
+            &mut sel_all,
+            "D:\\Clean",
+            TEXT_INPUT_MAX_CHARS,
+            false
+        ));
+        assert_eq!(buf, "D:\\Clean");
+        assert!(!sel_all);
+    }
+
+    #[test]
+    fn exclusion_and_profile_path_validation_reject_invalid_and_duplicates() {
+        let existing = vec![r"D:\Work".to_string()];
+        assert!(validate_exclusion_rule("   ", &existing).is_err());
+        assert!(validate_exclusion_rule("x", &existing).is_err());
+        assert!(validate_exclusion_rule(r"d:\work", &existing).is_err());
+        assert!(validate_exclusion_rule("bad|path", &existing).is_err());
+        assert_eq!(
+            validate_exclusion_rule("  *.psd ", &existing),
+            Ok("*.psd".to_string())
+        );
+
+        assert!(validate_profile_import_path("").is_ok());
+        assert!(validate_profile_import_path(r"C:\atlas\atlas-profile.toml").is_ok());
+        assert!(validate_profile_import_path(r"C:\atlas\notes.txt").is_err());
+        assert!(validate_profile_import_path(r"C:\atlas\bad|file.toml").is_err());
     }
 }

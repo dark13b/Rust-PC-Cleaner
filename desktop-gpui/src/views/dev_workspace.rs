@@ -1,10 +1,10 @@
 use super::primitives::{
-    bento_card, card_header, ltr_isolate, mono_path_text, mono_text, pill_badge,
+    bento_card, card_header, ltr_isolate, mono_path_text, mono_text, pill_badge, primary_button,
     render_freshness_bar, rtl_row, secondary_button, static_kpi_tile, tab_bar_container, tab_pill,
     BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
-use crate::i18n::t;
+use crate::i18n::{t, t_fmt};
 use crate::theme::{format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use serde_json::Value;
@@ -106,12 +106,41 @@ fn render_projects_tab(
     let mut assets_list = div().flex().flex_col().gap(px(8.0));
     if assets.is_empty() {
         assets_list = assets_list.child(
-            div()
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child("No protected project assets recorded in projects.json yet."),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child("No protected project assets recorded yet. Run a scan to detect code and creative projects."),
+                )
+                .child(
+                    primary_button("dev-assets-scan", t(app.lang, "topbar.refreshAudit"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_storage_scan(cx);
+                        })),
+                ),
         );
     } else {
+        if assets.len() > 24 {
+            assets_list = assets_list.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t_fmt(
+                        app.lang,
+                        "common.showingOf",
+                        &[
+                            ("shown", "24".to_string()),
+                            ("total", assets.len().to_string()),
+                        ],
+                    )),
+            );
+        }
         for a in assets.iter().take(24) {
             let tool = a.get("tool").and_then(Value::as_str).unwrap_or("Project");
             let ext = a.get("ext").and_then(Value::as_str).unwrap_or("");
@@ -175,6 +204,20 @@ fn render_projects_tab(
 
     let caches_card = if !caches.is_empty() {
         let mut cache_rows = div().flex().flex_col().gap(px(6.0));
+        let shown_caches = caches.len().min(40);
+        cache_rows = cache_rows.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(t_fmt(
+                    app.lang,
+                    "common.showingOf",
+                    &[
+                        ("shown", shown_caches.to_string()),
+                        ("total", caches.len().to_string()),
+                    ],
+                )),
+        );
         for (idx, c) in caches.iter().take(40).enumerate() {
             let path = c
                 .get("path")

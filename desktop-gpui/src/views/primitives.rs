@@ -57,6 +57,10 @@ pub struct CorePhase5Store {
     pub vss_error: Option<String>,
     pub winapp2_report: Option<Winapp2ImportReport>,
     pub winapp2_error: Option<String>,
+
+    // Shared UI polish state: collapsible PrecisionFilterBar prefixes & text_input cursor char indices
+    pub filter_bars_collapsed: HashSet<String>,
+    pub input_cursors: HashMap<String, usize>,
 }
 
 static CORE_PHASE5_STORE: OnceLock<Mutex<CorePhase5Store>> = OnceLock::new();
@@ -214,6 +218,48 @@ impl PrecisionFilterState {
         *self = Self::default();
     }
 
+    /// Live validation for numeric Precision Filter inputs (`min_mb`, `max_mb`, `min_age_days`).
+    pub fn validate(&self) -> PrecisionFilterValidation {
+        let mut out = PrecisionFilterValidation::default();
+
+        let parsed_min = if self.min_mb.trim().is_empty() {
+            None
+        } else {
+            match self.min_mb.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+                _ => {
+                    out.min_mb_err = Some("Number >= 0".to_string());
+                    None
+                }
+            }
+        };
+
+        let parsed_max = if self.max_mb.trim().is_empty() {
+            None
+        } else {
+            match self.max_mb.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+                _ => {
+                    out.max_mb_err = Some("Number >= 0".to_string());
+                    None
+                }
+            }
+        };
+
+        if let (Some(min_v), Some(max_v)) = (parsed_min, parsed_max) {
+            if min_v > max_v {
+                out.max_mb_err = Some("Must be >= Min MB".to_string());
+            }
+        }
+
+        if !self.min_age_days.trim().is_empty() && self.min_age_days.trim().parse::<u64>().is_err()
+        {
+            out.min_age_err = Some("Whole days >= 0".to_string());
+        }
+
+        out
+    }
+
     /// Evaluates an item against all active filter facets using ReDoS-safe linear wildcard matching
     /// and full Unicode case-folding (supporting DE/TR/ES/FR/AR filenames & paths).
     pub fn matches(&self, name: &str, path: &str, size_bytes: u64, age_days: Option<u64>) -> bool {
@@ -282,6 +328,27 @@ impl PrecisionFilterState {
         }
 
         true
+    }
+}
+
+/// Validation feedback for `PrecisionFilterState` numeric inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrecisionFilterValidation {
+    pub min_mb_err: Option<String>,
+    pub max_mb_err: Option<String>,
+    pub min_age_err: Option<String>,
+}
+
+impl PrecisionFilterValidation {
+    pub fn error_count(&self) -> usize {
+        [&self.min_mb_err, &self.max_mb_err, &self.min_age_err]
+            .iter()
+            .filter(|e| e.is_some())
+            .count()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.error_count() > 0
     }
 }
 
@@ -406,8 +473,72 @@ pub fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, p: ThemePalet
         .child(label.into())
 }
 
+/// Returns the keyboard focus ring border color (`#2563EB` in Light/Dark, `#FFFF00` in High Contrast).
+pub fn focus_ring_border(p: ThemePalette) -> Rgba {
+    p.focus_ring_color()
+}
+
+/// Applies a crisp 2px keyboard focus ring (`#2563EB` / `#FFFF00` in High Contrast) when `focused`.
+pub fn focus_ring<E: Styled>(el: E, focused: bool, p: ThemePalette) -> E {
+    if focused {
+        el.border_2().border_color(focus_ring_border(p))
+    } else {
+        el
+    }
+}
+
+pub(crate) fn pressed_neutral_bg(p: ThemePalette) -> Rgba {
+    if p.high_contrast {
+        rgb(0x374151)
+    } else if p.is_dark {
+        rgb(0x334155)
+    } else {
+        rgb(0xe2e8f0)
+    }
+}
+
+/// Formats a focused text input value with a visible `|` caret at `cursor_char_idx`
+/// (clamped safely to `0..=value.chars().count()` on UTF-8 char boundaries).
+pub fn format_text_with_cursor(value: &str, cursor_char_idx: Option<usize>) -> String {
+    let char_count = value.chars().count();
+    let idx = cursor_char_idx.unwrap_or(char_count).min(char_count);
+    let byte_idx = value
+        .char_indices()
+        .nth(idx)
+        .map(|(b, _)| b)
+        .unwrap_or(value.len());
+    let mut out = String::with_capacity(value.len() + 1);
+    out.push_str(&value[..byte_idx]);
+    out.push('|');
+    out.push_str(&value[byte_idx..]);
+    out
+}
+
+/// Updates the stored visual cursor char index for a text input field (`None` resets to end-of-string).
+pub fn set_input_cursor(field_id: &str, cursor_char_idx: Option<usize>) {
+    let mut store = core_p5();
+    match cursor_char_idx {
+        Some(idx) => {
+            store.input_cursors.insert(field_id.to_string(), idx);
+        }
+        None => {
+            store.input_cursors.remove(field_id);
+        }
+    }
+}
+
+/// Reads the stored visual cursor char index for a text input field, if explicitly set.
+pub fn get_input_cursor(field_id: &str) -> Option<usize> {
+    core_p5().input_cursors.get(field_id).copied()
+}
+
+/// Clears any stored visual cursor char index for a text input field.
+pub fn clear_input_cursor(field_id: &str) {
+    core_p5().input_cursors.remove(field_id);
+}
+
 /// `.bento-card` equivalent matching `dashboard/src/index.css`: `16px` (`1rem`) radius,
-/// flat rest surface in Light/HC (subtle shadow only in Dark), crisp hover border shift.
+/// flat calm surface in Light/HC (subtle shadow only in Dark), with no misleading hover affordance.
 pub fn bento_card(p: ThemePalette) -> Div {
     let base = div()
         .flex()
@@ -417,8 +548,7 @@ pub fn bento_card(p: ThemePalette) -> Div {
         .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border)
-        .shadow(p.bento_shadows())
-        .hover(move |s| s.border_color(p.border_hover));
+        .shadow(p.bento_shadows());
     if p.high_contrast {
         base.border_2()
     } else {
@@ -464,6 +594,18 @@ pub fn primary_button(
     label: impl Into<SharedString>,
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
+    let hover_bg = if p.high_contrast {
+        rgb(0xfef08a)
+    } else {
+        rgb(0x1d4ed8)
+    };
+    let active_bg = if p.high_contrast {
+        rgb(0xeab308)
+    } else {
+        rgb(0x1e40af)
+    };
+    let hover_border = if p.high_contrast { p.border } else { hover_bg };
+    let active_border = if p.high_contrast { p.border } else { active_bg };
     div()
         .id(id.into())
         .flex_shrink_0()
@@ -477,6 +619,8 @@ pub fn primary_button(
         .text_size(p.text_xs_px())
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(active_bg).border_color(active_border))
         .child(label.into())
 }
 
@@ -485,6 +629,7 @@ pub fn secondary_button(
     label: impl Into<SharedString>,
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
+    let active_bg = pressed_neutral_bg(p);
     div()
         .id(id.into())
         .flex_shrink_0()
@@ -498,7 +643,8 @@ pub fn secondary_button(
         .text_size(p.text_xs_px())
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(move |s| s.bg(p.bg_hover))
+        .hover(move |s| s.bg(p.bg_hover).border_color(p.border_hover))
+        .active(move |s| s.bg(active_bg).border_color(p.border_strong))
         .child(label.into())
 }
 
@@ -514,7 +660,33 @@ pub fn disabled_button(label: impl Into<SharedString>, p: ThemePalette) -> Div {
         .border_color(p.border)
         .text_size(p.text_xs_px())
         .font_weight(FontWeight::MEDIUM)
+        .cursor_not_allowed()
+        .opacity(0.62)
         .child(label.into())
+}
+
+/// Disabled button paired with a compact muted reason hint explaining why the action is unavailable.
+pub fn disabled_button_with_reason(
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+    p: ThemePalette,
+) -> Div {
+    let reason_text: SharedString = reason.into();
+    div()
+        .flex()
+        .flex_col()
+        .when(p.is_rtl, |el| el.items_end())
+        .when(!p.is_rtl, |el| el.items_start())
+        .gap(px(3.0))
+        .child(disabled_button(label, p))
+        .when(!reason_text.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(reason_text),
+            )
+        })
 }
 
 pub fn danger_button(
@@ -522,11 +694,25 @@ pub fn danger_button(
     label: impl Into<SharedString>,
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
-    let (bg, fg, border) = if p.high_contrast {
-        (p.accent, p.accent_fg, p.border)
+    let (bg, fg, border, hover_bg, active_bg) = if p.high_contrast {
+        (
+            p.accent,
+            p.accent_fg,
+            p.border,
+            rgb(0xfef08a),
+            rgb(0xeab308),
+        )
     } else {
-        (p.danger, rgb(0xffffff), p.danger)
+        (
+            p.danger,
+            rgb(0xffffff),
+            p.danger,
+            rgb(0xbe123c),
+            rgb(0x9f1239),
+        )
     };
+    let hover_border = if p.high_contrast { p.border } else { hover_bg };
+    let active_border = if p.high_contrast { p.border } else { active_bg };
     div()
         .id(id.into())
         .flex_shrink_0()
@@ -540,6 +726,8 @@ pub fn danger_button(
         .text_size(p.text_xs_px())
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(active_bg).border_color(active_border))
         .child(label.into())
 }
 
@@ -563,15 +751,16 @@ pub fn subtle_button(
         .text_size(p.text_xs_px())
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
+        .hover(move |s| s.border_color(fg).opacity(0.92))
+        .active(move |s| s.border_color(fg).opacity(0.78))
         .child(label.into())
 }
 
-/// Native GPUI interactive text input backed by `AtlasDesktopApp::active_input` and `input_values`.
-/// Supports live typing, Backspace, Ctrl+V paste, Ctrl+U clear, and Esc blur.
-pub fn text_input(
+fn render_text_input_box(
     app: &AtlasDesktopApp,
     field_id: &str,
     placeholder: &str,
+    has_error: bool,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> gpui::Stateful<Div> {
@@ -580,12 +769,19 @@ pub fn text_input(
     let has_value = !value.is_empty();
     let id_focus = field_id.to_string();
     let id_clear = field_id.to_string();
+    let active_clear_bg = pressed_neutral_bg(p);
 
-    let border_col = if is_focused { p.accent } else { p.border_input };
+    let border_col = if has_error {
+        p.danger
+    } else if is_focused {
+        p.accent
+    } else {
+        p.border_input
+    };
 
     let display = if has_value {
         if is_focused {
-            format!("{value}|")
+            format_text_with_cursor(&value, get_input_cursor(field_id))
         } else {
             value
         }
@@ -630,28 +826,83 @@ pub fn text_input(
             el.child(
                 div()
                     .id(SharedString::from(format!("input-clear-{field_id}")))
-                    .px(px(5.0))
-                    .py(px(1.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .min_w(px(24.0))
+                    .min_h(px(24.0))
                     .rounded(px(6.0))
                     .text_size(p.text_xs_px())
                     .text_color(p.text_muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                    .active(move |s| s.bg(active_clear_bg).text_color(p.text_primary))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        clear_input_cursor(&id_clear);
                         this.clear_input(&id_clear, cx);
                     }))
                     .child("×"),
             )
         });
 
-    if is_focused || p.high_contrast {
+    if has_error || is_focused || p.high_contrast {
         base.border_2()
     } else {
         base.border_1()
     }
 }
 
-/// Accessible binary toggle switch (`SwitchToggle`).
+/// Native GPUI interactive text input backed by `AtlasDesktopApp::active_input` and `input_values`.
+/// Supports live typing, cursor positioning, Backspace, Ctrl+V paste, Ctrl+U clear, and Esc blur.
+pub fn text_input(
+    app: &AtlasDesktopApp,
+    field_id: &str,
+    placeholder: &str,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> gpui::Stateful<Div> {
+    render_text_input_box(app, field_id, placeholder, false, p, cx)
+}
+
+/// Text input with live inline validation feedback: highlights border in `p.danger` and renders
+/// a compact error message below the field when `error` is `Some` and non-empty.
+pub fn text_input_with_error(
+    app: &AtlasDesktopApp,
+    field_id: &str,
+    placeholder: &str,
+    error: Option<&str>,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let err_msg = error.map(str::trim).filter(|s| !s.is_empty());
+    let has_error = err_msg.is_some();
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(3.0))
+        .child(render_text_input_box(
+            app,
+            field_id,
+            placeholder,
+            has_error,
+            p,
+            cx,
+        ))
+        .when_some(err_msg, |el, msg| {
+            el.child(
+                div()
+                    .px(px(4.0))
+                    .text_size(p.text_xs_px())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.danger_text)
+                    .child(msg.to_string()),
+            )
+        })
+}
+
+/// Accessible binary toggle switch (`SwitchToggle`, 44×24px WCAG 2.5.8 target).
 pub fn switch_toggle(
     id: impl Into<SharedString>,
     checked: bool,
@@ -669,17 +920,19 @@ pub fn switch_toggle(
         .flex()
         .flex_row()
         .items_center()
-        .w(px(40.0))
-        .h(px(22.0))
+        .w(px(44.0))
+        .h(px(24.0))
         .p(px(2.0))
         .rounded(px(999.0))
         .bg(track)
         .border_1()
         .border_color(if checked { p.accent } else { p.border_input })
         .cursor_pointer()
+        .hover(move |s| s.border_color(p.border_strong).opacity(0.92))
+        .active(|s| s.opacity(0.80))
         .when(checked, |el| el.justify_end())
         .when(!checked, |el| el.justify_start())
-        .child(div().w(px(16.0)).h(px(16.0)).rounded(px(999.0)).bg(thumb))
+        .child(div().w(px(18.0)).h(px(18.0)).rounded(px(999.0)).bg(thumb))
 }
 
 /// Reusable horizontal sub-tab pill button.
@@ -694,6 +947,7 @@ pub fn tab_pill(
     } else {
         (p.bg_surface, p.text_secondary, p.border)
     };
+    let pressed_bg = pressed_neutral_bg(p);
     div()
         .id(id.into())
         .flex_shrink_0()
@@ -711,7 +965,20 @@ pub fn tab_pill(
         })
         .text_color(fg)
         .cursor_pointer()
-        .hover(move |s| if active { s } else { s.bg(p.bg_hover) })
+        .hover(move |s| {
+            if active {
+                s.border_color(p.accent)
+            } else {
+                s.bg(p.bg_hover).border_color(p.border_hover)
+            }
+        })
+        .active(move |s| {
+            if active {
+                s.opacity(0.85)
+            } else {
+                s.bg(pressed_bg).border_color(p.border_strong)
+            }
+        })
         .child(label.into())
 }
 
@@ -803,6 +1070,7 @@ pub fn drive_usage_card(
         })
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong))
+        .active(move |s| s.bg(p.bg_hover).border_color(p.accent))
         .child(
             rtl_row(lang.is_rtl())
                 .items_center()
@@ -856,6 +1124,7 @@ pub fn drive_usage_card(
 }
 
 /// Reusable Precision Filter Bar UI wired to `AtlasDesktopApp::input_values` under `<prefix>.*`.
+/// Includes live numeric validation for `min_mb`, `max_mb`, `min_age` and a collapsible header with count badge.
 pub fn render_precision_filter_bar(
     app: &AtlasDesktopApp,
     prefix: &str,
@@ -863,9 +1132,24 @@ pub fn render_precision_filter_bar(
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
     let lang = app.lang;
+    let is_rtl = lang.is_rtl();
     let state = app.read_precision_filter(prefix);
+    let validation = state.validate();
     let active = state.active_count();
+    let err_count = validation.error_count();
+    let is_collapsed = core_p5().filter_bars_collapsed.contains(prefix);
     let prefix_reset = prefix.to_string();
+    let prefix_toggle = prefix.to_string();
+    let toggle_glyph = if is_collapsed {
+        if is_rtl {
+            "◂"
+        } else {
+            "▸"
+        }
+    } else {
+        "▾"
+    };
+    let toggle_active_bg = pressed_neutral_bg(p);
 
     let bar = div()
         .flex()
@@ -874,16 +1158,44 @@ pub fn render_precision_filter_bar(
         .p(px(14.0))
         .rounded(px(16.0))
         .bg(p.bg_surface_alt)
-        .border_color(p.border)
+        .border_color(if validation.has_errors() {
+            p.danger_border
+        } else {
+            p.border
+        })
         .child(
-            rtl_row(lang.is_rtl())
+            rtl_row(is_rtl)
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    rtl_row(lang.is_rtl())
+                    rtl_row(is_rtl)
                         .items_center()
                         .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("flt-toggle-{prefix}")))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .min_w(px(24.0))
+                                .min_h(px(24.0))
+                                .rounded(px(6.0))
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                                .active(move |s| s.bg(toggle_active_bg).text_color(p.text_primary))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let mut store = core_p5();
+                                    if !store.filter_bars_collapsed.remove(&prefix_toggle) {
+                                        store.filter_bars_collapsed.insert(prefix_toggle.clone());
+                                    }
+                                    drop(store);
+                                    cx.notify();
+                                }))
+                                .child(toggle_glyph),
+                        )
                         .child(
                             div()
                                 .text_size(p.text_xs_px())
@@ -891,10 +1203,23 @@ pub fn render_precision_filter_bar(
                                 .text_color(p.text_primary)
                                 .child(t(lang, "filter.title")),
                         )
-                        .when(active > 0, |el| {
+                        .child(pill_badge(
+                            if active > 0 {
+                                t_fmt(lang, "filter.activeCount", &[("count", active.to_string())])
+                            } else {
+                                "0".to_string()
+                            },
+                            if active > 0 {
+                                BadgeTone::Blue
+                            } else {
+                                BadgeTone::Neutral
+                            },
+                            p,
+                        ))
+                        .when(err_count > 0, |el| {
                             el.child(pill_badge(
-                                t_fmt(lang, "filter.activeCount", &[("count", active.to_string())]),
-                                BadgeTone::Blue,
+                                format!("{err_count} !"),
+                                BadgeTone::Coral,
                                 p,
                             ))
                         }),
@@ -903,65 +1228,83 @@ pub fn render_precision_filter_bar(
                     el.child(
                         secondary_button(format!("flt-reset-{prefix}"), t(lang, "filter.reset"), p)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                for suffix in [
+                                    "ext_include",
+                                    "ext_exclude",
+                                    "min_mb",
+                                    "max_mb",
+                                    "min_age",
+                                    "max_age",
+                                    "folder_scope",
+                                    "pattern",
+                                ] {
+                                    clear_input_cursor(&format!("{prefix_reset}.{suffix}"));
+                                }
                                 this.reset_precision_filter(&prefix_reset, cx);
                             })),
                     )
                 }),
         )
-        .child(
-            rtl_row(lang.is_rtl())
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(div().flex_1().min_w(px(140.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.ext_include"),
-                    t(lang, "filter.extInclude"),
-                    p,
-                    cx,
-                )))
-                .child(div().flex_1().min_w(px(120.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.ext_exclude"),
-                    t(lang, "filter.extExclude"),
-                    p,
-                    cx,
-                )))
-                .child(div().w(px(104.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.min_mb"),
-                    t(lang, "filter.minMb"),
-                    p,
-                    cx,
-                )))
-                .child(div().w(px(104.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.max_mb"),
-                    t(lang, "filter.maxMb"),
-                    p,
-                    cx,
-                )))
-                .child(div().w(px(110.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.min_age"),
-                    t(lang, "filter.minAge"),
-                    p,
-                    cx,
-                )))
-                .child(div().flex_1().min_w(px(150.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.folder_scope"),
-                    t(lang, "filter.folderScope"),
-                    p,
-                    cx,
-                )))
-                .child(div().flex_1().min_w(px(150.0)).child(text_input(
-                    app,
-                    &format!("{prefix}.pattern"),
-                    t(lang, "filter.pattern"),
-                    p,
-                    cx,
-                ))),
-        );
+        .when(!is_collapsed, |el| {
+            el.child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w(px(140.0)).child(text_input(
+                        app,
+                        &format!("{prefix}.ext_include"),
+                        t(lang, "filter.extInclude"),
+                        p,
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w(px(120.0)).child(text_input(
+                        app,
+                        &format!("{prefix}.ext_exclude"),
+                        t(lang, "filter.extExclude"),
+                        p,
+                        cx,
+                    )))
+                    .child(div().w(px(116.0)).child(text_input_with_error(
+                        app,
+                        &format!("{prefix}.min_mb"),
+                        t(lang, "filter.minMb"),
+                        validation.min_mb_err.as_deref(),
+                        p,
+                        cx,
+                    )))
+                    .child(div().w(px(124.0)).child(text_input_with_error(
+                        app,
+                        &format!("{prefix}.max_mb"),
+                        t(lang, "filter.maxMb"),
+                        validation.max_mb_err.as_deref(),
+                        p,
+                        cx,
+                    )))
+                    .child(div().w(px(124.0)).child(text_input_with_error(
+                        app,
+                        &format!("{prefix}.min_age"),
+                        t(lang, "filter.minAge"),
+                        validation.min_age_err.as_deref(),
+                        p,
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w(px(150.0)).child(text_input(
+                        app,
+                        &format!("{prefix}.folder_scope"),
+                        t(lang, "filter.folderScope"),
+                        p,
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w(px(150.0)).child(text_input(
+                        app,
+                        &format!("{prefix}.pattern"),
+                        t(lang, "filter.pattern"),
+                        p,
+                        cx,
+                    ))),
+            )
+        });
 
     if p.high_contrast {
         bar.border_2()
@@ -970,23 +1313,28 @@ pub fn render_precision_filter_bar(
     }
 }
 
-/// Floating top-end (top-left in Arabic RTL) semantic Toast overlay matching `ToastBanner.tsx`.
-pub fn render_toast_overlay(
+/// Floating top-end (top-left in Arabic RTL) semantic Toast overlay with optional inline action button.
+pub fn render_toast_overlay_with_action<F>(
     toast: &ToastNotification,
+    action_label: Option<&str>,
+    on_action: Option<F>,
     lang: Lang,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
-) -> Div {
+) -> Div
+where
+    F: Fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>) + 'static,
+{
     let (bg, fg, border, icon) = match toast.variant {
-        ToastVariant::Success => (p.accent_soft, p.accent_text, p.border_strong, "✓"),
+        ToastVariant::Success => (p.success_soft, p.success, p.success_border, "✓"),
         ToastVariant::Warning => (p.warning_soft, p.warning_text, p.warning_border, "⚠"),
         ToastVariant::Error => (p.danger_soft, p.danger_text, p.danger_border, "✕"),
     };
 
-    let card = rtl_row(lang.is_rtl())
+    let mut card = rtl_row(lang.is_rtl())
         .items_center()
         .gap(px(10.0))
-        .max_w(px(460.0))
+        .max_w(px(480.0))
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(14.0))
@@ -1009,25 +1357,62 @@ pub fn render_toast_overlay(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .child(toast.message.clone()),
-        )
-        .child(
-            div()
-                .id("toast-dismiss")
-                .flex_shrink_0()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(8.0))
-                .text_size(p.text_xs_px())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toast = None;
-                    this.notice = None;
-                    cx.notify();
-                }))
-                .child(t(lang, "common.dismiss")),
         );
+
+    if let (Some(label), Some(handler)) = (action_label, on_action) {
+        let label_trimmed = label.trim();
+        if !label_trimmed.is_empty() {
+            card = card.child(
+                div()
+                    .id("toast-action")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .min_h(px(26.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(border)
+                    .text_size(p.text_xs_px())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(fg).opacity(0.90))
+                    .active(move |s| s.border_color(fg).opacity(0.76))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        handler(this, window, cx);
+                    }))
+                    .child(label_trimmed.to_string()),
+            );
+        }
+    }
+
+    card = card.child(
+        div()
+            .id("toast-dismiss")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .min_h(px(26.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .text_size(p.text_xs_px())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.bg_hover).opacity(0.92))
+            .active(|s| s.opacity(0.76))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toast = None;
+                this.notice = None;
+                cx.notify();
+            }))
+            .child(t(lang, "common.dismiss")),
+    );
 
     let styled_card = if p.high_contrast {
         card.border_2()
@@ -1041,6 +1426,23 @@ pub fn render_toast_overlay(
     } else {
         anchor.right(px(24.0))
     }
+}
+
+/// Floating top-end (top-left in Arabic RTL) semantic Toast overlay matching `ToastBanner.tsx`.
+pub fn render_toast_overlay(
+    toast: &ToastNotification,
+    lang: Lang,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    render_toast_overlay_with_action(
+        toast,
+        None,
+        None::<fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>)>,
+        lang,
+        p,
+        cx,
+    )
 }
 
 pub fn score_color(score: f64, p: ThemePalette) -> Rgba {
@@ -1125,6 +1527,7 @@ pub fn kpi_tile(
     accent: Rgba,
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
+    let chevron = if p.is_rtl { "‹" } else { "›" };
     let card = div()
         .id(id.into())
         .flex()
@@ -1139,6 +1542,7 @@ pub fn kpi_tile(
         .shadow(p.bento_shadows())
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong))
+        .active(move |s| s.bg(p.bg_hover).border_color(p.accent))
         .child(
             rtl_row(p.is_rtl)
                 .items_center()
@@ -1160,10 +1564,26 @@ pub fn kpi_tile(
                 .child(value),
         )
         .child(
-            div()
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child(sub),
+            rtl_row(p.is_rtl)
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(sub),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(p.text_sm_px())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child(chevron),
+                ),
         );
 
     if p.high_contrast {
@@ -1345,6 +1765,7 @@ pub fn roadmap_tile(
         .border_color(p.border)
         .cursor_pointer()
         .hover(move |s| s.border_color(p.border_strong).bg(p.accent_soft))
+        .active(move |s| s.border_color(p.accent).opacity(0.90))
         .child(
             rtl_row(p.is_rtl)
                 .items_center()
@@ -1501,5 +1922,62 @@ mod tests {
             false
         ));
         assert!(store.selected_audio_paths.is_empty());
+    }
+
+    #[test]
+    fn precision_filter_validation_flags_bad_numbers_and_inverted_bounds() {
+        let valid = PrecisionFilterState {
+            min_mb: "10".into(),
+            max_mb: "250.5".into(),
+            min_age_days: "30".into(),
+            ..Default::default()
+        };
+        assert!(!valid.validate().has_errors());
+
+        let bad = PrecisionFilterState {
+            min_mb: "abc".into(),
+            max_mb: "-5".into(),
+            min_age_days: "3.5".into(),
+            ..Default::default()
+        };
+        let v_bad = bad.validate();
+        assert!(v_bad.min_mb_err.is_some());
+        assert!(v_bad.max_mb_err.is_some());
+        assert!(v_bad.min_age_err.is_some());
+        assert_eq!(v_bad.error_count(), 3);
+
+        let inverted = PrecisionFilterState {
+            min_mb: "500".into(),
+            max_mb: "100".into(),
+            ..Default::default()
+        };
+        let v_inv = inverted.validate();
+        assert!(v_inv.min_mb_err.is_none());
+        assert!(v_inv.max_mb_err.is_some());
+        assert_eq!(v_inv.error_count(), 1);
+    }
+
+    #[test]
+    fn format_text_with_cursor_is_utf8_char_boundary_safe() {
+        assert_eq!(format_text_with_cursor("hello", None), "hello|");
+        assert_eq!(format_text_with_cursor("hello", Some(0)), "|hello");
+        assert_eq!(format_text_with_cursor("hello", Some(2)), "he|llo");
+        assert_eq!(format_text_with_cursor("hello", Some(99)), "hello|");
+        assert_eq!(format_text_with_cursor("", Some(3)), "|");
+        // Multi-byte UTF-8: Arabic, German umlaut, CJK, emoji
+        assert_eq!(format_text_with_cursor("München", Some(2)), "Mü|nchen");
+        assert_eq!(format_text_with_cursor("مشروع", Some(2)), "مش|روع");
+        assert_eq!(format_text_with_cursor("日本語🚀", Some(3)), "日本語|🚀");
+        assert_eq!(format_text_with_cursor("日本語🚀", Some(4)), "日本語🚀|");
+    }
+
+    #[test]
+    fn focus_ring_border_uses_brand_blue_and_high_contrast_yellow() {
+        assert_eq!(focus_ring_border(ThemePalette::atlas_light()), rgb(0x2563eb));
+        assert_eq!(focus_ring_border(ThemePalette::atlas_dark()), rgb(0x2563eb));
+        assert_eq!(
+            focus_ring_border(ThemePalette::high_contrast()),
+            rgb(0xffff00)
+        );
     }
 }

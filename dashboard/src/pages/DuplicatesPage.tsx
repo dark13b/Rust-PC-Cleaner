@@ -1,14 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ChevronRight, ChevronDown, Trash2, RefreshCw, Eye, EyeOff, FolderOpen,
-  ArrowUpDown, CheckSquare, Wand2, SlidersHorizontal,
+  ChevronRight, Trash2, RefreshCw, Eye, EyeOff, FolderOpen,
+  ArrowUpDown, CheckSquare, SlidersHorizontal,
 } from 'lucide-react';
 import { usePathVerification } from '../components/usePathVerification';
 import { ViewTabs } from '../components/ViewTabs';
 import { apiFetch } from '../api';
 import { CommonProps, DuplicateFolderGroup, fmtGB, fmtTime, openLocalFolder } from '../types';
-import { useI18n } from '../i18n';
-import { Badge, BentoCard, FreshnessBar, PathActions } from '../components/UiPrimitives';
+import { formatActionableError, useI18n } from '../i18n';
+import { Badge, PathActions } from '../components/UiPrimitives';
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
@@ -19,6 +19,24 @@ import { SimilarAudioTab } from '../components/Phase5CorePanels';
 import { useVirtualRows } from '../components/VirtualList';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+const DEFAULT_GROUP_LIMIT = 40;
+
+type DupTab = 'files' | 'folders' | 'near' | 'audio';
+
+function readDupSubTab(): DupTab {
+  if (typeof window === 'undefined') return 'files';
+  const raw = new URLSearchParams(window.location.search).get('sub');
+  if (raw === 'files' || raw === 'folders' || raw === 'near' || raw === 'audio') return raw;
+  return 'files';
+}
+
+function writeDupSubTab(next: DupTab) {
+  if (typeof window === 'undefined') return;
+  const params = new URLSearchParams(window.location.search);
+  params.set('sub', next);
+  const qs = params.toString();
+  window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+}
 
 function parentFolderOf(p: string): string {
   const normalized = (p || '').replace(/\//g, '\\');
@@ -33,22 +51,23 @@ export function DuplicatesPage({
   onNavigate,
   onInspectPath,
   onRequestRecycle,
+  onTriggerRescan,
   settings,
   onIgnoreDuplicate,
   onToast,
 }: CommonProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const isAdvanced = !!settings?.advanced_mode;
   const dups = bundle.duplicates || {};
   const sum = dups.summary || {};
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [activeGroupHash, setActiveGroupHash] = useState<string | null>(null);
   const [requestedCopies, setSelectedCopies] = useState<Record<string, boolean>>({});
   const [preferredKeepers, setPreferredKeepers] = useState<Record<string, string>>({});
   const { liveExists, verifying, verify, message, failed } = usePathVerification(dups.verified_groups);
   const [sortBy, setSortBy] = useState<'size' | 'count' | 'path'>('size');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [folderPick, setFolderPick] = useState('');
-  const [activeTab, setActiveTab] = useState<'files' | 'folders' | 'near' | 'audio'>('files');
+  const [activeTab, setActiveTab] = useState<DupTab>(() => readDupSubTab());
   const [paranoiaVerify, setParanoiaVerify] = useState(false);
   const [hardlinkBusy, setHardlinkBusy] = useState(false);
   const [lastHardlinked, setLastHardlinked] = useState<string[]>([]);
@@ -57,16 +76,21 @@ export function DuplicatesPage({
   const [activeSmartRule, setActiveSmartRule] = useState<SmartDuplicateRule | null>(null);
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
-  const [visibleLimit, setVisibleLimit] = useState(80);
+  const [visibleLimit, setVisibleLimit] = useState(DEFAULT_GROUP_LIMIT);
+
+  const handleTabChange = (next: DupTab) => {
+    setActiveTab(next);
+    writeDupSubTab(next);
+  };
 
   // Clear stale selections whenever duplicate scan data refreshes (UI-06)
   useEffect(() => {
     setSelectedCopies({});
     setPreferredKeepers({});
     setActiveSmartRule(null);
-    setExpanded({});
+    setActiveGroupHash(null);
     setFolderPick('');
-    setVisibleLimit(80);
+    setVisibleLimit(DEFAULT_GROUP_LIMIT);
     setComparePaths(null);
   }, [dups.generated_at, dups.verified_groups]);
 
@@ -101,11 +125,14 @@ export function DuplicatesPage({
     () => visibleGroups.slice(0, visibleLimit),
     [visibleGroups, visibleLimit]
   );
-  const groupVirtual = useVirtualRows({ count: displayedGroups.length, rowHeight: 92 });
+  const groupVirtual = useVirtualRows({ count: displayedGroups.length, rowHeight: 64 });
 
-  // A preset can retain a different copy than the scanner recommended. Every
-  // selection path and the final submitted list must use the same live keeper,
-  // scoped strictly to displayedGroups so hidden groups beyond pagination are never silently selected (UI-06).
+  const activeGroup = useMemo(
+    () => visibleGroups.find((g: any) => g.hash_sha256 === activeGroupHash) ?? null,
+    [visibleGroups, activeGroupHash]
+  );
+
+  // Scoped strictly to displayedGroups so hidden groups beyond pagination are never silently selected (UI-06).
   const selectable = useMemo(() => {
     const candidates = new Set<string>();
     const protectedPaths = new Set<string>();
@@ -127,7 +154,6 @@ export function DuplicatesPage({
     Object.entries(requestedCopies).filter(([path, selected]) => selected && selectable.has(path))
   ), [requestedCopies, selectable]);
 
-  // Unique folders containing at least one selectable copy (within displayed groups)
   const duplicateFolders = useMemo(() => {
     const counts = new Map<string, number>();
     displayedGroups.forEach((g: any) => {
@@ -150,7 +176,6 @@ export function DuplicatesPage({
     let added = 0;
     displayedGroups.forEach((g: any) => {
       const files = g.files || [];
-      // Safety invariant: always leave at least one copy unselected per group
       const candidates = files.filter((f: any) => {
         const fDir = parentFolderOf(f.path || '').toLowerCase();
         return (
@@ -239,7 +264,7 @@ export function DuplicatesPage({
         json.all_identical ? 'success' : 'warning'
       );
     } catch (e: any) {
-      onToast?.(e?.message || t('p5.unavailable'), 'error');
+      onToast?.(formatActionableError(e, t('p5.unavailable'), lang), 'error');
     }
   };
 
@@ -293,7 +318,7 @@ export function DuplicatesPage({
       );
       setSelectedCopies({});
     } catch (e: any) {
-      onToast?.(e?.message || t('p5.unavailable'), 'error');
+      onToast?.(formatActionableError(e, t('p5.unavailable'), lang), 'error');
     } finally {
       setHardlinkBusy(false);
     }
@@ -318,47 +343,39 @@ export function DuplicatesPage({
       setLastHardlinked([]);
       onToast?.(t('p5.hardlinkUndoToast', { count: undone }), 'success');
     } catch (e: any) {
-      onToast?.(e?.message || t('p5.unavailable'), 'error');
+      onToast?.(formatActionableError(e, t('p5.unavailable'), lang), 'error');
     } finally {
       setHardlinkBusy(false);
     }
   };
 
   const ignoredCount = (dups.verified_groups || []).length - visibleGroups.length;
+  const recoverableDisplay = fmtGB(sum.total_recoverable_gb);
 
   return (
-    <div className="space-y-5">
-      <FreshnessBar timestamp={dups.generated_at} note={t('duplicates.freshnessNote')} />
+    <div className="space-y-4">
+      {/* Crisp 1-line summary replacing the 4 colored KPI tiles and FreshnessBar */}
+      <div className="flex flex-wrap items-baseline justify-between gap-3 pb-3 border-b border-[#E6E4DF]">
+        <p className="text-sm text-slate-800 tabular-nums">
+          <span className="font-semibold text-slate-900" dir="ltr">{recoverableDisplay}</span>{' '}
+          <span className="text-slate-600">{t('duplicates.kpiRecoverable').toLowerCase()}</span>{' '}
+          <span className="text-slate-600">across</span>{' '}
+          <span className="font-semibold text-slate-900">{visibleGroups.length}</span>{' '}
+          <span className="text-slate-600">{t('duplicates.kpiGroups').toLowerCase()}</span>
+          {selectedList.length > 0 && (
+            <span className="ms-3 text-blue-700 font-medium">
+              {t('duplicates.stickySelected', { count: selectedList.length })}
+            </span>
+          )}
+        </p>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-600">{t('duplicates.kpiGroups')}</div>
-          <div className="mt-1 text-2xl font-bold text-blue-600">{visibleGroups.length}</div>
-        </BentoCard>
-        <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-600">{t('duplicates.kpiCopies')}</div>
-          <div className="mt-1 text-2xl font-bold text-violet-600">{sum.verified_redundant_files || 0}</div>
-        </BentoCard>
-        <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-600">{t('duplicates.kpiRecoverable')}</div>
-          <div className="mt-1 text-2xl font-bold text-rose-600" dir="ltr">{fmtGB(sum.total_recoverable_gb)}</div>
-        </BentoCard>
-        <BentoCard className="p-4">
-          <div className="text-[11px] text-slate-600">{t('duplicates.kpiSelected')}</div>
-          <div className="mt-1 text-2xl font-bold text-amber-700">{selectedList.length}</div>
-        </BentoCard>
-      </div>
-
-      {/* WS12 #5: Recycle Bin Only Notice + Ignored Groups Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200/80 bg-blue-50/50 px-3.5 py-2 text-xs text-blue-900">
-        <span>{t('duplicates.recycleOnlyNotice')}</span>
         {ignoredCount > 0 && (
-          <div className="flex items-center gap-2">
-            <Badge tone="neutral">{t('duplicates.ignoredBanner', { count: ignoredCount })}</Badge>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-slate-600">{t('duplicates.ignoredBanner', { count: ignoredCount })}</span>
             <button
               type="button"
               onClick={() => onNavigate('settings')}
-              className="font-semibold text-blue-700 hover:underline cursor-pointer"
+              className="font-medium text-blue-700 hover:underline cursor-pointer"
             >
               {t('duplicates.manageIgnored')}
             </button>
@@ -366,213 +383,162 @@ export function DuplicatesPage({
         )}
       </div>
 
-      {/* #25 Tabs: Duplicate Files vs Duplicate Folders */}
-      <ViewTabs label={t('duplicates.viewModeAria')} value={activeTab} onChange={setActiveTab} items={[
-        { id: 'files', label: t('duplicates.tabFiles', { count: visibleGroups.length }) },
-        { id: 'folders', label: t('duplicates.tabFolders', { count: dupFolderGroups.length }) },
-        { id: 'near', label: t('p3.nearDupTab') },
-        { id: 'audio', label: t('p5.audioTab') },
-      ]}>
-      {activeTab === 'audio' ? (
-        <SimilarAudioTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
-      ) : activeTab === 'near' ? (
-        <NearDuplicatesTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
-      ) : activeTab === 'folders' ? (
-        <DuplicateFoldersTab
-          dupFolderGroups={dupFolderGroups}
-          onInspectPath={onInspectPath}
-        />
-      ) : (
-        <>
-          {/* #53 Smart Auto-Select Presets Toolbar */}
-          <div className="bento-card p-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700">
-                <Wand2 className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" /> {t('duplicates.smartAutoSelect')}
-              </span>
-              {(
-                [
-                  { id: 'keep_newest', label: t('duplicates.presetNewest') },
-                  { id: 'keep_oldest', label: t('duplicates.presetOldest') },
-                  { id: 'keep_shortest_path', label: t('duplicates.presetShortest') },
-                  { id: 'keep_highest_resolution', label: t('duplicates.presetHighestRes') },
-                  { id: 'prefer_folder', label: t('duplicates.presetPreferFolder') },
-                ] as const
-              ).map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-pressed={activeSmartRule === preset.id}
-                  disabled={preset.id === 'prefer_folder' && !folderPick}
-                  onClick={() => applySmartPreset(preset.id)}
-                  className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
-                    activeSmartRule === preset.id
-                      ? 'bg-violet-600 text-white'
-                      : 'border border-violet-200 bg-violet-50/70 text-violet-800 hover:bg-violet-100'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
-              {selectedList.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedCopies({});
-                    setPreferredKeepers({});
-                    setActiveSmartRule(null);
-                  }}
-                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
-                >
-                  {t('duplicates.clearSelection')}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* #65 Precision Filter for Duplicate Copies */}
-          {dupPrecisionItems.length > 0 && (
-            <div className="space-y-2">
-              {!isAdvanced && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    aria-expanded={showAdvancedFilter}
-                    onClick={() => setShowAdvancedFilter((v) => !v)}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
-                    {t('mode.advancedFilter')}
-                  </button>
-                </div>
-              )}
-              {(isAdvanced || showAdvancedFilter) && (
-                <PrecisionFilterBar
-                  title={t('duplicates.precisionTitle')}
-                  items={dupPrecisionItems}
-                  selectedIds={selectedCopiesSet}
-                  filter={precisionFilter}
-                  onChangeFilter={setPrecisionFilter}
-                  onSelectMatching={(ids) => {
-                    const next = { ...selectedCopies };
-                    ids.forEach((id) => {
-                      next[id] = true;
-                    });
-                    setSelectedCopies(next);
-                  }}
-                  onDeselectMatching={(ids) => {
-                    const next = { ...selectedCopies };
-                    ids.forEach((id) => {
-                      delete next[id];
-                    });
-                    setSelectedCopies(next);
-                  }}
-                />
-              )}
-            </div>
-          )}
-
-          {/* WS12 #5: Sort + Select-by-Folder Toolbar */}
-          <div className="bento-card p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-slate-600">{t('duplicates.sortBy')}</span>
+      {/* URL-synced sub-tabs */}
+      <ViewTabs
+        label={t('duplicates.viewModeAria')}
+        value={activeTab}
+        onChange={handleTabChange}
+        items={[
+          { id: 'files', label: t('duplicates.tabFiles', { count: visibleGroups.length }) },
+          { id: 'folders', label: t('duplicates.tabFolders', { count: dupFolderGroups.length }) },
+          { id: 'near', label: t('p3.nearDupTab') },
+          { id: 'audio', label: t('p5.audioTab') },
+        ]}
+      >
+        {activeTab === 'audio' ? (
+          <SimilarAudioTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
+        ) : activeTab === 'near' ? (
+          <NearDuplicatesTab onRequestRecycle={(paths) => onRequestRecycle(paths, false)} />
+        ) : activeTab === 'folders' ? (
+          <DuplicateFoldersTab
+            dupFolderGroups={dupFolderGroups}
+            onInspectPath={onInspectPath}
+          />
+        ) : (
+          <div className="space-y-4">
+            {/* Compact inline controls — zero competing filled blue pills */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E6E4DF]">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    { id: 'size', label: t('duplicates.sortSize') },
-                    { id: 'count', label: t('duplicates.sortCount') },
-                    { id: 'path', label: t('duplicates.sortPath') },
+                    { id: 'keep_newest', label: t('duplicates.presetNewest') },
+                    { id: 'keep_oldest', label: t('duplicates.presetOldest') },
+                    { id: 'keep_shortest_path', label: t('duplicates.presetShortest') },
+                    { id: 'keep_highest_resolution', label: t('duplicates.presetHighestRes') },
+                    { id: 'prefer_folder', label: t('duplicates.presetPreferFolder') },
                   ] as const
-                ).map((opt) => (
+                ).map((preset) => (
                   <button
+                    key={preset.id}
                     type="button"
-                    key={opt.id}
-                    aria-pressed={sortBy === opt.id}
-                    onClick={() => setSortBy(opt.id)}
-                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                      sortBy === opt.id
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                    aria-pressed={activeSmartRule === preset.id}
+                    disabled={preset.id === 'prefer_folder' && !folderPick}
+                    title={preset.id === 'prefer_folder' && !folderPick ? t('duplicates.preferFolderDisabledHint') : undefined}
+                    onClick={() => applySmartPreset(preset.id)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-45 ${
+                      activeSmartRule === preset.id
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    {opt.label}
+                    {preset.label}
                   </button>
                 ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label={t('duplicates.sortBy')}
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'size' | 'count' | 'path')}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                >
+                  <option value="size">{t('duplicates.sortSize')}</option>
+                  <option value="count">{t('duplicates.sortCount')}</option>
+                  <option value="path">{t('duplicates.sortPath')}</option>
+                </select>
                 <button
                   type="button"
                   onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
                   aria-label={sortDir === 'desc' ? t('duplicates.sortDesc') : t('duplicates.sortAsc')}
-                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  title={sortDir === 'desc' ? t('duplicates.sortDesc') : t('duplicates.sortAsc')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />
-                  {sortDir === 'desc' ? t('duplicates.sortDesc') : t('duplicates.sortAsc')}
                 </button>
                 <button
                   type="button"
                   onClick={verifyAllVisible}
                   disabled={verifying || !displayedGroups.length}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45 cursor-pointer"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" /> {t('common.verifyLiveDisk')}
+                  <RefreshCw className={`h-3.5 w-3.5 ${verifying ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {t('common.verifyLiveDisk')}
                 </button>
                 <button
                   type="button"
                   aria-pressed={paranoiaVerify}
                   onClick={() => setParanoiaVerify((v) => !v)}
-                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
+                  title="Verify exact byte-for-byte content using BLAKE3 hash before acting"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
                     paranoiaVerify
-                      ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      ? 'bg-blue-50 text-blue-700'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <span>{t('p5.paranoiaToggle')}</span>
                 </button>
-              </div>
-
-              {lastHardlinked.length > 0 && (
-                <button
-                  type="button"
-                  disabled={hardlinkBusy}
-                  onClick={() => void runHardlinkUndo()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
-                >
-                  {t('p5.hardlinkUndoBtn', { count: lastHardlinked.length })}
-                </button>
-              )}
-
-              {selectedList.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2">
+                {dupPrecisionItems.length > 0 && (
+                  <button
+                    type="button"
+                    aria-expanded={showAdvancedFilter}
+                    onClick={() => setShowAdvancedFilter((v) => !v)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('mode.advancedFilter')}
+                  </button>
+                )}
+                {lastHardlinked.length > 0 && (
                   <button
                     type="button"
                     disabled={hardlinkBusy}
-                    onClick={() => void runHardlinkDedup()}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                    onClick={() => void runHardlinkUndo()}
+                    title="Break NTFS hardlinks and restore independent copies"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
                   >
-                    {hardlinkBusy ? t('p5.loading') : t('p5.hardlinkBtn', { count: selectedList.length })}
+                    {t('p5.hardlinkUndoBtn', { count: lastHardlinked.length })}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onRequestRecycle(selectedList, true)}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.moveSelected', { count: selectedList.length })}
-                  </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
-            {message && <p className={failed ? "notice warning" : "text-sm text-slate-600"} role={failed ? "alert" : "status"}>{message}</p>}
-            {/* Select all duplicates inside folder X */}
-            {duplicateFolders.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                <label htmlFor="dup-folder-select" className="text-xs font-semibold text-slate-600">
+            {message && (
+              <p className={failed ? 'notice warning' : 'text-xs text-slate-600'} role={failed ? 'alert' : 'status'}>
+                {message}
+              </p>
+            )}
+
+            {dupPrecisionItems.length > 0 && showAdvancedFilter && (
+              <PrecisionFilterBar
+                title={t('duplicates.precisionTitle')}
+                items={dupPrecisionItems}
+                selectedIds={selectedCopiesSet}
+                filter={precisionFilter}
+                onChangeFilter={setPrecisionFilter}
+                onSelectMatching={(ids) => {
+                  const next = { ...selectedCopies };
+                  ids.forEach((id) => { next[id] = true; });
+                  setSelectedCopies(next);
+                }}
+                onDeselectMatching={(ids) => {
+                  const next = { ...selectedCopies };
+                  ids.forEach((id) => { delete next[id]; });
+                  setSelectedCopies(next);
+                }}
+              />
+            )}
+
+            {duplicateFolders.length > 0 && showAdvancedFilter && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label htmlFor="dup-folder-select" className="font-medium text-slate-600">
                   {t('duplicates.selectFolderLabel')}
                 </label>
                 <select
                   id="dup-folder-select"
                   value={folderPick}
                   onChange={(e) => setFolderPick(e.target.value)}
-                  className="flex-1 min-w-[200px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-mono text-slate-800"
+                  className="flex-1 min-w-[200px] max-w-md rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800"
                   dir="ltr"
                 >
                   <option value="">{t('duplicates.selectFolderPlaceholder')}</option>
@@ -586,194 +552,323 @@ export function DuplicatesPage({
                   type="button"
                   disabled={!folderPick}
                   onClick={selectAllInFolder}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45 cursor-pointer"
                 >
-                  <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" /> {t('duplicates.selectFolderBtn')}
+                  <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('duplicates.selectFolderBtn')}
                 </button>
               </div>
             )}
-          </div>
 
-          {(() => {
-            const anyExpanded = displayedGroups.some((g: any) => !!expanded[g.hash_sha256]);
-            const useWindowing = displayedGroups.length > 80 && !anyExpanded;
-            const rowsToRender = useWindowing
-              ? groupVirtual.visibleIndices.map((i) => displayedGroups[i]).filter(Boolean)
-              : displayedGroups;
-            return (
-          <div
-            ref={groupVirtual.containerRef}
-            onScroll={groupVirtual.onScroll}
-            className={`space-y-3 ${useWindowing ? 'max-h-[720px] overflow-y-auto pe-1' : ''}`}
-          >
-            {useWindowing && groupVirtual.topSpacer > 0 && <div style={{ height: groupVirtual.topSpacer }} aria-hidden="true" />}
-            {rowsToRender.map((g: any) => {
-              const isOpen = !!expanded[g.hash_sha256];
-              const saveDisplay = (g.recoverable_mb ?? 0) >= 1024 ? fmtGB((g.recoverable_mb ?? 0) / 1024) : `${g.recoverable_mb ?? 0} MB`;
-              const imagePaths = (g.files || []).map((f: any) => String(f.path || '')).filter((p: string) => IMAGE_EXT_RE.test(p));
-              return (
-                <div key={g.hash_sha256} className="bento-card overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-4 hover:bg-slate-50/70">
+            {visibleGroups.length === 0 ? (
+              <div role="status" className="py-12 text-center space-y-2.5 border-t border-[#E6E4DF]">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  {ignoredCount > 0 ? t('duplicates.emptyIgnoredTitle') : t('duplicates.emptyCleanTitle')}
+                </h2>
+                <p className="text-xs text-slate-600 max-w-md mx-auto">
+                  {ignoredCount > 0
+                    ? t('duplicates.emptyIgnoredDesc', { count: ignoredCount })
+                    : t('duplicates.emptyCleanDesc')}
+                </p>
+                <div className="pt-1 flex flex-wrap justify-center gap-2">
+                  {ignoredCount > 0 && (
                     <button
                       type="button"
-                      aria-expanded={isOpen}
-                      onClick={() => setExpanded({ ...expanded, [g.hash_sha256]: !isOpen })}
-                      className="flex-1 basis-80 flex flex-wrap items-center justify-between gap-3 text-start cursor-pointer min-w-0"
+                      onClick={() => onNavigate('settings')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {isOpen ? (
-                          <ChevronDown className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
-                        ) : (
-                          <ChevronRight className="h-4 w-4 text-slate-500 shrink-0 rtl:rotate-180" aria-hidden="true" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900 truncate">
-                            <span dir="ltr">{g.files?.[0]?.name || t('duplicates.groupFallback')}</span>{' '}
-                            <span className="font-normal text-slate-500">{t('duplicates.identicalCopies', { count: g.copies })}</span>
-                          </div>
-                          <div className="text-[11px] text-slate-600 break-all mt-0.5">
-                            <span dir="ltr">BLAKE3: <span className="font-mono">{g.hash_sha256}…</span></span> · {t('duplicates.retainReason')} {g.reason}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <Badge tone="violet">{g.category}</Badge>
-                        <Badge tone="coral">{t('duplicates.saveBadge', { size: saveDisplay })}</Badge>
-                      </div>
+                      {t('duplicates.manageIgnored')}
                     </button>
-                    {paranoiaVerify && (
-                      <button
-                        type="button"
-                        onClick={() => void runParanoiaVerify(g)}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
-                      >
-                        {paranoiaResult[g.hash_sha256]
-                          ? paranoiaResult[g.hash_sha256].ok
-                            ? t('p5.paranoiaOk')
-                            : t('p5.paranoiaDiff')
-                          : t('p5.paranoiaBtn')}
-                      </button>
-                    )}
-                    {imagePaths.length >= 2 && (
-                      <button
-                        type="button"
-                        onClick={() => setComparePaths(imagePaths)}
-                        className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer shrink-0"
-                      >
-                        {t('p3.comparePhotosBtn')}
-                      </button>
-                    )}
+                  )}
+                  {onTriggerRescan && (
                     <button
                       type="button"
-                      onClick={() => onIgnoreDuplicate?.(g.hash_sha256)}
-                      title={t('duplicates.ignoreForever')}
-                      aria-label={`${t('duplicates.ignoreForever')}: ${g.files?.[0]?.name || g.hash_sha256}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer shrink-0"
+                      onClick={() => onTriggerRescan('storage')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
                     >
-                      <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span className="hidden sm:inline">{t('duplicates.ignoreForever')}</span>
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('quickClean.ctaScan')}
                     </button>
-                  </div>
-                  {isOpen && (
-                    <div className="border-t border-slate-100 bg-slate-50/40 p-4 space-y-2">
-                      {(g.files || []).map((f: any) => {
-                        const gone = liveExists[f.path] === false;
-                        return (
-                          <div
-                            key={f.path}
-                            data-atlas-row=""
-                            tabIndex={0}
-                            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-slate-100 px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${gone ? 'opacity-45 line-through' : ''}`}
-                          >
-                            <div className="flex flex-1 basis-64 items-center gap-2.5 min-w-0">
-                              {selectable.has(f.path) && (
-                                <input
-                                  type="checkbox"
-                                  checked={!!selectedCopies[f.path]}
-                                  onChange={(e) => setSelectedCopies({ ...selectedCopies, [f.path]: e.target.checked })}
-                                  aria-label={t('a11y.selectItem', { name: f.path })}
-                                  className="h-4 w-4 rounded accent-rose-600 cursor-pointer shrink-0"
-                                />
-                              )}
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <Badge tone={gone ? 'neutral' : !selectable.has(f.path) ? 'blue' : 'amber'}>
-                                    {gone ? t('duplicates.alreadyDeleted') : !selectable.has(f.path) ? t('duplicates.recommendedKeep') : t('duplicates.redundantCopy')}
-                                  </Badge>
-                                  <button
-                                    type="button"
-                                    onClick={() => onInspectPath(f.path)}
-                                    className="font-mono text-[11px] text-slate-700 truncate hover:text-blue-600 cursor-pointer text-start"
-                                    dir="ltr"
-                                  >
-                                    {f.path}
-                                  </button>
-                                </div>
-                                <div className="mt-1 text-[10px] text-slate-500">
-                                  {t('common.modified')}: <span dir="ltr">{fmtTime(f.mtime)}</span>
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={async () => { if (!await openLocalFolder(f.path)) onToast?.(t('app.openFailed'), 'error'); }}
-                                title={t('common.openFolderShort')}
-                                aria-label={`${t('common.openFolderShort')}: ${f.name || f.path}`}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span className="hidden md:inline">{t('common.openFolderShort')}</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onInspectPath(f.path)}
-                                title={t('common.inspectLive')}
-                                aria-label={`${t('common.inspectLive')}: ${f.name || f.path}`}
-                                className="rounded-lg p-1.5 text-slate-500 hover:bg-violet-50 hover:text-violet-600 cursor-pointer"
-                              >
-                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                              <PathActions path={f.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
                   )}
                 </div>
+              </div>
+            ) : (() => {
+              const useWindowing = displayedGroups.length > 80;
+              const rowsToRender = useWindowing
+                ? groupVirtual.visibleIndices.map((i) => displayedGroups[i]).filter(Boolean)
+                : displayedGroups;
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left Master List */}
+                  <div className="lg:col-span-6 xl:col-span-5 min-w-0">
+                    <div
+                      ref={groupVirtual.containerRef}
+                      onScroll={groupVirtual.onScroll}
+                      className={`divide-y divide-[#E6E4DF] border-t border-b border-[#E6E4DF] ${useWindowing ? 'max-h-[640px] overflow-y-auto' : ''}`}
+                    >
+                      {useWindowing && groupVirtual.topSpacer > 0 && (
+                        <div style={{ height: groupVirtual.topSpacer }} aria-hidden="true" />
+                      )}
+                      {rowsToRender.map((g: any) => {
+                        const isSelected = activeGroup?.hash_sha256 === g.hash_sha256;
+                        const saveDisplay = (g.recoverable_mb ?? 0) >= 1024
+                          ? fmtGB((g.recoverable_mb ?? 0) / 1024)
+                          : `${g.recoverable_mb ?? 0} MB`;
+                        const selectedInGroup = (g.files || []).filter((f: any) => selectedCopies[f.path]).length;
+                        return (
+                          <button
+                            key={g.hash_sha256}
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() => setActiveGroupHash(isSelected ? null : g.hash_sha256)}
+                            className={`w-full flex items-center justify-between gap-3 px-3 py-3 text-start cursor-pointer transition-colors ${
+                              isSelected ? 'bg-blue-50 text-blue-700' : 'hover:bg-slate-50/80 text-slate-900'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-xs font-medium truncate" dir="ltr">
+                                  {g.files?.[0]?.name || g.sample_name || g.file_name || t('duplicates.groupFallback')}
+                                </span>
+                                {selectedInGroup > 0 && (
+                                  <span className="text-[11px] font-medium text-blue-700 shrink-0 tabular-nums">
+                                    ({selectedInGroup})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-[11px] text-slate-500">
+                                <span>{t('duplicates.identicalCopies', { count: g.copies ?? g.file_count ?? g.count ?? (g.files?.length || 0) })}</span>
+                                {g.category && <span>{g.category}</span>}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-xs font-medium tabular-nums text-slate-800" dir="ltr">
+                                {saveDisplay}
+                              </span>
+                              <ChevronRight
+                                className={`h-4 w-4 shrink-0 rtl:rotate-180 ${isSelected ? 'text-blue-700' : 'text-slate-400'}`}
+                                aria-hidden="true"
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                      {useWindowing && groupVirtual.bottomSpacer > 0 && (
+                        <div style={{ height: groupVirtual.bottomSpacer }} aria-hidden="true" />
+                      )}
+                    </div>
+
+                    {visibleGroups.length > displayedGroups.length && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-3 text-xs text-slate-600">
+                        <span>
+                          {t('duplicates.showingCount', { shown: displayedGroups.length, total: visibleGroups.length })}
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => setVisibleLimit((n) => n + DEFAULT_GROUP_LIMIT)}
+                            className="font-medium text-blue-700 hover:underline cursor-pointer"
+                          >
+                            {t('duplicates.showMore')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setVisibleLimit(visibleGroups.length)}
+                            className="font-medium text-slate-600 hover:underline cursor-pointer"
+                          >
+                            {t('duplicates.showAll', { count: visibleGroups.length })}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right Persistent Inspector Pane */}
+                  <div className="lg:col-span-6 xl:col-span-7 min-w-0 lg:sticky lg:top-20">
+                    {!activeGroup ? (
+                      <div className="border-t border-[#E6E4DF] lg:border-t-0 lg:border-s lg:ps-5 py-8 text-xs text-slate-500">
+                        {t('duplicates.groupFallback')} — select a row to inspect and choose copies.
+                      </div>
+                    ) : (() => {
+                      const g = activeGroup;
+                      const imagePaths = (g.files || [])
+                        .map((f: any) => String(f.path || ''))
+                        .filter((p: string) => IMAGE_EXT_RE.test(p));
+                      const pRes = paranoiaResult[g.hash_sha256];
+
+                      return (
+                        <div className="border-t border-[#E6E4DF] lg:border-t-0 lg:border-s lg:ps-5 pt-4 lg:pt-0 space-y-3 min-w-0">
+                          <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-[#E6E4DF]">
+                            <div className="min-w-0 space-y-0.5">
+                              <h3
+                                className="text-sm font-semibold text-slate-900 break-all"
+                                dir="ltr"
+                                title={g.hash_sha256 ? `BLAKE3: ${g.hash_sha256}` : undefined}
+                              >
+                                {g.files?.[0]?.name || t('duplicates.groupFallback')}
+                              </h3>
+                              <div className="text-xs text-slate-600">
+                                {t('duplicates.retainReason')} {g.reason}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {paranoiaVerify && (
+                                <button
+                                  type="button"
+                                  onClick={() => void runParanoiaVerify(g)}
+                                  title="Compare raw file bytes using BLAKE3 hash"
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                >
+                                  {pRes ? (pRes.ok ? t('p5.paranoiaOk') : t('p5.paranoiaDiff')) : t('p5.paranoiaBtn')}
+                                </button>
+                              )}
+                              {imagePaths.length >= 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setComparePaths(imagePaths)}
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                >
+                                  {t('p3.comparePhotosBtn')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onIgnoreDuplicate?.(g.hash_sha256);
+                                  setActiveGroupHash(null);
+                                }}
+                                title={t('duplicates.ignoreForever')}
+                                aria-label={`${t('duplicates.ignoreForever')}: ${g.files?.[0]?.name || g.hash_sha256}`}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+                              >
+                                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span className="hidden sm:inline">{t('duplicates.ignoreForever')}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="divide-y divide-[#E6E4DF]">
+                            {(g.files || []).map((f: any) => {
+                              const gone = liveExists[f.path] === false;
+                              const isSelectable = selectable.has(f.path);
+                              return (
+                                <div
+                                  key={f.path}
+                                  data-atlas-row=""
+                                  tabIndex={0}
+                                  className={`flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${gone ? 'opacity-45 line-through' : ''}`}
+                                >
+                                  <div className="flex flex-1 basis-56 items-start gap-2.5 min-w-0">
+                                    {isSelectable && (
+                                      <input
+                                        type="checkbox"
+                                        checked={!!selectedCopies[f.path]}
+                                        onChange={(e) => setSelectedCopies({ ...selectedCopies, [f.path]: e.target.checked })}
+                                        aria-label={t('a11y.selectItem', { name: f.path })}
+                                        className="mt-0.5 h-4 w-4 rounded accent-blue-700 cursor-pointer shrink-0"
+                                      />
+                                    )}
+                                    <div className="min-w-0 space-y-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => onInspectPath(f.path)}
+                                        className="font-mono text-[11px] text-slate-800 break-all hover:text-blue-700 cursor-pointer text-start"
+                                        dir="ltr"
+                                      >
+                                        {f.path}
+                                      </button>
+                                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                                        {gone ? (
+                                          <Badge tone="neutral">{t('duplicates.alreadyDeleted')}</Badge>
+                                        ) : !isSelectable ? (
+                                          <span className="font-medium text-blue-700">{t('duplicates.recommendedKeep')}</span>
+                                        ) : (
+                                          <span className="text-amber-800">{t('duplicates.redundantCopy')}</span>
+                                        )}
+                                        <span dir="ltr">{fmtTime(f.mtime)}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={async () => { if (!await openLocalFolder(f.path)) onToast?.(t('app.openFailed'), 'error'); }}
+                                      title={t('common.openFolderShort')}
+                                      aria-label={`${t('common.openFolderShort')}: ${f.name || f.path}`}
+                                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                    >
+                                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectPath(f.path)}
+                                      title={t('common.inspectLive')}
+                                      aria-label={`${t('common.inspectLive')}: ${f.name || f.path}`}
+                                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                    >
+                                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                    <PathActions path={f.path} favorites={favorites} onToggleFavorite={onToggleFavorite} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
               );
-            })}
-            {useWindowing && groupVirtual.bottomSpacer > 0 && <div style={{ height: groupVirtual.bottomSpacer }} aria-hidden="true" />}
-            {visibleGroups.length > displayedGroups.length && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
-                <span>
-                  {t('duplicates.showingCount', { shown: displayedGroups.length, total: visibleGroups.length })}
+            })()}
+
+            {/* Sticky bottom action bar — strictly ONE filled primary CTA */}
+            {selectedList.length > 0 && (
+              <div
+                role="region"
+                aria-label={t('duplicates.kpiSelected')}
+                className="sticky bottom-4 z-20 rounded-xl border border-[#E6E4DF] bg-white/95 backdrop-blur px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <span className="text-xs font-medium text-slate-900 tabular-nums">
+                  {t('duplicates.stickySelected', { count: selectedList.length })}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setVisibleLimit((n) => n + 80)}
-                    className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+                    onClick={() => {
+                      setSelectedCopies({});
+                      setPreferredKeepers({});
+                      setActiveSmartRule(null);
+                    }}
+                    className="inline-flex min-h-[38px] items-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    {t('duplicates.showMore')}
+                    {t('duplicates.clearSelection')}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setVisibleLimit(visibleGroups.length)}
-                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    disabled={hardlinkBusy}
+                    onClick={() => void runHardlinkDedup()}
+                    title="Replace duplicate copies with NTFS hardlinks pointing to the kept file (zero extra disk space, reversible)"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                   >
-                    {t('duplicates.showAll', { count: visibleGroups.length })}
+                    {hardlinkBusy ? t('p5.loading') : t('p5.hardlinkBtn', { count: selectedList.length })}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRequestRecycle(selectedList, true)}
+                    title={t('duplicates.recycleOnlyNotice')}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('duplicates.moveSelected', { count: selectedList.length })}
                   </button>
                 </div>
               </div>
             )}
           </div>
-            );
-          })()}
-        </>
-      )}
+        )}
       </ViewTabs>
+
       <PhotoCompareModal
         paths={comparePaths}
         onClose={() => setComparePaths(null)}

@@ -1,12 +1,9 @@
 import React, { useCallback, useState } from 'react';
-import {
-  AlertTriangle, Box, Check, Copy, Cpu, Database, FolderGit2,
-  HardDrive, Layers, RefreshCw, Smartphone, Terminal, Wrench,
-} from 'lucide-react';
+import { AlertTriangle, Check, Copy, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import { copyToClipboard } from '../types';
-import { Badge, BentoCard, RiskBadge } from './UiPrimitives';
+import { Badge, RiskBadge } from './UiPrimitives';
 
 function fmtBytes(bytes?: number | null): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
@@ -16,6 +13,26 @@ function fmtBytes(bytes?: number | null): string {
   if (abs >= 1_048_576) return `${sign}${(abs / 1_048_576).toFixed(1)} MB`;
   if (abs >= 1024) return `${sign}${(abs / 1024).toFixed(0)} KB`;
   return `${sign}${abs} B`;
+}
+
+function PanelShell({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="rounded-xl border border-slate-200/80 bg-white px-5 py-4 min-w-0">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
+        {action && <div className="flex flex-wrap items-center gap-2">{action}</div>}
+      </div>
+      {children}
+    </section>
+  );
 }
 
 function CopyCmdButton({ cmd }: { cmd: string }) {
@@ -30,7 +47,7 @@ function CopyCmdButton({ cmd }: { cmd: string }) {
           setTimeout(() => setCopied(false), 1500);
         }
       }}
-      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
+      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
     >
       {copied ? <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
       {copied ? t('p4.copied') : t('p4.copyCmd')}
@@ -40,7 +57,7 @@ function CopyCmdButton({ cmd }: { cmd: string }) {
 
 function CommandLineRow({ cmd }: { cmd: string }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 min-w-0">
       <code className="font-mono text-[11px] text-slate-800 break-all min-w-0 flex-1" dir="ltr">
         {cmd}
       </code>
@@ -76,6 +93,7 @@ export function LocalAiHubPanel({ initialData = null }: { initialData?: AiHubRes
   const [data, setData] = useState<AiHubResponse | null>(initialData);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [limit, setLimit] = useState(12);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -92,17 +110,18 @@ export function LocalAiHubPanel({ initialData = null }: { initialData?: AiHubRes
   }, [t]);
 
   const models = Array.isArray(data?.models) ? data.models : [];
+  const visible = models.slice(0, limit);
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p4.aiHubTitle')}
-      subtitle={t('p4.aiHubSub')}
       action={
         <button
           type="button"
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+          title={t('p4.aiHubSub')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('p4.scanBtn')}
@@ -110,75 +129,82 @@ export function LocalAiHubPanel({ initialData = null }: { initialData?: AiHubRes
       }
     >
       {error && (
-        <div role="alert" className="mb-3 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+        <div role="alert" className="mb-3 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="break-all">{error}</span>
         </div>
       )}
       {!data && !loading && !error && <p className="text-xs text-slate-500">{t('p4.aiHubUsageHint')}</p>}
       {loading && !data && (
-        <div role="status" className="flex items-center gap-2 py-4 text-xs text-slate-500">
+        <div role="status" className="flex items-center gap-2 py-3 text-xs text-slate-500">
           <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
           {t('p4.loading')}
         </div>
       )}
       {data && (
         <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div className="rounded-xl border border-slate-100 bg-slate-50 p-3 min-w-0">
-              <div className="text-[11px] text-slate-500">{t('p4.aiHubKpiTotal')}</div>
-              <div className="mt-0.5 font-mono text-base font-bold text-slate-900" dir="ltr">{fmtBytes(data.total_bytes)}</div>
-            </div>
-            <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-3 min-w-0">
-              <div className="text-[11px] text-slate-600">{t('p4.aiHubKpiDupWaste')}</div>
-              <div className="mt-0.5 font-mono text-base font-bold text-amber-800" dir="ltr">{fmtBytes(data.duplicate_waste_bytes)}</div>
-            </div>
-            <div className="rounded-xl border border-violet-100 bg-violet-50/60 p-3 min-w-0">
-              <div className="text-[11px] text-slate-600">{t('p4.aiHubKpiModels')}</div>
-              <div className="mt-0.5 font-mono text-base font-bold text-violet-800" dir="ltr">{models.length}</div>
-            </div>
-          </div>
+          <p className="text-xs text-slate-600 tabular-nums">
+            <span className="font-mono font-medium text-slate-900" dir="ltr">{fmtBytes(data.total_bytes)}</span>
+            {`, ${models.length} ${t('p4.aiHubKpiModels').toLowerCase()}`}
+            {data.duplicate_waste_bytes > 0 && (
+              <span className="text-amber-800">
+                {`, `}
+                <span className="font-mono font-medium" dir="ltr">{fmtBytes(data.duplicate_waste_bytes)}</span>{' '}
+                {t('p4.aiHubKpiDupWaste').toLowerCase()}
+              </span>
+            )}
+          </p>
 
           {models.length === 0 ? (
             <p className="text-xs text-slate-500">{t('p4.aiHubEmpty')}</p>
           ) : (
-            <div className="space-y-2 max-h-96 overflow-y-auto pe-1">
-              {models.map((m) => (
-                <div key={m.id || m.path} className="rounded-xl border border-slate-200/80 bg-white p-3 space-y-2 min-w-0">
-                  <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <Cpu className="h-3.5 w-3.5 text-violet-600 shrink-0" aria-hidden="true" />
-                        <span className="font-semibold text-slate-900 break-all" dir="ltr">{m.name}</span>
-                        <Badge tone="blue">{m.runtime}</Badge>
-                        <Badge tone="neutral">{m.category}</Badge>
-                        {m.quantization && m.quantization !== 'unknown' && (
-                          <Badge tone="violet"><span dir="ltr">{m.quantization}</span></Badge>
-                        )}
-                        {m.duplicate_group && <Badge tone="amber">{t('p4.duplicateBadge')}</Badge>}
-                        {m.manifest_managed ? (
-                          <Badge tone="neutral">{t('p4.manifestManaged')}</Badge>
-                        ) : (
-                          <RiskBadge risk={m.risk} />
+            <>
+              <div className="divide-y divide-slate-100">
+                {visible.map((m) => (
+                  <div key={m.id || m.path} className="space-y-1.5 py-2.5 min-w-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="font-medium text-slate-900 break-all" dir="ltr">{m.name}</span>
+                          <span className="text-[11px] text-slate-500">{m.runtime}</span>
+                          <span className="text-[11px] text-slate-500">{m.category}</span>
+                          {m.quantization && m.quantization !== 'unknown' && (
+                            <span className="font-mono text-[11px] text-slate-600" dir="ltr">{m.quantization}</span>
+                          )}
+                          {m.duplicate_group && <Badge tone="amber">{t('p4.duplicateBadge')}</Badge>}
+                          {m.manifest_managed ? (
+                            <span className="text-[11px] text-slate-500">{t('p4.manifestManaged')}</span>
+                          ) : (
+                            <RiskBadge risk={m.risk} />
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{m.path}</div>
+                        {m.last_used && (
+                          <div className="text-[11px] text-slate-500">{t('p4.lastUsed', { date: m.last_used })}</div>
                         )}
                       </div>
-                      <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{m.path}</div>
-                      {m.last_used && (
-                        <div className="text-[11px] text-slate-500">{t('p4.lastUsed', { date: m.last_used })}</div>
-                      )}
+                      <span className="font-mono text-xs font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">
+                        {fmtBytes(m.size_bytes)}
+                      </span>
                     </div>
-                    <span className="font-mono text-xs font-bold text-slate-900 shrink-0" dir="ltr">
-                      {fmtBytes(m.size_bytes)}
-                    </span>
+                    {m.remove_command && <CommandLineRow cmd={m.remove_command} />}
                   </div>
-                  {m.remove_command && <CommandLineRow cmd={m.remove_command} />}
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+              {visible.length < models.length && (
+                <button
+                  type="button"
+                  onClick={() => setLimit((n) => n + 15)}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {t('common.showMore')} ({models.length - visible.length})
+                </button>
+              )}
+            </>
           )}
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -226,15 +252,15 @@ export function ContainerRuntimeCard({ initialData = null }: { initialData?: Con
   const runtimes = Array.isArray(data?.runtimes) ? data.runtimes : [];
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p4.containersTitle')}
-      subtitle={t('p4.containersSub')}
       action={
         <button
           type="button"
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          title={t('p4.containersSub')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('p4.scanBtn')}
@@ -242,50 +268,49 @@ export function ContainerRuntimeCard({ initialData = null }: { initialData?: Con
       }
     >
       {error && (
-        <div role="alert" className="mb-3 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+        <div role="alert" className="mb-3 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="break-all">{error}</span>
         </div>
       )}
       {!data && !loading && !error && <p className="text-xs text-slate-500">{t('p4.containersHint')}</p>}
       {loading && !data && (
-        <div role="status" className="flex items-center gap-2 py-4 text-xs text-slate-500">
+        <div role="status" className="flex items-center gap-2 py-3 text-xs text-slate-500">
           <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
           {t('p4.loading')}
         </div>
       )}
       {data && (
-        <div className="space-y-3 text-xs">
+        <div className="divide-y divide-slate-100 text-xs">
           {runtimes.length === 0 ? (
             <p className="text-xs text-slate-500">{t('p4.containersEmpty')}</p>
           ) : (
             runtimes.map((r) => (
-              <div key={r.runtime} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5 min-w-0">
+              <div key={r.runtime} className="space-y-2 py-3 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Box className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-                    <span className="font-bold text-slate-900 capitalize">{r.runtime}</span>
-                  </div>
-                  <Badge tone={r.daemon_running ? 'blue' : 'amber'}>
-                    {r.daemon_running ? t('p4.daemonRunning') : t('p4.daemonNotRunning')}
-                  </Badge>
+                  <span className="font-semibold text-slate-900 capitalize">{r.runtime}</span>
+                  {r.daemon_running ? (
+                    <span className="text-[11px] font-medium text-slate-600">{t('p4.daemonRunning')}</span>
+                  ) : (
+                    <Badge tone="amber">{t('p4.daemonNotRunning')}</Badge>
+                  )}
                 </div>
 
                 {!r.daemon_running ? (
-                  <p className="text-[11px] text-slate-600 break-words">{r.status_note || t('p4.daemonNotRunning')}</p>
+                  r.status_note && <p className="text-[11px] text-slate-600 break-words">{r.status_note}</p>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-1">
                       {[
                         { label: t('p4.metricImages'), total: r.images_total_bytes, rec: r.images_reclaimable_bytes },
                         { label: t('p4.metricContainers'), total: r.containers_total_bytes, rec: r.containers_reclaimable_bytes },
                         { label: t('p4.metricBuildCache'), total: r.build_cache_total_bytes, rec: r.build_cache_reclaimable_bytes },
                         { label: t('p4.metricVolumes'), total: r.volumes_total_bytes, rec: r.volumes_reclaimable_bytes },
                       ].map((m) => (
-                        <div key={m.label} className="rounded-lg border border-slate-200 bg-white p-2 min-w-0">
-                          <div className="text-[10px] text-slate-500">{m.label}</div>
-                          <div className="font-mono font-bold text-slate-900" dir="ltr">{fmtBytes(m.total)}</div>
-                          <div className="text-[10px] text-amber-700" dir="ltr">
+                        <div key={m.label} className="min-w-0">
+                          <div className="text-[11px] text-slate-500">{m.label}</div>
+                          <div className="font-mono font-medium text-slate-900 tabular-nums" dir="ltr">{fmtBytes(m.total)}</div>
+                          <div className="text-[11px] text-amber-800" dir="ltr">
                             {t('p4.reclaimableLabel', { size: fmtBytes(m.rec) })}
                           </div>
                         </div>
@@ -293,7 +318,7 @@ export function ContainerRuntimeCard({ initialData = null }: { initialData?: Con
                     </div>
 
                     {r.volume_warning && (
-                      <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                      <div className="flex items-start gap-2 rounded-lg bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                         <span className="break-words min-w-0">{r.volume_warning}</span>
                       </div>
@@ -301,7 +326,6 @@ export function ContainerRuntimeCard({ initialData = null }: { initialData?: Con
 
                     {Array.isArray(r.safe_prune_commands) && r.safe_prune_commands.length > 0 && (
                       <div className="space-y-1.5">
-                        <div className="text-[11px] font-semibold text-slate-700">{t('p4.safePruneCommands')}</div>
                         {r.safe_prune_commands.map((cmd) => (
                           <CommandLineRow key={cmd} cmd={cmd} />
                         ))}
@@ -314,7 +338,7 @@ export function ContainerRuntimeCard({ initialData = null }: { initialData?: Con
           )}
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -376,16 +400,21 @@ export function DevEcosystemAuditPanels({ initialData = null }: { initialData?: 
   const ideBloat = Array.isArray(data?.ide_bloat) ? data.ide_bloat : [];
   const pyMl = Array.isArray(data?.python_ml) ? data.python_ml : [];
 
+  const hasMobile = Boolean(mobile && (mobile.items?.length > 0 || mobile.ios_backups_bytes > 0 || mobile.avd_bytes > 0));
+  const hasRust = Boolean(rust && (rust.toolchains?.length > 0 || rust.dormant_targets?.length > 0 || rust.sccache_bytes > 0));
+  const hasNode = Boolean(node && (node.total_node_modules_bytes > 0 || node.stores?.length > 0));
+  const hasAny = hasMobile || hasRust || hasNode || vdisks.length > 0 || dbs.length > 0 || gitMaint.length > 0 || ideBloat.length > 0 || pyMl.length > 0;
+
   return (
-    <BentoCard
+    <PanelShell
       title={t('p4.auditTitle')}
-      subtitle={t('p4.auditSub')}
       action={
         <button
           type="button"
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          title={t('p4.auditSub')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('p4.scanBtn')}
@@ -393,193 +422,169 @@ export function DevEcosystemAuditPanels({ initialData = null }: { initialData?: 
       }
     >
       {error && (
-        <div role="alert" className="mb-3 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+        <div role="alert" className="mb-3 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="break-all">{error}</span>
         </div>
       )}
       {!data && !loading && !error && <p className="text-xs text-slate-500">{t('p4.auditHint')}</p>}
       {loading && !data && (
-        <div role="status" className="flex items-center gap-2 py-4 text-xs text-slate-500">
+        <div role="status" className="flex items-center gap-2 py-3 text-xs text-slate-500">
           <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
           {t('p4.loading')}
         </div>
       )}
 
-      {data && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
-          {/* #115 Mobile SDK */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Smartphone className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.mobileSdkTitle')}</span>
-            </div>
-            {mobile && (mobile.items?.length > 0 || mobile.ios_backups_bytes > 0 || mobile.avd_bytes > 0) ? (
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap gap-1.5 text-[11px]">
-                  <Badge tone="neutral">AVD <span dir="ltr">{fmtBytes(mobile.avd_bytes)}</span></Badge>
-                  <Badge tone="neutral">Gradle <span dir="ltr">{fmtBytes(mobile.stale_gradle_dists_bytes)}</span></Badge>
-                  <Badge tone="neutral">NDK <span dir="ltr">{fmtBytes(mobile.stale_ndk_bytes)}</span></Badge>
-                  <Badge tone="violet">{t('p4.iosBackups')} <span dir="ltr">{fmtBytes(mobile.ios_backups_bytes)}</span></Badge>
-                </div>
-                {(mobile.items || []).slice(0, 5).map((it) => (
-                  <div key={it.path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-medium text-slate-800 break-all">{it.label}</span>
-                      <div className="flex flex-wrap items-center gap-1 shrink-0">
-                        {it.read_only && <Badge tone="violet">{t('p4.readOnlyBadge')}</Badge>}
+      {data && !hasAny && <p className="text-xs text-slate-500">{t('p4.auditEmpty')}</p>}
+
+      {data && hasAny && (
+        <div className="divide-y divide-slate-200/80 text-xs">
+          {hasMobile && mobile && (
+            <div className="space-y-2 py-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="font-semibold text-slate-900">{t('p4.mobileSdkTitle')}</h3>
+                <span className="text-[11px] text-slate-600 font-mono" dir="ltr">
+                  AVD {fmtBytes(mobile.avd_bytes)} / Gradle {fmtBytes(mobile.stale_gradle_dists_bytes)} / NDK {fmtBytes(mobile.stale_ndk_bytes)} / {t('p4.iosBackups')} {fmtBytes(mobile.ios_backups_bytes)}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {(mobile.items || []).slice(0, 8).map((it) => (
+                  <div key={it.path} className="py-1.5 space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-800 break-all">{it.label}</span>
                         <RiskBadge risk={it.risk} />
-                        <span className="font-mono font-semibold" dir="ltr">{fmtBytes(it.size_bytes)}</span>
                       </div>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(it.size_bytes)}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{it.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{it.path}</div>
                   </div>
                 ))}
               </div>
-            ) : <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p>}
-          </div>
-
-          {/* #116 Rust Ecosystem */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Wrench className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.rustEcosystemTitle')}</span>
             </div>
-            {rust && (rust.toolchains?.length > 0 || rust.dormant_targets?.length > 0 || rust.sccache_bytes > 0) ? (
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap gap-1.5 text-[11px]">
-                  <Badge tone="neutral">sccache <span dir="ltr">{fmtBytes(rust.sccache_bytes)}</span></Badge>
-                  <Badge tone="neutral">registry <span dir="ltr">{fmtBytes(rust.cargo_registry_src_bytes)}</span></Badge>
-                </div>
-                {(rust.toolchains || []).slice(0, 4).map((tc) => (
-                  <div key={tc.name} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-mono text-[11px] font-semibold break-all" dir="ltr">{tc.name}</span>
-                      <div className="flex flex-wrap items-center gap-1 shrink-0">
-                        {tc.is_default && <Badge tone="blue">{t('p4.activeDefault')}</Badge>}
-                        <span className="font-mono font-semibold" dir="ltr">{fmtBytes(tc.size_bytes)}</span>
+          )}
+
+          {hasRust && rust && (
+            <div className="space-y-2 py-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="font-semibold text-slate-900">{t('p4.rustEcosystemTitle')}</h3>
+                <span className="text-[11px] text-slate-600 font-mono" dir="ltr">
+                  sccache {fmtBytes(rust.sccache_bytes)} / registry {fmtBytes(rust.cargo_registry_src_bytes)}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {(rust.toolchains || []).slice(0, 6).map((tc) => (
+                  <div key={tc.name} className="py-1.5 space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px] font-medium text-slate-900 break-all" dir="ltr">{tc.name}</span>
+                        {tc.is_default && <span className="text-[11px] text-slate-500">{t('p4.activeDefault')}</span>}
                       </div>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(tc.size_bytes)}</span>
                     </div>
                     {tc.uninstall_cmd && !tc.is_default && <CommandLineRow cmd={tc.uninstall_cmd} />}
                   </div>
                 ))}
-                {(rust.dormant_targets || []).length > 0 && (
-                  <div className="text-[11px] font-semibold text-slate-700 pt-1">{t('p4.dormantTargets')}</div>
-                )}
-                {(rust.dormant_targets || []).slice(0, 3).map((dt) => (
-                  <div key={dt.path} className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-white border border-slate-100 px-2 py-1 min-w-0">
-                    <span className="font-mono text-[10px] text-slate-700 break-all min-w-0 flex-1" dir="ltr">{dt.path}</span>
-                    <span className="font-mono text-[11px] shrink-0" dir="ltr">{fmtBytes(dt.size_bytes)}</span>
+                {(rust.dormant_targets || []).slice(0, 5).map((dt) => (
+                  <div key={dt.path} className="flex flex-wrap items-center justify-between gap-2 py-1.5 min-w-0">
+                    <span className="font-mono text-[11px] text-slate-700 break-all min-w-0 flex-1" dir="ltr">{dt.path}</span>
+                    <span className="font-mono text-[11px] text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(dt.size_bytes)}</span>
                   </div>
                 ))}
               </div>
-            ) : <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p>}
-          </div>
-
-          {/* #117 Node / pnpm */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Layers className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.nodeEcosystemTitle')}</span>
             </div>
-            {node && (node.total_node_modules_bytes > 0 || node.stores?.length > 0) ? (
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap gap-1.5 text-[11px]">
-                  <Badge tone="neutral">node_modules <span dir="ltr">{fmtBytes(node.total_node_modules_bytes)}</span></Badge>
-                  <Badge tone="blue">{t('p4.pnpmSavings')} <span dir="ltr">{fmtBytes(node.estimated_pnpm_savings_bytes)}</span></Badge>
-                </div>
-                {(node.stores || []).slice(0, 3).map((s) => (
-                  <div key={s.path} className="rounded-lg bg-white border border-slate-100 p-2 space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-semibold text-slate-800">{s.manager}</span>
-                      <span className="font-mono" dir="ltr">{fmtBytes(s.size_bytes)}</span>
+          )}
+
+          {hasNode && node && (
+            <div className="space-y-2 py-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="font-semibold text-slate-900">{t('p4.nodeEcosystemTitle')}</h3>
+                <span className="text-[11px] text-slate-600 font-mono" dir="ltr">
+                  node_modules {fmtBytes(node.total_node_modules_bytes)} ({t('p4.pnpmSavings')} {fmtBytes(node.estimated_pnpm_savings_bytes)})
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {(node.stores || []).slice(0, 5).map((s) => (
+                  <div key={s.path} className="py-1.5 space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-800">{s.manager}</span>
+                      <span className="font-mono text-slate-900 tabular-nums" dir="ltr">{fmtBytes(s.size_bytes)}</span>
                     </div>
                     {s.prune_cmd && <CommandLineRow cmd={s.prune_cmd} />}
                   </div>
                 ))}
-                {(node.top_node_modules || []).slice(0, 3).map((nm) => (
-                  <div key={nm.path} className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-white border border-slate-100 px-2 py-1 min-w-0">
-                    <span className="font-mono text-[10px] text-slate-700 break-all min-w-0 flex-1" dir="ltr">{nm.path}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {nm.uses_pnpm_links && <Badge tone="blue">{t('p4.pnpmLinksBadge')}</Badge>}
-                      <span className="font-mono text-[11px]" dir="ltr">{fmtBytes(nm.size_bytes)}</span>
+                {(node.top_node_modules || []).slice(0, 5).map((nm) => (
+                  <div key={nm.path} className="flex flex-wrap items-center justify-between gap-2 py-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                      <span className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">{nm.path}</span>
+                      {nm.uses_pnpm_links && <span className="text-[11px] text-slate-500">{t('p4.pnpmLinksBadge')}</span>}
                     </div>
+                    <span className="font-mono text-[11px] text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(nm.size_bytes)}</span>
                   </div>
                 ))}
               </div>
-            ) : <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p>}
-          </div>
-
-          {/* #118 Virtual Disks */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <HardDrive className="h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.virtualDisksTitle')}</span>
             </div>
-            {vdisks.length === 0 ? <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p> : (
-              <div className="space-y-1.5">
-                {vdisks.slice(0, 5).map((vd) => (
-                  <div key={vd.path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Badge tone="neutral"><span dir="ltr">.{vd.format}</span></Badge>
-                        <Badge tone="blue">{vd.provider}</Badge>
-                        <Badge tone={vd.attached ? 'violet' : 'amber'}>
-                          {vd.attached ? t('p4.attachedBadge') : t('p4.detachedBadge')}
-                        </Badge>
-                        <Badge tone="violet">{t('p4.readOnlyBadge')}</Badge>
+          )}
+
+          {vdisks.length > 0 && (
+            <div className="space-y-2 py-3">
+              <h3 className="font-semibold text-slate-900">{t('p4.virtualDisksTitle')}</h3>
+              <div className="divide-y divide-slate-100">
+                {vdisks.slice(0, 8).map((vd) => (
+                  <div key={vd.path} className="py-1.5 space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-900">{vd.provider}</span>
+                        <span className="font-mono text-[11px] text-slate-500" dir="ltr">.{vd.format}</span>
+                        {!vd.attached && <Badge tone="amber">{t('p4.detachedBadge')}</Badge>}
                       </div>
-                      <span className="font-mono font-semibold shrink-0" dir="ltr">{fmtBytes(vd.size_bytes)}</span>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(vd.size_bytes)}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{vd.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{vd.path}</div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-
-          {/* #119 Databases */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Database className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.databasesTitle')}</span>
             </div>
-            {dbs.length === 0 ? <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p> : (
-              <div className="space-y-1.5">
-                {dbs.slice(0, 4).map((db) => (
-                  <div key={db.path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Badge tone="neutral">{db.engine}</Badge>
-                        <Badge tone="amber">{t('p4.freelistLabel')} <span dir="ltr">{fmtBytes(db.reclaimable_freelist_bytes)}</span></Badge>
+          )}
+
+          {dbs.length > 0 && (
+            <div className="space-y-2 py-3">
+              <h3 className="font-semibold text-slate-900">{t('p4.databasesTitle')}</h3>
+              <div className="divide-y divide-slate-100">
+                {dbs.slice(0, 6).map((db) => (
+                  <div key={db.path} className="py-1.5 space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-900">{db.engine}</span>
+                        {db.reclaimable_freelist_bytes > 0 && (
+                          <span className="text-[11px] text-amber-800" dir="ltr">
+                            {t('p4.freelistLabel')} {fmtBytes(db.reclaimable_freelist_bytes)}
+                          </span>
+                        )}
                       </div>
-                      <span className="font-mono font-semibold shrink-0" dir="ltr">{fmtBytes(db.size_bytes)}</span>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(db.size_bytes)}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{db.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{db.path}</div>
                     {db.advice && <div className="text-[11px] text-slate-600 break-words">{db.advice}</div>}
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-
-          {/* #120 Git Maintenance */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <FolderGit2 className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.gitMaintTitle')}</span>
             </div>
-            {gitMaint.length === 0 ? <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p> : (
-              <div className="space-y-1.5">
-                {gitMaint.slice(0, 4).map((g) => (
-                  <div key={g.repo_path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-mono text-[10px] font-semibold text-slate-800 break-all min-w-0 flex-1" dir="ltr">{g.repo_path}</span>
-                      <span className="font-mono shrink-0" dir="ltr">{fmtBytes(g.git_dir_bytes)}</span>
+          )}
+
+          {gitMaint.length > 0 && (
+            <div className="space-y-2 py-3">
+              <h3 className="font-semibold text-slate-900">{t('p4.gitMaintTitle')}</h3>
+              <div className="divide-y divide-slate-100">
+                {gitMaint.slice(0, 6).map((g) => (
+                  <div key={g.repo_path} className="py-1.5 space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-medium text-slate-900 break-all min-w-0 flex-1" dir="ltr">{g.repo_path}</span>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(g.git_dir_bytes)}</span>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 text-[10px] text-slate-600">
-                      <span>pack: <span dir="ltr">{fmtBytes(g.pack_bytes)}</span></span>
-                      <span>LFS: <span dir="ltr">{fmtBytes(g.lfs_bytes)}</span></span>
+                    <div className="flex flex-wrap gap-3 text-[11px] text-slate-500">
+                      <span>pack <span className="font-mono" dir="ltr">{fmtBytes(g.pack_bytes)}</span></span>
+                      <span>LFS <span className="font-mono" dir="ltr">{fmtBytes(g.lfs_bytes)}</span></span>
                       <span>{t('p4.looseObjects', { count: g.loose_objects })}</span>
                     </div>
                     {(g.recommended_cmds || []).slice(0, 2).map((cmd) => (
@@ -588,67 +593,59 @@ export function DevEcosystemAuditPanels({ initialData = null }: { initialData?: 
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-
-          {/* #121 IDE Bloat */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Terminal className="h-4 w-4 text-slate-700 shrink-0" aria-hidden="true" />
-              <span>{t('p4.ideBloatTitle')}</span>
             </div>
-            {ideBloat.length === 0 ? <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p> : (
-              <div className="space-y-1.5">
-                {ideBloat.slice(0, 5).map((item) => (
-                  <div key={item.path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="font-semibold text-slate-800">{item.ide}</span>
-                        <Badge tone="neutral">{item.subcategory}</Badge>
+          )}
+
+          {ideBloat.length > 0 && (
+            <div className="space-y-2 py-3">
+              <h3 className="font-semibold text-slate-900">{t('p4.ideBloatTitle')}</h3>
+              <div className="divide-y divide-slate-100">
+                {ideBloat.slice(0, 8).map((item) => (
+                  <div key={item.path} className="py-1.5 space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-800">{item.ide}</span>
+                        <span className="text-[11px] text-slate-500">{item.subcategory}</span>
                         <RiskBadge risk={item.risk} />
                       </div>
-                      <span className="font-mono font-semibold shrink-0" dir="ltr">{fmtBytes(item.size_bytes)}</span>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(item.size_bytes)}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{item.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{item.path}</div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-
-          {/* #122 Python / ML */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
-              <Cpu className="h-4 w-4 text-violet-600 shrink-0" aria-hidden="true" />
-              <span>{t('p4.pythonMlTitle')}</span>
             </div>
-            {pyMl.length === 0 ? <p className="text-[11px] text-slate-500">{t('p4.auditEmpty')}</p> : (
-              <div className="space-y-1.5">
-                {pyMl.slice(0, 5).map((item) => (
-                  <div key={item.path} className="rounded-lg bg-white border border-slate-100 p-2 min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="font-semibold text-slate-800">{item.tool}</span>
+          )}
+
+          {pyMl.length > 0 && (
+            <div className="space-y-2 py-3">
+              <h3 className="font-semibold text-slate-900">{t('p4.pythonMlTitle')}</h3>
+              <div className="divide-y divide-slate-100">
+                {pyMl.slice(0, 8).map((item) => (
+                  <div key={item.path} className="py-1.5 space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-800">{item.tool}</span>
                         <RiskBadge risk={item.risk} />
                       </div>
-                      <span className="font-mono font-semibold shrink-0" dir="ltr">{fmtBytes(item.size_bytes)}</span>
+                      <span className="font-mono font-medium text-slate-900 shrink-0 tabular-nums" dir="ltr">{fmtBytes(item.size_bytes)}</span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{item.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{item.path}</div>
                     {item.command_preview && <CommandLineRow cmd={item.command_preview} />}
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
 export function Phase4DevPanels() {
   return (
-    <div className="space-y-5 min-w-0">
+    <div className="space-y-4 min-w-0">
       <LocalAiHubPanel />
       <ContainerRuntimeCard />
       <DevEcosystemAuditPanels />

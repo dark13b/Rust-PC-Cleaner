@@ -145,19 +145,19 @@ export function InspectorDrawer({
           <div
             ref={dialogRef}
             tabIndex={-1}
-            className="atlas-drawer w-full max-w-lg bg-white h-full shadow-2xl border-s border-slate-200 flex flex-col overflow-hidden"
+            className="atlas-drawer w-full max-w-lg bg-white h-full shadow-xl border-s border-[#E6E4DF] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-[#FAF9F6]">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E6E4DF] bg-[#FAF9F6]">
               <div className="min-w-0 pe-3">
-                <div id="inspector-drawer-title" className="text-xs font-semibold text-blue-600 uppercase tracking-wider">{t('modal.inspectorTitle')}</div>
-                <div className="text-sm font-bold text-slate-900 truncate" dir="ltr">{info?.name || path}</div>
+                <div id="inspector-drawer-title" className="text-xs font-medium text-slate-600">{t('modal.inspectorTitle')}</div>
+                <div className="text-sm font-semibold text-slate-900 truncate" dir="ltr">{info?.name || path}</div>
               </div>
               <button
                 type="button"
                 onClick={onClose}
                 aria-label={t('a11y.closeDialog')}
-                className="rounded-xl p-1.5 text-slate-500 hover:bg-slate-200/60 hover:text-slate-700 cursor-pointer"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/60 hover:text-slate-700 cursor-pointer"
               >
                 <X className="h-5 w-5" aria-hidden="true" />
               </button>
@@ -166,40 +166,41 @@ export function InspectorDrawer({
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
               {loading ? (
                 <div role="status" className="flex items-center gap-2 text-xs text-slate-500 py-8 justify-center">
-                  <RefreshCw className="h-4 w-4 animate-spin text-blue-600" /> {t('modal.verifyingDisk')}
+                  <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" /> {t('modal.verifyingDisk')}
                 </div>
               ) : info ? (
                 <>
                   {/* Live Existence Verification */}
                   <div
-                    className={`rounded-2xl border p-3.5 flex items-center justify-between gap-2 ${
-                      info.exists ? 'border-blue-200 bg-blue-50/50' : 'border-rose-200 bg-rose-50/60'
+                    className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 ${
+                      info.exists ? 'bg-blue-50/60' : 'bg-rose-50/70'
                     }`}
                   >
                     <div className="flex items-center gap-2 text-xs font-semibold">
                       {info.exists ? (
                         <>
-                          <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" />
+                          <CheckCircle2 className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
                           <span className="text-blue-900">{t('modal.verifiedLive')}</span>
                         </>
                       ) : (
                         <>
-                          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
                           <span className="text-rose-900">{info.error ? t('modal.inspectError') : t('modal.notFound')}</span>
                         </>
                       )}
                     </div>
                     <button
+                      type="button"
                       onClick={() => setReload(value => value + 1)}
                       className="text-[11px] font-medium text-slate-600 hover:text-blue-600 flex items-center gap-1 cursor-pointer shrink-0"
                     >
-                      <RefreshCw className="h-3 w-3" /> {t('modal.recheck')}
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" /> {t('modal.recheck')}
                     </button>
                   </div>
 
                   {/* Path Box */}
-                  <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3">
-                    <div className="text-[10px] font-semibold uppercase text-slate-400 mb-1">{t('modal.fullPath')}</div>
+                  <div className="border-b border-[#E6E4DF] pb-3">
+                    <div className="text-xs font-medium text-slate-500 mb-1">{t('modal.fullPath')}</div>
                     <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">{info.path}</div>
                   </div>
 
@@ -223,6 +224,7 @@ export function InspectorDrawer({
                   {info.exists && (
                     <div className="flex flex-wrap gap-2">
                       <button
+                        type="button"
                         onClick={async () => {
                           const ok = await copyToClipboard(info.path);
                           setCopied(ok);
@@ -231,28 +233,31 @@ export function InspectorDrawer({
                         }}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                       >
-                        {copied ? <Check className="h-3.5 w-3.5 text-blue-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copied ? <Check className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
                         {copied ? t('common.copied') : t('common.copyPath')}
                       </button>
                       <button
+                        type="button"
                         onClick={async () => setActionError(await openLocalFolder(info.path) ? null : t('app.openFailed'))}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
                       >
-                        <FolderOpen className="h-3.5 w-3.5" /> {t('common.openFolderShort')}
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /> {t('common.openFolderShort')}
                       </button>
                       {info.parent && (
                         <button
+                          type="button"
                           onClick={() => onInspectPath(info.parent)}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                         >
-                          <ArrowUp className="h-3.5 w-3.5" /> {t('modal.parentFolder')}
+                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" /> {t('modal.parentFolder')}
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={() => onRequestRecycle([info.path])}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" /> {t('common.moveToRecycleBin')}
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('common.moveToRecycleBin')}
                       </button>
                     </div>
                   )}
@@ -261,16 +266,16 @@ export function InspectorDrawer({
 
                   {/* Metadata */}
                   {info.exists && (
-                    <div className="grid grid-cols-2 gap-3 text-xs">
-                      <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                        <div className="text-[10px] text-slate-400">{t('modal.type')}</div>
-                        <div className="font-semibold text-slate-900 mt-0.5">
+                    <div className="grid grid-cols-2 gap-x-4 gap-y-3 border-y border-[#E6E4DF] py-3 text-xs">
+                      <div>
+                        <div className="text-[11px] text-slate-500">{t('modal.type')}</div>
+                        <div className="font-medium text-slate-900 mt-0.5">
                           {info.is_dir ? t('common.directoryFolder') : t('common.file')}
                         </div>
                       </div>
-                      <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                        <div className="text-[10px] text-slate-400">{t('modal.directSize')}</div>
-                        <div className="font-mono font-semibold text-slate-900 mt-0.5" dir="ltr">
+                      <div>
+                        <div className="text-[11px] text-slate-500">{t('modal.directSize')}</div>
+                        <div className="font-mono font-medium text-slate-900 mt-0.5" dir="ltr">
                           {info.is_dir
                             ? t('modal.directItems', { count: info.children?.length || 0 })
                             : (info.size_mb ?? 0) >= 1024
@@ -278,12 +283,12 @@ export function InspectorDrawer({
                             : `${info.size_mb ?? 0} MB`}
                         </div>
                       </div>
-                      <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                        <div className="text-[10px] text-slate-400">{t('common.modified')}</div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">{t('common.modified')}</div>
                         <div className="font-medium text-slate-800 mt-0.5" dir="ltr">{fmtTime(info.mtime)}</div>
                       </div>
-                      <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3">
-                        <div className="text-[10px] text-slate-400">{t('common.created')}</div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">{t('common.created')}</div>
                         <div className="font-medium text-slate-800 mt-0.5" dir="ltr">{fmtTime(info.ctime)}</div>
                       </div>
                     </div>
@@ -292,21 +297,22 @@ export function InspectorDrawer({
                   {/* Live Directory Browser inside Drawer */}
                   {info.exists && info.is_dir && info.children?.length > 0 && (
                     <div>
-                      <div className="text-xs font-semibold text-slate-700 mb-2">
+                      <div className="text-xs font-medium text-slate-700 mb-2">
                         {t('modal.liveDirContents', { count: info.children.length })}
                       </div>
-                      <div className="space-y-1.5">
+                      <div className="divide-y divide-[#E6E4DF]">
                         {info.children.map((c: any) => (
                           <button
+                            type="button"
                             key={c.path}
                             onClick={() => onInspectPath(c.path)}
-                            className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-white px-3 py-2 text-start text-xs hover:border-blue-200 hover:bg-blue-50/30 transition cursor-pointer"
+                            className="w-full flex items-center justify-between gap-2 px-2 py-2 text-start text-xs hover:bg-slate-50 transition cursor-pointer"
                           >
                             <div className="flex items-center gap-2 min-w-0">
                               {c.is_dir ? (
-                                <Folder className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+                                <Folder className="h-3.5 w-3.5 text-blue-500 shrink-0" aria-hidden="true" />
                               ) : (
-                                <File className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                <File className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
                               )}
                               <span className="truncate font-medium text-slate-800" dir="ltr">{c.name}</span>
                             </div>
@@ -365,29 +371,30 @@ const KNOWN_BLOCK_CODES = new Set<string>([
   'invalid_safety_policy',
 ]);
 
-export function WhyProtectedModal({
+function WhyProtectedBody({
   target,
   onClose,
+  backLabel,
 }: {
-  target: WhyProtectedTarget | null;
+  target: WhyProtectedTarget;
   onClose: () => void;
+  backLabel?: string;
 }) {
   const { t } = useI18n();
-  const dialogRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
   const [fetched, setFetched] = useState<SafetyExplainResponse | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const hasStructured = Boolean(
-    target && (target.block_code || target.offending_path || target.remediation_hint)
+    target.block_code || target.offending_path || target.remediation_hint
   );
 
   useEffect(() => {
     setFetched(null);
     setFetchError(null);
     setCopiedPath(null);
-    if (!target?.path || hasStructured) {
+    if (!target.path || hasStructured) {
       setLoading(false);
       return;
     }
@@ -421,11 +428,7 @@ export function WhyProtectedModal({
       }
     })();
     return () => controller.abort();
-  }, [target?.path, hasStructured, t]);
-
-  useModalFocusTrap(!!target, dialogRef, onClose);
-
-  if (!target) return null;
+  }, [target.path, hasStructured, t]);
 
   const blockCode = target.block_code ?? fetched?.block_code ?? null;
   const blockedReason = target.blocked_reason ?? fetched?.blocked_reason ?? null;
@@ -448,6 +451,141 @@ export function WhyProtectedModal({
   };
 
   return (
+    <>
+      <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[#E6E4DF]">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="rounded-lg bg-blue-50 p-2 text-blue-700 shrink-0">
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <h2 id="why-protected-title" className="text-sm font-semibold text-slate-900">
+              {t('whyProtected.title')}
+            </h2>
+            <p className="text-xs text-slate-600">{t('whyProtected.subtitle')}</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={t('a11y.closeDialog')}
+          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer shrink-0"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="p-5 space-y-3.5 text-xs">
+        <div className="border-b border-[#E6E4DF] pb-3">
+          <div className="text-xs font-medium text-slate-500 mb-1">
+            {t('whyProtected.targetPath')}
+          </div>
+          <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">
+            {target.path}
+          </div>
+        </div>
+
+        {loading ? (
+          <div role="status" className="flex items-center gap-2 text-slate-600 py-3">
+            <RefreshCw className="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
+            <span>{t('whyProtected.loading')}</span>
+          </div>
+        ) : fetchError ? (
+          <div role="alert" className="rounded-lg bg-rose-50 p-3 text-rose-800">
+            {fetchError}
+            {blockedReason && <div className="mt-1 text-slate-700">{blockedReason}</div>}
+          </div>
+        ) : notBlocked ? (
+          <div className="rounded-lg bg-blue-50/70 p-3 text-blue-900">
+            {t('whyProtected.notBlocked')}
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-600">
+                  {t('whyProtected.ruleLabel')}
+                </span>
+                {blockCode && (
+                  <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800" dir="ltr">
+                    {blockCode}
+                  </code>
+                )}
+              </div>
+              <div className="font-semibold text-slate-900">{t(ruleTitleKey)}</div>
+              {blockedReason && <p className="text-slate-700 leading-relaxed">{blockedReason}</p>}
+            </div>
+
+            {offendingPath && (
+              <div className="rounded-lg bg-amber-50/70 p-3 space-y-2">
+                <div className="text-xs font-medium text-amber-900">
+                  {t('whyProtected.offendingPath')}
+                </div>
+                <div className="font-mono text-[11px] text-slate-900 break-all" dir="ltr">
+                  {offendingPath}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(offendingPath)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E6E4DF] bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copiedPath === offendingPath ? (
+                      <Check className="h-3 w-3 text-blue-600" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    {copiedPath === offendingPath ? t('common.copied') : t('common.copyPath')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLocalFolder(offendingPath)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                    {t('common.openFolderShort')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {remediationHint && (
+              <div className="border-t border-[#E6E4DF] pt-3 space-y-1">
+                <div className="text-xs font-medium text-slate-600">
+                  {t('whyProtected.remediationLabel')}
+                </div>
+                <p className="text-slate-700 leading-relaxed">{remediationHint}</p>
+              </div>
+            )}
+          </>
+        )}
+
+        <div className="flex justify-end pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-[#E6E4DF] bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {backLabel || t('common.close')}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+export function WhyProtectedModal({
+  target,
+  onClose,
+}: {
+  target: WhyProtectedTarget | null;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(!!target, dialogRef, onClose);
+
+  if (!target) return null;
+
+  return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/35 backdrop-blur-[2px] p-4"
       onClick={onClose}
@@ -459,125 +597,9 @@ export function WhyProtectedModal({
         ref={dialogRef}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-xl border border-[#E6E4DF] bg-white shadow-xl overflow-hidden"
       >
-        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100 bg-violet-50/60">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="rounded-xl bg-violet-100 p-2 text-violet-700 shrink-0">
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              <h2 id="why-protected-title" className="text-sm font-bold text-slate-900">
-                {t('whyProtected.title')}
-              </h2>
-              <p className="text-[11px] text-slate-600">{t('whyProtected.subtitle')}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('a11y.closeDialog')}
-            className="rounded-xl p-1.5 text-slate-500 hover:bg-white/80 hover:text-slate-800 cursor-pointer shrink-0"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="p-5 space-y-3.5 text-xs">
-          <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-3">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
-              {t('whyProtected.targetPath')}
-            </div>
-            <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">
-              {target.path}
-            </div>
-          </div>
-
-          {loading ? (
-            <div role="status" className="flex items-center gap-2 text-slate-600 py-3">
-              <RefreshCw className="h-4 w-4 animate-spin text-violet-600" aria-hidden="true" />
-              <span>{t('whyProtected.loading')}</span>
-            </div>
-          ) : fetchError ? (
-            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800">
-              {fetchError}
-              {blockedReason && <div className="mt-1 text-slate-700">{blockedReason}</div>}
-            </div>
-          ) : notBlocked ? (
-            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-blue-900">
-              {t('whyProtected.notBlocked')}
-            </div>
-          ) : (
-            <>
-              <div className="rounded-xl border border-violet-200 bg-violet-50/50 p-3 space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-700">
-                    {t('whyProtected.ruleLabel')}
-                  </span>
-                  {blockCode && (
-                    <code className="rounded bg-white border border-violet-200 px-1.5 py-0.5 font-mono text-[10px] text-violet-800" dir="ltr">
-                      {blockCode}
-                    </code>
-                  )}
-                </div>
-                <div className="font-bold text-slate-900">{t(ruleTitleKey)}</div>
-                {blockedReason && <p className="text-slate-700 leading-relaxed">{blockedReason}</p>}
-              </div>
-
-              {offendingPath && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-800">
-                    {t('whyProtected.offendingPath')}
-                  </div>
-                  <div className="font-mono text-[11px] text-slate-900 break-all" dir="ltr">
-                    {offendingPath}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(offendingPath)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                    >
-                      {copiedPath === offendingPath ? (
-                        <Check className="h-3 w-3 text-blue-600" aria-hidden="true" />
-                      ) : (
-                        <Copy className="h-3 w-3" aria-hidden="true" />
-                      )}
-                      {copiedPath === offendingPath ? t('common.copied') : t('common.copyPath')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openLocalFolder(offendingPath)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
-                    >
-                      <FolderOpen className="h-3 w-3" aria-hidden="true" />
-                      {t('common.openFolderShort')}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {remediationHint && (
-                <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-1">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    {t('whyProtected.remediationLabel')}
-                  </div>
-                  <p className="text-slate-700 leading-relaxed">{remediationHint}</p>
-                </div>
-              )}
-            </>
-          )}
-
-          <div className="flex justify-end pt-1">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              {t('common.close')}
-            </button>
-          </div>
-        </div>
+        <WhyProtectedBody target={target} onClose={onClose} />
       </div>
     </div>
   );
@@ -654,6 +676,10 @@ export function RecycleConfirmModal({
   }, [expiresAt, busy, result, request, t]);
 
   useModalFocusTrap(!!paths && paths.length > 0, dialogRef, () => {
+    if (explainTarget) {
+      setExplainTarget(null);
+      return;
+    }
     if (!busy) onCancel();
   });
 
@@ -703,33 +729,40 @@ export function RecycleConfirmModal({
     : [];
 
   return (
-    <>
     <Transition show={!!request} duration="--modal-close-dur">
       {state => (
         <div
           className={'atlas-scrim fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-[2px] p-4 ' + state}
           role="dialog"
           aria-modal="true"
-          aria-labelledby="recycle-modal-title"
+          aria-labelledby={explainTarget ? 'why-protected-title' : 'recycle-modal-title'}
         >
-          <div ref={dialogRef} tabIndex={-1} className={'t-modal w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-2xl p-4 sm:p-6 space-y-4 ' + state}>
+          <div
+            ref={dialogRef}
+            tabIndex={-1}
+            className={'t-modal w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-xl bg-white border border-[#E6E4DF] shadow-xl ' + (explainTarget ? 'overflow-hidden ' : 'p-4 sm:p-6 space-y-4 ') + state}
+          >
+            {explainTarget ? (
+              <WhyProtectedBody target={explainTarget} onClose={() => setExplainTarget(null)} backLabel={t('common.close')} />
+            ) : (
+            <>
             <div className="flex items-start gap-3">
-              <div className="rounded-xl bg-rose-50 p-2.5 text-rose-600 shrink-0">
+              <div className="rounded-lg bg-rose-50 p-2.5 text-rose-600 shrink-0">
                 <ShieldAlert className="h-5 w-5" aria-hidden="true" />
               </div>
               <div>
-                <h3 id="recycle-modal-title" className="text-base font-bold text-slate-900">{t('modal.recycleTitle')}</h3>
+                <h3 id="recycle-modal-title" className="text-base font-semibold text-slate-900">{t('modal.recycleTitle')}</h3>
                 <p className="mt-1 text-xs text-slate-600">{t('modal.recycleSubtitle')}</p>
               </div>
             </div>
 
-            <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-1">
+            <div className="max-h-48 overflow-y-auto border-y border-[#E6E4DF] py-3 space-y-1">
               {currentPreview?.plan?.items.map((item) => (
                 <div key={item.id} className="font-mono text-[11px] text-slate-700 break-all" dir="ltr">
                   {item.target}
                   {!isEligibleRecycleItem(item) && (
-                    <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1" dir="auto">
-                      <span>· {item.blocked_reason || t('modal.unavailable')}</span>
+                    <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1.5" dir="auto">
+                      <span>{item.blocked_reason || t('modal.unavailable')}</span>
                       {item.blocked_reason && (
                         <button
                           type="button"
@@ -743,7 +776,7 @@ export function RecycleConfirmModal({
                             })
                           }
                           aria-label={t('whyProtected.buttonAria', { path: item.target })}
-                          className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                          className="inline-flex items-center min-h-6 rounded-md border border-[#E6E4DF] bg-white px-2 py-0.5 font-sans text-[11px] font-medium text-blue-800 hover:bg-blue-50 cursor-pointer"
                         >
                           {t('whyProtected.button')}
                         </button>
@@ -806,7 +839,7 @@ export function RecycleConfirmModal({
                 type="button"
                 disabled={busy}
                 onClick={onCancel}
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="rounded-lg border border-[#E6E4DF] bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 {result || !eligibleItems.length ? t('common.close') : t('common.cancel')}
               </button>
@@ -815,18 +848,18 @@ export function RecycleConfirmModal({
                   type="button"
                   disabled={busy}
                   onClick={execute}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}
                   {busy ? t('modal.moving') : t('modal.moveItemsBtn', { count: eligibleItems.length })}
                 </button>
               )}
             </div>
+            </>
+            )}
           </div>
         </div>
       )}
     </Transition>
-    <WhyProtectedModal target={explainTarget} onClose={() => setExplainTarget(null)} />
-    </>
   );
 }

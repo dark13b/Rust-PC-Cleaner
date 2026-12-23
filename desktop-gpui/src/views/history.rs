@@ -5,6 +5,7 @@ use super::primitives::{
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
+use crate::nav::NavTab;
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 
@@ -174,11 +175,26 @@ fn render_undo_journal_tab(
     if h.sessions.is_empty() {
         sessions_col = sessions_col.child(
             bento_card(p).child(
-                div()
-                    .py(px(14.0))
-                    .text_size(p.text_xs_px())
-                    .text_color(p.text_muted)
-                    .child("No cleanup sessions recorded in journal.jsonl yet."),
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .py(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_muted)
+                            .child(t(lang, "history.emptySessions")),
+                    )
+                    .child(
+                        primary_button("hist-empty-qc", t(lang, "history.goToQuickClean"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_tab(NavTab::Overview, cx);
+                            })),
+                    ),
             ),
         );
     } else {
@@ -516,11 +532,27 @@ fn render_audit_snapshots_tab(
     let mut table_rows = div().flex().flex_col().gap(px(6.0));
     if hist.is_empty() {
         table_rows = table_rows.child(
-            div()
-                .py(px(14.0))
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child("No historical audit snapshots recorded in audit_history.json yet."),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t(lang, "history.emptySnapshots")),
+                )
+                .child(
+                    primary_button("hist-empty-scan", t(lang, "topbar.refreshAudit"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_storage_scan(cx);
+                        }),
+                    ),
+                ),
         );
     } else {
         table_rows = table_rows.child(
@@ -833,11 +865,15 @@ fn render_quarantine_vault_tab(
                         el.child(
                             danger_button(
                                 "q-purge-exp",
-                                format!("Purge Expired ({})", expired_items.len()),
+                                t_fmt(
+                                    lang,
+                                    "p5.quarantinePurgeBtn",
+                                    &[("count", expired_items.len().to_string())],
+                                ),
                                 p,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_quarantine_purge_expired(cx);
+                                this.open_quarantine_purge_confirm(cx);
                             })),
                         )
                     })

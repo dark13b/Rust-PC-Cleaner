@@ -13,10 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { useI18n } from '../i18n';
+import { formatActionableError, useI18n } from '../i18n';
 import {
   BootDurationInfo,
   CleanupPlan,
+  fmtTime,
   readActionCounts,
   LeftoverScanResult,
   RegBackupResult,
@@ -79,7 +80,7 @@ export function StartupManagerPanel({
   initialEntries,
   initialBootDuration,
 }: StartupManagerPanelProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [entries, setEntries] = useState<StartupEntry[]>(() =>
     normalizeInitialEntries(initialEntries)
   );
@@ -113,11 +114,11 @@ export function StartupManagerPanel({
         setBootDuration(data.boot_duration);
       }
     } catch (e: any) {
-      setErrorMsg(e?.message || 'Failed to load startup entries');
+      setErrorMsg(formatActionableError(e, 'Failed to load startup entries', lang));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   useEffect(() => {
     loadStartup();
@@ -126,7 +127,21 @@ export function StartupManagerPanel({
   const handleToggle = async (entry: StartupEntry) => {
     setBusyId(entry.id);
     setErrorMsg(null);
-    const nextEnabled = !entry.enabled;
+    const prevEnabled = entry.enabled;
+    const prevDisabledAt = entry.disabled_at ?? null;
+    const nextEnabled = !prevEnabled;
+    // Optimistically flip startup entry immediately; roll back on error.
+    setEntries((prev) =>
+      prev.map((item) =>
+        item.id === entry.id
+          ? {
+              ...item,
+              enabled: nextEnabled,
+              disabled_at: nextEnabled ? null : new Date().toISOString(),
+            }
+          : item
+      )
+    );
     try {
       const res = await apiFetch('/api/startup/toggle', {
         method: 'POST',
@@ -142,17 +157,6 @@ export function StartupManagerPanel({
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setEntries((prev) =>
-        prev.map((item) =>
-          item.id === entry.id
-            ? {
-                ...item,
-                enabled: nextEnabled,
-                disabled_at: nextEnabled ? null : new Date().toISOString(),
-              }
-            : item
-        )
-      );
       if (data.item_id) {
         setLastToggle({
           itemId: data.item_id,
@@ -161,7 +165,18 @@ export function StartupManagerPanel({
         });
       }
     } catch (e: any) {
-      setErrorMsg(e?.message || 'Failed to update startup entry');
+      setEntries((prev) =>
+        prev.map((item) =>
+          item.id === entry.id
+            ? {
+                ...item,
+                enabled: prevEnabled,
+                disabled_at: prevDisabledAt,
+              }
+            : item
+        )
+      );
+      setErrorMsg(formatActionableError(e, 'Failed to update startup entry', lang));
     } finally {
       setBusyId(null);
     }
@@ -199,70 +214,49 @@ export function StartupManagerPanel({
       return <Badge tone="amber">{t('ws9.impactMedium')}{msLabel}</Badge>;
     }
     if (entry.impact === 'low') {
-      return <Badge tone="blue">{t('ws9.impactLow')}{msLabel}</Badge>;
+      return <span className="text-[11px] text-slate-500">{t('ws9.impactLow')}{msLabel}</span>;
     }
-    return <Badge tone="neutral">{t('ws9.impactUnknown')}</Badge>;
+    return null;
   };
+
+  const [limit, setLimit] = useState(20);
+  const visibleEntries = entries.slice(0, limit);
 
   return (
     <BentoCard
       className="lg:col-span-5"
       title={t('ws9.startupTitle')}
-      subtitle={t('ws9.startupSub')}
       action={
         <button
           type="button"
           onClick={loadStartup}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
+          title={t('ws9.startupSub')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('ws9.startupRefresh')}
         </button>
       }
     >
-      {/* Boot Duration Read-Only Metric */}
-      <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
-            <Clock className="h-3.5 w-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+      {/* Boot Duration Inline Summary */}
+      {bootDuration?.available ? (
+        <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 pb-2.5 text-xs text-slate-600">
+          <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
+            <Clock className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
             {t('ws9.bootTitle')}
           </span>
-          {bootDuration?.available ? (
-            <Badge tone="blue">
-              <span dir="ltr">{fmtMsSeconds(bootDuration.boot_time_ms)}</span>
-            </Badge>
-          ) : (
-            <Badge tone="neutral">{t('ws9.bootUnavailable')}</Badge>
-          )}
+          <span>
+            {t('ws9.bootTotal')}: <strong className="font-mono text-slate-900" dir="ltr">{fmtMsSeconds(bootDuration.boot_time_ms)}</strong>
+          </span>
+          <span>
+            {t('ws9.bootMain')}: <strong className="font-mono text-slate-900" dir="ltr">{fmtMsSeconds(bootDuration.main_path_boot_time_ms)}</strong>
+          </span>
+          <span>
+            {t('ws9.bootPost')}: <strong className="font-mono text-slate-900" dir="ltr">{fmtMsSeconds(bootDuration.post_boot_time_ms)}</strong>
+          </span>
         </div>
-        {bootDuration?.available ? (
-          <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-slate-600">
-            <span>
-              {t('ws9.bootTotal')}:{' '}
-              <strong className="text-slate-900" dir="ltr">
-                {fmtMsSeconds(bootDuration.boot_time_ms)}
-              </strong>
-            </span>
-            <span>
-              {t('ws9.bootMain')}:{' '}
-              <strong className="text-slate-900" dir="ltr">
-                {fmtMsSeconds(bootDuration.main_path_boot_time_ms)}
-              </strong>
-            </span>
-            <span>
-              {t('ws9.bootPost')}:{' '}
-              <strong className="text-slate-900" dir="ltr">
-                {fmtMsSeconds(bootDuration.post_boot_time_ms)}
-              </strong>
-            </span>
-          </div>
-        ) : (
-          <p className="mt-1 text-[11px] text-slate-500">
-            {bootDuration?.note || t('ws9.bootReadOnlyNote')}
-          </p>
-        )}
-      </div>
+      ) : null}
 
       {/* Undo Banner */}
       {lastToggle && (
@@ -301,35 +295,33 @@ export function StartupManagerPanel({
       )}
 
       {/* Startup Entries List */}
-      <div className="space-y-2 max-h-[420px] overflow-y-auto pe-1">
+      <div className="divide-y divide-slate-100">
         {entries.length === 0 ? (
           <p className="text-xs text-slate-500 py-4 text-center">{t('ws9.startupEmpty')}</p>
         ) : (
-          entries.map((entry) => {
+          visibleEntries.map((entry) => {
             const isBusy = busyId === entry.id;
             return (
               <div
                 key={entry.id}
-                className={`rounded-xl border p-2.5 text-xs transition-colors ${
-                  entry.enabled
-                    ? 'border-slate-200 bg-white'
-                    : 'border-slate-200/80 bg-slate-50/80 opacity-85'
+                className={`py-2.5 text-xs transition-opacity ${
+                  entry.enabled ? '' : 'opacity-70'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900 break-words">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-900 break-words">
                         {entry.name}
                       </span>
-                      <Badge tone="blue">{entry.scope}</Badge>
+                      <span className="font-mono text-[11px] text-slate-500">{entry.scope}</span>
                       {entry.requires_admin && (
                         <Badge tone="amber">{t('ws9.startupAdminBadge')}</Badge>
                       )}
                       {renderImpactBadge(entry)}
                     </div>
                     <div
-                      className="mt-1 font-mono text-[10px] text-slate-500 break-all rtl:text-right"
+                      className="mt-0.5 font-mono text-[11px] text-slate-500 break-all rtl:text-right"
                       dir="ltr"
                     >
                       {entry.command}
@@ -345,7 +337,7 @@ export function StartupManagerPanel({
                       disabled={isBusy}
                       onClick={() => handleToggle(entry)}
                       className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 cursor-pointer disabled:opacity-50 ${
-                        entry.enabled ? 'bg-blue-600' : 'bg-slate-300'
+                        entry.enabled ? 'bg-blue-700' : 'bg-slate-300'
                       }`}
                     >
                       <span
@@ -354,7 +346,7 @@ export function StartupManagerPanel({
                         }`}
                       />
                     </button>
-                    <span className="text-[10px] font-medium text-slate-600">
+                    <span className="text-[11px] text-slate-500">
                       {entry.enabled ? t('ws9.startupEnabled') : t('ws9.startupDisabled')}
                     </span>
                   </div>
@@ -364,6 +356,17 @@ export function StartupManagerPanel({
           })
         )}
       </div>
+      {limit < entries.length && (
+        <div className="pt-2">
+          <button
+            type="button"
+            onClick={() => setLimit((n) => n + 20)}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {t('common.showMore')} ({entries.length - limit})
+          </button>
+        </div>
+      )}
     </BentoCard>
   );
 }
@@ -701,10 +704,10 @@ function LeftoversDialog({ target, onClose, phase }: {
                 <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="space-y-1">
                   <div className="font-bold text-xs">
-                    Confirm launching native uninstaller for &ldquo;{target.name}&rdquo;
+                    {t('ws9.uninstallConfirmTitle', { name: target.name })}
                   </div>
                   <p className="text-[11px] text-amber-900">
-                    ATLAS will visibly run this application&apos;s Windows uninstaller (silent flags stripped). Review the registry source below before proceeding.
+                    {t('ws9.uninstallConfirmBody')}
                   </p>
                   {target.registry_hive && target.registry_subkey && (
                     <div className="font-mono text-[10px] text-amber-900 break-all" dir="ltr">
@@ -721,7 +724,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  {launching ? t('ws9.scanning') : 'Confirm & Launch Uninstaller'}
+                  {launching ? t('ws9.scanning') : t('ws9.uninstallConfirmBtn')}
                 </button>
                 <button
                   type="button"
@@ -822,13 +825,18 @@ function LeftoversDialog({ target, onClose, phase }: {
                           count: eligiblePlanItems.length,
                         })}
                       </p>
+                      <p className="text-[11px] text-amber-900/80">
+                        {t('cleaners.planExpiresHint', {
+                          time: fmtTime(new Date(plan.expiresAt).toISOString()),
+                        })}
+                      </p>
                       <ul className="max-h-28 overflow-y-auto space-y-1 font-mono text-[10px] text-amber-950">
                         {plan.items.map((it) => (
                           <li key={it.id} dir="ltr" className="break-all rtl:text-right">
                             • {it.target}
                             {!isEligibleRecycleItem(it) && (
                               <span className="inline-flex flex-wrap items-center gap-1.5 text-rose-700 ms-1" dir="auto">
-                                <span>· {it.blocked_reason || 'Unavailable'}</span>
+                                <span className="text-slate-600">{it.blocked_reason || 'Unavailable'}</span>
                                 {it.blocked_reason && (
                                   <button
                                     type="button"
@@ -879,16 +887,16 @@ function LeftoversDialog({ target, onClose, phase }: {
                       {t('ws9.filesEmpty')}
                     </p>
                   ) : (
-                    <div className="space-y-2">
+                    <div className="divide-y divide-slate-100">
                       {(scanResult.files || []).map((f) => {
                         const checked = selectedPaths.has(f.path);
                         return (
                           <label
                             key={f.path}
-                            className={`flex items-start gap-2.5 rounded-xl border p-3 ${
+                            className={`flex items-start gap-2.5 py-2.5 ${
                               f.deletable
-                                ? 'border-slate-200 bg-white hover:bg-slate-50/70 cursor-pointer'
-                                : 'border-rose-200/80 bg-rose-50/40 cursor-not-allowed'
+                                ? 'hover:bg-slate-50/70 cursor-pointer'
+                                : 'bg-rose-50/30 cursor-not-allowed px-2 rounded-lg'
                             }`}
                           >
                             <input
@@ -896,17 +904,19 @@ function LeftoversDialog({ target, onClose, phase }: {
                               checked={checked}
                               disabled={!f.deletable || buildingPlan || recycling}
                               onChange={() => togglePath(f.path)}
-                              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500"
                             />
                             <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge tone="neutral">{f.root_label}</Badge>
-                                <Badge tone="amber">
-                                  {f.risk === 'safe' || f.risk === 'moderate' || f.risk === 'advanced'
-                                    ? t(`risk.${f.risk}`)
-                                    : f.risk}
-                                </Badge>
-                                <span className="font-mono text-[11px] font-semibold text-slate-700" dir="ltr">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] text-slate-500">{f.root_label}</span>
+                                {f.risk !== 'safe' && (
+                                  <Badge tone="amber">
+                                    {f.risk === 'moderate' || f.risk === 'advanced'
+                                      ? t(`risk.${f.risk}`)
+                                      : f.risk}
+                                  </Badge>
+                                )}
+                                <span className="font-mono text-[11px] font-medium text-slate-800" dir="ltr">
                                   {fmtBytes(f.size_bytes)}
                                 </span>
                                 {!f.deletable && (
@@ -914,7 +924,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                                 )}
                               </div>
                               <div
-                                className="mt-1 font-mono text-[11px] text-slate-800 break-all rtl:text-right"
+                                className="mt-0.5 font-mono text-[11px] text-slate-800 break-all rtl:text-right"
                                 dir="ltr"
                               >
                                 {f.path}
@@ -934,7 +944,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                                       });
                                     }}
                                     aria-label={t('whyProtected.buttonAria', { path: f.path })}
-                                    className="rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 hover:bg-violet-100 cursor-pointer"
+                                    className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                                   >
                                     {t('whyProtected.button')}
                                   </button>
@@ -963,7 +973,7 @@ function LeftoversDialog({ target, onClose, phase }: {
                     {t('ws9.regEmpty')}
                   </p>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-slate-100">
                     {(scanResult.registry_keys || []).map((rk) => {
                       const keyId = `${rk.hive}:${rk.subkey}`;
                       const backup = regBackups[keyId];
@@ -973,14 +983,14 @@ function LeftoversDialog({ target, onClose, phase }: {
                       return (
                         <div
                           key={keyId}
-                          className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2"
+                          className="py-2.5 space-y-1.5"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-slate-900">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-slate-900">
                                 {rk.display_name}
                               </span>
-                              <Badge tone="blue">{rk.hive}</Badge>
+                              <span className="font-mono text-[11px] text-slate-500">{rk.hive}</span>
                             </div>
                             {!removedBackupPath && (
                               <div className="flex flex-wrap items-center gap-1.5">

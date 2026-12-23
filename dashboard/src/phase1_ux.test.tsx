@@ -105,7 +105,7 @@ const MOCK_BUNDLE: AtlasBundle = {
 };
 
 async function assertNoSeriousOrCriticalAxe(container: HTMLElement) {
-  const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+  const results = await axe.run(container);
   const bad = results.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
   expect(bad, bad.map((v) => `${v.id}: ${v.description}`).join('\n')).toHaveLength(0);
 }
@@ -480,13 +480,15 @@ describe('Phase 1 UX, Safety & Policy Tests (#155, #152, #170, #141)', () => {
     });
 
     // #155: Pressing ? inside an input must NOT open the ShortcutCheatSheetModal
-    const searchInput = await findByRole('searchbox');
-    searchInput.focus();
-    fireEvent.keyDown(searchInput, { key: '?' });
+    const fakeInput = document.createElement('input');
+    document.body.appendChild(fakeInput);
+    fakeInput.focus();
+    fireEvent.keyDown(fakeInput, { key: '?' });
     expect(queryByRole('dialog')).toBeNull();
 
     // Pressing ? outside inputs DOES open the ShortcutCheatSheetModal
-    searchInput.blur();
+    fakeInput.blur();
+    fakeInput.remove();
     fireEvent.keyDown(window, { key: '?' });
     const dialog = await findByRole('dialog');
     expect(dialog.getAttribute('aria-labelledby')).toBe('shortcut-cheatsheet-title');

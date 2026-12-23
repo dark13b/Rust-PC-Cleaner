@@ -72,7 +72,7 @@ export function LanguageSelector({
                       </span>
                       <span className="text-xs font-normal text-slate-500 truncate">
                         {item.englishName}
-                        {item.dir === 'rtl' ? ' · RTL' : ''}
+                        {item.dir === 'rtl' ? ' (RTL)' : ''}
                       </span>
                     </div>
                     {selected && <Check className="h-3.5 w-3.5 text-blue-600 shrink-0" />}

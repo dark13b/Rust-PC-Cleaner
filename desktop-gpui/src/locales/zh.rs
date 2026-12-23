@@ -686,4 +686,99 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("p5.wslSetSparseBtn", "设为稀疏"),
     ("p5.wslShrinkDone", "WSL2 磁盘已更新 · 节省 {size}"),
     ("p5.wslStopped", "已停止"),
+    // UX polish & safety localization
+    ("common.showingOf", "显示第 {shown} / 共 {total} 项"),
+    ("toast.switchedAdvancedForTab", "已切换至高级模式以打开「{tab}」。"),
+    (
+        "quickClean.heroNeedsCleanerCheck",
+        "运行快速清理检查以发现可安全回收的临时文件与缓存空间",
+    ),
+    ("quickClean.heroFirstRunTitle", "扫描您的电脑以发现可安全回收的空间"),
+    (
+        "quickClean.safeCleanersSub",
+        "可重建的缓存和临时垃圾 — 移至回收站前均提供预览",
+    ),
+    ("quickClean.noSafeItems", "当前没有待处理的安全清理项。"),
+    (
+        "quickClean.scanCleanersHint",
+        "点击「扫描清理项」检查浏览器缓存、Windows 临时文件和安全构建缓存。",
+    ),
+    ("quickClean.drivesTitle", "本地磁盘与容量"),
+    (
+        "quickClean.drivesSub",
+        "点击任意磁盘卡片即可直接进入交互式磁盘空间图",
+    ),
+    ("quickClean.loadingTitle", "正在加载 ATLAS 数据集..."),
+    (
+        "quickClean.loadingSub",
+        "正在读取本地扫描快照、健康评分与撤销记录 — 零云端请求。",
+    ),
+    ("quickClean.firstRunTipTitle", "简洁模式 · 默认安全"),
+    (
+        "quickClean.firstRunTipBody",
+        "简洁模式提供 4 个清爽视图，可随时切换至包含全部 13 个深度工具的高级模式。所有清理均移至 Windows 回收站并支持一键撤销。",
+    ),
+    ("quickClean.firstRunTipDismiss", "知道了"),
+    ("overview.welcomeTitle", "欢迎使用 ATLAS 指挥中心"),
+    (
+        "overview.roadmapSub",
+        "安全、可逆的步骤 — 每次移至回收站前均先试运行预览",
+    ),
+    ("overview.roadmapStepsBadge", "4 个步骤"),
+    (
+        "overview.partialScanNotice",
+        "部分扫描：当前以标准用户身份运行，跳过了 {count} 个受保护的系统文件夹。以管理员身份运行可获得完整视图。",
+    ),
+    (
+        "settings.interfaceModeSub",
+        "在清爽的 4 标签简洁模式与完整的 13 视图高级模式之间切换。",
+    ),
+    (
+        "settings.exclusionsSub",
+        "已排除的路径和通配符会被严格阻止进入所有预览计划与回收站操作。",
+    ),
+    (
+        "settings.exclusionsEmpty",
+        "尚未配置排除规则。请在上方添加文件夹路径或通配符以保护它们。",
+    ),
+    ("settings.appearanceSub", "在桌面端与 Web 仪表板间本地持久化保存。"),
+    ("settings.hcPaletteBadge", "高对比度配色（AAA 对比度）"),
+    (
+        "settings.hcDesc",
+        "纯黑 #000000 背景、2px #FFFFFF 边框、#FFFF00 焦点环。如需完整屏幕阅读器 / UIA 支持，请使用 Web 仪表板。",
+    ),
+    (
+        "settings.minProjectAgeSub",
+        "保护活跃的 git 仓库及近期修改的构建目录（node_modules、target、.venv）不被标记。",
+    ),
+    (
+        "history.emptySessions",
+        "尚无清理记录。前往快速清理即可安全预览并回收磁盘空间。",
+    ),
+    (
+        "history.emptySnapshots",
+        "尚无审计快照。运行扫描即可创建您的第一份快照。",
+    ),
+    ("history.goToQuickClean", "前往快速清理"),
+    ("modal.movingToRecycleBin", "正在移至回收站..."),
+    ("modal.restoringFromRecycleBin", "正在从回收站还原..."),
+    ("modal.clearQuery", "清空搜索"),
+    ("modal.quarantinePurgeTitle", "确认永久清除隔离区过期项"),
+    (
+        "modal.quarantinePurgeBody",
+        "确定要从隔离区永久删除 {count} 个过期项目（{size}）吗？此操作无法撤销。",
+    ),
+    ("modal.quarantinePurgeConfirm", "永久清除 {count} 项"),
+    ("modal.quarantinePurging", "正在清除过期项目..."),
+    ("modal.uninstallTitle", "确认卸载程序 — {name}"),
+    (
+        "modal.uninstallBody",
+        "ATLAS 将移除静默参数并以可见方式启动该应用的 Windows 原生卸载程序。继续前请核对注册表来源：",
+    ),
+    ("modal.uninstallConfirm", "确认并启动卸载程序"),
+    ("modal.uninstallScanLeftovers", "扫描残留文件与注册表"),
+    ("modal.allBlockedBadge", "所选项目均受保护"),
+    ("modal.moreEligible", "… 另有 {count} 个符合条件的项目"),
+    ("modal.moreBlocked", "… 另有 {count} 个受阻止的项目"),
+    ("modal.working", "处理中..."),
 ];

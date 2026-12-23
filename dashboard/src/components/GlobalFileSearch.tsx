@@ -168,7 +168,7 @@ export function GlobalFileSearch({
                 type="button"
                 aria-pressed={active}
                 onClick={() => setChipState((prev) => toggleMutuallyExclusiveChip(prev, group, tok))}
-                className={`rounded-lg px-1.5 py-0.5 font-mono text-[10px] font-semibold cursor-pointer ${active ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+                className={`inline-flex items-center justify-center min-h-6 min-w-6 rounded-lg px-2 py-1 font-mono text-[11px] font-semibold cursor-pointer ${active ? 'bg-blue-600 text-white' : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
                 dir="ltr"
               >
                 {tok}
@@ -181,8 +181,8 @@ export function GlobalFileSearch({
       <div role="status" className="text-xs text-slate-600 mt-1 mb-2">
         {loading ? t('globalFiles.loading') : error ? t(error === 'invalid' ? 'globalFiles.invalid' : 'globalFiles.unavailable') : page && (
           <>
-            {t('globalFiles.status')} {t(`globalFiles.status.${page.status}`)} · {page.coverage.indexed_entries.toLocaleString()} {t('globalFiles.indexed')}
-            {page.coverage.fallback_roots.length > 0 && <> · {page.coverage.fallback_roots.length} {t('globalFiles.fallback')}</>}
+            {t('globalFiles.status')} {t(`globalFiles.status.${page.status}`)}, {page.coverage.indexed_entries.toLocaleString()} {t('globalFiles.indexed')}
+            {page.coverage.fallback_roots.length > 0 && <>, {page.coverage.fallback_roots.length} {t('globalFiles.fallback')}</>}
           </>
         )}
       </div>
@@ -196,12 +196,12 @@ export function GlobalFileSearch({
         {page && (onInspectPath || onRequestRecycle) && (
           <div className="flex items-center gap-1 shrink-0">
             {onInspectPath && (
-              <button type="button" aria-label={`${t('common.liveInspect')}: ${item.name}`} onClick={() => onInspectPath(item.path)} className="rounded-lg p-1 text-slate-500 hover:bg-white hover:text-blue-600 cursor-pointer">
+              <button type="button" aria-label={`${t('common.liveInspect')}: ${item.name}`} onClick={() => onInspectPath(item.path)} className="inline-flex items-center justify-center min-w-6 min-h-6 rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-blue-600 cursor-pointer">
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
             {onRequestRecycle && (
-              <button type="button" aria-label={`${t('common.moveToRecycleBin')}: ${item.name}`} onClick={() => onRequestRecycle([item.path])} className="rounded-lg p-1 text-slate-500 hover:bg-white hover:text-rose-600 cursor-pointer">
+              <button type="button" aria-label={`${t('common.moveToRecycleBin')}: ${item.name}`} onClick={() => onRequestRecycle([item.path])} className="inline-flex items-center justify-center min-w-6 min-h-6 rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-rose-600 cursor-pointer">
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}

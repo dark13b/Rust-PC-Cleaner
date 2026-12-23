@@ -1,5 +1,6 @@
 use crate::i18n::{t, Lang};
 use gpui::actions;
+use std::sync::{Mutex, OnceLock};
 
 actions!(
     atlas_desktop,
@@ -23,9 +24,96 @@ actions!(
         ReloadData,
         TreemapUp,
         DismissModal,
+        FocusNext,
+        FocusPrev,
+        ActivateFocused,
         QuitApp,
     ]
 );
+
+/// Ordered keyboard-focus targets across the sidebar and topbar chrome (`Tab` / `Shift+Tab` / `Enter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromeFocusTarget {
+    NavTab(NavTab),
+    TopbarDriveFocus,
+    TopbarPalette,
+    TopbarDarkToggle,
+    TopbarHighContrast,
+    TopbarLangMenu,
+    TopbarScan,
+}
+
+static CHROME_FOCUS: OnceLock<Mutex<Option<ChromeFocusTarget>>> = OnceLock::new();
+
+fn chrome_focus_slot() -> &'static Mutex<Option<ChromeFocusTarget>> {
+    CHROME_FOCUS.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns the ordered keyboard Tab traversal targets for the current navigation mode.
+pub fn chrome_focus_targets(advanced_mode: bool) -> Vec<ChromeFocusTarget> {
+    let mut targets: Vec<ChromeFocusTarget> = NavTab::visible_tabs(advanced_mode)
+        .iter()
+        .copied()
+        .map(ChromeFocusTarget::NavTab)
+        .collect();
+    targets.extend_from_slice(&[
+        ChromeFocusTarget::TopbarDriveFocus,
+        ChromeFocusTarget::TopbarPalette,
+        ChromeFocusTarget::TopbarDarkToggle,
+        ChromeFocusTarget::TopbarHighContrast,
+        ChromeFocusTarget::TopbarLangMenu,
+        ChromeFocusTarget::TopbarScan,
+    ]);
+    targets
+}
+
+/// Pure focus-stepping helper for Tab (`forward = true`) and Shift+Tab (`forward = false`).
+pub fn step_chrome_focus_from(
+    current: Option<ChromeFocusTarget>,
+    advanced_mode: bool,
+    forward: bool,
+) -> ChromeFocusTarget {
+    let targets = chrome_focus_targets(advanced_mode);
+    debug_assert!(!targets.is_empty());
+    match current.and_then(|cur| targets.iter().position(|t| *t == cur)) {
+        Some(idx) => {
+            if forward {
+                targets[(idx + 1) % targets.len()]
+            } else if idx == 0 {
+                targets[targets.len() - 1]
+            } else {
+                targets[idx - 1]
+            }
+        }
+        None => {
+            if forward {
+                targets[0]
+            } else {
+                targets[targets.len() - 1]
+            }
+        }
+    }
+}
+
+pub fn current_chrome_focus() -> Option<ChromeFocusTarget> {
+    *chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_chrome_focus(target: Option<ChromeFocusTarget>) {
+    *chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner()) = target;
+}
+
+pub fn clear_chrome_focus() {
+    set_chrome_focus(None);
+}
+
+#[allow(dead_code)]
+pub fn step_chrome_focus(advanced_mode: bool, forward: bool) -> ChromeFocusTarget {
+    let mut guard = chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let next = step_chrome_focus_from(*guard, advanced_mode, forward);
+    *guard = Some(next);
+    next
+}
 
 /// Top-level navigation tabs matching `dashboard/src/App.tsx`.
 /// - Simple Mode displays 4 calm items: Overview (Quick Clean), Storage (Disk Map),
@@ -190,5 +278,51 @@ mod tests {
             }
         }
         assert_eq!(groups.len(), 5);
+    }
+
+    #[test]
+    fn chrome_focus_traversal_wraps_cleanly_in_simple_and_advanced_modes() {
+        let simple = chrome_focus_targets(false);
+        assert_eq!(simple.len(), 4 + 6);
+        assert_eq!(
+            step_chrome_focus_from(None, false, true),
+            ChromeFocusTarget::NavTab(NavTab::Overview)
+        );
+        assert_eq!(
+            step_chrome_focus_from(None, false, false),
+            ChromeFocusTarget::TopbarScan
+        );
+        assert_eq!(
+            step_chrome_focus_from(Some(ChromeFocusTarget::TopbarScan), false, true),
+            ChromeFocusTarget::NavTab(NavTab::Overview)
+        );
+        assert_eq!(
+            step_chrome_focus_from(
+                Some(ChromeFocusTarget::NavTab(NavTab::Overview)),
+                false,
+                false
+            ),
+            ChromeFocusTarget::TopbarScan
+        );
+        // Switching to Simple Mode while focused on an Advanced-only tab recovers cleanly
+        assert_eq!(
+            step_chrome_focus_from(
+                Some(ChromeFocusTarget::NavTab(NavTab::DevWorkspace)),
+                false,
+                true
+            ),
+            ChromeFocusTarget::NavTab(NavTab::Overview)
+        );
+
+        let advanced = chrome_focus_targets(true);
+        assert_eq!(advanced.len(), 13 + 6);
+        assert_eq!(
+            step_chrome_focus_from(
+                Some(ChromeFocusTarget::NavTab(NavTab::Settings)),
+                true,
+                true
+            ),
+            ChromeFocusTarget::TopbarDriveFocus
+        );
     }
 }
