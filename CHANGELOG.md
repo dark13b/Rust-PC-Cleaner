@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.61] - 2026-12-24
+
+### Changed
+- **Minimalist Dashboard Redesign (Hybrid A+B+C)**: Simplified all 20 dashboard pages and 4 Simple Mode views with a calmer high-whitespace layout, flat surfaces without nested borders or gradients, one primary action per view, collapsible secondary filters, URL-synced tabs and filters, and full-row clickable lists with "Show more" pagination.
+- **Plain-Language Copy & Icon Discipline**: Removed redundant sublabels, eyebrow labels, KPI clutter, and decorative sparkles; moved secondary guidance into tooltips; enforced consistent terminology across all 8 locales (`en`, `ar`, `de`, `es`, `ja`, `ko`, `tr`, `zh`, including full Arabic RTL).
+- **Split-Pane Inspection & Sharp Charts**: Adopted split list/inspector layouts for Cleaners and Duplicate Finder, straight-line charts with square markers and isolated points, and unified layout-matched loading skeletons.
+
 ## [0.1.6] - 2026-12-22
 
 ### Performance
@@ -167,7 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.61...HEAD
+[0.1.61]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.6...v0.1.61
 [0.1.6]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.3.0...v0.1.4
