@@ -273,7 +273,7 @@ impl ThemePalette {
             hero_start: rgb(0x1d4ed8),
             hero_mid: rgb(0x1d4ed8),
             hero_end: rgb(0x1d4ed8),
-            modal_backdrop: rgba(0x0f172a4d),
+            modal_backdrop: rgba(0x0f172a66),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
         }
@@ -326,7 +326,7 @@ impl ThemePalette {
             hero_start: rgb(0x1d4ed8),
             hero_mid: rgb(0x1d4ed8),
             hero_end: rgb(0x1d4ed8),
-            modal_backdrop: rgba(0x020617a6),
+            modal_backdrop: rgba(0x020617bf),
             treemap_bars: ChartPaletteId::Default.colors(),
             treemap_other: TREEMAP_OTHER_COLOR,
         }
@@ -524,20 +524,55 @@ impl ThemePalette {
             Vec::new()
         } else if self.is_dark {
             vec![BoxShadow {
-                color: Hsla::from(rgba(0x0000008c)),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(32.0),
+                color: Hsla::from(rgba(0x000000a6)),
+                offset: point(px(0.0), px(16.0)),
+                blur_radius: px(40.0),
                 spread_radius: px(0.0),
             }]
         } else {
             vec![BoxShadow {
-                color: Hsla::from(rgba(0x0f172a33)),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(32.0),
+                color: Hsla::from(rgba(0x0f172a3d)),
+                offset: point(px(0.0), px(16.0)),
+                blur_radius: px(36.0),
                 spread_radius: px(0.0),
             }]
         }
     }
+
+    /// Subtle lift shadow for active segmented tab/mode pills (#21). Empty in High Contrast.
+    pub fn active_pill_shadows(&self) -> Vec<BoxShadow> {
+        if self.high_contrast {
+            Vec::new()
+        } else if self.is_dark {
+            vec![BoxShadow {
+                color: Hsla::from(rgba(0x00000047)),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+            }]
+        } else {
+            vec![BoxShadow {
+                color: Hsla::from(rgba(0x0f172a14)),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+            }]
+        }
+    }
+}
+
+/// Computes optically concentric inner corner radius (`outer - pad`, clamped >= `2.0px`).
+/// Non-finite inputs safely fall back to `2.0px`.
+pub fn concentric_radius_f32(outer: f32, pad: f32) -> f32 {
+    if !outer.is_finite() || !pad.is_finite() {
+        return 2.0;
+    }
+    (outer - pad).max(2.0)
+}
+
+/// Returns the GPUI `Pixels` concentric inner corner radius for a nested surface.
+pub fn concentric_radius(outer: f32, pad: f32) -> Pixels {
+    px(concentric_radius_f32(outer, pad))
 }
 
 /// Computes WCAG 2.1 relative luminance for an sRGB `Rgba` color (`0.0` black .. `1.0` white).
@@ -772,5 +807,18 @@ mod tests {
         assert_eq!(light.focus_ring_color(), rgb(0x2563eb));
         assert_eq!(dark.focus_ring_color(), rgb(0x2563eb));
         assert_eq!(hc.focus_ring_color(), rgb(0xffff00));
+    }
+
+    #[test]
+    fn concentric_radius_clamps_and_guards_non_finite() {
+        assert_eq!(concentric_radius(16.0, 6.0), px(10.0));
+        assert_eq!(concentric_radius(14.0, 4.0), px(10.0));
+        assert_eq!(concentric_radius(12.0, 3.0), px(9.0));
+        assert_eq!(concentric_radius(8.0, 12.0), px(2.0));
+        assert_eq!(concentric_radius(f32::NAN, 4.0), px(2.0));
+        assert_eq!(concentric_radius(16.0, f32::INFINITY), px(2.0));
+        assert!(ThemePalette::high_contrast().active_pill_shadows().is_empty());
+        assert_eq!(ThemePalette::atlas_light().active_pill_shadows().len(), 1);
+        assert_eq!(ThemePalette::atlas_dark().active_pill_shadows().len(), 1);
     }
 }

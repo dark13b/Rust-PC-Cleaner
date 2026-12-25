@@ -27,7 +27,12 @@ pub use modals::{
     render_dry_run_modal, render_inspector_drawer, render_restore_confirm_modal,
     render_startup_confirm_modal, PaletteAction,
 };
-pub use primitives::{render_toast_overlay, PrecisionFilterState, ToastNotification, ToastVariant};
+#[allow(unused_imports)]
+pub use primitives::render_toast_overlay;
+pub use primitives::{
+    render_active_tooltip_overlay, render_toast_stack, HoldConfirmState, PrecisionFilterState,
+    ToastNotification, ToastQueue, ToastVariant,
+};
 pub(crate) use storage::resolve_current_entries;
 pub use treemap::{
     aggregate_and_layout_treemap, resolve_treemap_enter_action, step_treemap_index,
