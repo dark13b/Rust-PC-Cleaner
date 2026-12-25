@@ -223,10 +223,7 @@ fn render_startup_manager_card(
                                         })
                                         .child(impact_badge(entry, lang, p)),
                                 )
-                                .child(
-                                    mono_path_text(&entry.command, p)
-                                        .text_color(p.text_muted),
-                                ),
+                                .child(mono_path_text(&entry.command, p).text_color(p.text_muted)),
                         )
                         .child(
                             div()
@@ -489,20 +486,20 @@ fn render_uninstall_leftovers_panel(
 
     let mut panel = bento_card(p).child(card_header(
         &title,
-        Some("Dry-run Recycle Bin leftover cleanup and verified .reg backup before any key removal."),
         Some(
-            div().child(
-                secondary_button("apps-panel-close", t(lang, "common.close"), p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.leftover_scan = None;
-                        this.selected_leftover_paths.clear();
-                        this.orphaned_reg_keys.clear();
-                        this.clear_input("apps.confirm_reg_key", cx);
-                        cx.notify();
-                    }),
-                ),
-            ),
+            "Dry-run Recycle Bin leftover cleanup and verified .reg backup before any key removal.",
         ),
+        Some(div().child(
+            secondary_button("apps-panel-close", t(lang, "common.close"), p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.leftover_scan = None;
+                    this.selected_leftover_paths.clear();
+                    this.orphaned_reg_keys.clear();
+                    this.clear_input("apps.confirm_reg_key", cx);
+                    cx.notify();
+                },
+            )),
+        )),
         p,
     ));
 

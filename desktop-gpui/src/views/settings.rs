@@ -131,48 +131,63 @@ pub(super) fn render_settings(
                     )
                 }),
         )
-        .when(app.confirm_clear_last_exclusion && st.exclusions.len() == 1, |el| {
-            let final_rule = st.exclusions.first().cloned().unwrap_or_default();
-            el.child(
-                rtl_row(is_rtl)
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(p.warning_soft)
-                    .border_1()
-                    .border_color(p.warning_border)
-                    .child(
-                        div()
-                            .text_size(p.text_xs_px())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.warning_text)
-                            .child(format!(
-                                "Confirm removing your final exclusion rule \"{final_rule}\"?"
-                            )),
-                    )
-                    .child(
-                        rtl_row(is_rtl)
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                danger_button("set-confirm-rm-last", t(lang, "common.confirm"), p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.remove_exclusion_rule(0, cx);
-                                    })),
-                            )
-                            .child(
-                                secondary_button("set-cancel-rm-last", t(lang, "common.cancel"), p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_clear_last_exclusion = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-        })
+        .when(
+            app.confirm_clear_last_exclusion && st.exclusions.len() == 1,
+            |el| {
+                let final_rule = st.exclusions.first().cloned().unwrap_or_default();
+                el.child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.warning_soft)
+                        .border_1()
+                        .border_color(p.warning_border)
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.warning_text)
+                                .child(format!(
+                                    "Confirm removing your final exclusion rule \"{final_rule}\"?"
+                                )),
+                        )
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    danger_button(
+                                        "set-confirm-rm-last",
+                                        t(lang, "common.confirm"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.remove_exclusion_rule(0, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    secondary_button(
+                                        "set-cancel-rm-last",
+                                        t(lang, "common.cancel"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.confirm_clear_last_exclusion = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            },
+        )
         .child(excl_list);
 
     // 3A. Appearance & Accessibility Card
@@ -273,7 +288,11 @@ pub(super) fn render_settings(
         .child(card_header(
             t(lang, "settings.appearance"),
             Some(t(lang, "settings.appearanceSub")),
-            Some(pill_badge(t(lang, "settings.hcPaletteBadge"), BadgeTone::Blue, p)),
+            Some(pill_badge(
+                t(lang, "settings.hcPaletteBadge"),
+                BadgeTone::Blue,
+                p,
+            )),
             p,
         ))
         .child(
@@ -438,16 +457,20 @@ pub(super) fn render_settings(
             rtl_row(is_rtl)
                 .items_center()
                 .gap(px(8.0))
-                .child(secondary_button("set-page-dec", "-7 days", p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.set_min_project_age(cur_proj_age.saturating_sub(7).max(1), cx);
-                    },
-                )))
-                .child(secondary_button("set-page-inc", "+7 days", p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.set_min_project_age(cur_proj_age.saturating_add(7), cx);
-                    },
-                ))),
+                .child(
+                    secondary_button("set-page-dec", "-7 days", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_min_project_age(cur_proj_age.saturating_sub(7).max(1), cx);
+                        },
+                    )),
+                )
+                .child(
+                    secondary_button("set-page-inc", "+7 days", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_min_project_age(cur_proj_age.saturating_add(7), cx);
+                        },
+                    )),
+                ),
         );
 
     // 4. Windows OS Integrations Card

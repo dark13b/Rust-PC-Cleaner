@@ -103,11 +103,13 @@ pub fn render_sidebar(
                 rtl_row(is_rtl)
                     .items_center()
                     .gap(px(9.0))
-                    .child(div().w(px(3.0)).h(px(18.0)).rounded(px(999.0)).bg(if active {
-                        p.accent
-                    } else {
-                        p.bg_sidebar
-                    }))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(18.0))
+                            .rounded(px(999.0))
+                            .bg(if active { p.accent } else { p.bg_sidebar }),
+                    )
                     .child(
                         div()
                             .text_size(p.text_xs_px())
@@ -510,69 +512,63 @@ pub fn render_topbar(
                         this.open_command_palette(window, cx);
                     })),
                 )
-                .child(
-                    super::primitives::render_hover_tooltip_anchor(
-                        "topbar-dark-toggle",
-                        if p.is_dark && !p.high_contrast {
-                            t(lang, "topbar.light")
-                        } else {
-                            t(lang, "topbar.dark")
-                        },
-                        focus_ring(
-                            secondary_button("btn-dark-toggle", dark_label, p),
-                            chrome_focus == Some(ChromeFocusTarget::TopbarDarkToggle),
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
-                            clear_chrome_focus();
-                            this.toggle_dark_mode(cx);
-                        })),
+                .child(super::primitives::render_hover_tooltip_anchor(
+                    "topbar-dark-toggle",
+                    if p.is_dark && !p.high_contrast {
+                        t(lang, "topbar.light")
+                    } else {
+                        t(lang, "topbar.dark")
+                    },
+                    focus_ring(
+                        secondary_button("btn-dark-toggle", dark_label, p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarDarkToggle),
                         p,
-                        cx,
-                    ),
-                )
-                .child(
-                    super::primitives::render_hover_tooltip_anchor(
-                        "topbar-hc-toggle",
-                        t(lang, "settings.highContrastLabel"),
-                        focus_ring(
-                            secondary_button("btn-hc", hc_label, p),
-                            chrome_focus == Some(ChromeFocusTarget::TopbarHighContrast),
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
-                            clear_chrome_focus();
-                            this.toggle_high_contrast(cx);
-                        })),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                        clear_chrome_focus();
+                        this.toggle_dark_mode(cx);
+                    })),
+                    p,
+                    cx,
+                ))
+                .child(super::primitives::render_hover_tooltip_anchor(
+                    "topbar-hc-toggle",
+                    t(lang, "settings.highContrastLabel"),
+                    focus_ring(
+                        secondary_button("btn-hc", hc_label, p),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarHighContrast),
                         p,
-                        cx,
-                    ),
-                )
-                .child(
-                    super::primitives::render_hover_tooltip_anchor(
-                        "topbar-lang-menu",
-                        t(lang, "topbar.language"),
-                        focus_ring(
-                            secondary_button(
-                                "btn-lang-menu",
-                                format!("🌐 {}", lang.code().to_uppercase()),
-                                p,
-                            ),
-                            chrome_focus == Some(ChromeFocusTarget::TopbarLangMenu),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                        clear_chrome_focus();
+                        this.toggle_high_contrast(cx);
+                    })),
+                    p,
+                    cx,
+                ))
+                .child(super::primitives::render_hover_tooltip_anchor(
+                    "topbar-lang-menu",
+                    t(lang, "topbar.language"),
+                    focus_ring(
+                        secondary_button(
+                            "btn-lang-menu",
+                            format!("🌐 {}", lang.code().to_uppercase()),
                             p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
-                            clear_chrome_focus();
-                            this.lang_menu_open = !this.lang_menu_open;
-                            cx.notify();
-                        })),
+                        ),
+                        chrome_focus == Some(ChromeFocusTarget::TopbarLangMenu),
                         p,
-                        cx,
-                    ),
-                )
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                        clear_chrome_focus();
+                        this.lang_menu_open = !this.lang_menu_open;
+                        cx.notify();
+                    })),
+                    p,
+                    cx,
+                ))
                 .when(is_cancellable_scan, |el| {
                     el.child(
                         subtle_button(

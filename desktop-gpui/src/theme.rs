@@ -763,19 +763,91 @@ mod tests {
         };
 
         // Warm Light (WCAG AA >= 4.5:1; text_muted >= 4.9 on bg_app & >= 4.7 on bg_hover; success >= 4.9 on success_soft)
-        assert_pair("light", "text_primary/bg_app", light.text_primary, light.bg_app, 4.5);
-        assert_pair("light", "text_secondary/bg_app", light.text_secondary, light.bg_app, 4.5);
-        assert_pair("light", "text_muted/bg_app", light.text_muted, light.bg_app, 4.9);
-        assert_pair("light", "text_muted/bg_surface", light.text_muted, light.bg_surface, 4.9);
-        assert_pair("light", "text_muted/bg_hover", light.text_muted, light.bg_hover, 4.7);
-        assert_pair("light", "accent_text/accent_soft", light.accent_text, light.accent_soft, 4.5);
-        assert_pair("light", "accent_fg/accent", light.accent_fg, light.accent, 4.5);
-        assert_pair("light", "success/success_soft", light.success, light.success_soft, 4.9);
-        assert_pair("light", "success/bg_surface", light.success, light.bg_surface, 4.9);
-        assert_pair("light", "warning_text/warning_soft", light.warning_text, light.warning_soft, 4.5);
-        assert_pair("light", "danger_text/danger_soft", light.danger_text, light.danger_soft, 4.5);
+        assert_pair(
+            "light",
+            "text_primary/bg_app",
+            light.text_primary,
+            light.bg_app,
+            4.5,
+        );
+        assert_pair(
+            "light",
+            "text_secondary/bg_app",
+            light.text_secondary,
+            light.bg_app,
+            4.5,
+        );
+        assert_pair(
+            "light",
+            "text_muted/bg_app",
+            light.text_muted,
+            light.bg_app,
+            4.9,
+        );
+        assert_pair(
+            "light",
+            "text_muted/bg_surface",
+            light.text_muted,
+            light.bg_surface,
+            4.9,
+        );
+        assert_pair(
+            "light",
+            "text_muted/bg_hover",
+            light.text_muted,
+            light.bg_hover,
+            4.7,
+        );
+        assert_pair(
+            "light",
+            "accent_text/accent_soft",
+            light.accent_text,
+            light.accent_soft,
+            4.5,
+        );
+        assert_pair(
+            "light",
+            "accent_fg/accent",
+            light.accent_fg,
+            light.accent,
+            4.5,
+        );
+        assert_pair(
+            "light",
+            "success/success_soft",
+            light.success,
+            light.success_soft,
+            4.9,
+        );
+        assert_pair(
+            "light",
+            "success/bg_surface",
+            light.success,
+            light.bg_surface,
+            4.9,
+        );
+        assert_pair(
+            "light",
+            "warning_text/warning_soft",
+            light.warning_text,
+            light.warning_soft,
+            4.5,
+        );
+        assert_pair(
+            "light",
+            "danger_text/danger_soft",
+            light.danger_text,
+            light.danger_soft,
+            4.5,
+        );
         assert_pair("light", "white/danger", rgb(0xffffff), light.danger, 4.5);
-        assert_pair("light", "brand_fg/brand_bg", light.brand_fg, light.brand_bg, 4.5);
+        assert_pair(
+            "light",
+            "brand_fg/brand_bg",
+            light.brand_fg,
+            light.brand_bg,
+            4.5,
+        );
 
         // Standard Dark (alpha-composited soft chips over bg_surface)
         let dark_accent_soft = composite_over(dark.accent_soft, dark.bg_surface);
@@ -783,27 +855,111 @@ mod tests {
         let dark_warning_soft = composite_over(dark.warning_soft, dark.bg_surface);
         let dark_danger_soft = composite_over(dark.danger_soft, dark.bg_surface);
 
-        assert_pair("dark", "text_primary/bg_app", dark.text_primary, dark.bg_app, 4.5);
-        assert_pair("dark", "text_secondary/bg_surface", dark.text_secondary, dark.bg_surface, 4.5);
-        assert_pair("dark", "text_muted/bg_app", dark.text_muted, dark.bg_app, 4.5);
-        assert_pair("dark", "text_muted/bg_surface", dark.text_muted, dark.bg_surface, 4.5);
-        assert_pair("dark", "text_muted/bg_hover", dark.text_muted, dark.bg_hover, 4.5);
-        assert_pair("dark", "accent_text/accent_soft", dark.accent_text, dark_accent_soft, 4.5);
+        assert_pair(
+            "dark",
+            "text_primary/bg_app",
+            dark.text_primary,
+            dark.bg_app,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "text_secondary/bg_surface",
+            dark.text_secondary,
+            dark.bg_surface,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "text_muted/bg_app",
+            dark.text_muted,
+            dark.bg_app,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "text_muted/bg_surface",
+            dark.text_muted,
+            dark.bg_surface,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "text_muted/bg_hover",
+            dark.text_muted,
+            dark.bg_hover,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "accent_text/accent_soft",
+            dark.accent_text,
+            dark_accent_soft,
+            4.5,
+        );
         assert_pair("dark", "accent_fg/accent", dark.accent_fg, dark.accent, 4.5);
-        assert_pair("dark", "success/success_soft", dark.success, dark_success_soft, 4.5);
-        assert_pair("dark", "warning_text/warning_soft", dark.warning_text, dark_warning_soft, 4.5);
-        assert_pair("dark", "danger_text/danger_soft", dark.danger_text, dark_danger_soft, 4.5);
+        assert_pair(
+            "dark",
+            "success/success_soft",
+            dark.success,
+            dark_success_soft,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "warning_text/warning_soft",
+            dark.warning_text,
+            dark_warning_soft,
+            4.5,
+        );
+        assert_pair(
+            "dark",
+            "danger_text/danger_soft",
+            dark.danger_text,
+            dark_danger_soft,
+            4.5,
+        );
         assert_pair("dark", "white/danger", rgb(0xffffff), dark.danger, 4.5);
 
         // High Contrast (WCAG AAA >= 7.0:1 across text and semantic chips)
         assert_pair("hc", "text_primary/bg_app", hc.text_primary, hc.bg_app, 7.0);
-        assert_pair("hc", "text_secondary/bg_surface", hc.text_secondary, hc.bg_surface, 7.0);
+        assert_pair(
+            "hc",
+            "text_secondary/bg_surface",
+            hc.text_secondary,
+            hc.bg_surface,
+            7.0,
+        );
         assert_pair("hc", "text_muted/bg_hover", hc.text_muted, hc.bg_hover, 7.0);
         assert_pair("hc", "accent_fg/accent", hc.accent_fg, hc.accent, 7.0);
-        assert_pair("hc", "accent_text/accent_soft", hc.accent_text, hc.accent_soft, 7.0);
-        assert_pair("hc", "success/success_soft", hc.success, hc.success_soft, 7.0);
-        assert_pair("hc", "warning_text/warning_soft", hc.warning_text, hc.warning_soft, 7.0);
-        assert_pair("hc", "danger_text/danger_soft", hc.danger_text, hc.danger_soft, 7.0);
+        assert_pair(
+            "hc",
+            "accent_text/accent_soft",
+            hc.accent_text,
+            hc.accent_soft,
+            7.0,
+        );
+        assert_pair(
+            "hc",
+            "success/success_soft",
+            hc.success,
+            hc.success_soft,
+            7.0,
+        );
+        assert_pair(
+            "hc",
+            "warning_text/warning_soft",
+            hc.warning_text,
+            hc.warning_soft,
+            7.0,
+        );
+        assert_pair(
+            "hc",
+            "danger_text/danger_soft",
+            hc.danger_text,
+            hc.danger_soft,
+            7.0,
+        );
         assert_eq!(light.focus_ring_color(), rgb(0x2563eb));
         assert_eq!(dark.focus_ring_color(), rgb(0x2563eb));
         assert_eq!(hc.focus_ring_color(), rgb(0xffff00));
@@ -817,7 +973,9 @@ mod tests {
         assert_eq!(concentric_radius(8.0, 12.0), px(2.0));
         assert_eq!(concentric_radius(f32::NAN, 4.0), px(2.0));
         assert_eq!(concentric_radius(16.0, f32::INFINITY), px(2.0));
-        assert!(ThemePalette::high_contrast().active_pill_shadows().is_empty());
+        assert!(ThemePalette::high_contrast()
+            .active_pill_shadows()
+            .is_empty());
         assert_eq!(ThemePalette::atlas_light().active_pill_shadows().len(), 1);
         assert_eq!(ThemePalette::atlas_dark().active_pill_shadows().len(), 1);
     }

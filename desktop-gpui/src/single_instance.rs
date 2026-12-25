@@ -247,7 +247,10 @@ mod imp {
         }
         let u16_len = (byte_len as usize / 2).min(buf.len());
         let trimmed = &buf[..u16_len];
-        let nul_pos = trimmed.iter().position(|&c| c == 0).unwrap_or(trimmed.len());
+        let nul_pos = trimmed
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(trimmed.len());
         let text = String::from_utf16_lossy(&trimmed[..nul_pos]);
         crate::single_instance::parse_high_contrast_flags(&text)
     }

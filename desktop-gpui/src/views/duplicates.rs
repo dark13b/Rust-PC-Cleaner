@@ -825,9 +825,11 @@ fn render_exact_duplicates_tab(
                                         t(lang, "duplicates.manageIgnored"),
                                         p,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_tab(NavTab::Settings, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.set_tab(NavTab::Settings, cx);
+                                        },
+                                    )),
                                 )
                             })
                             .when(!filter_hid_all, |el| {
@@ -837,9 +839,11 @@ fn render_exact_duplicates_tab(
                                         t(lang, "quickClean.ctaScanPc"),
                                         p,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_storage_scan(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.trigger_storage_scan(cx);
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -847,7 +851,6 @@ fn render_exact_duplicates_tab(
         );
     } else {
         for (g_idx, group) in filtered_displayed.into_iter().enumerate() {
-
             let selected_set = app.selected_dup_paths.get(&group.hash);
             let selected_count = selected_set.map(|s| s.len()).unwrap_or(0);
             let is_open = app.dup_expanded_groups.contains(&group.hash);

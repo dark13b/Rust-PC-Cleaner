@@ -302,11 +302,9 @@ fn render_undo_journal_tab(
                                                 BadgeTone::Blue,
                                                 p,
                                             ))
-                                            .child(
-                                                mono_text(p)
-                                                    .text_color(p.text_secondary)
-                                                    .child(ltr_isolate(format_bytes(session.total_bytes))),
-                                            )
+                                            .child(mono_text(p).text_color(p.text_secondary).child(
+                                                ltr_isolate(format_bytes(session.total_bytes)),
+                                            ))
                                             .when(session.restorable_count > 0, |el| {
                                                 el.child(pill_badge(
                                                     format!(

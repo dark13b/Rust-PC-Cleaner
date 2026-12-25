@@ -96,11 +96,15 @@ pub fn step_chrome_focus_from(
 }
 
 pub fn current_chrome_focus() -> Option<ChromeFocusTarget> {
-    *chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner())
+    *chrome_focus_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn set_chrome_focus(target: Option<ChromeFocusTarget>) {
-    *chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner()) = target;
+    *chrome_focus_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = target;
 }
 
 pub fn clear_chrome_focus() {
@@ -109,7 +113,9 @@ pub fn clear_chrome_focus() {
 
 #[allow(dead_code)]
 pub fn step_chrome_focus(advanced_mode: bool, forward: bool) -> ChromeFocusTarget {
-    let mut guard = chrome_focus_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = chrome_focus_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let next = step_chrome_focus_from(*guard, advanced_mode, forward);
     *guard = Some(next);
     next

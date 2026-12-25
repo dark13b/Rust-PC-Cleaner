@@ -1131,11 +1131,7 @@ fn render_quick_clean_simple(
                                     .rounded(px(999.0))
                                     .bg(pill_bg(step2_active, false))
                                     .border_1()
-                                    .border_color(if step2_active {
-                                        hero_fg
-                                    } else {
-                                        hero_pill_bg
-                                    })
+                                    .border_color(if step2_active { hero_fg } else { hero_pill_bg })
                                     .text_size(p.text_xs_px())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pill_fg(step2_active))
@@ -1154,11 +1150,7 @@ fn render_quick_clean_simple(
                                     .rounded(px(999.0))
                                     .bg(pill_bg(step3_active, false))
                                     .border_1()
-                                    .border_color(if step3_active {
-                                        hero_fg
-                                    } else {
-                                        hero_pill_bg
-                                    })
+                                    .border_color(if step3_active { hero_fg } else { hero_pill_bg })
                                     .text_size(p.text_xs_px())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pill_fg(step3_active))
@@ -1616,11 +1608,15 @@ fn render_quick_clean_simple(
                         ),
                 )
                 .child(
-                    secondary_button("qc-tip-dismiss", t(lang, "quickClean.firstRunTipDismiss"), p)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.simple_tip_dismissed = true;
-                            cx.notify();
-                        })),
+                    secondary_button(
+                        "qc-tip-dismiss",
+                        t(lang, "quickClean.firstRunTipDismiss"),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.simple_tip_dismissed = true;
+                        cx.notify();
+                    })),
                 );
             if p.high_contrast {
                 tip.border_2()
@@ -2495,29 +2491,25 @@ fn render_initial_loading_card(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
             .bg(p.track_bg)
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .child(
-            bento_card(p)
-                .child(card_header(
-                    t(lang, "quickClean.loadingTitle"),
-                    Some(t(lang, "quickClean.loadingSub")),
-                    Some(pill_badge(t(lang, "p5.loading"), BadgeTone::Blue, p)),
-                    p,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .pt(px(6.0))
-                        .child(placeholder_bar(0.62))
-                        .child(placeholder_bar(0.84))
-                        .child(placeholder_bar(0.48)),
-                ),
-        )
+    div().flex().flex_col().gap(px(18.0)).child(
+        bento_card(p)
+            .child(card_header(
+                t(lang, "quickClean.loadingTitle"),
+                Some(t(lang, "quickClean.loadingSub")),
+                Some(pill_badge(t(lang, "p5.loading"), BadgeTone::Blue, p)),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .pt(px(6.0))
+                    .child(placeholder_bar(0.62))
+                    .child(placeholder_bar(0.84))
+                    .child(placeholder_bar(0.48)),
+            ),
+    )
 }
 
 /// Dispatches Simple Mode (`QuickCleanPage`) vs Advanced Mode (`CommandCenterPage`).

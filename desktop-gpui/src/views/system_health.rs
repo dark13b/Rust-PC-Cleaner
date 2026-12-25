@@ -306,48 +306,45 @@ fn render_hardware_tab(
                 .map(|v| format!("{v}%"))
                 .unwrap_or_else(|| "Admin req.".to_string());
 
-            disk_grid = disk_grid.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(260.0))
-                    .gap(px(6.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(p.bg_surface_alt)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(
-                        rtl_row(is_rtl)
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(p.text_xs_px())
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(ltr_isolate(name)),
-                            )
-                            .child(pill_badge(
-                                health.to_string(),
-                                if health.eq_ignore_ascii_case("Healthy") {
-                                    BadgeTone::Blue
-                                } else {
-                                    BadgeTone::Coral
-                                },
-                                p,
-                            )),
-                    )
-                    .child(
-                        mono_text(p)
-                            .text_color(p.text_secondary)
-                            .child(ltr_isolate(format!(
-                                "{bus} / {media} · {size} · Temp: {temp} · Wear: {wear}"
-                            ))),
-                    ),
-            );
+            disk_grid =
+                disk_grid.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(260.0))
+                        .gap(px(6.0))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.bg_surface_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(ltr_isolate(name)),
+                                )
+                                .child(pill_badge(
+                                    health.to_string(),
+                                    if health.eq_ignore_ascii_case("Healthy") {
+                                        BadgeTone::Blue
+                                    } else {
+                                        BadgeTone::Coral
+                                    },
+                                    p,
+                                )),
+                        )
+                        .child(mono_text(p).text_color(p.text_secondary).child(ltr_isolate(
+                            format!("{bus} / {media} · {size} · Temp: {temp} · Wear: {wear}"),
+                        ))),
+                );
         }
     }
 

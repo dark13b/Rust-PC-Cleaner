@@ -47,6 +47,11 @@
 
 ---
 
+## What's new in v0.1.612
+
+- **25 Dashboard UX Micro-Interactions**: Added hold-to-confirm guards on Quarantine purge and Delete-on-Reboot, concentric corners, instant warmup tooltips, Dark Mode radial wipe, stage focus, rolling odometer numbers, a 3-layer `ToastStack` preserving Undo, sliding tabs/nav pills, drag-lift Favorites reordering, stacked chips fan-out, contextual row actions, error shake, and BLAKE3 hex verification feedback.
+- **Native GPUI Desktop Parity & CI Fix**: Brought native parity to `desktop-gpui` (`concentric_radius`, `HoldConfirmState`, `Cascadia Code` tabular numerics, `ToastQueue` with Undo, `TooltipWarmupState`, copy checkmark swap, and modal backdrop/elevation) and fixed `desktop-gpui` formatting for clean CI and release builds.
+
 ## What's new in v0.1.61
 
 - **Minimalist Dashboard Redesign**: Streamlined all 20 dashboard views and Simple Mode with a quieter, high-whitespace layout, one primary action per view, flat surfaces without nested borders or gradients, collapsible filters, and split-pane inspection for Cleaners and Duplicate Finder.
@@ -123,7 +128,7 @@ See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) f
 
 ### Option A: Zero-Install Release Binary (Recommended)
 
-**Updating from 1.x?** This release uses the version number `0.1.61`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
+**Updating from 1.x?** This release uses the version number `0.1.612`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
 
 1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
 2. Verify checksum, SLSA provenance, and signature in PowerShell:

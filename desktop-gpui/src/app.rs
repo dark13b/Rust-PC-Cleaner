@@ -11,8 +11,8 @@ use crate::backend::{
     p5_privacy_apply, p5_privacy_list, p5_privacy_revert, p5_profile_export_file,
     p5_profile_import_toml, p5_quarantine_list, p5_quarantine_purge_expired, p5_quarantine_restore,
     p5_quarantine_stage, p5_reboot_delete_list, p5_reboot_delete_queue, p5_sentinel_check_now,
-    p5_sentinel_status, p5_sentinel_toggle, p5_space_story, persist_settings, preview_cleaners_plan,
-    preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
+    p5_sentinel_status, p5_sentinel_toggle, p5_space_story, persist_settings,
+    preview_cleaners_plan, preview_combined_duplicates_recycle, preview_duplicate_group_recycle,
     preview_planner_selection, preview_recycle_paths, prune_cleaners_report,
     remove_reg_key_with_backup, run_category_rescan, run_cleaners_scan_with_age,
     run_full_storage_scan_cancellable, run_growth_check_now, save_persisted_lang_code,
@@ -614,11 +614,10 @@ impl AtlasDesktopApp {
                         let bps = p5_privacy_list(&data_dir);
                         let story = p5_space_story(&data_dir);
                         let os_hc = crate::single_instance::detect_windows_high_contrast();
-                        let explicit_hc = atlas_scanner::paths::safe_read_json(
-                            &data_dir.join("settings.json"),
-                        )
-                        .and_then(|v| v.get("high_contrast").cloned())
-                        .is_some();
+                        let explicit_hc =
+                            atlas_scanner::paths::safe_read_json(&data_dir.join("settings.json"))
+                                .and_then(|v| v.get("high_contrast").cloned())
+                                .is_some();
                         (
                             snap,
                             diff,
@@ -975,8 +974,11 @@ impl AtlasDesktopApp {
         } else {
             ToastVariant::Success
         };
-        self.toast_queue
-            .push(ToastNotification::new(self.toast_seq, variant, message.clone()));
+        self.toast_queue.push(ToastNotification::new(
+            self.toast_seq,
+            variant,
+            message.clone(),
+        ));
         self.notice = Some(StatusNotice { is_error, message });
     }
 
@@ -1173,7 +1175,11 @@ impl AtlasDesktopApp {
                         );
                         self.input_cursors.insert(field_id.clone(), cursor);
                         set_input_cursor(&field_id, Some(cursor));
-                        self.input_selected_all = if sel_all { Some(field_id.clone()) } else { None };
+                        self.input_selected_all = if sel_all {
+                            Some(field_id.clone())
+                        } else {
+                            None
+                        };
                         if changed {
                             self.input_errors.remove(&field_id);
                             if self.command_palette_open {
@@ -3527,52 +3533,51 @@ impl AtlasDesktopApp {
                     }))
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| {
-                match outcome {
-                    Ok((Ok(toggle_res), ov)) => {
-                        app.startup_overview = Some(ov);
-                        let msg = format!(
-                            "Startup '{}' {}.",
-                            toggle_res.name,
-                            if toggle_res.enabled {
-                                "enabled"
-                            } else {
-                                "disabled"
-                            }
-                        );
-                        app.last_startup_toggle = Some(toggle_res);
-                        app.push_toast(ToastVariant::Success, msg, cx);
-                    }
-                    Ok((Err(e), ov)) => {
-                        app.startup_overview = Some(ov);
-                        if let (Some(prev), Some(curr)) = (prev_enabled, app.startup_overview.as_mut())
-                        {
-                            if let Some(entry) = curr
-                                .entries
-                                .iter_mut()
-                                .find(|en| en.scope == rollback_scope && en.name == rollback_name)
-                            {
-                                entry.enabled = prev;
-                            }
+            let _ =
+                this.update(cx, |app, cx| {
+                    match outcome {
+                        Ok((Ok(toggle_res), ov)) => {
+                            app.startup_overview = Some(ov);
+                            let msg = format!(
+                                "Startup '{}' {}.",
+                                toggle_res.name,
+                                if toggle_res.enabled {
+                                    "enabled"
+                                } else {
+                                    "disabled"
+                                }
+                            );
+                            app.last_startup_toggle = Some(toggle_res);
+                            app.push_toast(ToastVariant::Success, msg, cx);
                         }
-                        app.push_toast(ToastVariant::Error, e, cx);
-                    }
-                    Err(p) => {
-                        if let (Some(prev), Some(curr)) = (prev_enabled, app.startup_overview.as_mut())
-                        {
-                            if let Some(entry) = curr
-                                .entries
-                                .iter_mut()
-                                .find(|en| en.scope == rollback_scope && en.name == rollback_name)
+                        Ok((Err(e), ov)) => {
+                            app.startup_overview = Some(ov);
+                            if let (Some(prev), Some(curr)) =
+                                (prev_enabled, app.startup_overview.as_mut())
                             {
-                                entry.enabled = prev;
+                                if let Some(entry) = curr.entries.iter_mut().find(|en| {
+                                    en.scope == rollback_scope && en.name == rollback_name
+                                }) {
+                                    entry.enabled = prev;
+                                }
                             }
+                            app.push_toast(ToastVariant::Error, e, cx);
                         }
-                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                        Err(p) => {
+                            if let (Some(prev), Some(curr)) =
+                                (prev_enabled, app.startup_overview.as_mut())
+                            {
+                                if let Some(entry) = curr.entries.iter_mut().find(|en| {
+                                    en.scope == rollback_scope && en.name == rollback_name
+                                }) {
+                                    entry.enabled = prev;
+                                }
+                            }
+                            app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                        }
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
     }
@@ -4795,8 +4800,9 @@ impl Render for AtlasDesktopApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let is_rtl = self.lang.is_rtl();
-        let chrome_focus_active =
-            current_chrome_focus().is_some() && self.active_input.is_none() && !self.any_modal_open();
+        let chrome_focus_active = current_chrome_focus().is_some()
+            && self.active_input.is_none()
+            && !self.any_modal_open();
         let key_ctx = if chrome_focus_active {
             "AtlasDesktop AtlasChromeFocus"
         } else {
@@ -5181,12 +5187,16 @@ mod tests {
         assert!(is_multiline_input("winapp2.ini"));
         assert!(!is_multiline_input("settings.exclusion"));
         assert_eq!(max_chars_for_input("winapp2.ini"), WINAPP2_INPUT_MAX_CHARS);
-        assert_eq!(max_chars_for_input("settings.exclusion"), TEXT_INPUT_MAX_CHARS);
+        assert_eq!(
+            max_chars_for_input("settings.exclusion"),
+            TEXT_INPUT_MAX_CHARS
+        );
 
         let mut buf = String::new();
         let mut cursor = 0usize;
         let mut sel_all = false;
-        let sample = "[App Cache*]\r\nLangSecRef=3021\r\nFileKey1=%LocalAppData%\\App\\Cache|*.*|RECURSE\n";
+        let sample =
+            "[App Cache*]\r\nLangSecRef=3021\r\nFileKey1=%LocalAppData%\\App\\Cache|*.*|RECURSE\n";
         assert!(insert_text_at_cursor(
             &mut buf,
             &mut cursor,

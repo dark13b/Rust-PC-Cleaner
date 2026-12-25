@@ -775,7 +775,11 @@ pub fn render_restore_confirm_modal(
                     .justify_between()
                     .items_center()
                     .child(if is_executing {
-                        pill_badge(t(lang, "modal.restoringFromRecycleBin"), BadgeTone::Amber, p)
+                        pill_badge(
+                            t(lang, "modal.restoringFromRecycleBin"),
+                            BadgeTone::Amber,
+                            p,
+                        )
                     } else {
                         div()
                             .text_size(p.text_xs_px())
@@ -1833,8 +1837,7 @@ pub fn render_quarantine_purge_confirm_modal(
                             hold_danger_button(
                                 "q-purge-confirm-ok",
                                 hold_label,
-                                app.hold_purge.progress(),
-                                app.hold_purge.holding,
+                                app.hold_purge,
                                 p,
                                 |this, cx| this.start_quarantine_purge_hold(cx),
                                 |this, cx| this.cancel_quarantine_purge_hold(cx),

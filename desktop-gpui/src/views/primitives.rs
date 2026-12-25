@@ -168,7 +168,9 @@ impl HoldConfirmState {
         if !self.holding || self.generation != gen {
             return None;
         }
-        self.elapsed_ms = now_ms.saturating_sub(self.started_ms).min(Self::DURATION_MS);
+        self.elapsed_ms = now_ms
+            .saturating_sub(self.started_ms)
+            .min(Self::DURATION_MS);
         if self.elapsed_ms >= Self::DURATION_MS {
             self.holding = false;
             Some(true)
@@ -185,7 +187,11 @@ impl HoldConfirmState {
     }
 
     pub fn progress(&self) -> f32 {
-        finite_clamp_f32((self.elapsed_ms as f32) / (Self::DURATION_MS as f32), 0.0, 1.0)
+        finite_clamp_f32(
+            (self.elapsed_ms as f32) / (Self::DURATION_MS as f32),
+            0.0,
+            1.0,
+        )
     }
 
     pub fn progress_pct(&self) -> u8 {
@@ -1195,7 +1201,7 @@ pub fn tab_pill(
         (p.bg_surface_alt, p.text_secondary, p.border)
     };
     let pressed_bg = pressed_neutral_bg(p);
-    let base = div()
+    div()
         .id(id.into())
         .flex_shrink_0()
         .px(px(12.0))
@@ -1228,8 +1234,7 @@ pub fn tab_pill(
                 s.bg(pressed_bg).border_color(p.border_strong)
             }
         })
-        .child(label.into());
-    base
+        .child(label.into())
 }
 
 /// Reusable segmented tab bar wrapper with concentric outer radius (`14px` outer, `4px` pad -> `10px` pills).
@@ -1568,14 +1573,14 @@ pub fn render_precision_filter_bar(
 pub fn hold_danger_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
-    progress: f32,
-    is_holding: bool,
+    hold: HoldConfirmState,
     p: ThemePalette,
     on_start: impl Fn(&mut AtlasDesktopApp, &mut Context<AtlasDesktopApp>) + 'static,
     on_cancel: impl Fn(&mut AtlasDesktopApp, &mut Context<AtlasDesktopApp>) + 'static,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> gpui::Stateful<Div> {
-    let clamped = finite_clamp_f32(progress, 0.0, 1.0);
+    let clamped = finite_clamp_f32(hold.progress(), 0.0, 1.0);
+    let is_holding = hold.holding;
     let (base_bg, fg, border, bar_bg) = if p.high_contrast {
         (p.bg_surface, p.text_primary, p.danger, p.accent)
     } else {
@@ -2477,7 +2482,10 @@ mod tests {
 
     #[test]
     fn focus_ring_border_uses_brand_blue_and_high_contrast_yellow() {
-        assert_eq!(focus_ring_border(ThemePalette::atlas_light()), rgb(0x2563eb));
+        assert_eq!(
+            focus_ring_border(ThemePalette::atlas_light()),
+            rgb(0x2563eb)
+        );
         assert_eq!(focus_ring_border(ThemePalette::atlas_dark()), rgb(0x2563eb));
         assert_eq!(
             focus_ring_border(ThemePalette::high_contrast()),

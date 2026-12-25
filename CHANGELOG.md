@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.612] - 2026-12-25
+
+### Added
+- **25 Dashboard UX Micro-Interactions (`dashboard/`)**: Added accessible, `prefers-reduced-motion`-aware interaction polish including hold-to-confirm on Quarantine purge and Delete-on-Reboot, concentric corners, instant warmup tooltips, Dark Mode radial wipe, stage focus, rolling odometer tabular numbers, a 3-layer `ToastStack` preserving 1-click Undo, checkmark draw, delete row collapse, sliding tabs and nav pills, blurred icon swap, error shake, stacked chips fan-out, contextual row actions, drag-lift Favorites reordering, safe-triangle menu hover hook, staggered entrance, and BLAKE3 hex verification polish.
+- **Native GPUI Desktop Parity (`desktop-gpui/`)**: Added `concentric_radius` helpers, `HoldConfirmState` (with drag-off safety), `Cascadia Code` tabular numerics, `ToastQueue` with Undo action, `TooltipWarmupState`, copy checkmark swap, and modal backdrop/elevation tokens with full 8-language and Arabic RTL parity.
+
+### Fixed
+- **GPUI Formatting & Clippy Cleanliness (`desktop-gpui/`)**: Formatted `desktop-gpui/` with `cargo fmt --all`, removed a redundant `let` binding in `tab_pill` (`clippy::let_and_return`), and simplified `hold_danger_button` to accept `HoldConfirmState` directly (`clippy::too_many_arguments`) so `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` pass cleanly across both Rust workspaces.
+
 ## [0.1.61] - 2026-12-24
 
 ### Changed
@@ -174,7 +183,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.61...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.612...HEAD
+[0.1.612]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.61...v0.1.612
 [0.1.61]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.6...v0.1.61
 [0.1.6]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...v0.1.5
