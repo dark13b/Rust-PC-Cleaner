@@ -10,6 +10,13 @@ import { CommonProps, DuplicateFolderGroup, fmtGB, fmtTime, openLocalFolder } fr
 import { formatActionableError, useI18n } from '../i18n';
 import { Badge, PathActions } from '../components/UiPrimitives';
 import {
+  DeleteCollapse,
+  RollingNumber,
+  ScrambleHash,
+  StackedChips,
+  usePulseOnChange,
+} from '../components/UxPrimitives';
+import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
 } from '../components/PrecisionFilterBar';
 import { DuplicateFileEntry, SmartDuplicateRule, applySmartDuplicateRule } from '../utils/duplicateRules';
@@ -77,6 +84,7 @@ export function DuplicatesPage({
   const [precisionFilter, setPrecisionFilter] = useState<PrecisionFilterState>(EMPTY_PRECISION_FILTER);
   const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(DEFAULT_GROUP_LIMIT);
+  const [ignoringHash, setIgnoringHash] = useState<string | null>(null);
 
   const handleTabChange = (next: DupTab) => {
     setActiveTab(next);
@@ -350,14 +358,18 @@ export function DuplicatesPage({
   };
 
   const ignoredCount = (dups.verified_groups || []).length - visibleGroups.length;
-  const recoverableDisplay = fmtGB(sum.total_recoverable_gb);
+  const recoverableGb = Number(sum.total_recoverable_gb || 0);
+  const recoverableDisplay = fmtGB(recoverableGb);
+  const dupSelPulse = usePulseOnChange(selectedList.length);
 
   return (
     <div className="space-y-4">
       {/* Crisp 1-line summary replacing the 4 colored KPI tiles and FreshnessBar */}
       <div className="flex flex-wrap items-baseline justify-between gap-3 pb-3 border-b border-[#E6E4DF]">
         <p className="text-sm text-slate-800 tabular-nums">
-          <span className="font-semibold text-slate-900" dir="ltr">{recoverableDisplay}</span>{' '}
+          <span className="font-semibold text-slate-900" dir="ltr">
+            <RollingNumber value={recoverableDisplay} numericValue={recoverableGb} />
+          </span>{' '}
           <span className="text-slate-600">{t('duplicates.kpiRecoverable').toLowerCase()}</span>{' '}
           <span className="text-slate-600">across</span>{' '}
           <span className="font-semibold text-slate-900">{visibleGroups.length}</span>{' '}
@@ -615,7 +627,7 @@ export function DuplicatesPage({
                           ? fmtGB((g.recoverable_mb ?? 0) / 1024)
                           : `${g.recoverable_mb ?? 0} MB`;
                         const selectedInGroup = (g.files || []).filter((f: any) => selectedCopies[f.path]).length;
-                        return (
+                        const rowBtn = (
                           <button
                             key={g.hash_sha256}
                             type="button"
@@ -636,9 +648,21 @@ export function DuplicatesPage({
                                   </span>
                                 )}
                               </div>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-[11px] text-slate-500">
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500">
                                 <span>{t('duplicates.identicalCopies', { count: g.copies ?? g.file_count ?? g.count ?? (g.files?.length || 0) })}</span>
                                 {g.category && <span>{g.category}</span>}
+                                {Array.isArray(g.files) && g.files.length > 1 && (
+                                  <StackedChips
+                                    chips={Array.from(
+                                      new Set(
+                                        g.files
+                                          .map((f: any) => String(f.path || '').match(/^[A-Za-z]:\\/)?.[0]?.slice(0, 2) || '')
+                                          .filter(Boolean)
+                                      )
+                                    ).map((drive) => ({ id: String(drive), label: String(drive), tone: 'neutral' as const }))}
+                                    maxVisible={3}
+                                  />
+                                )}
                               </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
@@ -651,6 +675,22 @@ export function DuplicatesPage({
                               />
                             </div>
                           </button>
+                        );
+                        // #20 Only wrap non-virtualized rows in DeleteCollapse.
+                        return useWindowing ? rowBtn : (
+                          <DeleteCollapse
+                            key={g.hash_sha256}
+                            collapsing={ignoringHash === g.hash_sha256}
+                            onExited={() => {
+                              if (ignoringHash === g.hash_sha256) {
+                                setIgnoringHash(null);
+                                onIgnoreDuplicate?.(g.hash_sha256);
+                                setActiveGroupHash(null);
+                              }
+                            }}
+                          >
+                            {rowBtn}
+                          </DeleteCollapse>
                         );
                       })}
                       {useWindowing && groupVirtual.bottomSpacer > 0 && (
@@ -717,9 +757,10 @@ export function DuplicatesPage({
                                   type="button"
                                   onClick={() => void runParanoiaVerify(g)}
                                   title="Compare raw file bytes using BLAKE3 hash"
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                                 >
-                                  {pRes ? (pRes.ok ? t('p5.paranoiaOk') : t('p5.paranoiaDiff')) : t('p5.paranoiaBtn')}
+                                  <span>{pRes ? (pRes.ok ? t('p5.paranoiaOk') : t('p5.paranoiaDiff')) : t('p5.paranoiaBtn')}</span>
+                                  {pRes?.digest && <ScrambleHash hash={pRes.digest} length={8} className="text-[10px] text-slate-500" />}
                                 </button>
                               )}
                               {imagePaths.length >= 2 && (
@@ -733,9 +774,15 @@ export function DuplicatesPage({
                               )}
                               <button
                                 type="button"
+                                disabled={ignoringHash !== null}
                                 onClick={() => {
-                                  onIgnoreDuplicate?.(g.hash_sha256);
-                                  setActiveGroupHash(null);
+                                  const useWindowingNow = displayedGroups.length > 80;
+                                  if (useWindowingNow) {
+                                    onIgnoreDuplicate?.(g.hash_sha256);
+                                    setActiveGroupHash(null);
+                                  } else {
+                                    setIgnoringHash(g.hash_sha256);
+                                  }
                                 }}
                                 title={t('duplicates.ignoreForever')}
                                 aria-label={`${t('duplicates.ignoreForever')}: ${g.files?.[0]?.name || g.hash_sha256}`}
@@ -857,7 +904,7 @@ export function DuplicatesPage({
                     type="button"
                     onClick={() => onRequestRecycle(selectedList, true)}
                     title={t('duplicates.recycleOnlyNotice')}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer ${dupSelPulse}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {t('duplicates.moveSelected', { count: selectedList.length })}

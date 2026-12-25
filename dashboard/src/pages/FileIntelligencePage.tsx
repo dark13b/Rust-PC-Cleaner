@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, ChevronDown, ChevronRight, Download, RefreshCw, Trash2,
 } from 'lucide-react';
@@ -48,6 +48,8 @@ export function FileIntelligencePage({
     return s === 'mtime' || s === 'name' || s === 'size' ? s : 'size';
   });
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [swipedPath, setSwipedPath] = useState<string | null>(null);
+  const swipeStartRef = useRef<number | null>(null);
 
   const { liveExists, verifying, verify, message, failed } = usePathVerification(st.largest_files);
 
@@ -177,6 +179,21 @@ export function FileIntelligencePage({
                     data-atlas-row=""
                     tabIndex={0}
                     aria-label={`${t('common.liveInspect')}: ${f.name}`}
+                    data-swiped={swipedPath === f.path ? 'true' : undefined}
+                    onTouchStart={(e) => {
+                      swipeStartRef.current = e.touches[0]?.clientX ?? null;
+                    }}
+                    onTouchEnd={(e) => {
+                      const startX = swipeStartRef.current;
+                      swipeStartRef.current = null;
+                      const endX = e.changedTouches[0]?.clientX;
+                      if (startX === null || endX === undefined) return;
+                      const dx = endX - startX;
+                      const isRtl = document.documentElement.dir === 'rtl';
+                      // Swipe toward inline-end reveals actions; opposite collapses.
+                      if (isRtl ? dx > 40 : dx < -40) setSwipedPath(f.path);
+                      else if (isRtl ? dx < -30 : dx > 30) setSwipedPath((cur) => (cur === f.path ? null : cur));
+                    }}
                     onClick={(e) => {
                       if (!(e.target as Element).closest('button, a, input')) onInspectPath(f.path);
                     }}
@@ -220,7 +237,7 @@ export function FileIntelligencePage({
                       {fmtTime(f.mtime)}
                     </td>
                     <td className="py-2.5 pe-5 text-end">
-                      <div className="inline-flex items-center gap-1">
+                      <div className="atlas-row-actions inline-flex items-center gap-1">
                         <button
                           type="button"
                           disabled={liveExists[f.path] === false || verifying}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { VerticalBarChart } from '../components/Charts';
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
 import { CommonProps, fmtGB } from '../types';
@@ -50,6 +50,8 @@ export function ForgottenFilesPage({
   const [query, setQuery] = useState<string>(() => readParam('q') || '');
   const [sortBy, setSortBy] = useState<'size' | 'age'>(() => (readParam('sort') === 'age' ? 'age' : 'size'));
   const [showArchiveTools, setShowArchiveTools] = useState(false);
+  const [swipedPath, setSwipedPath] = useState<string | null>(null);
+  const swipeStartRef = useRef<number | null>(null);
 
   const fg = bundle.forgotten_files || {};
   const buckets = fg.age_buckets || {};
@@ -140,6 +142,20 @@ export function ForgottenFilesPage({
                     data-atlas-row=""
                     tabIndex={0}
                     aria-label={`${t('common.liveInspect')}: ${f.name}`}
+                    data-swiped={swipedPath === f.path ? 'true' : undefined}
+                    onTouchStart={(e) => {
+                      swipeStartRef.current = e.touches[0]?.clientX ?? null;
+                    }}
+                    onTouchEnd={(e) => {
+                      const startX = swipeStartRef.current;
+                      swipeStartRef.current = null;
+                      const endX = e.changedTouches[0]?.clientX;
+                      if (startX === null || endX === undefined) return;
+                      const dx = endX - startX;
+                      const isRtl = document.documentElement.dir === 'rtl';
+                      if (isRtl ? dx > 40 : dx < -40) setSwipedPath(f.path);
+                      else if (isRtl ? dx < -30 : dx > 30) setSwipedPath((cur) => (cur === f.path ? null : cur));
+                    }}
                     onClick={(e) => {
                       if (!(e.target as Element).closest('button, a, input')) onInspectPath(f.path);
                     }}
@@ -183,7 +199,7 @@ export function ForgottenFilesPage({
                       )}
                     </td>
                     <td className="py-2.5 pe-5 text-end">
-                      <div className="inline-flex items-center gap-1">
+                      <div className="atlas-row-actions inline-flex items-center gap-1">
                         {!String(f.classification).includes('Protected') && (
                           <button
                             type="button"

@@ -9,8 +9,10 @@ import {
 import { GlobalFileSearch } from './components/GlobalFileSearch';
 import { CommandPalette } from './components/CommandPalette';
 import { ShortcutCheatSheetModal } from './components/ShortcutCheatSheetModal';
-import { ToastBanner } from './components/ToastBanner';
+import { ToastStack, type ToastAction, type ToastItem } from './components/ToastBanner';
 import { LanguageSelector } from './components/LanguageSelector';
+import { IconSwap, Tooltip, TooltipProvider } from './components/UxPrimitives';
+import { useSlidingPill, useVerticalNavIndicator } from './components/SlidingPillGroup';
 import { PageExportMenu } from './components/PageExportMenu';
 import {
   AtlasAuthError, apiFetch, cancelActiveScan, fetchDataset, fetchOverview,
@@ -264,17 +266,6 @@ function PageSkeleton({ page }: { page?: PageId }) {
   );
 }
 
-interface ToastAction {
-  label: string;
-  onClick: () => void;
-}
-
-interface ToastState {
-  message: string;
-  variant: ToastVariant;
-  action?: ToastAction;
-}
-
 function AtlasShell() {
   const { lang, setLang, t } = useI18n();
   const initialDeepLink = useMemo(
@@ -307,7 +298,9 @@ function AtlasShell() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutModalOpen, setShortcutModalOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
-  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastPausedRef = useRef(false);
+  const toastSeqRef = useRef(0);
   const [disconnected, setDisconnected] = useState(false);
   const [loadingPageKey, setLoadingPageKey] = useState<string | null>(null);
   const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
@@ -326,12 +319,20 @@ function AtlasShell() {
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanPending, setScanPending] = useState(false);
   const navRef = useRef<HTMLElement>(null);
+  const navListRef = useRef<HTMLElement>(null);
+  const navIndicatorRef = useRef<HTMLSpanElement>(null);
+  const modeGroupRef = useRef<HTMLDivElement>(null);
+  const modePillRef = useRef<HTMLSpanElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const screen = useRef<HTMLDivElement>(null);
+  const anyModalOpen = !!(mobileNav || paletteOpen || shortcutModalOpen || inspectPath || recycleRequest);
   const resolvedDark =
     !settings.high_contrast &&
     (settings.theme_mode === 'dark' || (settings.theme_mode !== 'light' && systemDark));
+
+  useSlidingPill(modeGroupRef, modePillRef, '[aria-pressed="true"]', isAdvanced);
+  useVerticalNavIndicator(navListRef, navIndicatorRef, `${isAdvanced ? 'adv' : 'simple'}:${page}`);
 
   useModalFocusTrap(mobileNav, navRef, () => setMobileNav(false));
 
@@ -355,43 +356,79 @@ function AtlasShell() {
     queueMicrotask(() => setLiveAnnouncement(msg));
   }, []);
 
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   const showToast = useCallback((msg: string, variant: ToastVariant = 'success', action?: ToastAction) => {
-    setToast({ message: msg, variant, action });
+    const id = `t_${++toastSeqRef.current}`;
+    setToasts((prev) => {
+      const next = [...prev, { id, message: msg, variant, action }];
+      if (next.length <= 3) return next;
+      // Preserve sticky errors and Undo action toasts when evicting oldest toast.
+      const evictIdx = next.findIndex((item, idx) => idx < next.length - 1 && item.variant !== 'error' && !item.action);
+      if (evictIdx >= 0) {
+        return next.filter((_, idx) => idx !== evictIdx);
+      }
+      return next.slice(-3);
+    });
   }, []);
 
   const navigate = useCallback((next: PageId, drive?: string, focusPath?: string) => {
-    const params = new URLSearchParams(window.location.search);
-    const samePage = next === page;
-    params.set('tab', next);
-    if (!samePage) {
-      params.delete('sub');
-      params.delete('q');
-      params.delete('view');
+    const runNav = () => {
+      const params = new URLSearchParams(window.location.search);
+      const samePage = next === page;
+      params.set('tab', next);
+      if (!samePage) {
+        params.delete('sub');
+        params.delete('q');
+        params.delete('view');
+      }
+      if (drive) {
+        params.set('drive', drive);
+      } else if (!samePage) {
+        params.delete('drive');
+      }
+      if (focusPath) {
+        params.set('focus', focusPath);
+      } else if (!samePage) {
+        params.delete('focus');
+      }
+      const qs = params.toString();
+      const targetUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+      if (next !== page || drive !== initialDrive || focusPath) {
+        window.history.pushState({ atlasPage: next, drive, focusPath }, '', targetUrl);
+      } else {
+        window.history.replaceState({ atlasPage: next, drive, focusPath }, '', targetUrl);
+      }
+      setInitialDrive(drive || '');
+      setStorageFocusPath(focusPath ?? null);
+      setStorageInitialView(null);
+      setPage(next);
+      setSearch('');
+      setMobileNav(false);
+    };
+
+    // #7 Smooth expand-element transition when drilling from a drive row into Disk Map
+    const reduced =
+      document.documentElement.classList.contains('reduce-motion') ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (
+      drive &&
+      next === 'storage' &&
+      !reduced &&
+      !settings.high_contrast &&
+      typeof (document as any).startViewTransition === 'function'
+    ) {
+      try {
+        (document as any).startViewTransition(runNav);
+        return;
+      } catch {
+        // fallback below
+      }
     }
-    if (drive) {
-      params.set('drive', drive);
-    } else if (!samePage) {
-      params.delete('drive');
-    }
-    if (focusPath) {
-      params.set('focus', focusPath);
-    } else if (!samePage) {
-      params.delete('focus');
-    }
-    const qs = params.toString();
-    const targetUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
-    if (next !== page || drive !== initialDrive || focusPath) {
-      window.history.pushState({ atlasPage: next, drive, focusPath }, '', targetUrl);
-    } else {
-      window.history.replaceState({ atlasPage: next, drive, focusPath }, '', targetUrl);
-    }
-    setInitialDrive(drive || '');
-    setStorageFocusPath(focusPath ?? null);
-    setStorageInitialView(null);
-    setPage(next);
-    setSearch('');
-    setMobileNav(false);
-  }, [page, initialDrive]);
+    runNav();
+  }, [page, initialDrive, settings.high_contrast]);
 
   const handleFocusStoragePath = useCallback((target: string) => navigate('storage', undefined, target), [navigate]);
 
@@ -474,12 +511,21 @@ function AtlasShell() {
     }
   };
 
+  const [toastsPaused, setToastsPaused] = useState(false);
   useEffect(() => {
-    if (!toast) return;
-    const ms = toast.variant === 'error' ? 8000 : toast.action ? 6000 : 4000;
-    const timer = window.setTimeout(() => setToast(null), ms);
+    toastPausedRef.current = toastsPaused;
+  }, [toastsPaused]);
+  useEffect(() => {
+    if (toasts.length === 0 || toastsPaused) return;
+    const head = toasts[toasts.length - 1];
+    const ms = head.variant === 'error' ? 8000 : head.action ? 6000 : 4000;
+    const timer = window.setTimeout(() => {
+      if (!toastPausedRef.current) {
+        setToasts((prev) => prev.filter((item) => item.id !== head.id));
+      }
+    }, ms);
     return () => window.clearTimeout(timer);
-  }, [toast]);
+  }, [toasts, toastsPaused]);
 
   const loadSettings = async () => {
     setPrefs('loading');
@@ -544,8 +590,8 @@ function AtlasShell() {
     setSettingsLoaded(true);
   };
 
-  const saveSettings = async (next: AtlasSettings) => {
-    if (prefs !== 'ready') return false;
+  const saveSettings = async (next: AtlasSettings, options?: { silent?: boolean }) => {
+    if (prefs === 'loading' || prefs === 'failed') return false;
     setPrefs('saving');
     const prevSettings = settings;
     const nextAdv = !!next.advanced_mode;
@@ -594,7 +640,9 @@ function AtlasShell() {
       } catch {
         // ignore storage errors
       }
-      showToast(t('settings.savedToast'), 'success');
+      if (!options?.silent) {
+        showToast(t('settings.savedToast'), 'success');
+      }
       return true;
     } catch (err) {
       setSettings(prevSettings);
@@ -1058,6 +1106,50 @@ function AtlasShell() {
     }
   };
 
+  const reorderFavorites = (next: string[]) => {
+    setFavorites(next);
+    try {
+      localStorage.setItem('atlas_favorites', JSON.stringify(next));
+    } catch {
+      // ignore storage quota/privacy mode errors
+    }
+  };
+
+  // #11 Dark mode circular clip-path wipe radiating from toggle button coords
+  const handleQuickThemeToggle = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const nextTheme: ThemeMode = resolvedDark ? 'light' : 'dark';
+    const root = document.documentElement;
+    const reduced =
+      root.classList.contains('reduce-motion') ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cx = e.clientX || rect.left + rect.width / 2;
+    const cy = e.clientY || rect.top + rect.height / 2;
+    const maxR = Math.ceil(
+      Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy))
+    );
+
+    if (
+      !reduced &&
+      !settings.high_contrast &&
+      typeof (document as any).startViewTransition === 'function'
+    ) {
+      root.style.setProperty('--atlas-wipe-x', `${cx}px`);
+      root.style.setProperty('--atlas-wipe-y', `${cy}px`);
+      root.style.setProperty('--atlas-wipe-r', `${maxR}px`);
+      try {
+        (document as any).startViewTransition(() => {
+          root.classList.toggle('dark', nextTheme === 'dark');
+          void saveSettings({ ...settings, theme_mode: nextTheme, high_contrast: false }, { silent: true });
+        });
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    void saveSettings({ ...settings, theme_mode: nextTheme, high_contrast: false }, { silent: true });
+  };
+
   // Global search results (Advanced Mode)
   const searchResults = useMemo(() => {
     if (!isAdvanced) return [];
@@ -1113,6 +1205,7 @@ function AtlasShell() {
       bundle,
       favorites,
       onToggleFavorite: toggleFavorite,
+      onReorderFavorites: reorderFavorites,
       onNavigate: navigate,
       onInspectPath: setInspectPath,
       onRequestRecycle: requestRecycle,
@@ -1211,6 +1304,7 @@ function AtlasShell() {
   };
 
   return (
+    <TooltipProvider>
     <div className="min-h-screen flex bg-[#FAF9F6] text-slate-800 relative">
       <a
         href="#main-content"
@@ -1226,11 +1320,10 @@ function AtlasShell() {
       >
         {t('a11y.skipToMain')}
       </a>
-      <ToastBanner
-        message={toast?.message ?? null}
-        variant={toast?.variant ?? 'success'}
-        action={toast?.action}
-        onDismiss={() => setToast(null)}
+      <ToastStack
+        items={toasts}
+        onDismiss={dismissToast}
+        onPauseChange={setToastsPaused}
       />
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
@@ -1268,7 +1361,12 @@ function AtlasShell() {
           </button>
         </div>
 
-        <nav aria-label={t('a11y.mainNav')} className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5">
+        <nav
+          ref={navListRef}
+          aria-label={t('a11y.mainNav')}
+          className="relative flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5"
+        >
+          <span ref={navIndicatorRef} aria-hidden="true" className="atlas-nav-indicator" />
           {!isAdvanced ? (
             SIMPLE_NAV_ITEMS.map(({ id, icon: Icon, labelKey }) => {
               const active = id === 'undo' ? page === 'undo' || page === 'settings' : page === id;
@@ -1317,16 +1415,17 @@ function AtlasShell() {
         {/* Simple / Advanced Mode + Language Switcher */}
         <div className="px-3 py-3 border-t border-[#E6E4DF] space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <LanguageSelector variant="compact" onSelectLang={handleLanguageChange} />
-            <button
-              type="button"
-              onClick={() => setShortcutModalOpen(true)}
-              title={t('shortcuts.openAria')}
-              aria-label={t('shortcuts.openAria')}
-              className="inline-flex items-center justify-center rounded-lg p-1.5 text-slate-500 hover:bg-black/[0.04] hover:text-slate-800 cursor-pointer"
-            >
-              <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            <LanguageSelector variant="compact" placement="top" onSelectLang={handleLanguageChange} />
+            <Tooltip content={t('shortcuts.openAria')} placement="top">
+              <button
+                type="button"
+                onClick={() => setShortcutModalOpen(true)}
+                aria-label={t('shortcuts.openAria')}
+                className="inline-flex items-center justify-center rounded-lg p-1.5 text-slate-500 hover:bg-black/[0.04] hover:text-slate-800 cursor-pointer"
+              >
+                <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </Tooltip>
           </div>
           <button type="button" className="lg:hidden flex items-center gap-2 w-full px-2 text-sm font-medium"
             onClick={() => { setMobileNav(false); setPaletteOpen(true); }}>
@@ -1334,18 +1433,24 @@ function AtlasShell() {
           </button>
 
           <div
+            ref={modeGroupRef}
             role="group"
             aria-label={t('mode.toggleAria')}
-            className="grid grid-cols-2 rounded-lg bg-black/[0.05] p-0.5 text-xs"
+            className="atlas-toggle-track relative grid grid-cols-2 bg-black/[0.05] text-xs"
           >
+            <span
+              ref={modePillRef}
+              aria-hidden="true"
+              className="atlas-sliding-pill atlas-toggle-pill bg-white shadow-2xs"
+            />
             <button
               type="button"
               aria-pressed={!isAdvanced}
-              disabled={prefs !== 'ready'}
-              title={prefs !== 'ready' ? t('app.modeSwitchDisabledHint') : undefined}
+              disabled={prefs === 'loading' || prefs === 'failed'}
+              title={prefs === 'loading' || prefs === 'failed' ? t('app.modeSwitchDisabledHint') : undefined}
               onClick={() => setAdvancedMode(false)}
-              className={`rounded-md py-1.5 font-medium transition cursor-pointer disabled:opacity-50 ${
-                !isAdvanced ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              className={`relative z-10 atlas-toggle-pill py-1.5 font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                !isAdvanced ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               {t('mode.simple')}
@@ -1353,24 +1458,28 @@ function AtlasShell() {
             <button
               type="button"
               aria-pressed={isAdvanced}
-              disabled={prefs !== 'ready'}
-              title={prefs !== 'ready' ? t('app.modeSwitchDisabledHint') : undefined}
+              disabled={prefs === 'loading' || prefs === 'failed'}
+              title={prefs === 'loading' || prefs === 'failed' ? t('app.modeSwitchDisabledHint') : undefined}
               onClick={() => setAdvancedMode(true)}
-              className={`rounded-md py-1.5 font-medium transition cursor-pointer disabled:opacity-50 ${
-                isAdvanced ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              className={`relative z-10 atlas-toggle-pill py-1.5 font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                isAdvanced ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               {t('mode.advanced')}
             </button>
           </div>
-          {prefs !== 'ready' && (
+          {(prefs === 'loading' || prefs === 'failed') && (
             <p className="mt-1.5 text-[11px] text-slate-500">{t('app.modeSwitchDisabledHint')}</p>
           )}
         </div>
       </aside>
 
       {/* Main Content */}
-      <div ref={screen} className="flex-1 flex flex-col min-w-0">
+      <div
+        ref={screen}
+        data-modal-open={anyModalOpen ? 'true' : undefined}
+        className="atlas-shell-stage flex-1 flex flex-col min-w-0"
+      >
         {/* Top Bar */}
         <header className="atlas-header sticky top-0 z-30 border-b border-[#E6E4DF] bg-[#FAF9F6] px-4 sm:px-8 h-14 flex items-center">
           <div className="atlas-toolbar w-full flex items-center justify-between gap-3">
@@ -1391,47 +1500,50 @@ function AtlasShell() {
               </div>
             </div>
 
-            {/* Right controls — calm, minimal (Figcraft Option A) */}
+            {/* Right controls — calm, minimal (Figcraft Option A) + #25 Instant Tooltips */}
             <div className="atlas-tools flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setPaletteOpen(true)}
-                title={t('app.commandPalette')}
-                aria-label={t('app.commandPalette')}
-                className="inline-flex items-center gap-4 rounded-lg border border-[#E6E4DF] bg-white px-3 py-1.5 text-xs text-slate-500 hover:border-slate-300 hover:text-slate-700 cursor-pointer"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                  <span className="hidden sm:inline">{t('app.searchPlaceholder')}</span>
-                </span>
-                <span className="hidden md:inline font-mono text-[11px] text-slate-400" dir="ltr">Ctrl+K</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const nextTheme: ThemeMode = resolvedDark ? 'light' : 'dark';
-                  void saveSettings({ ...settings, theme_mode: nextTheme, high_contrast: false });
-                }}
-                title={resolvedDark ? t('settings.themeLight') : t('settings.themeDark')}
-                aria-label={resolvedDark ? t('settings.themeLight') : t('settings.themeDark')}
-                className="inline-flex items-center justify-center rounded-lg border border-[#E6E4DF] bg-white p-2 text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                {resolvedDark ? (
-                  <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
-                ) : (
-                  <Moon className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={scanPending || scanStatus.running}
-                title={t('app.refreshAudit')} aria-label={scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}
-                onClick={() => triggerRescan(isAdvanced ? 'all' : 'storage')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E4DF] bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span className="hidden sm:inline">{scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}</span>
-              </button>
+              <Tooltip content={t('app.commandPalette')}>
+                <button
+                  type="button"
+                  onClick={() => setPaletteOpen(true)}
+                  aria-label={t('app.commandPalette')}
+                  className="inline-flex items-center gap-4 rounded-lg border border-[#E6E4DF] bg-white px-3 py-1.5 text-xs text-slate-500 hover:border-slate-300 hover:text-slate-700 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                    <span className="hidden sm:inline">{t('app.searchPlaceholder')}</span>
+                  </span>
+                  <span className="hidden md:inline font-mono text-[11px] text-slate-400" dir="ltr">Ctrl+K</span>
+                </button>
+              </Tooltip>
+              <Tooltip content={resolvedDark ? t('settings.themeLight') : t('settings.themeDark')}>
+                <button
+                  type="button"
+                  onClick={handleQuickThemeToggle}
+                  aria-label={resolvedDark ? t('settings.themeLight') : t('settings.themeDark')}
+                  className="inline-flex items-center justify-center rounded-lg border border-[#E6E4DF] bg-white p-2 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  <IconSwap activeKey={resolvedDark}>
+                    {resolvedDark ? (
+                      <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+                    ) : (
+                      <Moon className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                    )}
+                  </IconSwap>
+                </button>
+              </Tooltip>
+              <Tooltip content={t('app.refreshAudit')}>
+                <button
+                  type="button"
+                  disabled={scanPending || scanStatus.running}
+                  aria-label={scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}
+                  onClick={() => triggerRescan(isAdvanced ? 'all' : 'storage')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E4DF] bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${scanStatus.running ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span className="hidden sm:inline">{scanStatus.running ? t('app.scanning') : t('app.refreshAudit')}</span>
+                </button>
+              </Tooltip>
             </div>
           </div>
 
@@ -1581,7 +1693,7 @@ function AtlasShell() {
               {
                 label: t('app.toastUndoAction'),
                 onClick: () => {
-                  setToast(null);
+                  setToasts((prev) => prev.filter((item) => !item.action));
                   navigate('undo');
                 },
               }
@@ -1591,6 +1703,7 @@ function AtlasShell() {
         }}
       />
     </div>
+    </TooltipProvider>
   );
 }
 

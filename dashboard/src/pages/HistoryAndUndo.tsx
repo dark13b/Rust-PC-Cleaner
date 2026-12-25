@@ -12,6 +12,7 @@ import { apiFetch } from '../api';
 import { formatActionableError, useI18n } from '../i18n';
 import { PageId, fmtTime } from '../types';
 import { Badge, BentoCard } from '../components/UiPrimitives';
+import { CheckmarkDraw, usePulseOnChange } from '../components/UxPrimitives';
 import { ViewTabs } from '../components/ViewTabs';
 import { RecoveryCenterPanel } from '../components/Phase3ActionPanels';
 import { ExportPs1PlanButton, QuarantineVaultPanel } from '../components/Phase5CorePanels';
@@ -204,6 +205,7 @@ export function UndoLastCleanupBar({
 
   const hasRestorable =
     !!history?.last_restorable_session_id && history.last_restorable_item_count > 0;
+  const undoPulse = usePulseOnChange(history?.last_restorable_session_id ?? '');
   const latestSession = (history?.sessions || []).find(
     (s) => s.session_id === history?.last_restorable_session_id
   ) ?? history?.sessions?.[0];
@@ -255,7 +257,7 @@ export function UndoLastCleanupBar({
               type="button"
               disabled={restoring}
               onClick={handleUndoLast}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 cursor-pointer"
+              className={`inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 cursor-pointer ${undoPulse}`}
             >
               <RotateCcw
                 className={`h-3.5 w-3.5 ${restoring ? 'animate-spin' : ''}`}
@@ -279,7 +281,10 @@ export function UndoLastCleanupBar({
               : 'text-emerald-800'
           }`}
         >
-          <div className="font-medium">{feedback.message}</div>
+          <div className="font-medium flex items-center gap-2">
+            {feedback.tone === 'ok' && <CheckmarkDraw size={16} className="text-emerald-600" />}
+            <span>{feedback.message}</span>
+          </div>
           {feedback.renamed && feedback.renamed.length > 0 && (
             <ul className="mt-1 space-y-0.5 text-[11px] text-slate-700">
               {feedback.renamed.map((r) => (
@@ -473,7 +478,7 @@ export function HistoryAndUndoPage({ onRestored, onToast, onNavigate }: HistoryA
               >
                 <div className="flex items-center gap-2 font-medium">
                   {restoreBanner.tone === 'ok' ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-700" aria-hidden="true" />
+                    <CheckmarkDraw size={16} className="text-blue-700" />
                   ) : (
                     <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   )}

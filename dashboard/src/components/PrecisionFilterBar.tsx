@@ -1,7 +1,8 @@
-import React, { useId, useMemo } from 'react';
+import React, { useEffect, useId, useMemo } from 'react';
 import { Filter, CheckSquare, Square, AlertCircle } from 'lucide-react';
 import { fmtGB } from '../types';
 import { useI18n } from '../i18n';
+import { useErrorShake } from './UxPrimitives';
 
 export interface PrecisionFilterItem {
   id: string;
@@ -257,6 +258,10 @@ export function PrecisionFilterBar({
   const errorId = `${baseId}-pattern-error`;
   const resolvedTitle = title || t('filter.defaultTitle');
   const { matched, error } = useMemo(() => filterPrecisionItems(items, filter), [items, filter]);
+  const { shakeClass, triggerShake } = useErrorShake();
+  useEffect(() => {
+    if (error) triggerShake();
+  }, [error, triggerShake]);
 
   const selectedBytes = useMemo(
     () => items.reduce((acc, it) => (selectedIds.has(it.id) ? acc + it.sizeBytes : acc), 0),
@@ -429,7 +434,9 @@ export function PrecisionFilterBar({
               placeholder={t('filter.includePatternPlaceholder')}
               value={filter.includePattern}
               onChange={(e) => onChangeFilter({ ...filter, includePattern: e.target.value })}
-              className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+              className={`w-full min-w-0 rounded-lg border bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800 ${
+                error ? `border-rose-400 ${shakeClass}` : 'border-slate-200'
+              }`}
               dir="ltr"
             />
           </label>

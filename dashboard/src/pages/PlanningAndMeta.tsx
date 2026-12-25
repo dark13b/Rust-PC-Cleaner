@@ -1,9 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Reorder } from 'framer-motion';
 import { HorizontalBarChart } from '../components/Charts';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ChevronRight,
   Download,
+  GripVertical,
   Monitor,
   Moon,
   Plus,
@@ -33,6 +37,7 @@ import {
 } from '../types';
 import { formatActionableError, isValidLang, useI18n } from '../i18n';
 import { Badge, CHART_PALETTES, ChartTableToggle, PathActions, RiskBadge } from '../components/UiPrimitives';
+import { DeleteCollapse, useErrorShake, usePulseOnChange } from '../components/UxPrimitives';
 import { ProfileTomlCard } from '../components/Phase5CorePanels';
 import { ContextMenuLockInspectorRow } from '../components/Phase5SystemPanels';
 import { exportAuditReport } from '../utils/exportReport';
@@ -158,6 +163,7 @@ export function CleanupPlannerPage({ bundle, settings, onRequestRecycle, onNavig
     () => actions.filter((a: any) => selected[a.id]),
     [actions, selected]
   );
+  const plannerPulse = usePulseOnChange(selectedActions.length);
 
   const selectedActionPaths = useMemo(() => {
     const out: string[] = [];
@@ -496,7 +502,7 @@ export function CleanupPlannerPage({ bundle, settings, onRequestRecycle, onNavig
         <div
           role="region"
           aria-label={t('cleanup.calcTitle')}
-          className="sticky bottom-4 z-20 rounded-xl border border-slate-200 bg-white/95 shadow-sm px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+          className={`sticky bottom-4 z-20 rounded-xl border border-slate-200 bg-white/95 shadow-sm px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 ${plannerPulse}`}
         >
           <span className="text-xs font-medium text-slate-900">
             {t('cleanup.stickySelected', { count: selectedActions.length, size: fmtGB(selectedGB) })}
@@ -736,6 +742,7 @@ export function SettingsPage({
   bundle,
   favorites,
   onToggleFavorite,
+  onReorderFavorites,
   settings = DEFAULT_ATLAS_SETTINGS,
   onSaveSettings,
   onSettingsImported,
@@ -746,6 +753,8 @@ export function SettingsPage({
   const { lang, setLang, t } = useI18n();
   const [newRule, setNewRule] = useState('');
   const [exclusionError, setExclusionError] = useState<string | null>(null);
+  const exclusionShake = useErrorShake();
+  const [removingRule, setRemovingRule] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmClearRule, setConfirmClearRule] = useState<string | null>(null);
   const [draftFontScale, setDraftFontScale] = useState<number>(settings.font_scale);
@@ -915,6 +924,7 @@ export function SettingsPage({
     const err = validateExclusion(newRule);
     if (err) {
       setExclusionError(err);
+      exclusionShake.triggerShake();
       return;
     }
     const trimmed = newRule.trim();
@@ -924,17 +934,27 @@ export function SettingsPage({
     if (saved) setNewRule((value) => (value.trim() === trimmed ? '' : value));
   };
 
+  const commitRemoveExclusion = async (rule: string, confirmedClear = false) => {
+    const nextExclusions = settings.exclusions.filter((r) => r !== rule);
+    setConfirmClearRule(null);
+    setRemovingRule(null);
+    await commitSettings(
+      { ...settings, exclusions: nextExclusions },
+      nextExclusions.length === 0 ? { confirm_clear_exclusions: true } : undefined
+    );
+  };
+
   const removeExclusion = async (rule: string, confirmedClear = false) => {
     const nextExclusions = settings.exclusions.filter((r) => r !== rule);
     if (nextExclusions.length === 0 && settings.exclusions.length > 0 && !confirmedClear) {
       setConfirmClearRule(rule);
       return;
     }
-    setConfirmClearRule(null);
-    await commitSettings(
-      { ...settings, exclusions: nextExclusions },
-      nextExclusions.length === 0 ? { confirm_clear_exclusions: true } : undefined
-    );
+    if (confirmedClear) {
+      await commitRemoveExclusion(rule, true);
+      return;
+    }
+    setRemovingRule(rule);
   };
 
   const handleExportPolicy = async () => {
@@ -1268,7 +1288,7 @@ export function SettingsPage({
             placeholder={t('settings.exclusionPlaceholder')}
             className={`flex-1 rounded-lg border bg-white px-3 py-1.5 text-xs font-mono text-slate-800 outline-none focus:ring-2 ${
               exclusionError
-                ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-100'
+                ? `border-rose-400 focus:border-rose-500 focus:ring-rose-100 ${exclusionShake.shakeClass}`
                 : 'border-slate-200 focus:border-blue-500 focus:ring-blue-100'
             }`}
             dir="ltr"
@@ -1315,17 +1335,26 @@ export function SettingsPage({
         {settings.exclusions.length > 0 && (
           <ul className="divide-y divide-slate-100">
             {settings.exclusions.map((rule) => (
-              <li key={rule} className="flex items-center justify-between gap-2 py-2 text-xs">
-                <span className="font-mono text-slate-800 break-all" dir="ltr">{rule}</span>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => removeExclusion(rule)}
-                  aria-label={t('settings.removeExclusion', { rule })}
-                  className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 cursor-pointer shrink-0"
+              <li key={rule}>
+                <DeleteCollapse
+                  collapsing={removingRule === rule}
+                  onExited={() => {
+                    if (removingRule === rule) void commitRemoveExclusion(rule, false);
+                  }}
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                  <div className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <span className="font-mono text-slate-800 break-all" dir="ltr">{rule}</span>
+                    <button
+                      type="button"
+                      disabled={saving || removingRule !== null}
+                      onClick={() => void removeExclusion(rule)}
+                      aria-label={t('settings.removeExclusion', { rule })}
+                      className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </DeleteCollapse>
               </li>
             ))}
           </ul>
@@ -1636,18 +1665,63 @@ export function SettingsPage({
         <ProfileTomlCard onToast={onToast} onImported={onSettingsImported} />
       </section>
 
-      {/* Favorites (hidden when empty) */}
+      {/* Favorites (hidden when empty) + #14 Drag-lift reorder with keyboard fallback */}
       {favorites.length > 0 && (
         <section className="py-5 space-y-2">
           <h2 className="text-sm font-semibold text-slate-900">{t('settings.favoritesTitle')}</h2>
-          <div className="divide-y divide-slate-100">
-            {favorites.map((p) => (
-              <div key={p} className="flex items-center justify-between gap-2 py-2 text-xs">
-                <span className="font-mono text-slate-700 truncate pe-2" dir="ltr">{p}</span>
-                <PathActions path={p} favorites={favorites} onToggleFavorite={onToggleFavorite} />
-              </div>
+          <Reorder.Group
+            axis="y"
+            values={favorites}
+            onReorder={(next) => onReorderFavorites?.(next)}
+            className="divide-y divide-slate-100"
+          >
+            {favorites.map((p, idx) => (
+              <Reorder.Item
+                key={p}
+                value={p}
+                whileDrag={{ scale: 1.015, boxShadow: '0 10px 24px rgba(15, 23, 42, 0.14)', zIndex: 10 }}
+                className="flex items-center justify-between gap-2 py-2 text-xs bg-white rounded-lg px-1"
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <GripVertical className="h-3.5 w-3.5 text-slate-400 cursor-grab active:cursor-grabbing shrink-0" aria-hidden="true" />
+                  <span className="font-mono text-slate-700 truncate pe-2" dir="ltr">{p}</span>
+                </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {onReorderFavorites && favorites.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        aria-label={`Move up ${p}`}
+                        onClick={() => {
+                          const next = [...favorites];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          onReorderFavorites(next);
+                        }}
+                        className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === favorites.length - 1}
+                        aria-label={`Move down ${p}`}
+                        onClick={() => {
+                          const next = [...favorites];
+                          [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                          onReorderFavorites(next);
+                        }}
+                        className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                  <PathActions path={p} favorites={favorites} onToggleFavorite={onToggleFavorite} />
+                </div>
+              </Reorder.Item>
             ))}
-          </div>
+          </Reorder.Group>
         </section>
       )}
 

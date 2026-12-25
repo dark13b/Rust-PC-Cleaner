@@ -7,6 +7,7 @@ import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import { ToastVariant, fmtTime } from '../types';
 import { Badge } from './UiPrimitives';
+import { CheckmarkDraw, useErrorShake } from './UxPrimitives';
 
 function fmtBytes(bytes?: number | null): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
@@ -274,7 +275,7 @@ export function SqliteVacuumPanel({
       )}
       {resultMsg && (
         <div role="status" className="mb-2 flex items-center gap-2 rounded-lg bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <CheckmarkDraw size={16} className="text-blue-700" />
           <span>{resultMsg}</span>
         </div>
       )}
@@ -669,6 +670,7 @@ export function PrivacyBlueprintsPanel({
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const bpShake = useErrorShake();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -701,6 +703,7 @@ export function PrivacyBlueprintsPanel({
       await load();
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));
+      bpShake.triggerShake();
     } finally {
       setBusyId(null);
     }
@@ -723,7 +726,7 @@ export function PrivacyBlueprintsPanel({
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className={`mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800 ${bpShake.shakeClass}`}>
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>

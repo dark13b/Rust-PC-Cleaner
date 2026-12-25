@@ -3,6 +3,7 @@ import { Archive, ChevronDown, ChevronRight, HardDrive } from 'lucide-react';
 import { CommonProps, fmtGB } from '../types';
 import { useI18n } from '../i18n';
 import { Badge } from '../components/UiPrimitives';
+import { RollingNumber } from '../components/UxPrimitives';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
 import { CleanersPanel, FolderCompressionPanel } from './CleanersAndOrganizer';
 
@@ -71,14 +72,14 @@ export function QuickCleanPage({
         onToast={onToast}
       />
 
-      {/* Flat Segmented Capacity Summary & Clickable Drive Rows */}
+      {/* Flat Segmented Capacity Summary & Clickable Drive Rows (#22 Capped Stagger) */}
       {drives.length > 0 && (
-        <section className="rounded-xl border border-[#E6E4DF] bg-white overflow-hidden">
+        <section className="atlas-stagger-item rounded-xl border border-[#E6E4DF] bg-white overflow-hidden" style={{ '--stagger-i': 1 } as React.CSSProperties}>
           <div className="px-5 py-3.5 border-b border-[#E6E4DF] flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900">{t('command.drivesTitle')}</h2>
             {totalCapacityGb > 0 && (
               <span className="font-mono text-xs text-slate-600 tabular-nums" dir="ltr">
-                {fmtGB(totalFreeGb)} free of {fmtGB(totalCapacityGb)}
+                <RollingNumber value={fmtGB(totalFreeGb)} numericValue={totalFreeGb} /> free of {fmtGB(totalCapacityGb)}
               </span>
             )}
           </div>
@@ -100,7 +101,7 @@ export function QuickCleanPage({
           )}
 
           <div className="divide-y divide-[#E6E4DF]">
-            {drives.map((d: any) => {
+            {drives.map((d: any, idx: number) => {
               const pct = Math.max(0, Math.min(100, Number(d.used_percent || 0)));
               const isLowSpace = pct > 80;
               const barColor = isLowSpace ? '#D97706' : '#1D4ED8';
@@ -108,12 +109,15 @@ export function QuickCleanPage({
                 <button
                   key={d.drive}
                   type="button"
+                  style={idx < 5 ? ({ '--stagger-i': idx + 2 } as React.CSSProperties) : undefined}
                   onClick={() =>
                     onFocusStoragePath && d.drive
                       ? onFocusStoragePath(String(d.drive))
                       : onNavigate('storage', d.drive)
                   }
-                  className="group w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 px-5 py-3 text-start hover:bg-slate-50/70 transition cursor-pointer"
+                  className={`group w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 px-5 py-3 text-start hover:bg-slate-50/70 transition-colors cursor-pointer ${
+                    idx < 5 ? 'atlas-stagger-item' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-[110px] shrink-0">
                     <HardDrive className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />

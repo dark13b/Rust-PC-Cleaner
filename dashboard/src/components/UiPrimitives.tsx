@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, FolderOpen, Star, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
 import { ChartPaletteId, RiskTier, copyToClipboard, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
+import { IconSwap, Tooltip, usePulseOnChange } from './UxPrimitives';
+import { useSlidingPill } from './SlidingPillGroup';
 
 export const CHART_PALETTES: Record<ChartPaletteId, readonly string[]> = {
   default: ['#2563EB', '#0D9488', '#F43F5E', '#D97706', '#0284C7', '#475569', '#FB7185', '#64748B'],
@@ -33,15 +35,16 @@ export function InfoTooltip({
 }) {
   if (!text) return null;
   return (
-    <span
-      tabIndex={0}
-      role="img"
-      title={text}
-      aria-label={label ?? text}
-      className={`inline-flex items-center justify-center rounded-full p-0.5 text-slate-400 hover:text-slate-700 focus-visible:text-blue-700 cursor-help shrink-0 ${className}`}
-    >
-      <Info className="h-3.5 w-3.5" aria-hidden="true" />
-    </span>
+    <Tooltip content={text}>
+      <span
+        tabIndex={0}
+        role="img"
+        aria-label={label ?? text}
+        className={`inline-flex items-center justify-center rounded-full p-0.5 text-slate-400 hover:text-slate-700 focus-visible:text-blue-700 cursor-help shrink-0 ${className}`}
+      >
+        <Info className="h-3.5 w-3.5" aria-hidden="true" />
+      </span>
+    </Tooltip>
   );
 }
 
@@ -73,7 +76,7 @@ export function SplitPane({
       {hasSelection && (
         <aside
           aria-label="Details"
-          className="min-w-0 border-t border-[#E6E4DF] pt-5 lg:sticky lg:top-20 lg:border-t-0 lg:border-s lg:pt-0 lg:ps-6"
+          className="atlas-scroll-pane min-w-0 border-t border-[#E6E4DF] pt-5 lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto lg:border-t-0 lg:border-s lg:pt-0 lg:ps-6"
         >
           {inspector}
         </aside>
@@ -162,18 +165,28 @@ export function ChartTableToggle({
   onChange: (next: 'chart' | 'table') => void;
 }) {
   const { t } = useI18n();
+  const groupRef = useRef<HTMLDivElement>(null);
+  const pillRef = useRef<HTMLSpanElement>(null);
+  useSlidingPill(groupRef, pillRef, '[aria-pressed="true"]', mode);
+
   return (
     <div
+      ref={groupRef}
       role="group"
       aria-label={t('a11y.chartFallbackToggle')}
-      className="chart-switch inline-flex max-w-full items-stretch rounded-lg bg-slate-100 p-0.5 text-xs"
+      className="chart-switch atlas-toggle-track relative inline-flex max-w-full items-stretch bg-slate-100 text-xs"
     >
+      <span
+        ref={pillRef}
+        aria-hidden="true"
+        className="atlas-sliding-pill atlas-toggle-pill bg-white shadow-2xs"
+      />
       <button
         type="button"
         onClick={() => onChange('chart')}
         aria-pressed={mode === 'chart'}
-        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
-          mode === 'chart' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+        className={`relative z-10 atlas-toggle-pill inline-flex items-center gap-1 px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+          mode === 'chart' ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
         }`}
       >
         <BarChart2 className="h-3 w-3" aria-hidden="true" />
@@ -183,8 +196,8 @@ export function ChartTableToggle({
         type="button"
         onClick={() => onChange('table')}
         aria-pressed={mode === 'table'}
-        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
-          mode === 'table' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+        className={`relative z-10 atlas-toggle-pill inline-flex items-center gap-1 px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+          mode === 'table' ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
         }`}
       >
         <Table2 className="h-3 w-3" aria-hidden="true" />
@@ -249,51 +262,59 @@ export function PathActions({
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isFav = favorites.includes(path);
+  const favPulse = usePulseOnChange(isFav);
 
   return (
     <div className="path-actions inline-flex flex-wrap items-center gap-1">
-      <button
-        type="button"
-        onClick={async (e) => {
-          e.stopPropagation();
-          const ok = await copyToClipboard(path);
-          setError(ok ? null : t('app.copyFailed'));
-          setCopied(ok);
-          setTimeout(() => setCopied(false), 1500);
-        }}
-        title={copied ? t('common.copied') : t('common.copyPath')}
-        aria-label={copied ? t('common.copied') : t('common.copyPath')}
-        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
-      >
-        {copied ? <Check className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
-      </button>
-      <button
-        type="button"
-        onClick={async (e) => {
-          e.stopPropagation();
-          setError(await openLocalFolder(path) ? null : t('app.openFailed'));
-        }}
-        title={t('common.openFolder')}
-        aria-label={t('common.openFolder')}
-        className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer"
-      >
-        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleFavorite(path);
-        }}
-        title={t('common.pinFavorite')}
-        aria-label={t('common.pinFavorite')}
-        aria-pressed={isFav}
-        className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
-          isFav ? 'text-amber-600 bg-amber-50' : 'text-slate-500 hover:bg-amber-50 hover:text-amber-600'
-        }`}
-      >
-        <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-400' : ''}`} aria-hidden="true" />
-      </button>
+      <Tooltip content={copied ? t('common.copied') : t('common.copyPath')}>
+        <button
+          type="button"
+          onClick={async (e) => {
+            e.stopPropagation();
+            const ok = await copyToClipboard(path);
+            setError(ok ? null : t('app.copyFailed'));
+            setCopied(ok);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+          aria-label={copied ? t('common.copied') : t('common.copyPath')}
+          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
+        >
+          <IconSwap activeKey={copied}>
+            {copied ? <Check className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+          </IconSwap>
+        </button>
+      </Tooltip>
+      <Tooltip content={t('common.openFolder')}>
+        <button
+          type="button"
+          onClick={async (e) => {
+            e.stopPropagation();
+            setError(await openLocalFolder(path) ? null : t('app.openFailed'));
+          }}
+          aria-label={t('common.openFolder')}
+          className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer"
+        >
+          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </Tooltip>
+      <Tooltip content={t('common.pinFavorite')}>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(path);
+          }}
+          aria-label={t('common.pinFavorite')}
+          aria-pressed={isFav}
+          className={`rounded-lg p-1.5 transition-colors cursor-pointer ${favPulse} ${
+            isFav ? 'text-amber-600 bg-amber-50' : 'text-slate-500 hover:bg-amber-50 hover:text-amber-600'
+          }`}
+        >
+          <IconSwap activeKey={isFav}>
+            <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-400' : ''}`} aria-hidden="true" />
+          </IconSwap>
+        </button>
+      </Tooltip>
       {error && <span role="alert" className="w-full max-w-48 text-start text-xs text-rose-700">{error}</span>}
     </div>
   );

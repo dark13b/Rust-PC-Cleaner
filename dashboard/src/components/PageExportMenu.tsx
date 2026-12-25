@@ -1,6 +1,7 @@
 import { Transition } from './Transition';
 import React, { useState } from 'react';
 import { usePopup } from './usePopup';
+import { useSafeTriangle } from '../hooks/useSafeTriangle';
 import { Loader2, ChevronDown, Download, FileSpreadsheet, FileText, Printer } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
@@ -24,6 +25,7 @@ export function PageExportMenu({
 }: PageExportMenuProps) {
   const { lang, t, dir } = useI18n();
   const { open, close, id, wrapper, button } = usePopup();
+  const safeTri = useSafeTriangle({ open, onClose: close, rtl: dir === 'rtl' });
   const [busy, setBusy] = useState(false);
 
   const handleExport = async (format: ReportFormat) => {
@@ -66,6 +68,8 @@ export function PageExportMenu({
         disabled={!bundle} aria-disabled={busy || !bundle} aria-busy={busy}
         aria-haspopup="menu"
         {...button}
+        onPointerEnter={safeTri.recordAnchor}
+        onPointerLeave={safeTri.handleLeaveToPanel}
         aria-label={t(busy ? 'app.saving' : 'export.buttonLabel')}
         className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50 cursor-pointer min-h-[38px]"
       >
@@ -76,10 +80,15 @@ export function PageExportMenu({
 
       <Transition show={open} duration="--dropdown-close-dur">
         {state => (
-        <div data-origin={dir === 'rtl' ? 'top-left' : 'top-right'}
+        <div
+          ref={(node) => {
+            safeTri.panelRef.current = node;
+          }}
+          onPointerEnter={safeTri.handlePanelEnter}
+          data-origin={dir === 'rtl' ? 'top-left' : 'top-right'}
           id={id} role="menu"
           aria-label={t('export.menuLabel')}
-          className={'t-dropdown absolute end-0 mt-1.5 w-56 rounded-2xl border border-[#E5E2DC] bg-white shadow-xl p-1.5 z-50 ' + state}
+          className={'t-dropdown atlas-menu-surface atlas-scroll-pane absolute end-0 mt-1.5 w-56 border border-[#E5E2DC] bg-white shadow-xl z-50 ' + state}
         >
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 border-b border-slate-100 mb-1 truncate">
             {t('export.sectionHeader', { title })}
@@ -88,7 +97,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('pdf')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <Printer className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">
@@ -100,7 +109,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('csv')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <FileSpreadsheet className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">
@@ -112,7 +121,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('md')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <FileText className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">
