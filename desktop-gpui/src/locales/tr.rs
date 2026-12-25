@@ -600,6 +600,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "Aramayı temizle"),
     ("modal.quarantinePurgeTitle", "Kalıcı Karantina Temizliğini Onayla"),
     ("modal.quarantinePurgeBody", "Karantina Kasası'ndan süresi dolmuş {count} öğe ({size}) kalıcı olarak silinsin mi? Bu işlem geri alınamaz."),
+    ("modal.quarantinePurgeHoldHint", "Kalıcı olarak temizlemek için düğmeyi 2 sn basılı tutun (iptal etmek için erken bırakın)."),
     ("modal.quarantinePurgeConfirm", "{count} Öğeyi Kalıcı Olarak Sil"),
     ("modal.quarantinePurging", "Süresi dolmuş öğeler siliniyor..."),
     ("modal.uninstallTitle", "Kaldırıcıyı Onayla — {name}"),

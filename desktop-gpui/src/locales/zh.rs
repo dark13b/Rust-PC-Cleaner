@@ -768,6 +768,10 @@ pub const STRINGS: &[(&str, &str)] = &[
         "modal.quarantinePurgeBody",
         "确定要从隔离区永久删除 {count} 个过期项目（{size}）吗？此操作无法撤销。",
     ),
+    (
+        "modal.quarantinePurgeHoldHint",
+        "按住按钮 2 秒以永久清除（提前松开可取消）。",
+    ),
     ("modal.quarantinePurgeConfirm", "永久清除 {count} 项"),
     ("modal.quarantinePurging", "正在清除过期项目..."),
     ("modal.uninstallTitle", "确认卸载程序 — {name}"),

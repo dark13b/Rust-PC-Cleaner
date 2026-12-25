@@ -588,6 +588,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "Clear query"),
     ("modal.quarantinePurgeTitle", "Confirm Permanent Quarantine Purge"),
     ("modal.quarantinePurgeBody", "Permanently delete {count} expired item(s) ({size}) from the Quarantine Vault? This action cannot be undone."),
+    ("modal.quarantinePurgeHoldHint", "Hold button for 2s to permanently purge (release early to cancel)."),
     ("modal.quarantinePurgeConfirm", "Permanently Purge {count} Item(s)"),
     ("modal.quarantinePurging", "Purging expired items..."),
     ("modal.uninstallTitle", "Confirm Uninstaller — {name}"),

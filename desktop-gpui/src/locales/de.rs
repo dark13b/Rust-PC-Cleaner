@@ -600,6 +600,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "Suchanfrage leeren"),
     ("modal.quarantinePurgeTitle", "Endgültige Quarantäne-Löschung bestätigen"),
     ("modal.quarantinePurgeBody", "{count} abgelaufene Einträge ({size}) endgültig aus dem Quarantäne-Tresor löschen? Diese Aktion kann nicht rückgängig gemacht werden."),
+    ("modal.quarantinePurgeHoldHint", "Schaltfläche 2 Sekunden gedrückt halten zum endgültigen Löschen (früher loslassen zum Abbrechen)."),
     ("modal.quarantinePurgeConfirm", "{count} Einträge endgültig löschen"),
     ("modal.quarantinePurging", "Abgelaufene Einträge werden gelöscht..."),
     ("modal.uninstallTitle", "Deinstallation bestätigen — {name}"),

@@ -524,6 +524,7 @@ pub fn render_topbar(
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
                             clear_chrome_focus();
                             this.toggle_dark_mode(cx);
                         })),
@@ -541,6 +542,7 @@ pub fn render_topbar(
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
                             clear_chrome_focus();
                             this.toggle_high_contrast(cx);
                         })),
@@ -562,6 +564,7 @@ pub fn render_topbar(
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
                             clear_chrome_focus();
                             this.lang_menu_open = !this.lang_menu_open;
                             cx.notify();

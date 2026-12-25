@@ -1778,7 +1778,7 @@ pub fn render_quarantine_purge_confirm_modal(
                         .text_size(p.text_xs_px())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_muted)
-                        .child("Hold button for 2s to permanently purge (release early to cancel)."),
+                        .child(t(lang, "modal.quarantinePurgeHoldHint")),
                 ),
         )
         .child(

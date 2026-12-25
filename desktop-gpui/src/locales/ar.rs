@@ -591,6 +591,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "مسح البحث"),
     ("modal.quarantinePurgeTitle", "تأكيد الحذف النهائي من الحجر"),
     ("modal.quarantinePurgeBody", "هل تريد حذف {count} عنصر منتهي الصلاحية ({size}) نهائياً من خزنة الحجر؟ لا يمكن التراجع عن هذا الإجراء."),
+    ("modal.quarantinePurgeHoldHint", "اضغط مطولاً على الزر لمدة ثانيتين للحذف النهائي (حرر مبكراً للإلغاء)."),
     ("modal.quarantinePurgeConfirm", "حذف {count} عنصر نهائياً"),
     ("modal.quarantinePurging", "جارٍ حذف العناصر المنتهية..."),
     ("modal.uninstallTitle", "تأكيد إلغاء التثبيت — {name}"),

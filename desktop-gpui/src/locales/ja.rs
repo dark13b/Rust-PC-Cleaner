@@ -600,6 +600,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "検索をクリア"),
     ("modal.quarantinePurgeTitle", "隔離項目の完全削除を確認"),
     ("modal.quarantinePurgeBody", "期限切れの隔離項目 {count} 件 ({size}) を完全に削除しますか？この操作は元に戻せません。"),
+    ("modal.quarantinePurgeHoldHint", "ボタンを 2 秒間長押しして完全削除します（途中で離すとキャンセル）。"),
     ("modal.quarantinePurgeConfirm", "{count} 件を完全に削除"),
     ("modal.quarantinePurging", "期限切れ項目を削除中..."),
     ("modal.uninstallTitle", "アンインストーラー確認 — {name}"),

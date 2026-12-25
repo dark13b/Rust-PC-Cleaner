@@ -904,30 +904,34 @@ impl AtlasDesktopApp {
         msg: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.push_toast_inner(variant, msg, false, cx);
+        self.push_toast_inner(variant, msg, None, cx);
     }
 
     pub fn push_toast_with_action(
         &mut self,
         variant: ToastVariant,
         msg: impl Into<SharedString>,
+        action: views::primitives::ToastAction,
         cx: &mut Context<Self>,
     ) {
-        self.push_toast_inner(variant, msg, true, cx);
+        self.push_toast_inner(variant, msg, Some(action), cx);
     }
 
     fn push_toast_inner(
         &mut self,
         variant: ToastVariant,
         msg: impl Into<SharedString>,
-        has_action: bool,
+        action: Option<views::primitives::ToastAction>,
         cx: &mut Context<Self>,
     ) {
         let message: SharedString = msg.into();
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast_queue
-            .push(ToastNotification::new(seq, variant, message.clone()).with_action_flag(has_action));
+        let mut toast = ToastNotification::new(seq, variant, message.clone());
+        if let Some(act) = action {
+            toast = toast.with_action(act);
+        }
+        self.toast_queue.push(toast);
         self.notice = Some(StatusNotice {
             is_error: matches!(variant, ToastVariant::Error),
             message,
@@ -3118,7 +3122,16 @@ impl AtlasDesktopApp {
                                 } else {
                                     ToastVariant::Success
                                 };
-                                app.push_toast(variant, exec.summary_message.clone(), cx);
+                                if exec.succeeded_count > 0 {
+                                    app.push_toast_with_action(
+                                        variant,
+                                        exec.summary_message.clone(),
+                                        views::primitives::ToastAction::OpenHistory,
+                                        cx,
+                                    );
+                                } else {
+                                    app.push_toast(variant, exec.summary_message.clone(), cx);
+                                }
                                 app.recycle_logs_expanded = exec.failed_count > 0;
                                 app.last_recycle_outcome = Some(exec);
                                 app.recycle_modal_open = true;
@@ -4529,7 +4542,7 @@ impl AtlasDesktopApp {
         if !self.quarantine_purge_gate.confirm_open || self.quarantine_purge_gate.executing {
             return;
         }
-        let gen = self.hold_purge.start(views::primitives::now_epoch_ms());
+        let gen = self.hold_purge.start(views::primitives::now_monotonic_ms());
         cx.notify();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -4543,7 +4556,7 @@ impl AtlasDesktopApp {
                 }
                 match app
                     .hold_purge
-                    .tick(gen, views::primitives::now_epoch_ms())
+                    .tick(gen, views::primitives::now_monotonic_ms())
                 {
                     Some(true) => {
                         app.confirm_quarantine_purge_expired(cx);
@@ -4869,6 +4882,7 @@ impl Render for AtlasDesktopApp {
                 this.activate_chrome_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissModal, _, cx| {
+                core_p5().tooltip_warmup.dismiss_all();
                 if this.command_palette_open {
                     this.close_command_palette(cx);
                 } else if this.recycle_modal_open
@@ -4948,7 +4962,11 @@ impl Render for AtlasDesktopApp {
                 |el, pop| el.child(pop),
             )
             .when_some(
-                views::render_active_tooltip_overlay(palette),
+                if !self.lang_menu_open && !self.any_modal_open() {
+                    views::render_active_tooltip_overlay(palette)
+                } else {
+                    None
+                },
                 |el, tt| el.child(tt),
             )
             .when(!self.toast_queue.is_empty(), |el| {

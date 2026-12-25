@@ -15,7 +15,7 @@ use atlas_scanner::cleaners::winapp2_import::Winapp2ImportReport;
 use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, MouseButton, Rgba, SharedString};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Shared in-process state store for Phase 5 core views (`overview`, `storage`, `duplicates`, `cleaners`).
 /// Lives in `primitives.rs` so core view polish compiles standalone without touching `app.rs`.
@@ -193,12 +193,10 @@ impl HoldConfirmState {
     }
 }
 
-/// Returns current UNIX epoch time in milliseconds (monotonic-safe fallback 0).
-pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// Returns monotonic elapsed milliseconds from a process-wide origin (immune to NTP clock jumps).
+pub fn now_monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 static CORE_PHASE5_STORE: OnceLock<Mutex<CorePhase5Store>> = OnceLock::new();
@@ -313,12 +311,19 @@ pub enum ToastVariant {
 
 pub const TOAST_MAX_VISIBLE: usize = 3;
 
+/// Action carried by a protected toast notification inside `ToastQueue` (#16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    OpenHistory,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToastNotification {
     pub id: u64,
     pub variant: ToastVariant,
     pub message: SharedString,
     pub has_action: bool,
+    pub action: Option<ToastAction>,
 }
 
 impl ToastNotification {
@@ -328,6 +333,7 @@ impl ToastNotification {
             variant,
             message: message.into(),
             has_action: false,
+            action: None,
         }
     }
 
@@ -336,9 +342,15 @@ impl ToastNotification {
         self
     }
 
+    pub fn with_action(mut self, action: ToastAction) -> Self {
+        self.has_action = true;
+        self.action = Some(action);
+        self
+    }
+
     /// Sticky Error and Undo/Action toasts are protected from eviction by routine notifications.
     pub fn is_protected(&self) -> bool {
-        matches!(self.variant, ToastVariant::Error) || self.has_action
+        matches!(self.variant, ToastVariant::Error) || self.has_action || self.action.is_some()
     }
 }
 
@@ -1572,6 +1584,7 @@ pub fn hold_danger_button(
     let radius = concentric_radius(16.0, 4.0);
     let on_cancel = std::rc::Rc::new(on_cancel);
     let on_cancel_out = std::rc::Rc::clone(&on_cancel);
+    let on_cancel_hover = std::rc::Rc::clone(&on_cancel);
     div()
         .id(id.into())
         .relative()
@@ -1604,6 +1617,12 @@ pub fn hold_danger_button(
                 on_cancel_out(this, cx);
             }),
         )
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            // Safety guard (#2): dragging cursor off button before 2s immediately cancels hold.
+            if !*hovered {
+                on_cancel_hover(this, cx);
+            }
+        }))
         .when(!p.high_contrast, |el| {
             // Soft wash keeps fg text strictly readable across 0%..=100% hold progress.
             el.child(
@@ -1652,7 +1671,7 @@ pub fn tooltip_pill(label: impl Into<SharedString>, p: ThemePalette) -> Div {
         } else {
             rgb(0x0f172a)
         })
-        .text_size(p.font_px(11.0))
+        .text_size(p.text_xs_px())
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(0xffffff))
         .border_color(if p.high_contrast {
@@ -1687,7 +1706,7 @@ pub fn render_hover_tooltip_anchor<E: IntoElement>(
         .flex()
         .items_center()
         .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-            let now = now_epoch_ms();
+            let now = now_monotonic_ms();
             if *hovered {
                 let lbl = label_str.clone();
                 let (delay, gen) = core_p5().tooltip_warmup.on_hover_enter(enter_id, &lbl, now);
@@ -1872,14 +1891,33 @@ pub fn render_toast_stack(
         .when(is_rtl, |el| el.items_start())
         .when(!is_rtl, |el| el.items_end());
     for toast in queue.items().iter().rev() {
-        stack = stack.child(render_toast_card(
-            toast,
-            None,
-            None::<fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>)>,
-            lang,
-            p,
-            cx,
-        ));
+        let tid = toast.id;
+        let card = match toast.action {
+            Some(ToastAction::OpenHistory) => render_toast_card(
+                toast,
+                Some(t(lang, "quickClean.viewHistory")),
+                Some(
+                    move |this: &mut AtlasDesktopApp,
+                          _: &mut gpui::Window,
+                          cx: &mut Context<AtlasDesktopApp>| {
+                        this.dismiss_toast(tid, cx);
+                        this.set_tab(crate::nav::NavTab::History, cx);
+                    },
+                ),
+                lang,
+                p,
+                cx,
+            ),
+            None => render_toast_card(
+                toast,
+                None,
+                None::<fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>)>,
+                lang,
+                p,
+                cx,
+            ),
+        };
+        stack = stack.child(card);
     }
     let anchor = div().absolute().top(px(70.0)).child(stack);
     if is_rtl {

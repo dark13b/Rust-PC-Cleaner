@@ -600,6 +600,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "Limpiar búsqueda"),
     ("modal.quarantinePurgeTitle", "Confirmar purga permanente de cuarentena"),
     ("modal.quarantinePurgeBody", "¿Eliminar permanentemente {count} elemento(s) expirado(s) ({size}) de la Bóveda de cuarentena? Esta acción no se puede deshacer."),
+    ("modal.quarantinePurgeHoldHint", "Mantén pulsado el botón 2 s para purgar permanentemente (suelta antes para cancelar)."),
     ("modal.quarantinePurgeConfirm", "Purgar {count} elemento(s) permanentemente"),
     ("modal.quarantinePurging", "Purgando elementos expirados..."),
     ("modal.uninstallTitle", "Confirmar desinstalador — {name}"),
