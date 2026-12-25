@@ -8,6 +8,7 @@ import { useI18n } from '../i18n';
 import { SnapshotDiffResponse, copyToClipboard, fmtGB, fmtTime, openLocalFolder } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
 import { useModalFocusTrap } from './InteractiveModals';
+import { IconSwap } from './UxPrimitives';
 
 function fmtBytes(bytes?: number | null): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
@@ -33,7 +34,9 @@ function CopyCmdButton({ cmd }: { cmd: string }) {
       }}
       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
     >
-      {copied ? <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+      <IconSwap activeKey={copied}>
+        {copied ? <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+      </IconSwap>
       {copied ? t('common.copied') : t('p3.copyCmd')}
     </button>
   );

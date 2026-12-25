@@ -6,6 +6,7 @@ import { useI18n } from '../i18n';
 import {
   Badge, BentoCard, ChartTableToggle, LimitationsBox, getChartPalette, severityTone,
 } from '../components/UiPrimitives';
+import { RollingNumber } from '../components/UxPrimitives';
 import { WhatGrewPanel } from '../components/WhatGrewPanel';
 import { OllamaAuditorPanel, SpaceStoryCard } from '../components/Phase5CorePanels';
 
@@ -155,8 +156,8 @@ export function CommandCenterPage({
 
   return (
     <div className="space-y-8">
-      {/* Dominant Above-the-Fold Anchor directly on canvas (Figcraft Option A) */}
-      <section className="space-y-4">
+      {/* Dominant Above-the-Fold Anchor directly on canvas (Figcraft Option A) + #22 Capped Stagger */}
+      <section className="atlas-stagger-item space-y-4" style={{ '--stagger-i': 0 } as React.CSSProperties}>
         {isFirstRun ? (
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div className="space-y-1 max-w-2xl">
@@ -183,7 +184,13 @@ export function CommandCenterPage({
         ) : (
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <h2 className="text-3xl font-semibold tracking-tight text-slate-900 tabular-nums" dir="ltr">
-              {reclaimableGb > 0 ? `${fmtGB(reclaimableGb)} ready to clean` : 'No urgent cleanup found'}
+              {reclaimableGb > 0 ? (
+                <>
+                  <RollingNumber value={fmtGB(reclaimableGb)} numericValue={reclaimableGb} /> ready to clean
+                </>
+              ) : (
+                'No urgent cleanup found'
+              )}
             </h2>
             <button
               type="button"
@@ -219,7 +226,7 @@ export function CommandCenterPage({
         {/* Flat Hairline Clickable Drive Rows */}
         {drives.length > 0 && (
           <div className="rounded-lg border border-[#E6E4DF] bg-white overflow-hidden divide-y divide-[#E6E4DF]">
-            {drives.map((d: any) => {
+            {drives.map((d: any, idx: number) => {
               const rawPct = d.used_percent ?? d.percent_used ?? (d.total_gb ? (Number(d.used_gb || 0) / Number(d.total_gb)) * 100 : 0);
               const pct = Math.max(0, Math.min(100, Number(rawPct || 0)));
               const isLowSpace = pct >= 80;
@@ -227,8 +234,11 @@ export function CommandCenterPage({
                 <button
                   key={d.drive}
                   type="button"
+                  style={idx < 5 ? ({ '--stagger-i': idx + 1 } as React.CSSProperties) : undefined}
                   onClick={() => onNavigate('storage', d.drive)}
-                  className="group w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 px-5 py-3.5 text-start hover:bg-slate-50/70 transition cursor-pointer"
+                  className={`group w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 px-5 py-3.5 text-start hover:bg-slate-50/70 transition-colors cursor-pointer ${
+                    idx < 5 ? 'atlas-stagger-item' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-4 min-w-0">
                     <span className="font-mono text-sm font-medium text-slate-900 shrink-0" dir="ltr">
@@ -258,7 +268,7 @@ export function CommandCenterPage({
 
       {/* Flat Single-Line Clickable Needs Review List (Figcraft Option A) */}
       {reviewRows.length > 0 && (
-        <section className="space-y-3">
+        <section className="atlas-stagger-item space-y-3" style={{ '--stagger-i': 2 } as React.CSSProperties}>
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-sm font-semibold text-slate-900">Needs review</h2>
           </div>

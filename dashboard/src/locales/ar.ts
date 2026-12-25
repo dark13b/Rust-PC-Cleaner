@@ -1624,4 +1624,7 @@ export const ar: TranslationDict = {
   'ws9.uninstallConfirmTitle': 'تأكيد تشغيل برنامج إلغاء التثبيت الأصلي لـ "{name}"',
   'ws9.uninstallConfirmBody': 'سيشغّل ATLAS برنامج إلغاء التثبيت في Windows بشكل مرئي (بعد إزالة خيارات التشغيل الصامت). راجع مصدر السجل أدناه قبل المتابعة.',
   'ws9.uninstallConfirmBtn': 'تأكيد وتشغيل إلغاء التثبيت',
+  'ux.holdToConfirmHint': 'اضغط مطولاً لمدة ثانيتين للتأكيد (أفلت مبكراً للإلغاء).',
+  'settings.moveFavUp': 'نقل {path} للأعلى',
+  'settings.moveFavDown': 'نقل {path} للأسفل',
 };

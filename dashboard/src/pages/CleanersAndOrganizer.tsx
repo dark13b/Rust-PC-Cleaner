@@ -12,6 +12,7 @@ import {
   isExecutableCleanerItem, isGuidedCliCleanerItem, openLocalFolder, parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard, RiskBadge } from '../components/UiPrimitives';
+import { CheckmarkDraw, IconSwap, useErrorShake, usePulseOnChange, useRollDirection } from '../components/UxPrimitives';
 import { WhyProtectedModal, type WhyProtectedTarget } from '../components/InteractiveModals';
 import {
   EMPTY_PRECISION_FILTER, PrecisionFilterBar, PrecisionFilterItem, PrecisionFilterState,
@@ -350,8 +351,10 @@ export function CleanersPanel({
   const matches = useMemo(() => new Set(filtered.matched.map(item => item.id)), [filtered]);
   const selected = useMemo(() => executableItems.filter(item =>
     matches.has(item.id) && selectedIds.has(item.id)), [executableItems, matches, selectedIds]);
+  const ctaPulse = usePulseOnChange(selected.length);
   const hiddenSelectedItems = executableItems.filter(it => selectedIds.has(it.id) && !matches.has(it.id));
   const selectedBytes = selected.reduce((sum, item) => sum + item.size_bytes, 0);
+  const headingRoll = useRollDirection(selectedBytes);
   const matchedBytes = filtered.matched.reduce((n, item) => n + item.sizeBytes, 0);
   const hasFilters = Object.keys(precisionFilter).some(key =>
     precisionFilter[key as keyof PrecisionFilterState] !== EMPTY_PRECISION_FILTER[key as keyof PrecisionFilterState]);
@@ -586,7 +589,9 @@ export function CleanersPanel({
                   onClick={() => handleCopyCommand(it.id, it.command_preview!)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
                 >
-                  {isCopied ? <Check className="h-3 w-3 text-blue-700" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+                  <IconSwap activeKey={isCopied}>
+                    {isCopied ? <Check className="h-3 w-3 text-blue-700" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+                  </IconSwap>
                   {isCopied ? t('cleaners.commandCopied') : t('cleaners.copyCommand')}
                 </button>
               </div>
@@ -686,8 +691,17 @@ export function CleanersPanel({
       <section className="pb-4 border-b border-[#E6E4DF]" aria-label={t('quickClean.heroBadge')}>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0 flex-1 basis-60">
-            <h2 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900" aria-live="polite">
-              {heading}
+            <h2
+              data-roll-dir={headingRoll.dir ?? undefined}
+              className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 tabular-nums"
+              aria-live="polite"
+            >
+              <span
+                key={headingRoll.rev}
+                className={headingRoll.dir ? `atlas-rolling-value roll-${headingRoll.dir}` : undefined}
+              >
+                {heading}
+              </span>
             </h2>
             {simpleMode && <p className="mt-1 text-xs text-slate-600">{prompt}</p>}
             {!waiting && !needsStorage && precisionItems.length > 0 && (
@@ -729,7 +743,7 @@ export function CleanersPanel({
             {needsStorage ? (
               <button
                 type="button"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                className={`inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer ${ctaPulse}`}
                 disabled={scanning}
                 onClick={onScan}
               >
@@ -744,7 +758,7 @@ export function CleanersPanel({
                 disabled={!canPreview}
                 title={previewDisabledReason}
                 onClick={plan ? () => reviewRef.current?.focus() : buildPlan}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                className={`inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer ${ctaPulse}`}
               >
                 {planning ? <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" /> : <ShieldCheck className="size-3.5 shrink-0" aria-hidden="true" />}
                 {planning ? t('quickClean.planning') : t(simpleMode ? 'quickClean.ctaCleanNow' : 'cleaners.previewPlanBtn', { count: selected.length })}
@@ -771,7 +785,7 @@ export function CleanersPanel({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="flex items-start gap-2">
               {execBannerTone === 'success' ? (
-                <CheckCircle2 className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <CheckmarkDraw size={16} className="text-blue-700 mt-0.5" />
               ) : (
                 <AlertTriangle className={`h-4 w-4 shrink-0 mt-0.5 ${execBannerTone === 'error' ? 'text-rose-600' : 'text-amber-600'}`} aria-hidden="true" />
               )}
@@ -1347,6 +1361,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
   } | null>(null);
   const [execResult, setExecResult] = useState<{ savedMb: number } | null>(null);
   const [undoResult, setUndoResult] = useState(false);
+  const pathShake = useErrorShake();
   const busy = loading || executing || undoing;
 
   const resetPreview = () => {
@@ -1362,10 +1377,12 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     if (busy) return;
     if (!trimmed) {
       setPathError(t('validation.pathRequired'));
+      pathShake.triggerShake();
       return;
     }
     if (INVALID_LOCAL_PATH_RE.test(trimmed)) {
       setPathError(t('validation.pathInvalid'));
+      pathShake.triggerShake();
       return;
     }
     setPathError(null);
@@ -1489,7 +1506,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
             onKeyDown={(e) => { if (e.key === 'Enter') void runPreview(); }}
             placeholder={t('compress.pathPlaceholder')}
             className={`flex-1 rounded-lg border bg-white px-3 py-2 text-xs font-mono text-slate-800 ${
-              pathError ? 'border-rose-400' : 'border-slate-200'
+              pathError ? `border-rose-400 ${pathShake.shakeClass}` : 'border-slate-200'
             }`}
             dir="ltr"
           />
@@ -1647,7 +1664,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
         {execResult && (
           <div role="status" aria-live="polite" className="text-xs text-slate-900 space-y-0.5 pt-2 border-t border-[#E6E4DF]">
             <div className="font-medium flex items-center gap-1.5">
-              <CheckCircle2 className="h-4 w-4 text-blue-700" aria-hidden="true" />
+              <CheckmarkDraw size={16} className="text-blue-700" />
               {t('compress.execSuccessTitle')}
             </div>
             <div className="font-mono text-[11px] text-slate-600" dir="ltr">

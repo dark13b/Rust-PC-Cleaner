@@ -27,6 +27,7 @@ import {
   parseCleanupPlan,
 } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
+import { useErrorShake } from './UxPrimitives';
 import { WhyProtectedModal, type WhyProtectedTarget, useModalFocusTrap } from './InteractiveModals';
 
 function fmtBytes(bytes: number): string {
@@ -90,6 +91,7 @@ export function StartupManagerPanel({
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const toggleShake = useErrorShake();
   const [lastToggle, setLastToggle] = useState<{
     itemId: string;
     name: string;
@@ -177,6 +179,7 @@ export function StartupManagerPanel({
         )
       );
       setErrorMsg(formatActionableError(e, 'Failed to update startup entry', lang));
+      toggleShake.triggerShake();
     } finally {
       setBusyId(null);
     }
@@ -287,7 +290,7 @@ export function StartupManagerPanel({
       {errorMsg && (
         <div
           role="alert"
-          className="mb-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          className={`mb-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 ${toggleShake.shakeClass}`}
         >
           <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
           <span>{errorMsg}</span>
@@ -347,7 +350,12 @@ export function StartupManagerPanel({
                       />
                     </button>
                     <span className="text-[11px] text-slate-500">
-                      {entry.enabled ? t('ws9.startupEnabled') : t('ws9.startupDisabled')}
+                      {isBusy ? (
+                        <span className="inline-flex items-center gap-1 text-blue-700">
+                          <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          {t('app.saving')}
+                        </span>
+                      ) : entry.enabled ? t('ws9.startupEnabled') : t('ws9.startupDisabled')}
                     </span>
                   </div>
                 </div>

@@ -1615,4 +1615,7 @@ export const es: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': 'Confirmar inicio del desinstalador nativo para "{name}"',
   'ws9.uninstallConfirmBody': 'ATLAS ejecutará visiblemente el desinstalador de Windows de esta aplicación (sin opciones silenciosas). Revisa la entrada del registro abajo antes de continuar.',
   'ws9.uninstallConfirmBtn': 'Confirmar e iniciar desinstalador',
+  'ux.holdToConfirmHint': 'Mantén pulsado 2 segundos para confirmar (suelta antes para cancelar).',
+  'settings.moveFavUp': 'Subir {path}',
+  'settings.moveFavDown': 'Bajar {path}',
 };

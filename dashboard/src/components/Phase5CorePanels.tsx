@@ -7,6 +7,7 @@ import { apiFetch } from '../api';
 import { formatActionableError, useI18n } from '../i18n';
 import { PageId, ToastVariant, fmtTime } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
+import { CheckmarkDraw, HoldToConfirmButton, Tooltip, useErrorShake } from './UxPrimitives';
 
 const INVALID_LOCAL_PATH_RE = /[<>"|?*\x00-\x1f]/;
 
@@ -630,6 +631,13 @@ export function QuarantineVaultPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const stageShake = useErrorShake();
+  const rebootShake = useErrorShake();
+  const [restoredId, setRestoredId] = useState<string | null>(null);
+  const restoreTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (restoreTimerRef.current !== null) window.clearTimeout(restoreTimerRef.current);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -665,10 +673,12 @@ export function QuarantineVaultPanel({
     const trimmed = stagePath.trim();
     if (!trimmed) {
       setStagePathError(t('validation.pathRequired'));
+      stageShake.triggerShake();
       return;
     }
     if (INVALID_LOCAL_PATH_RE.test(trimmed)) {
       setStagePathError(t('validation.pathInvalid'));
+      stageShake.triggerShake();
       return;
     }
     setStagePathError(null);
@@ -710,7 +720,17 @@ export function QuarantineVaultPanel({
       const msg = t('p5.quarantineRestoredToast', { count: Number(json.restored_count || 0) });
       setNotice(msg);
       onToast?.(msg, 'success');
-      await load();
+      if (itemIds.length === 1) {
+        setRestoredId(itemIds[0]);
+        if (restoreTimerRef.current !== null) window.clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = window.setTimeout(() => {
+          restoreTimerRef.current = null;
+          setRestoredId((cur) => (cur === itemIds[0] ? null : cur));
+          void load();
+        }, 200);
+      } else {
+        await load();
+      }
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));
     } finally {
@@ -748,10 +768,12 @@ export function QuarantineVaultPanel({
     const trimmed = rebootPath.trim();
     if (!trimmed) {
       setRebootPathError(t('validation.pathRequired'));
+      rebootShake.triggerShake();
       return;
     }
     if (INVALID_LOCAL_PATH_RE.test(trimmed)) {
       setRebootPathError(t('validation.pathInvalid'));
+      rebootShake.triggerShake();
       return;
     }
     setRebootPathError(null);
@@ -785,15 +807,18 @@ export function QuarantineVaultPanel({
         action={
           <div className="flex flex-wrap items-center gap-2">
             {expiredCount > 0 && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void purgeExpired()}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                {t('p5.quarantinePurgeBtn', { count: expiredCount })}
-              </button>
+              <Tooltip content={t('ux.holdToConfirmHint')}>
+                <HoldToConfirmButton
+                  disabled={busy}
+                  onConfirm={() => void purgeExpired()}
+                  holdHint={t('ux.holdToConfirmHint')}
+                  fillClassName="bg-rose-600/20"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('p5.quarantinePurgeBtn', { count: expiredCount })}
+                </HoldToConfirmButton>
+              </Tooltip>
             )}
             <button
               type="button"
@@ -823,7 +848,7 @@ export function QuarantineVaultPanel({
               placeholder={t('p5.quarantineStagePlaceholder')}
               aria-label={t('p5.quarantineStagePlaceholder')}
               className={`flex-1 min-w-[200px] rounded-lg border bg-white px-3 py-1.5 font-mono text-[11px] ${
-                stagePathError ? 'border-rose-400' : 'border-slate-200'
+                stagePathError ? `border-rose-400 ${stageShake.shakeClass}` : 'border-slate-200'
               }`}
               dir="ltr"
             />
@@ -866,7 +891,7 @@ export function QuarantineVaultPanel({
           )}
           {notice && (
             <div role="status" className="flex items-center gap-2 rounded-lg bg-blue-50/70 px-3 py-2 text-blue-900">
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <CheckmarkDraw size={16} className="text-blue-700" />
               <span>{notice}</span>
             </div>
           )}
@@ -886,7 +911,10 @@ export function QuarantineVaultPanel({
                 </thead>
                 <tbody className="divide-y divide-[#E6E4DF]">
                   {items.map((it) => (
-                    <tr key={it.item_id}>
+                    <tr
+                      key={it.item_id}
+                      className={restoredId === it.item_id ? 'opacity-0 transition-opacity duration-200' : undefined}
+                    >
                       <td className="py-2 pe-3 max-w-md">
                         <div className="font-mono text-[11px] text-slate-800 break-all" dir="ltr">{it.original_path}</div>
                         <div className="flex items-center gap-2 text-[10px] text-slate-500" dir="ltr">
@@ -944,18 +972,21 @@ export function QuarantineVaultPanel({
               placeholder={t('p5.rebootPlaceholder')}
               aria-label={t('p5.rebootPlaceholder')}
               className={`flex-1 min-w-[200px] rounded-xl border bg-white px-3 py-1.5 font-mono text-[11px] ${
-                rebootPathError ? 'border-rose-400' : 'border-slate-200'
+                rebootPathError ? `border-rose-400 ${rebootShake.shakeClass}` : 'border-slate-200'
               }`}
               dir="ltr"
             />
-            <button
-              type="button"
-              disabled={busy || !rebootPath.trim() || Boolean(rebootPathError)}
-              onClick={() => void queueRebootDelete()}
-              className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-            >
-              {t('p5.rebootQueueBtn')}
-            </button>
+            <Tooltip content={t('ux.holdToConfirmHint')}>
+              <HoldToConfirmButton
+                disabled={busy || !rebootPath.trim() || Boolean(rebootPathError)}
+                onConfirm={() => void queueRebootDelete()}
+                holdHint={t('ux.holdToConfirmHint')}
+                fillClassName="bg-rose-500/20"
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                {t('p5.rebootQueueBtn')}
+              </HoldToConfirmButton>
+            </Tooltip>
           </div>
           {rebootPathError && (
             <p id="reboot-path-error" role="alert" className="text-xs text-rose-700">

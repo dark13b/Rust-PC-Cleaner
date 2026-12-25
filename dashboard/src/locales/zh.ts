@@ -1615,4 +1615,7 @@ export const zh: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': '确认启动“{name}”的原生卸载程序',
   'ws9.uninstallConfirmBody': 'ATLAS 将可见地运行该应用的 Windows 卸载程序（已移除静默参数）。继续前请检查下方注册表来源。',
   'ws9.uninstallConfirmBtn': '确认并启动卸载程序',
+  'ux.holdToConfirmHint': '长按 2 秒以确认（提前松开可取消）。',
+  'settings.moveFavUp': '上移 {path}',
+  'settings.moveFavDown': '下移 {path}',
 };

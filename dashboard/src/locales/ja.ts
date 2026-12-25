@@ -1615,4 +1615,7 @@ export const ja: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': '「{name}」の標準アンインストーラー起動を確認',
   'ws9.uninstallConfirmBody': 'ATLAS はこのアプリの Windows アンインストーラーを画面表示付きで起動します（サイレント引数は除去）。続行前に下のレジストリ元を確認してください。',
   'ws9.uninstallConfirmBtn': '確認してアンインストーラーを起動',
+  'ux.holdToConfirmHint': '2秒間長押しして確定します（途中で離すとキャンセル）。',
+  'settings.moveFavUp': '{path} を上へ移動',
+  'settings.moveFavDown': '{path} を下へ移動',
 };
