@@ -1622,6 +1622,9 @@ export const en = {
   'ws9.uninstallConfirmTitle': 'Confirm launching native uninstaller for "{name}"',
   'ws9.uninstallConfirmBody': 'ATLAS will visibly run this application\u2019s Windows uninstaller (silent flags stripped). Review the registry source below before proceeding.',
   'ws9.uninstallConfirmBtn': 'Confirm & Launch Uninstaller',
+  'ux.holdToConfirmHint': 'Press and hold for 2 seconds to confirm (release early to cancel).',
+  'settings.moveFavUp': 'Move {path} up',
+  'settings.moveFavDown': 'Move {path} down',
 } as const;
 
 export type TranslationKey = keyof typeof en;

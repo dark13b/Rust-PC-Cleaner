@@ -1675,11 +1675,16 @@ export function SettingsPage({
             onReorder={(next) => onReorderFavorites?.(next)}
             className="divide-y divide-slate-100"
           >
-            {favorites.map((p, idx) => (
+            {favorites.map((p, idx) => {
+              const reduceDragMotion =
+                settings.reduced_motion ||
+                (typeof document !== 'undefined' && document.documentElement.classList.contains('reduce-motion')) ||
+                (typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+              return (
               <Reorder.Item
                 key={p}
                 value={p}
-                whileDrag={{ scale: 1.015, boxShadow: '0 10px 24px rgba(15, 23, 42, 0.14)', zIndex: 10 }}
+                whileDrag={reduceDragMotion ? undefined : { scale: 1.015, boxShadow: '0 10px 24px rgba(15, 23, 42, 0.14)', zIndex: 10 }}
                 className="flex items-center justify-between gap-2 py-2 text-xs bg-white rounded-lg px-1"
               >
                 <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1692,7 +1697,7 @@ export function SettingsPage({
                       <button
                         type="button"
                         disabled={idx === 0}
-                        aria-label={`Move up ${p}`}
+                        aria-label={t('settings.moveFavUp', { path: p })}
                         onClick={() => {
                           const next = [...favorites];
                           [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
@@ -1705,7 +1710,7 @@ export function SettingsPage({
                       <button
                         type="button"
                         disabled={idx === favorites.length - 1}
-                        aria-label={`Move down ${p}`}
+                        aria-label={t('settings.moveFavDown', { path: p })}
                         onClick={() => {
                           const next = [...favorites];
                           [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
@@ -1720,7 +1725,8 @@ export function SettingsPage({
                   <PathActions path={p} favorites={favorites} onToggleFavorite={onToggleFavorite} />
                 </div>
               </Reorder.Item>
-            ))}
+              );
+            })}
           </Reorder.Group>
         </section>
       )}

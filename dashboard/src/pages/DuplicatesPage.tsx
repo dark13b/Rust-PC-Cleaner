@@ -651,18 +651,30 @@ export function DuplicatesPage({
                               <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500">
                                 <span>{t('duplicates.identicalCopies', { count: g.copies ?? g.file_count ?? g.count ?? (g.files?.length || 0) })}</span>
                                 {g.category && <span>{g.category}</span>}
-                                {Array.isArray(g.files) && g.files.length > 1 && (
-                                  <StackedChips
-                                    chips={Array.from(
-                                      new Set(
-                                        g.files
-                                          .map((f: any) => String(f.path || '').match(/^[A-Za-z]:\\/)?.[0]?.slice(0, 2) || '')
-                                          .filter(Boolean)
-                                      )
-                                    ).map((drive) => ({ id: String(drive), label: String(drive), tone: 'neutral' as const }))}
-                                    maxVisible={3}
-                                  />
-                                )}
+                                {Array.isArray(g.files) && g.files.length > 1 && (() => {
+                                  const drives = Array.from(
+                                    new Set(
+                                      g.files
+                                        .map((f: any) => String(f.path || '').match(/^[A-Za-z]:\\/)?.[0]?.slice(0, 2) || '')
+                                        .filter(Boolean)
+                                    )
+                                  );
+                                  const labels = drives.length > 1
+                                    ? drives.map((d) => ({ id: String(d), label: String(d), tone: 'neutral' as const }))
+                                    : Array.from(
+                                        new Set(
+                                          g.files
+                                            .map((f: any) => {
+                                              const parts = parentFolderOf(String(f.path || '')).split('\\').filter(Boolean);
+                                              return parts[parts.length - 1] || '';
+                                            })
+                                            .filter(Boolean)
+                                        )
+                                      ).map((folder) => ({ id: String(folder), label: String(folder), tone: 'neutral' as const }));
+                                  return labels.length > 0 ? (
+                                    <StackedChips chips={labels} maxVisible={3} interactive={false} />
+                                  ) : null;
+                                })()}
                               </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">

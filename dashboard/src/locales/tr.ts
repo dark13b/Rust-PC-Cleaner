@@ -1615,4 +1615,7 @@ export const tr: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': '"{name}" için yerel kaldırıcıyı başlatmayı onayla',
   'ws9.uninstallConfirmBody': 'ATLAS bu uygulamanın Windows kaldırıcısını görünür biçimde çalıştıracaktır (sessiz bayraklar kaldırılır). Devam etmeden önce aşağıdaki kayıt kaynağına bakın.',
   'ws9.uninstallConfirmBtn': 'Onayla ve Kaldırıcıyı Başlat',
+  'ux.holdToConfirmHint': 'Onaylamak için 2 saniye basılı tutun (iptal etmek için erken bırakın).',
+  'settings.moveFavUp': '{path} öğesini yukarı taşı',
+  'settings.moveFavDown': '{path} öğesini aşağı taşı',
 };

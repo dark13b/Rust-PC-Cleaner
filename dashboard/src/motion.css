@@ -356,13 +356,13 @@ html.dark:not(.high-contrast) .atlas-tooltip {
   transform: none;
 }
 
-/* #11 Dark mode circular clip-path wipe (View Transitions API) */
-::view-transition-old(root),
-::view-transition-new(root) {
+/* #11 Dark mode circular clip-path wipe (scoped strictly to theme toggle!) */
+html.atlas-theme-wiping::view-transition-old(root),
+html.atlas-theme-wiping::view-transition-new(root) {
   animation: none;
   mix-blend-mode: normal;
 }
-::view-transition-new(root) {
+html.atlas-theme-wiping::view-transition-new(root) {
   animation: atlas-theme-wipe 380ms var(--ease-smooth-out) both;
 }
 @keyframes atlas-theme-wipe {
@@ -419,6 +419,9 @@ html.dark:not(.high-contrast) .atlas-tooltip {
   pointer-events: auto;
   transform-origin: bottom center;
   transition: transform 200ms var(--ease-smooth-out), opacity 180ms var(--ease-smooth-out);
+}
+.atlas-toast-stack:not([data-expanded="true"]) .atlas-toast-card:not([data-toast-index="0"]) {
+  pointer-events: none;
 }
 @media (max-width: 47.99rem) {
   .atlas-toast-stack {
@@ -519,8 +522,38 @@ html.dark:not(.high-contrast) .atlas-tooltip {
 }
 .atlas-chip-stack:hover .atlas-chip-overlap,
 .atlas-chip-stack:focus-within .atlas-chip-overlap,
-.atlas-chip-stack[data-expanded="true"] .atlas-chip-overlap {
+.atlas-chip-stack[data-expanded="true"] .atlas-chip-overlap,
+button:hover .atlas-chip-overlap,
+button:focus-visible .atlas-chip-overlap {
   margin-inline-start: 0.25rem;
+}
+html.dark:not(.high-contrast) .atlas-chip-item {
+  background-color: #1E293B;
+  color: #F1F5F9;
+  border-color: #475569;
+}
+html.dark:not(.high-contrast) .atlas-chip-item.bg-amber-50 {
+  background-color: #451A03;
+  color: #FDE68A;
+  border-color: #92400E;
+}
+html.dark:not(.high-contrast) .atlas-chip-item.bg-blue-50 {
+  background-color: #172554;
+  color: #BFDBFE;
+  border-color: #1D4ED8;
+}
+.high-contrast .atlas-chip-item {
+  background-color: #000000 !important;
+  color: #FFFFFF !important;
+  border: 1.5px solid #FFFFFF !important;
+}
+.high-contrast .atlas-chip-item.bg-amber-50 {
+  color: #FDE047 !important;
+  border-color: #FDE047 !important;
+}
+.high-contrast .atlas-chip-item.bg-blue-50 {
+  color: #7DD3FC !important;
+  border-color: #7DD3FC !important;
 }
 
 /* #17 Contextual row actions (always visible on touch devices) */

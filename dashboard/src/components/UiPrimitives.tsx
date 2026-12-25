@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, FolderOpen, Star, AlertTriangle, Info, BarChart2, Table2 } from 'lucide-react';
 import { ChartPaletteId, RiskTier, copyToClipboard, normalizeRiskTier, openLocalFolder } from '../types';
 import { useI18n } from '../i18n';
@@ -261,8 +261,13 @@ export function PathActions({
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const isFav = favorites.includes(path);
   const favPulse = usePulseOnChange(isFav);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   return (
     <div className="path-actions inline-flex flex-wrap items-center gap-1">
@@ -274,7 +279,11 @@ export function PathActions({
             const ok = await copyToClipboard(path);
             setError(ok ? null : t('app.copyFailed'));
             setCopied(ok);
-            setTimeout(() => setCopied(false), 1500);
+            if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = window.setTimeout(() => {
+              copyTimerRef.current = null;
+              setCopied(false);
+            }, 1500);
           }}
           aria-label={copied ? t('common.copied') : t('common.copyPath')}
           className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"

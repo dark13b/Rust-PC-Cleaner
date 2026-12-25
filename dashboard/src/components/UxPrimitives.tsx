@@ -34,8 +34,13 @@ export function TooltipProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const closeTip = useCallback((id: string) => {
-    warmUntilRef.current = Date.now() + TOOLTIP_COOLDOWN_MS;
-    setActiveId((cur) => (cur === id ? null : cur));
+    setActiveId((cur) => {
+      if (cur === id) {
+        warmUntilRef.current = Date.now() + TOOLTIP_COOLDOWN_MS;
+        return null;
+      }
+      return cur;
+    });
   }, []);
 
   useEffect(() => {
@@ -208,17 +213,7 @@ export function Tooltip({
 
 /* ==================== #2 HOLD TO CONFIRM BUTTON (2s HOLD, 200ms DRAIN) ==================== */
 
-export function HoldToConfirmButton({
-  onConfirm,
-  holdMs = 2000,
-  disabled = false,
-  className = '',
-  fillClassName = 'bg-rose-800/35',
-  children,
-  holdHint,
-  ariaLabel,
-  title,
-}: {
+export interface HoldToConfirmButtonProps {
   onConfirm: () => void;
   holdMs?: number;
   disabled?: boolean;
@@ -228,121 +223,163 @@ export function HoldToConfirmButton({
   holdHint?: string;
   ariaLabel?: string;
   title?: string;
-}) {
-  const [progress, setProgress] = useState(0);
-  const [holding, setHolding] = useState(false);
-  const rafRef = useRef<number | null>(null);
-  const startRef = useRef<number>(0);
-  const firedRef = useRef<boolean>(false);
-  const activeKeyRef = useRef<boolean>(false);
-  const onConfirmRef = useRef(onConfirm);
-  onConfirmRef.current = onConfirm;
-  const hintId = useId();
-
-  const stopRaf = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-  }, []);
-
-  const cancelHold = useCallback(() => {
-    stopRaf();
-    activeKeyRef.current = false;
-    setHolding(false);
-    setProgress(0);
-  }, [stopRaf]);
-
-  const beginHold = useCallback(() => {
-    if (disabled || rafRef.current !== null) return;
-    firedRef.current = false;
-    startRef.current = performance.now();
-    setHolding(true);
-
-    const tick = (now: number) => {
-      const elapsed = now - startRef.current;
-      const pct = Math.min(1, elapsed / holdMs);
-      setProgress(pct);
-      if (pct >= 1) {
-        rafRef.current = null;
-        if (!firedRef.current) {
-          firedRef.current = true;
-          activeKeyRef.current = false;
-          setHolding(false);
-          setProgress(0);
-          onConfirmRef.current();
-        }
-        return;
-      }
-      rafRef.current = requestAnimationFrame(tick);
-    };
-    rafRef.current = requestAnimationFrame(tick);
-  }, [disabled, holdMs]);
-
-  useEffect(() => {
-    if (disabled) cancelHold();
-  }, [disabled, cancelHold]);
-
-  useEffect(() => () => stopRaf(), [stopRaf]);
-
-  return (
-    <>
-      <button
-        type="button"
-        disabled={disabled}
-        aria-label={ariaLabel}
-        aria-describedby={holdHint ? hintId : undefined}
-        title={title ?? holdHint}
-        data-holding={holding ? 'true' : undefined}
-        onPointerDown={(e) => {
-          if (e.button !== 0 && e.pointerType === 'mouse') return;
-          beginHold();
-        }}
-        onPointerUp={cancelHold}
-        onPointerLeave={cancelHold}
-        onPointerCancel={cancelHold}
-        onBlur={cancelHold}
-        onKeyDown={(e) => {
-          if (e.repeat) return;
-          if (e.key === ' ' || e.key === 'Enter') {
-            e.preventDefault();
-            activeKeyRef.current = true;
-            beginHold();
-          } else if (e.key === 'Escape' && holding) {
-            e.preventDefault();
-            cancelHold();
-          }
-        }}
-        onKeyUp={(e) => {
-          if (activeKeyRef.current && (e.key === ' ' || e.key === 'Enter')) {
-            e.preventDefault();
-            cancelHold();
-          }
-        }}
-        className={`atlas-hold-btn relative overflow-hidden touch-none select-none ${className}`}
-      >
-        <span
-          aria-hidden="true"
-          className={`atlas-hold-fill pointer-events-none absolute inset-0 ${holding ? 'is-holding' : 'is-draining'} ${fillClassName}`}
-          style={{ transform: `scaleX(${progress})` }}
-        />
-        <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
-          {children}
-          {holding && progress > 0.05 && (
-            <span className="font-mono text-[10px] opacity-90 tabular-nums" dir="ltr">
-              {Math.round(progress * 100)}%
-            </span>
-          )}
-        </span>
-      </button>
-      {holdHint && (
-        <span id={hintId} className="sr-only">
-          {holdHint}
-        </span>
-      )}
-    </>
-  );
+  'aria-describedby'?: string;
+  onPointerEnter?: React.PointerEventHandler<HTMLButtonElement>;
+  onPointerLeave?: React.PointerEventHandler<HTMLButtonElement>;
+  onFocus?: React.FocusEventHandler<HTMLButtonElement>;
+  onBlur?: React.FocusEventHandler<HTMLButtonElement>;
+  onClick?: React.MouseEventHandler<HTMLButtonElement>;
 }
+
+export const HoldToConfirmButton = React.forwardRef<HTMLButtonElement, HoldToConfirmButtonProps>(
+  function HoldToConfirmButton(
+    {
+      onConfirm,
+      holdMs = 2000,
+      disabled = false,
+      className = '',
+      fillClassName = 'bg-rose-800/35',
+      children,
+      holdHint,
+      ariaLabel,
+      title,
+      'aria-describedby': ariaDescribedBy,
+      onPointerEnter,
+      onPointerLeave,
+      onFocus,
+      onBlur,
+      onClick,
+    },
+    ref
+  ) {
+    const [progress, setProgress] = useState(0);
+    const [holding, setHolding] = useState(false);
+    const rafRef = useRef<number | null>(null);
+    const startRef = useRef<number>(0);
+    const firedRef = useRef<boolean>(false);
+    const activeKeyRef = useRef<boolean>(false);
+    const onConfirmRef = useRef(onConfirm);
+    onConfirmRef.current = onConfirm;
+    const hintId = useId();
+
+    const stopRaf = useCallback(() => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    }, []);
+
+    const cancelHold = useCallback(() => {
+      stopRaf();
+      activeKeyRef.current = false;
+      setHolding(false);
+      setProgress(0);
+    }, [stopRaf]);
+
+    const beginHold = useCallback(() => {
+      if (disabled || rafRef.current !== null) return;
+      firedRef.current = false;
+      startRef.current = performance.now();
+      setHolding(true);
+
+      const tick = (now: number) => {
+        const elapsed = now - startRef.current;
+        const pct = Math.min(1, elapsed / holdMs);
+        setProgress(pct);
+        if (pct >= 1) {
+          rafRef.current = null;
+          if (!firedRef.current) {
+            firedRef.current = true;
+            activeKeyRef.current = false;
+            setHolding(false);
+            setProgress(0);
+            onConfirmRef.current();
+          }
+          return;
+        }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    }, [disabled, holdMs]);
+
+    useEffect(() => {
+      if (disabled) cancelHold();
+    }, [disabled, cancelHold]);
+
+    useEffect(() => () => stopRaf(), [stopRaf]);
+
+    const mergedDescribedBy = [ariaDescribedBy, holdHint ? hintId : undefined].filter(Boolean).join(' ') || undefined;
+
+    return (
+      <>
+        <button
+          ref={ref}
+          type="button"
+          disabled={disabled}
+          aria-label={ariaLabel}
+          aria-describedby={mergedDescribedBy}
+          title={title}
+          data-holding={holding ? 'true' : undefined}
+          onPointerEnter={onPointerEnter}
+          onPointerDown={(e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            beginHold();
+          }}
+          onPointerUp={cancelHold}
+          onPointerLeave={(e) => {
+            cancelHold();
+            onPointerLeave?.(e);
+          }}
+          onPointerCancel={cancelHold}
+          onFocus={onFocus}
+          onBlur={(e) => {
+            cancelHold();
+            onBlur?.(e);
+          }}
+          onClick={onClick}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            if (e.repeat) return;
+            if (e.key === ' ' || e.key === 'Enter') {
+              e.preventDefault();
+              activeKeyRef.current = true;
+              beginHold();
+            } else if (e.key === 'Escape' && holding) {
+              e.preventDefault();
+              cancelHold();
+            }
+          }}
+          onKeyUp={(e) => {
+            if (activeKeyRef.current && (e.key === ' ' || e.key === 'Enter')) {
+              e.preventDefault();
+              cancelHold();
+            }
+          }}
+          className={`atlas-hold-btn relative overflow-hidden touch-none select-none ${className}`}
+        >
+          <span
+            aria-hidden="true"
+            className={`atlas-hold-fill pointer-events-none absolute inset-0 ${holding ? 'is-holding' : 'is-draining'} ${fillClassName}`}
+            style={{ transform: `scaleX(${progress})` }}
+          />
+          <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
+            {children}
+            {holding && progress > 0.05 && (
+              <span className="font-mono text-[10px] opacity-90 tabular-nums" dir="ltr">
+                {Math.round(progress * 100)}%
+              </span>
+            )}
+          </span>
+        </button>
+        {holdHint && (
+          <span id={hintId} className="sr-only">
+            {holdHint}
+          </span>
+        )}
+      </>
+    );
+  }
+);
 
 /* ==================== #8 BLURRED ICON SWAP ==================== */
 
@@ -454,15 +491,21 @@ export function CheckmarkDraw({
 export function useErrorShake() {
   const [shaking, setShaking] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   const triggerShake = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     setShaking(false);
     // Re-trigger CSS keyframe on next frame so consecutive invalid submits shake reliably.
-    requestAnimationFrame(() => {
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
       setShaking(true);
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
@@ -473,6 +516,7 @@ export function useErrorShake() {
 
   useEffect(() => {
     return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     };
   }, []);
@@ -632,10 +676,12 @@ export function ScrambleHash({
 export function StackedChips({
   chips,
   maxVisible = 4,
+  interactive = true,
   className = '',
 }: {
   chips: { id: string; label: string; title?: string; tone?: 'neutral' | 'amber' | 'blue' }[];
   maxVisible?: number;
+  interactive?: boolean;
   className?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -649,17 +695,8 @@ export function StackedChips({
     return 'bg-slate-100 text-slate-700 border-slate-200';
   };
 
-  return (
-    <div
-      data-expanded={expanded ? 'true' : undefined}
-      onClick={(e) => {
-        if (chips.length > 1) {
-          e.stopPropagation();
-          setExpanded((v) => !v);
-        }
-      }}
-      className={`atlas-chip-stack inline-flex items-center max-w-full ${className}`}
-    >
+  const inner = (
+    <>
       {shown.map((chip, idx) => (
         <span
           key={chip.id}
@@ -680,6 +717,29 @@ export function StackedChips({
           +{extra}
         </span>
       )}
-    </div>
+    </>
+  );
+
+  if (!interactive || chips.length <= 1) {
+    return (
+      <span className={`atlas-chip-stack inline-flex items-center max-w-full ${className}`}>
+        {inner}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      data-expanded={expanded ? 'true' : undefined}
+      onClick={(e) => {
+        e.stopPropagation();
+        setExpanded((v) => !v);
+      }}
+      className={`atlas-chip-stack inline-flex items-center max-w-full cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 ${className}`}
+    >
+      {inner}
+    </button>
   );
 }

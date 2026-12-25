@@ -7,7 +7,7 @@ import { apiFetch } from '../api';
 import { formatActionableError, useI18n } from '../i18n';
 import { PageId, ToastVariant, fmtTime } from '../types';
 import { Badge, BentoCard } from './UiPrimitives';
-import { CheckmarkDraw, HoldToConfirmButton, useErrorShake } from './UxPrimitives';
+import { CheckmarkDraw, HoldToConfirmButton, Tooltip, useErrorShake } from './UxPrimitives';
 
 const INVALID_LOCAL_PATH_RE = /[<>"|?*\x00-\x1f]/;
 
@@ -807,15 +807,18 @@ export function QuarantineVaultPanel({
         action={
           <div className="flex flex-wrap items-center gap-2">
             {expiredCount > 0 && (
-              <HoldToConfirmButton
-                disabled={busy}
-                onConfirm={() => void purgeExpired()}
-                fillClassName="bg-rose-600/20"
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                {t('p5.quarantinePurgeBtn', { count: expiredCount })}
-              </HoldToConfirmButton>
+              <Tooltip content={t('ux.holdToConfirmHint')}>
+                <HoldToConfirmButton
+                  disabled={busy}
+                  onConfirm={() => void purgeExpired()}
+                  holdHint={t('ux.holdToConfirmHint')}
+                  fillClassName="bg-rose-600/20"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('p5.quarantinePurgeBtn', { count: expiredCount })}
+                </HoldToConfirmButton>
+              </Tooltip>
             )}
             <button
               type="button"
@@ -973,14 +976,17 @@ export function QuarantineVaultPanel({
               }`}
               dir="ltr"
             />
-            <HoldToConfirmButton
-              disabled={busy || !rebootPath.trim() || Boolean(rebootPathError)}
-              onConfirm={() => void queueRebootDelete()}
-              fillClassName="bg-rose-500/20"
-              className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-            >
-              {t('p5.rebootQueueBtn')}
-            </HoldToConfirmButton>
+            <Tooltip content={t('ux.holdToConfirmHint')}>
+              <HoldToConfirmButton
+                disabled={busy || !rebootPath.trim() || Boolean(rebootPathError)}
+                onConfirm={() => void queueRebootDelete()}
+                holdHint={t('ux.holdToConfirmHint')}
+                fillClassName="bg-rose-500/20"
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                {t('p5.rebootQueueBtn')}
+              </HoldToConfirmButton>
+            </Tooltip>
           </div>
           {rebootPathError && (
             <p id="reboot-path-error" role="alert" className="text-xs text-rose-700">

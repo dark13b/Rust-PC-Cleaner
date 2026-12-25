@@ -3,7 +3,6 @@ import { usePopup } from './usePopup';
 import { Transition } from './Transition';
 import { Check, ChevronDown, Globe } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type Lang, useI18n } from '../i18n';
-import { useSafeTriangle } from '../hooks/useSafeTriangle';
 
 export function LanguageSelector({
   variant = 'compact',
@@ -16,7 +15,6 @@ export function LanguageSelector({
 }) {
   const { lang, meta, setLang, t, dir } = useI18n();
   const { open, close, id, wrapper, button } = usePopup();
-  const safeTri = useSafeTriangle({ open, onClose: close, rtl: dir === 'rtl' });
 
   const handleSelect = (code: Lang) => {
     (onSelectLang ?? setLang)(code);
@@ -39,8 +37,6 @@ export function LanguageSelector({
         type="button"
         aria-haspopup="listbox"
         {...button}
-        onPointerEnter={safeTri.recordAnchor}
-        onPointerLeave={safeTri.handleLeaveToPanel}
         aria-label={t('app.selectLanguage')}
         title={t('app.switchLanguage')}
         className={`inline-flex items-center justify-between gap-1.5 rounded-xl border border-[#E5E2DC] bg-white text-xs font-semibold text-slate-700 hover:border-blue-300 hover:bg-slate-50 transition-colors cursor-pointer ${
@@ -60,10 +56,6 @@ export function LanguageSelector({
       <Transition show={open} duration="--dropdown-close-dur">
         {state => (
           <ul
-            ref={(node) => {
-              safeTri.panelRef.current = node;
-            }}
-            onPointerEnter={safeTri.handlePanelEnter}
             data-origin={origin}
             id={id} role="listbox"
             aria-label={t('app.selectLanguage')}

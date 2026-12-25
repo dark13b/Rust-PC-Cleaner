@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Transition } from './Transition';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import type { ToastVariant } from '../types';
@@ -93,6 +93,13 @@ export function ToastStack({
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (items.length === 0) {
+      setExpanded(false);
+      onPauseChange?.(false);
+    }
+  }, [items.length, onPauseChange]);
 
   if (items.length === 0) return null;
 

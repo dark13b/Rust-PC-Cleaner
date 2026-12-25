@@ -1137,14 +1137,21 @@ function AtlasShell() {
       root.style.setProperty('--atlas-wipe-x', `${cx}px`);
       root.style.setProperty('--atlas-wipe-y', `${cy}px`);
       root.style.setProperty('--atlas-wipe-r', `${maxR}px`);
+      root.classList.add('atlas-theme-wiping');
       try {
-        (document as any).startViewTransition(() => {
+        const vt = (document as any).startViewTransition(() => {
           root.classList.toggle('dark', nextTheme === 'dark');
           void saveSettings({ ...settings, theme_mode: nextTheme, high_contrast: false }, { silent: true });
         });
+        const cleanupWipe = () => root.classList.remove('atlas-theme-wiping');
+        if (vt?.finished && typeof vt.finished.finally === 'function') {
+          vt.finished.finally(cleanupWipe);
+        } else {
+          window.setTimeout(cleanupWipe, 450);
+        }
         return;
       } catch {
-        // fallback below
+        root.classList.remove('atlas-theme-wiping');
       }
     }
     void saveSettings({ ...settings, theme_mode: nextTheme, high_contrast: false }, { silent: true });

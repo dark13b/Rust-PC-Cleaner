@@ -1615,4 +1615,7 @@ export const ko: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': '"{name}" 기본 제거 프로그램 실행 확인',
   'ws9.uninstallConfirmBody': 'ATLAS가 이 앱의 Windows 제거 프로그램을 화면에 표시해 실행합니다(자동 숨김 플래그 제거). 계속하기 전에 아래 레지스트리 출처를 확인하세요.',
   'ws9.uninstallConfirmBtn': '확인 및 제거 프로그램 실행',
+  'ux.holdToConfirmHint': '확인하려면 2초간 길게 누르세요(미리 놓으면 취소).',
+  'settings.moveFavUp': '{path} 위로 이동',
+  'settings.moveFavDown': '{path} 아래로 이동',
 };

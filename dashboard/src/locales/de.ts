@@ -1615,4 +1615,7 @@ export const de: Partial<TranslationDict> = {
   'ws9.uninstallConfirmTitle': 'Start des nativen Deinstallationsprogramms für „{name}“ bestätigen',
   'ws9.uninstallConfirmBody': 'ATLAS startet das Windows-Deinstallationsprogramm dieser Anwendung sichtbar (ohne stille Schalter). Prüfen Sie vor dem Fortfahren die Registry-Quelle unten.',
   'ws9.uninstallConfirmBtn': 'Bestätigen & Deinstallation starten',
+  'ux.holdToConfirmHint': 'Zum Bestätigen 2 Sekunden gedrückt halten (vorzeitig loslassen zum Abbrechen).',
+  'settings.moveFavUp': '{path} nach oben verschieben',
+  'settings.moveFavDown': '{path} nach unten verschieben',
 };

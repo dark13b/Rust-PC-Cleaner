@@ -107,6 +107,64 @@ describe('UX Primitives (#1, #2, #8, #12, #13, #15, #16, #18, #20, #25)', () => 
     expect(view.queryByRole('tooltip')).toBeNull();
   });
 
+  it('#25 TooltipProvider does NOT warm up when brushing past without opening a tooltip', () => {
+    vi.useFakeTimers();
+    const view = render(
+      <TooltipProvider>
+        <div>
+          <Tooltip content="First"><button type="button">A</button></Tooltip>
+          <Tooltip content="Second"><button type="button">B</button></Tooltip>
+        </div>
+      </TooltipProvider>
+    );
+    const a = view.getByRole('button', { name: 'A' });
+    const b = view.getByRole('button', { name: 'B' });
+
+    fireEvent.pointerEnter(a, { pointerType: 'mouse' });
+    act(() => { vi.advanceTimersByTime(30); });
+    fireEvent.pointerLeave(a);
+    fireEvent.pointerEnter(b, { pointerType: 'mouse' });
+    expect(view.queryByRole('tooltip')).toBeNull();
+    act(() => { vi.advanceTimersByTime(410); });
+    expect(view.getByRole('tooltip').textContent).toBe('Second');
+  });
+
+  it('#16 ToastStack resets pause state when emptied while hovered', () => {
+    const onPauseChange = vi.fn();
+    const view = render(
+      <I18nProvider>
+        <ToastStack
+          items={[{ id: '1', message: 'Hi', variant: 'success' }]}
+          onDismiss={vi.fn()}
+          onPauseChange={onPauseChange}
+        />
+      </I18nProvider>
+    );
+    fireEvent.pointerEnter(view.container.querySelector('.atlas-toast-stack')!);
+    expect(onPauseChange).toHaveBeenCalledWith(true);
+
+    view.rerender(
+      <I18nProvider>
+        <ToastStack items={[]} onDismiss={vi.fn()} onPauseChange={onPauseChange} />
+      </I18nProvider>
+    );
+    expect(onPauseChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('#15 StackedChips renders native button when interactive and plain span when interactive=false', () => {
+    const view = render(
+      <div>
+        <StackedChips chips={[{ id: '1', label: 'chrome' }, { id: '2', label: 'code' }]} />
+        <StackedChips chips={[{ id: '3', label: 'C:' }, { id: '4', label: 'D:' }]} interactive={false} />
+      </div>
+    );
+    const btn = view.getByRole('button', { name: /chrome/i });
+    expect(btn.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(btn);
+    expect(btn.getAttribute('aria-expanded')).toBe('true');
+    expect(view.container.querySelectorAll('button')).toHaveLength(1);
+  });
+
   it('#12 RollingNumber tracks UP/DOWN direction and keeps clean textContent', () => {
     const view = render(<RollingNumber value="2.00 GB" numericValue={2} />);
     expect(view.container.textContent).toBe('2.00 GB');
