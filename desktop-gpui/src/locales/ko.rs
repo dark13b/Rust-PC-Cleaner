@@ -600,6 +600,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("modal.clearQuery", "검색어 지우기"),
     ("modal.quarantinePurgeTitle", "격리 항목 영구 삭제 확인"),
     ("modal.quarantinePurgeBody", "만료된 격리 항목 {count}개({size})를 영구 삭제할까요? 이 작업은 되돌릴 수 없습니다."),
+    ("modal.quarantinePurgeHoldHint", "버튼을 2초 동안 길게 눌러 영구 삭제합니다 (중간에 놓으면 취소)."),
     ("modal.quarantinePurgeConfirm", "{count}개 영구 삭제"),
     ("modal.quarantinePurging", "만료된 항목 삭제 중..."),
     ("modal.uninstallTitle", "제거 프로그램 확인 — {name}"),

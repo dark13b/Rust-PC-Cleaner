@@ -1,11 +1,11 @@
 use super::primitives::{
-    danger_button, disabled_button, mono_path_text, mono_text, pill_badge, primary_button, rtl_row,
-    secondary_button, subtle_button, text_input, truncate_str, BadgeTone,
+    danger_button, disabled_button, hold_danger_button, mono_path_text, mono_text, pill_badge,
+    primary_button, rtl_row, secondary_button, subtle_button, text_input, truncate_str, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::NavTab;
-use crate::theme::{format_bytes, ThemePalette};
+use crate::theme::{concentric_radius, format_bytes, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 
 /// Command action executed from the `Ctrl+K` Command Palette.
@@ -432,11 +432,21 @@ pub fn render_dry_run_modal(
                         )
                     })
                     .children(preview.blocked_reasons.iter().map(|reason| {
-                        div()
+                        let base = div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(concentric_radius(10.0, 4.0))
+                            .bg(p.danger_soft)
+                            .border_color(p.danger)
                             .text_size(p.text_xs_px())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.danger_text)
-                            .child(format!("BLOCKED: {reason}"))
+                            .child(format!("⚠ BLOCKED: {reason}"));
+                        if is_rtl {
+                            base.border_r_2()
+                        } else {
+                            base.border_l_2()
+                        }
                     }))
                     .when(remaining_blocked > 0, |el| {
                         el.child(
@@ -672,10 +682,12 @@ pub fn render_restore_confirm_modal(
                         .max_h(px(170.0))
                         .overflow_y_scroll()
                         .p(px(12.0))
-                        .rounded(px(12.0))
+                        .rounded(concentric_radius(16.0, 4.0))
                         .bg(p.danger_soft)
                         .border_1()
                         .border_color(p.danger_border)
+                        .when(is_rtl, |d| d.border_r_2())
+                        .when(!is_rtl, |d| d.border_l_2())
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -684,7 +696,7 @@ pub fn render_restore_confirm_modal(
                                 .text_size(p.text_xs_px())
                                 .text_color(p.danger_text)
                                 .child(format!(
-                                    "• {}: {}",
+                                    "⚠ {}: {}",
                                     r.original_path,
                                     r.error.as_deref().unwrap_or("Restore failed")
                                 ))
@@ -941,7 +953,7 @@ pub fn render_command_palette_modal(
                     .justify_between()
                     .px(px(12.0))
                     .py(px(9.0))
-                    .rounded(px(10.0))
+                    .rounded(concentric_radius(16.0, 6.0))
                     .bg(if is_sel { p.accent_soft } else { p.bg_surface })
                     .border_1()
                     .border_color(if is_sel {
@@ -998,7 +1010,7 @@ pub fn render_command_palette_modal(
         .w_full()
         .max_w(px(580.0))
         .mx(px(16.0))
-        .p(px(18.0))
+        .p(px(16.0))
         .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border_strong)
@@ -1199,13 +1211,27 @@ pub fn render_inspector_drawer(
                 rtl_row(is_rtl)
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(
-                        secondary_button("insp-copy", t(lang, "common.copyPath"), p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.copy_text(copy_path.clone(), cx);
-                            }),
-                        ),
-                    )
+                    .child({
+                        let copied = app.copied_flash_key.as_deref() == Some("inspector-path");
+                        let lbl = if copied {
+                            format!("✓ {}", t(lang, "common.copyPath"))
+                        } else {
+                            t(lang, "common.copyPath").to_string()
+                        };
+                        if copied {
+                            subtle_button("insp-copy", lbl, BadgeTone::Green, p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_for("inspector-path", copy_path.clone(), cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            secondary_button("insp-copy", lbl, p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_for("inspector-path", copy_path.clone(), cx);
+                                }))
+                                .into_any_element()
+                        }
+                    })
                     .when(info.exists, |el| {
                         el.child(
                             secondary_button("insp-explorer", t(lang, "common.openExplorer"), p)
@@ -1725,20 +1751,35 @@ pub fn render_quarantine_purge_confirm_modal(
         .child(
             div()
                 .p(px(12.0))
-                .rounded(px(12.0))
+                .rounded(concentric_radius(16.0, 4.0))
                 .bg(p.danger_soft)
                 .border_1()
                 .border_color(p.danger_border)
-                .text_size(p.text_sm_px())
-                .text_color(p.danger_text)
-                .child(t_fmt(
-                    lang,
-                    "modal.quarantinePurgeBody",
-                    &[
-                        ("count", expired_count.to_string()),
-                        ("size", format_bytes(expired_bytes)),
-                    ],
-                )),
+                .when(is_rtl, |d| d.border_r_2())
+                .when(!is_rtl, |d| d.border_l_2())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(p.text_sm_px())
+                        .text_color(p.danger_text)
+                        .child(t_fmt(
+                            lang,
+                            "modal.quarantinePurgeBody",
+                            &[
+                                ("count", expired_count.to_string()),
+                                ("size", format_bytes(expired_bytes)),
+                            ],
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child(t(lang, "modal.quarantinePurgeHoldHint")),
+                ),
         )
         .child(
             rtl_row(is_rtl)
@@ -1747,6 +1788,12 @@ pub fn render_quarantine_purge_confirm_modal(
                 .gap(px(8.0))
                 .child(if is_executing {
                     pill_badge(t(lang, "modal.quarantinePurging"), BadgeTone::Amber, p)
+                } else if app.hold_purge.holding {
+                    pill_badge(
+                        format!("{}%", app.hold_purge.progress_pct()),
+                        BadgeTone::Coral,
+                        p,
+                    )
                 } else {
                     div()
                 })
@@ -1766,18 +1813,33 @@ pub fn render_quarantine_purge_confirm_modal(
                             disabled_button(t(lang, "modal.quarantinePurging"), p)
                                 .into_any_element()
                         } else {
-                            danger_button(
-                                "q-purge-confirm-ok",
+                            let hold_label = if app.hold_purge.holding {
+                                format!(
+                                    "{} ({}%)",
+                                    t_fmt(
+                                        lang,
+                                        "modal.quarantinePurgeConfirm",
+                                        &[("count", expired_count.to_string())],
+                                    ),
+                                    app.hold_purge.progress_pct()
+                                )
+                            } else {
                                 t_fmt(
                                     lang,
                                     "modal.quarantinePurgeConfirm",
                                     &[("count", expired_count.to_string())],
-                                ),
+                                )
+                            };
+                            hold_danger_button(
+                                "q-purge-confirm-ok",
+                                hold_label,
+                                app.hold_purge.progress(),
+                                app.hold_purge.holding,
                                 p,
+                                |this, cx| this.start_quarantine_purge_hold(cx),
+                                |this, cx| this.cancel_quarantine_purge_hold(cx),
+                                cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_quarantine_purge_expired(cx);
-                            }))
                             .into_any_element()
                         }),
                 ),

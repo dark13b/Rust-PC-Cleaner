@@ -83,7 +83,7 @@ fn render_hardware_tab(
                                 .unwrap_or("Unknown CPU"),
                         )),
                 )
-                .child(format!(
+                .child(mono_text(p).child(ltr_isolate(format!(
                     "Cores / Threads: {} / {}",
                     cpu.get("NumberOfCores")
                         .and_then(Value::as_u64)
@@ -93,14 +93,14 @@ fn render_hardware_tab(
                         .and_then(Value::as_u64)
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "—".to_string())
-                ))
-                .child(format!(
+                ))))
+                .child(mono_text(p).child(ltr_isolate(format!(
                     "Max Clock: {}",
                     cpu.get("MaxClockSpeed")
                         .and_then(Value::as_u64)
                         .map(|v| format!("{v} MHz"))
                         .unwrap_or_else(|| "—".to_string())
-                ))
+                ))))
                 .child(format!(
                     "Motherboard: {} {}",
                     mb.get("Manufacturer").and_then(Value::as_str).unwrap_or(""),
@@ -153,7 +153,7 @@ fn render_hardware_tab(
                                 g.get("name").and_then(Value::as_str).unwrap_or("GPU"),
                             )),
                     )
-                    .child(format!(
+                    .child(mono_text(p).child(ltr_isolate(format!(
                         "Driver: {} · VRAM: {} / {} MB",
                         g.get("driver_version")
                             .and_then(Value::as_str)
@@ -166,7 +166,7 @@ fn render_hardware_tab(
                             .and_then(Value::as_u64)
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "—".to_string())
-                    ))
+                    ))))
                     .when_some(temp, |el, t_c| {
                         el.child(pill_badge(
                             ltr_isolate(format!("{t_c} °C")),
@@ -341,8 +341,7 @@ fn render_hardware_tab(
                             )),
                     )
                     .child(
-                        div()
-                            .text_size(p.text_xs_px())
+                        mono_text(p)
                             .text_color(p.text_secondary)
                             .child(ltr_isolate(format!(
                                 "{bus} / {media} · {size} · Temp: {temp} · Wear: {wear}"

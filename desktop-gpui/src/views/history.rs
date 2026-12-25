@@ -305,7 +305,7 @@ fn render_undo_journal_tab(
                                             .child(
                                                 mono_text(p)
                                                     .text_color(p.text_secondary)
-                                                    .child(format_bytes(session.total_bytes)),
+                                                    .child(ltr_isolate(format_bytes(session.total_bytes))),
                                             )
                                             .when(session.restorable_count > 0, |el| {
                                                 el.child(pill_badge(
@@ -432,7 +432,7 @@ fn render_undo_journal_tab(
                                 mono_text(p)
                                     .w(px(85.0))
                                     .text_color(p.text_secondary)
-                                    .child(format_bytes(item.size)),
+                                    .child(ltr_isolate(format_bytes(item.size))),
                             )
                             .child(div().w(px(95.0)).child(pill_badge(
                                 status_label,
@@ -614,12 +614,12 @@ fn render_audit_snapshots_tab(
                                 mono_text(p)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child(format_gb(snap.total_used_gb)),
+                                    .child(ltr_isolate(format_gb(snap.total_used_gb))),
                             )
                             .when_some(delta_used.filter(|d| d.abs() >= 0.01), |el, d| {
                                 let sign = if d > 0.0 { "+" } else { "" };
                                 el.child(pill_badge(
-                                    format!("{sign}{d:.2} GB"),
+                                    ltr_isolate(format!("{sign}{d:.2} GB")),
                                     if d > 0.0 {
                                         BadgeTone::Coral
                                     } else {
@@ -633,19 +633,19 @@ fn render_audit_snapshots_tab(
                         mono_text(p)
                             .w(px(100.0))
                             .text_color(p.text_secondary)
-                            .child(format_gb(snap.total_free_gb)),
+                            .child(ltr_isolate(format_gb(snap.total_free_gb))),
                     )
                     .child(
                         mono_text(p)
                             .w(px(105.0))
                             .text_color(p.accent_text)
-                            .child(format_gb(snap.estimated_recoverable_gb)),
+                            .child(ltr_isolate(format_gb(snap.estimated_recoverable_gb))),
                     )
                     .child(
                         mono_text(p)
                             .w(px(95.0))
                             .text_color(p.text_secondary)
-                            .child(snap.files_inspected.to_string()),
+                            .child(ltr_isolate(snap.files_inspected.to_string())),
                     ),
             );
         }

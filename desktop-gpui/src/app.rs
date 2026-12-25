@@ -424,8 +424,11 @@ pub struct AtlasDesktopApp {
     pub scan_live_log: Option<SharedString>,
     pub scan_cancel_flag: Arc<AtomicBool>,
     pub toast_seq: u64,
-    pub toast: Option<ToastNotification>,
+    pub toast_queue: views::ToastQueue,
     pub notice: Option<StatusNotice>,
+    pub copied_flash_key: Option<String>,
+    pub copied_flash_seq: u64,
+    pub hold_purge: views::HoldConfirmState,
 
     // Selections
     pub selected_storage_paths: HashSet<String>,
@@ -692,8 +695,11 @@ impl AtlasDesktopApp {
             scan_live_log: None,
             scan_cancel_flag: Arc::new(AtomicBool::new(false)),
             toast_seq: 0,
-            toast: None,
+            toast_queue: views::ToastQueue::default(),
             notice: None,
+            copied_flash_key: None,
+            copied_flash_seq: 0,
+            hold_purge: views::HoldConfirmState::default(),
             selected_storage_paths: HashSet::new(),
             selected_cleaner_paths: HashSet::new(),
             selected_file_paths: HashSet::new(),
@@ -898,14 +904,34 @@ impl AtlasDesktopApp {
         msg: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        self.push_toast_inner(variant, msg, None, cx);
+    }
+
+    pub fn push_toast_with_action(
+        &mut self,
+        variant: ToastVariant,
+        msg: impl Into<SharedString>,
+        action: views::primitives::ToastAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_inner(variant, msg, Some(action), cx);
+    }
+
+    fn push_toast_inner(
+        &mut self,
+        variant: ToastVariant,
+        msg: impl Into<SharedString>,
+        action: Option<views::primitives::ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
         let message: SharedString = msg.into();
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast = Some(ToastNotification {
-            id: seq,
-            variant,
-            message: message.clone(),
-        });
+        let mut toast = ToastNotification::new(seq, variant, message.clone());
+        if let Some(act) = action {
+            toast = toast.with_action(act);
+        }
+        self.toast_queue.push(toast);
         self.notice = Some(StatusNotice {
             is_error: matches!(variant, ToastVariant::Error),
             message,
@@ -924,8 +950,7 @@ impl AtlasDesktopApp {
                 .timer(Duration::from_millis(duration_ms))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.toast.as_ref().is_some_and(|t| t.id == seq) {
-                    app.toast = None;
+                if app.toast_queue.dismiss(seq) {
                     cx.notify();
                 }
             });
@@ -933,18 +958,25 @@ impl AtlasDesktopApp {
         .detach();
     }
 
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.toast_queue.dismiss(id) {
+            if self.toast_queue.is_empty() {
+                self.notice = None;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn set_notice(&mut self, is_error: bool, msg: impl Into<SharedString>) {
         let message: SharedString = msg.into();
         self.toast_seq = self.toast_seq.wrapping_add(1);
-        self.toast = Some(ToastNotification {
-            id: self.toast_seq,
-            variant: if is_error {
-                ToastVariant::Error
-            } else {
-                ToastVariant::Success
-            },
-            message: message.clone(),
-        });
+        let variant = if is_error {
+            ToastVariant::Error
+        } else {
+            ToastVariant::Success
+        };
+        self.toast_queue
+            .push(ToastNotification::new(self.toast_seq, variant, message.clone()));
         self.notice = Some(StatusNotice { is_error, message });
     }
 
@@ -1928,6 +1960,26 @@ impl AtlasDesktopApp {
             cx,
         );
         cx.notify();
+    }
+
+    /// Copies text to clipboard and flashes a timed `✓` swap state for `key` (1.8s, #8).
+    pub fn copy_text_for(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+        self.copied_flash_seq = self.copied_flash_seq.wrapping_add(1);
+        let seq = self.copied_flash_seq;
+        self.copied_flash_key = Some(key.to_string());
+        self.copy_text(text, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.copied_flash_seq == seq {
+                    app.copied_flash_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_path_in_explorer(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -3070,7 +3122,16 @@ impl AtlasDesktopApp {
                                 } else {
                                     ToastVariant::Success
                                 };
-                                app.push_toast(variant, exec.summary_message.clone(), cx);
+                                if exec.succeeded_count > 0 {
+                                    app.push_toast_with_action(
+                                        variant,
+                                        exec.summary_message.clone(),
+                                        views::primitives::ToastAction::OpenHistory,
+                                        cx,
+                                    );
+                                } else {
+                                    app.push_toast(variant, exec.summary_message.clone(), cx);
+                                }
                                 app.recycle_logs_expanded = exec.failed_count > 0;
                                 app.last_recycle_outcome = Some(exec);
                                 app.recycle_modal_open = true;
@@ -4464,18 +4525,65 @@ impl AtlasDesktopApp {
             .as_ref()
             .map(|q| q.expired.len())
             .unwrap_or(0);
+        self.hold_purge.cancel();
         if self.quarantine_purge_gate.request_purge(expired_count) {
             cx.notify();
         }
     }
 
     pub fn close_quarantine_purge_confirm(&mut self, cx: &mut Context<Self>) {
+        self.hold_purge.cancel();
         if self.quarantine_purge_gate.cancel() {
             cx.notify();
         }
     }
 
+    pub fn start_quarantine_purge_hold(&mut self, cx: &mut Context<Self>) {
+        if !self.quarantine_purge_gate.confirm_open || self.quarantine_purge_gate.executing {
+            return;
+        }
+        let gen = self.hold_purge.start(views::primitives::now_monotonic_ms());
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(views::HoldConfirmState::TICK_MS))
+                .await;
+            let mut keep_going = false;
+            let updated = this.update(cx, |app, cx| {
+                if !app.quarantine_purge_gate.confirm_open || app.quarantine_purge_gate.executing {
+                    app.hold_purge.cancel();
+                    return;
+                }
+                match app
+                    .hold_purge
+                    .tick(gen, views::primitives::now_monotonic_ms())
+                {
+                    Some(true) => {
+                        app.confirm_quarantine_purge_expired(cx);
+                    }
+                    Some(false) => {
+                        keep_going = true;
+                        cx.notify();
+                    }
+                    None => {}
+                }
+            });
+            if updated.is_err() || !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_quarantine_purge_hold(&mut self, cx: &mut Context<Self>) {
+        if self.hold_purge.holding || self.hold_purge.elapsed_ms > 0 {
+            self.hold_purge.cancel();
+            cx.notify();
+        }
+    }
+
     pub fn confirm_quarantine_purge_expired(&mut self, cx: &mut Context<Self>) {
+        self.hold_purge.cancel();
         if !self.quarantine_purge_gate.confirm() {
             return;
         }
@@ -4774,6 +4882,7 @@ impl Render for AtlasDesktopApp {
                 this.activate_chrome_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissModal, _, cx| {
+                core_p5().tooltip_warmup.dismiss_all();
                 if this.command_palette_open {
                     this.close_command_palette(cx);
                 } else if this.recycle_modal_open
@@ -4810,8 +4919,11 @@ impl Render for AtlasDesktopApp {
                     clear_chrome_focus();
                     cx.notify();
                 } else {
-                    this.toast = None;
-                    this.notice = None;
+                    core_p5().tooltip_warmup.dismiss_all();
+                    this.toast_queue.dismiss_top();
+                    if this.toast_queue.is_empty() {
+                        this.notice = None;
+                    }
                     cx.notify();
                 }
             }))
@@ -4849,8 +4961,21 @@ impl Render for AtlasDesktopApp {
                 views::render_language_popover(self, palette, cx),
                 |el, pop| el.child(pop),
             )
-            .when_some(self.toast.clone(), |el, toast| {
-                el.child(views::render_toast_overlay(&toast, self.lang, palette, cx))
+            .when_some(
+                if !self.lang_menu_open && !self.any_modal_open() {
+                    views::render_active_tooltip_overlay(palette)
+                } else {
+                    None
+                },
+                |el, tt| el.child(tt),
+            )
+            .when(!self.toast_queue.is_empty(), |el| {
+                el.child(views::render_toast_stack(
+                    &self.toast_queue,
+                    self.lang,
+                    palette,
+                    cx,
+                ))
             })
             .when_some(
                 views::render_inspector_drawer(self, palette, cx),

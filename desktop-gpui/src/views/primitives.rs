@@ -3,7 +3,7 @@
 use crate::app::AtlasDesktopApp;
 use crate::backend::DriveItem;
 use crate::i18n::{t, t_fmt, Lang};
-use crate::theme::{format_gb, ThemePalette};
+use crate::theme::{concentric_radius, format_gb, ThemePalette};
 use atlas_scanner::action::duplicate_proof::GroupParanoiaReport;
 use atlas_scanner::ai_advisor::{OllamaLocalAuditOutcome, OllamaLocalStatus, SpaceStory};
 use atlas_scanner::cleaners::audio_dups::AudioDupReport;
@@ -12,10 +12,10 @@ use atlas_scanner::cleaners::hygiene::CorruptFilesReport;
 use atlas_scanner::cleaners::phase5_storage::{VssAuditReport, WslVhdxWorkflowReport};
 use atlas_scanner::cleaners::sqlite_vacuum::SqliteVacuumScanReport;
 use atlas_scanner::cleaners::winapp2_import::Winapp2ImportReport;
-use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, Rgba, SharedString};
+use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight, MouseButton, Rgba, SharedString};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Shared in-process state store for Phase 5 core views (`overview`, `storage`, `duplicates`, `cleaners`).
 /// Lives in `primitives.rs` so core view polish compiles standalone without touching `app.rs`.
@@ -61,6 +61,142 @@ pub struct CorePhase5Store {
     // Shared UI polish state: collapsible PrecisionFilterBar prefixes & text_input cursor char indices
     pub filter_bars_collapsed: HashSet<String>,
     pub input_cursors: HashMap<String, usize>,
+    // Instant hover tooltip warmup state (#25)
+    pub tooltip_warmup: TooltipWarmupState,
+}
+
+/// Instant hover tooltip warmup state machine (#25):
+/// 400ms initial delay -> 0ms instant switch across adjacent controls within 300ms cooldown.
+/// Generation counter guarantees rapid leave/re-enter never fires a stale timer early.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TooltipWarmupState {
+    pub active_id: Option<String>,
+    pub active_label: Option<String>,
+    pub hovered_id: Option<String>,
+    pub last_closed_ms: Option<u64>,
+    pub generation: u64,
+}
+
+impl TooltipWarmupState {
+    pub const WARMUP_MS: u64 = 400;
+    pub const COOLDOWN_MS: u64 = 300;
+
+    /// Records pointer hover entry and returns `(delay_ms, generation)`.
+    pub fn on_hover_enter(&mut self, id: &str, label: &str, now_ms: u64) -> (u64, u64) {
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        let is_warm = self.active_id.is_some()
+            || self
+                .last_closed_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= Self::COOLDOWN_MS);
+        self.hovered_id = Some(id.to_string());
+        if is_warm {
+            self.active_id = Some(id.to_string());
+            self.active_label = Some(label.to_string());
+            (0, gen)
+        } else {
+            self.active_id = None;
+            self.active_label = None;
+            (Self::WARMUP_MS, gen)
+        }
+    }
+
+    /// Activates the tooltip only if `id` is still hovered and `gen` matches the latest entry.
+    pub fn activate_if_hovered(&mut self, id: &str, label: &str, gen: u64) -> bool {
+        if self.generation == gen && self.hovered_id.as_deref() == Some(id) {
+            self.active_id = Some(id.to_string());
+            self.active_label = Some(label.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_hover_leave(&mut self, id: &str, now_ms: u64) {
+        if self.hovered_id.as_deref() == Some(id) {
+            self.hovered_id = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if self.active_id.as_deref() == Some(id) {
+            self.active_id = None;
+            self.active_label = None;
+            self.last_closed_ms = Some(now_ms);
+        }
+    }
+
+    pub fn is_open(&self, id: &str) -> bool {
+        self.active_id.as_deref() == Some(id)
+    }
+
+    pub fn current_label(&self) -> Option<String> {
+        self.active_label.clone()
+    }
+
+    pub fn dismiss_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.hovered_id = None;
+        self.active_id = None;
+        self.active_label = None;
+    }
+}
+
+/// Pure hold-to-confirm state machine (#2) for irreversible actions (e.g., Quarantine purge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldConfirmState {
+    pub holding: bool,
+    pub started_ms: u64,
+    pub elapsed_ms: u64,
+    pub generation: u64,
+}
+
+impl HoldConfirmState {
+    pub const DURATION_MS: u64 = 2000;
+    pub const TICK_MS: u64 = 50;
+
+    /// Begins a new hold session and returns its unique generation token.
+    pub fn start(&mut self, now_ms: u64) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.holding = true;
+        self.started_ms = now_ms;
+        self.elapsed_ms = 0;
+        self.generation
+    }
+
+    /// Advances the hold progress for `gen`. Returns `Some(true)` on completion,
+    /// `Some(false)` while still holding, or `None` if cancelled / stale generation.
+    pub fn tick(&mut self, gen: u64, now_ms: u64) -> Option<bool> {
+        if !self.holding || self.generation != gen {
+            return None;
+        }
+        self.elapsed_ms = now_ms.saturating_sub(self.started_ms).min(Self::DURATION_MS);
+        if self.elapsed_ms >= Self::DURATION_MS {
+            self.holding = false;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Cancels an active hold (early release / pointer leave / Escape) and invalidates pending ticks.
+    pub fn cancel(&mut self) {
+        self.holding = false;
+        self.elapsed_ms = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn progress(&self) -> f32 {
+        finite_clamp_f32((self.elapsed_ms as f32) / (Self::DURATION_MS as f32), 0.0, 1.0)
+    }
+
+    pub fn progress_pct(&self) -> u8 {
+        (self.progress() * 100.0).round() as u8
+    }
+}
+
+/// Returns monotonic elapsed milliseconds from a process-wide origin (immune to NTP clock jumps).
+pub fn now_monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 static CORE_PHASE5_STORE: OnceLock<Mutex<CorePhase5Store>> = OnceLock::new();
@@ -173,11 +309,110 @@ pub enum ToastVariant {
     Error,
 }
 
+pub const TOAST_MAX_VISIBLE: usize = 3;
+
+/// Action carried by a protected toast notification inside `ToastQueue` (#16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    OpenHistory,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToastNotification {
     pub id: u64,
     pub variant: ToastVariant,
     pub message: SharedString,
+    pub has_action: bool,
+    pub action: Option<ToastAction>,
+}
+
+impl ToastNotification {
+    pub fn new(id: u64, variant: ToastVariant, message: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            variant,
+            message: message.into(),
+            has_action: false,
+            action: None,
+        }
+    }
+
+    pub fn with_action_flag(mut self, has_action: bool) -> Self {
+        self.has_action = has_action;
+        self
+    }
+
+    pub fn with_action(mut self, action: ToastAction) -> Self {
+        self.has_action = true;
+        self.action = Some(action);
+        self
+    }
+
+    /// Sticky Error and Undo/Action toasts are protected from eviction by routine notifications.
+    pub fn is_protected(&self) -> bool {
+        matches!(self.variant, ToastVariant::Error) || self.has_action || self.action.is_some()
+    }
+}
+
+/// Bounded multi-toast stack queue (#16, max 3 visible).
+/// Protects sticky Error and active Undo/Action toasts from being overwritten by routine Success toasts.
+#[derive(Clone, Debug, Default)]
+pub struct ToastQueue {
+    items: Vec<ToastNotification>,
+}
+
+impl ToastQueue {
+    pub fn push(&mut self, toast: ToastNotification) -> Option<u64> {
+        let mut evicted = None;
+        if self.items.len() >= TOAST_MAX_VISIBLE {
+            let evict_idx = self
+                .items
+                .iter()
+                .position(|t| !t.is_protected())
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .position(|t| !matches!(t.variant, ToastVariant::Error))
+                })
+                .unwrap_or(0);
+            evicted = Some(self.items.remove(evict_idx).id);
+        }
+        self.items.push(toast);
+        evicted
+    }
+
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.items.iter().position(|t| t.id == id) {
+            self.items.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dismiss_top(&mut self) -> Option<ToastNotification> {
+        self.items.pop()
+    }
+
+    pub fn top(&self) -> Option<&ToastNotification> {
+        self.items.last()
+    }
+
+    pub fn items(&self) -> &[ToastNotification] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
 }
 
 /// Reusable multi-facet precision filter state shared across Storage, Duplicates, Cleaners & Files.
@@ -778,6 +1013,11 @@ fn render_text_input_box(
     } else {
         p.border_input
     };
+    let bg_col = if has_error && !p.high_contrast {
+        p.danger_soft
+    } else {
+        p.bg_input
+    };
 
     let display = if has_value {
         if is_focused {
@@ -802,8 +1042,8 @@ fn render_text_input_box(
         .min_w(px(64.0))
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(12.0))
-        .bg(p.bg_input)
+        .rounded(concentric_radius(16.0, 4.0))
+        .bg(bg_col)
         .border_color(border_col)
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -892,12 +1132,15 @@ pub fn text_input_with_error(
         ))
         .when_some(err_msg, |el, msg| {
             el.child(
-                div()
+                rtl_row(p.is_rtl)
+                    .items_center()
+                    .gap(px(4.0))
                     .px(px(4.0))
                     .text_size(p.text_xs_px())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.danger_text)
-                    .child(msg.to_string()),
+                    .child(div().flex_shrink_0().child("⚠"))
+                    .child(div().flex_1().min_w_0().child(msg.to_string())),
             )
         })
 }
@@ -935,7 +1178,7 @@ pub fn switch_toggle(
         .child(div().w(px(18.0)).h(px(18.0)).rounded(px(999.0)).bg(thumb))
 }
 
-/// Reusable horizontal sub-tab pill button.
+/// Reusable horizontal sub-tab pill button with elevated active pill styling (#21).
 pub fn tab_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -943,20 +1186,26 @@ pub fn tab_pill(
     p: ThemePalette,
 ) -> gpui::Stateful<Div> {
     let (bg, fg, border) = if active {
-        (p.accent_soft, p.accent_text, p.border_strong)
+        if p.high_contrast {
+            (p.accent_soft, p.accent_text, p.accent)
+        } else {
+            (p.bg_surface, p.accent_text, p.border_strong)
+        }
     } else {
-        (p.bg_surface, p.text_secondary, p.border)
+        (p.bg_surface_alt, p.text_secondary, p.border)
     };
     let pressed_bg = pressed_neutral_bg(p);
-    div()
+    let base = div()
         .id(id.into())
         .flex_shrink_0()
         .px(px(12.0))
         .py(px(7.0))
-        .rounded(px(12.0))
+        .rounded(concentric_radius(14.0, 4.0))
         .bg(bg)
-        .border_1()
+        .when(active && p.high_contrast, |el| el.border_2())
+        .when(!(active && p.high_contrast), |el| el.border_1())
         .border_color(border)
+        .when(active, |el| el.shadow(p.active_pill_shadows()))
         .text_size(p.text_xs_px())
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -979,15 +1228,16 @@ pub fn tab_pill(
                 s.bg(pressed_bg).border_color(p.border_strong)
             }
         })
-        .child(label.into())
+        .child(label.into());
+    base
 }
 
-/// Reusable segmented tab bar wrapper.
+/// Reusable segmented tab bar wrapper with concentric outer radius (`14px` outer, `4px` pad -> `10px` pills).
 pub fn tab_bar_container(is_rtl: bool, p: ThemePalette) -> Div {
     rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .p(px(4.0))
         .rounded(px(14.0))
         .bg(p.bg_surface_alt)
@@ -1008,7 +1258,7 @@ pub fn chart_table_toggle(
         .items_center()
         .gap(px(2.0))
         .p(px(3.0))
-        .rounded(px(10.0))
+        .rounded(px(13.0))
         .bg(p.bg_surface_alt)
         .border_1()
         .border_color(p.border)
@@ -1082,7 +1332,7 @@ pub fn drive_usage_card(
                         .text_color(p.text_primary)
                         .child(drive.root.clone()),
                 )
-                .child(pill_badge(format!("{pct:.0}%"), tone, p)),
+                .child(pill_badge(ltr_isolate(format!("{pct:.0}%")), tone, p)),
         )
         .child(
             div()
@@ -1159,7 +1409,7 @@ pub fn render_precision_filter_bar(
         .rounded(px(16.0))
         .bg(p.bg_surface_alt)
         .border_color(if validation.has_errors() {
-            p.danger_border
+            p.danger
         } else {
             p.border
         })
@@ -1218,7 +1468,7 @@ pub fn render_precision_filter_bar(
                         ))
                         .when(err_count > 0, |el| {
                             el.child(pill_badge(
-                                format!("{err_count} !"),
+                                ltr_isolate(format!("⚠ {err_count}")),
                                 BadgeTone::Coral,
                                 p,
                             ))
@@ -1306,15 +1556,199 @@ pub fn render_precision_filter_bar(
             )
         });
 
-    if p.high_contrast {
+    if p.high_contrast || validation.has_errors() {
         bar.border_2()
     } else {
         bar.border_1()
     }
 }
 
-/// Floating top-end (top-left in Arabic RTL) semantic Toast overlay with optional inline action button.
-pub fn render_toast_overlay_with_action<F>(
+/// Irreversible danger button requiring a sustained press-and-hold (#2) with RTL-aware fill bar.
+/// Cancels cleanly on early release (`on_mouse_up` / `on_mouse_up_out`).
+pub fn hold_danger_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    progress: f32,
+    is_holding: bool,
+    p: ThemePalette,
+    on_start: impl Fn(&mut AtlasDesktopApp, &mut Context<AtlasDesktopApp>) + 'static,
+    on_cancel: impl Fn(&mut AtlasDesktopApp, &mut Context<AtlasDesktopApp>) + 'static,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> gpui::Stateful<Div> {
+    let clamped = finite_clamp_f32(progress, 0.0, 1.0);
+    let (base_bg, fg, border, bar_bg) = if p.high_contrast {
+        (p.bg_surface, p.text_primary, p.danger, p.accent)
+    } else {
+        (p.danger_soft, p.danger_text, p.danger, p.danger)
+    };
+    let radius = concentric_radius(16.0, 4.0);
+    let on_cancel = std::rc::Rc::new(on_cancel);
+    let on_cancel_out = std::rc::Rc::clone(&on_cancel);
+    let on_cancel_hover = std::rc::Rc::clone(&on_cancel);
+    div()
+        .id(id.into())
+        .relative()
+        .overflow_hidden()
+        .flex_shrink_0()
+        .px(px(16.0))
+        .py(px(9.0))
+        .rounded(radius)
+        .bg(base_bg)
+        .border_2()
+        .border_color(if is_holding { p.danger } else { border })
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_start(this, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_cancel(this, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                on_cancel_out(this, cx);
+            }),
+        )
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            // Safety guard (#2): dragging cursor off button before 2s immediately cancels hold.
+            if !*hovered {
+                on_cancel_hover(this, cx);
+            }
+        }))
+        .when(!p.high_contrast, |el| {
+            // Soft wash keeps fg text strictly readable across 0%..=100% hold progress.
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .when(p.is_rtl, |d| d.right_0())
+                    .when(!p.is_rtl, |d| d.left_0())
+                    .w(gpui::relative(clamped))
+                    .bg(bar_bg)
+                    .opacity(0.18),
+            )
+        })
+        .child(
+            // Crisp solid 4px progress bar along the bottom edge (RTL-mirrored).
+            div()
+                .absolute()
+                .bottom_0()
+                .h(px(4.0))
+                .when(p.is_rtl, |d| d.right_0())
+                .when(!p.is_rtl, |d| d.left_0())
+                .w(gpui::relative(clamped))
+                .bg(bar_bg),
+        )
+        .child(
+            div()
+                .relative()
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::BOLD)
+                .text_color(fg)
+                .child(label.into()),
+        )
+}
+
+/// Instant hover tooltip pill (#25) styled for Warm Light / Dark / WCAG High Contrast.
+pub fn tooltip_pill(label: impl Into<SharedString>, p: ThemePalette) -> Div {
+    let base = div()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(concentric_radius(10.0, 2.0))
+        .bg(if p.high_contrast {
+            rgb(0x000000)
+        } else if p.is_dark {
+            rgb(0x1e293b)
+        } else {
+            rgb(0x0f172a)
+        })
+        .text_size(p.text_xs_px())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0xffffff))
+        .border_color(if p.high_contrast {
+            p.accent
+        } else {
+            p.border_hover
+        })
+        .shadow(p.active_pill_shadows())
+        .child(label.into());
+    if p.high_contrast {
+        base.border_2()
+    } else {
+        base.border_1()
+    }
+}
+
+/// Attaches instant-warmup hover tooltip state handlers (#25) to a control wrapper.
+/// The active tooltip pill renders at root overlay level (`render_active_tooltip_overlay`) so it
+/// is never occluded by sibling scroll containers.
+pub fn render_hover_tooltip_anchor<E: IntoElement>(
+    tooltip_id: &'static str,
+    tooltip_text: impl Into<SharedString>,
+    child: E,
+    _p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> gpui::Stateful<Div> {
+    let label_str = tooltip_text.into().to_string();
+    let enter_id = tooltip_id;
+    let leave_id = tooltip_id;
+    div()
+        .id(SharedString::from(format!("tt-wrap-{tooltip_id}")))
+        .flex()
+        .items_center()
+        .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+            let now = now_monotonic_ms();
+            if *hovered {
+                let lbl = label_str.clone();
+                let (delay, gen) = core_p5().tooltip_warmup.on_hover_enter(enter_id, &lbl, now);
+                if delay == 0 {
+                    cx.notify();
+                } else {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay))
+                            .await;
+                        let _ = this.update(cx, |_, cx| {
+                            if core_p5()
+                                .tooltip_warmup
+                                .activate_if_hovered(enter_id, &lbl, gen)
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            } else {
+                core_p5().tooltip_warmup.on_hover_leave(leave_id, now);
+                cx.notify();
+            }
+        }))
+        .child(child)
+}
+
+/// Root-layer floating tooltip overlay (#25) positioned just below the topbar action strip
+/// so it is never clipped behind `atlas-main-scroll`.
+pub fn render_active_tooltip_overlay(p: ThemePalette) -> Option<Div> {
+    let label = core_p5().tooltip_warmup.current_label()?;
+    let anchor = div().absolute().top(px(58.0)).child(tooltip_pill(label, p));
+    Some(if p.is_rtl {
+        anchor.left(px(24.0))
+    } else {
+        anchor.right(px(24.0))
+    })
+}
+
+fn render_toast_card<F>(
     toast: &ToastNotification,
     action_label: Option<&str>,
     on_action: Option<F>,
@@ -1330,6 +1764,8 @@ where
         ToastVariant::Warning => (p.warning_soft, p.warning_text, p.warning_border, "⚠"),
         ToastVariant::Error => (p.danger_soft, p.danger_text, p.danger_border, "✕"),
     };
+    let toast_id = toast.id;
+    let btn_radius = concentric_radius(14.0, 6.0);
 
     let mut card = rtl_row(lang.is_rtl())
         .items_center()
@@ -1364,7 +1800,7 @@ where
         if !label_trimmed.is_empty() {
             card = card.child(
                 div()
-                    .id("toast-action")
+                    .id(SharedString::from(format!("toast-action-{toast_id}")))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1372,7 +1808,7 @@ where
                     .min_h(px(26.0))
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(8.0))
+                    .rounded(btn_radius)
                     .border_1()
                     .border_color(border)
                     .text_size(p.text_xs_px())
@@ -1391,7 +1827,7 @@ where
 
     card = card.child(
         div()
-            .id("toast-dismiss")
+            .id(SharedString::from(format!("toast-dismiss-{toast_id}")))
             .flex()
             .items_center()
             .justify_center()
@@ -1399,29 +1835,92 @@ where
             .min_h(px(26.0))
             .px(px(10.0))
             .py(px(4.0))
-            .rounded(px(8.0))
+            .rounded(btn_radius)
             .text_size(p.text_xs_px())
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
             .cursor_pointer()
             .hover(move |s| s.bg(p.bg_hover).opacity(0.92))
             .active(|s| s.opacity(0.76))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toast = None;
-                this.notice = None;
-                cx.notify();
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dismiss_toast(toast_id, cx);
             }))
             .child(t(lang, "common.dismiss")),
     );
 
-    let styled_card = if p.high_contrast {
+    if p.high_contrast {
         card.border_2()
     } else {
         card.border_1()
-    };
+    }
+}
 
+/// Floating top-end (top-left in Arabic RTL) semantic Toast overlay with optional inline action button.
+pub fn render_toast_overlay_with_action<F>(
+    toast: &ToastNotification,
+    action_label: Option<&str>,
+    on_action: Option<F>,
+    lang: Lang,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div
+where
+    F: Fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>) + 'static,
+{
+    let styled_card = render_toast_card(toast, action_label, on_action, lang, p, cx);
     let anchor = div().absolute().top(px(70.0)).child(styled_card);
     if lang.is_rtl() {
+        anchor.left(px(24.0))
+    } else {
+        anchor.right(px(24.0))
+    }
+}
+
+/// Floating multi-toast stack overlay (#16, newest on top, up to 3 stacked vertically).
+pub fn render_toast_stack(
+    queue: &ToastQueue,
+    lang: Lang,
+    p: ThemePalette,
+    cx: &mut Context<AtlasDesktopApp>,
+) -> Div {
+    let is_rtl = lang.is_rtl();
+    let mut stack = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .when(is_rtl, |el| el.items_start())
+        .when(!is_rtl, |el| el.items_end());
+    for toast in queue.items().iter().rev() {
+        let tid = toast.id;
+        let card = match toast.action {
+            Some(ToastAction::OpenHistory) => render_toast_card(
+                toast,
+                Some(t(lang, "quickClean.viewHistory")),
+                Some(
+                    move |this: &mut AtlasDesktopApp,
+                          _: &mut gpui::Window,
+                          cx: &mut Context<AtlasDesktopApp>| {
+                        this.dismiss_toast(tid, cx);
+                        this.set_tab(crate::nav::NavTab::History, cx);
+                    },
+                ),
+                lang,
+                p,
+                cx,
+            ),
+            None => render_toast_card(
+                toast,
+                None,
+                None::<fn(&mut AtlasDesktopApp, &mut gpui::Window, &mut Context<AtlasDesktopApp>)>,
+                lang,
+                p,
+                cx,
+            ),
+        };
+        stack = stack.child(card);
+    }
+    let anchor = div().absolute().top(px(70.0)).child(stack);
+    if is_rtl {
         anchor.left(px(24.0))
     } else {
         anchor.right(px(24.0))
@@ -1487,7 +1986,7 @@ pub fn score_ring_widget(score: f64, label: &str, p: ThemePalette) -> Div {
                 .child(
                     div()
                         .size_full()
-                        .rounded(px(999.0))
+                        .rounded(concentric_radius(58.0, 6.0))
                         .bg(p.bg_surface)
                         .border_2()
                         .border_color(ring_col)
@@ -1497,16 +1996,18 @@ pub fn score_ring_widget(score: f64, label: &str, p: ThemePalette) -> Div {
                         .justify_center()
                         .child(
                             div()
+                                .font_family("Cascadia Code")
                                 .text_size(p.text_kpi_px())
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
-                                .child(format!("{:.0}", clamped)),
+                                .child(ltr_isolate(format!("{:.0}", clamped))),
                         )
                         .child(
                             div()
+                                .font_family("Cascadia Code")
                                 .text_size(p.text_xs_px())
                                 .text_color(p.text_muted)
-                                .child("/100"),
+                                .child(ltr_isolate("/100")),
                         ),
                 ),
         )
@@ -1558,10 +2059,11 @@ pub fn kpi_tile(
         )
         .child(
             div()
+                .font_family("Cascadia Code")
                 .text_size(p.text_kpi_px())
                 .font_weight(FontWeight::BOLD)
                 .text_color(accent)
-                .child(value),
+                .child(ltr_isolate(value)),
         )
         .child(
             rtl_row(p.is_rtl)
@@ -1627,10 +2129,11 @@ pub fn static_kpi_tile(
         )
         .child(
             div()
+                .font_family("Cascadia Code")
                 .text_size(p.text_kpi_px())
                 .font_weight(FontWeight::BOLD)
                 .text_color(accent)
-                .child(value),
+                .child(ltr_isolate(value)),
         )
         .child(
             div()
@@ -1735,10 +2238,11 @@ pub fn metric_row(label: &str, value: String, val_color: Rgba, p: ThemePalette) 
         )
         .child(
             div()
+                .font_family("Cascadia Code")
                 .text_size(p.text_xs_px())
                 .font_weight(FontWeight::BOLD)
                 .text_color(val_color)
-                .child(value),
+                .child(ltr_isolate(value)),
         )
 }
 
@@ -1979,5 +2483,89 @@ mod tests {
             focus_ring_border(ThemePalette::high_contrast()),
             rgb(0xffff00)
         );
+    }
+
+    #[test]
+    fn hold_confirm_state_tracks_progress_cancellation_and_completion() {
+        let mut h = HoldConfirmState::default();
+        assert!(!h.holding);
+        assert_eq!(h.progress(), 0.0);
+
+        let g1 = h.start(1000);
+        assert!(h.holding);
+        assert_eq!(h.tick(g1, 2000), Some(false));
+        assert_eq!(h.progress_pct(), 50);
+
+        // Stale generation tick is ignored
+        assert_eq!(h.tick(g1.wrapping_add(99), 2500), None);
+
+        // Early release cancels cleanly and invalidates g1
+        h.cancel();
+        assert!(!h.holding);
+        assert_eq!(h.progress(), 0.0);
+        assert_eq!(h.tick(g1, 4000), None);
+
+        // Fresh hold completes at DURATION_MS
+        let g2 = h.start(5000);
+        assert_eq!(h.tick(g2, 5000 + HoldConfirmState::DURATION_MS), Some(true));
+        assert!(!h.holding);
+        assert_eq!(h.progress_pct(), 100);
+    }
+
+    #[test]
+    fn toast_queue_caps_at_three_and_protects_error_and_action_toasts() {
+        let mut q = ToastQueue::default();
+        q.push(ToastNotification::new(1, ToastVariant::Success, "undo").with_action_flag(true));
+        q.push(ToastNotification::new(2, ToastVariant::Success, "ok-2"));
+        q.push(ToastNotification::new(3, ToastVariant::Error, "err-3"));
+        assert_eq!(q.len(), 3);
+
+        // Pushing a 4th toast evicts unprotected id=2 instead of action id=1 or error id=3
+        let evicted = q.push(ToastNotification::new(4, ToastVariant::Success, "ok-4"));
+        assert_eq!(evicted, Some(2));
+        let ids: Vec<u64> = q.items().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+
+        // Esc dismisses top (newest, id=4)
+        assert_eq!(q.dismiss_top().map(|t| t.id), Some(4));
+        assert_eq!(q.len(), 2);
+
+        // Explicit dismiss by id
+        assert!(q.dismiss(1));
+        assert!(!q.dismiss(999));
+        assert_eq!(q.items().iter().map(|t| t.id).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn tooltip_warmup_delays_first_then_switches_instantly_during_cooldown() {
+        let mut tt = TooltipWarmupState::default();
+        // Cold start delays 400ms
+        let (d1, g1) = tt.on_hover_enter("a", "Theme", 1000);
+        assert_eq!(d1, TooltipWarmupState::WARMUP_MS);
+        assert!(!tt.is_open("a"));
+        // Stale generation is ignored after leave + re-enter
+        tt.on_hover_leave("a", 1100);
+        let (d1b, g1b) = tt.on_hover_enter("a", "Theme", 1150);
+        assert_eq!(d1b, TooltipWarmupState::WARMUP_MS);
+        assert!(!tt.activate_if_hovered("a", "Theme", g1));
+        assert!(tt.activate_if_hovered("a", "Theme", g1b));
+        assert!(tt.is_open("a"));
+        assert_eq!(tt.current_label().as_deref(), Some("Theme"));
+
+        // Leave "a", enter "b" within 300ms cooldown -> instant 0ms
+        tt.on_hover_leave("a", 1200);
+        assert!(!tt.is_open("a"));
+        let (d2, _) = tt.on_hover_enter("b", "Language", 1350);
+        assert_eq!(d2, 0);
+        assert!(tt.is_open("b"));
+        assert_eq!(tt.current_label().as_deref(), Some("Language"));
+
+        // After cooldown expires -> cold start 400ms again
+        tt.on_hover_leave("b", 1500);
+        let (d3, _) = tt.on_hover_enter("c", "Contrast", 2000);
+        assert_eq!(d3, TooltipWarmupState::WARMUP_MS);
+        tt.dismiss_all();
+        assert!(!tt.is_open("c"));
+        assert_eq!(tt.current_label(), None);
     }
 }

@@ -6,7 +6,7 @@ use super::primitives::{
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{clear_chrome_focus, current_chrome_focus, ChromeFocusTarget, NavTab};
-use crate::theme::{format_gb, ThemePalette};
+use crate::theme::{concentric_radius, format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 
 pub fn render_sidebar(
@@ -76,10 +76,15 @@ pub fn render_sidebar(
             .justify_between()
             .px(px(10.0))
             .py(px(8.0))
-            .rounded(px(12.0))
+            .rounded(concentric_radius(16.0, 4.0))
             .bg(bg)
             .border_1()
-            .border_color(border)
+            .border_color(if active && p.high_contrast {
+                p.accent
+            } else {
+                border
+            })
+            .when(active, |el| el.shadow(p.active_pill_shadows()))
             .text_color(fg)
             .cursor_pointer()
             .hover(move |s| {
@@ -98,7 +103,7 @@ pub fn render_sidebar(
                 rtl_row(is_rtl)
                     .items_center()
                     .gap(px(9.0))
-                    .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
+                    .child(div().w(px(3.0)).h(px(18.0)).rounded(px(999.0)).bg(if active {
                         p.accent
                     } else {
                         p.bg_sidebar
@@ -150,7 +155,7 @@ pub fn render_sidebar(
         .mx(px(12.0))
         .mb(px(8.0))
         .p(px(3.0))
-        .rounded(px(12.0))
+        .rounded(px(13.0))
         .bg(p.bg_surface_alt)
         .border_1()
         .border_color(p.border)
@@ -506,42 +511,67 @@ pub fn render_topbar(
                     })),
                 )
                 .child(
-                    focus_ring(
-                        secondary_button("btn-dark-toggle", dark_label, p),
-                        chrome_focus == Some(ChromeFocusTarget::TopbarDarkToggle),
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        clear_chrome_focus();
-                        this.toggle_dark_mode(cx);
-                    })),
-                )
-                .child(
-                    focus_ring(
-                        secondary_button("btn-hc", hc_label, p),
-                        chrome_focus == Some(ChromeFocusTarget::TopbarHighContrast),
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        clear_chrome_focus();
-                        this.toggle_high_contrast(cx);
-                    })),
-                )
-                .child(
-                    focus_ring(
-                        secondary_button(
-                            "btn-lang-menu",
-                            format!("🌐 {}", lang.code().to_uppercase()),
+                    super::primitives::render_hover_tooltip_anchor(
+                        "topbar-dark-toggle",
+                        if p.is_dark && !p.high_contrast {
+                            t(lang, "topbar.light")
+                        } else {
+                            t(lang, "topbar.dark")
+                        },
+                        focus_ring(
+                            secondary_button("btn-dark-toggle", dark_label, p),
+                            chrome_focus == Some(ChromeFocusTarget::TopbarDarkToggle),
                             p,
-                        ),
-                        chrome_focus == Some(ChromeFocusTarget::TopbarLangMenu),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                            clear_chrome_focus();
+                            this.toggle_dark_mode(cx);
+                        })),
                         p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        clear_chrome_focus();
-                        this.lang_menu_open = !this.lang_menu_open;
-                        cx.notify();
-                    })),
+                        cx,
+                    ),
+                )
+                .child(
+                    super::primitives::render_hover_tooltip_anchor(
+                        "topbar-hc-toggle",
+                        t(lang, "settings.highContrastLabel"),
+                        focus_ring(
+                            secondary_button("btn-hc", hc_label, p),
+                            chrome_focus == Some(ChromeFocusTarget::TopbarHighContrast),
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                            clear_chrome_focus();
+                            this.toggle_high_contrast(cx);
+                        })),
+                        p,
+                        cx,
+                    ),
+                )
+                .child(
+                    super::primitives::render_hover_tooltip_anchor(
+                        "topbar-lang-menu",
+                        t(lang, "topbar.language"),
+                        focus_ring(
+                            secondary_button(
+                                "btn-lang-menu",
+                                format!("🌐 {}", lang.code().to_uppercase()),
+                                p,
+                            ),
+                            chrome_focus == Some(ChromeFocusTarget::TopbarLangMenu),
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            super::primitives::core_p5().tooltip_warmup.dismiss_all();
+                            clear_chrome_focus();
+                            this.lang_menu_open = !this.lang_menu_open;
+                            cx.notify();
+                        })),
+                        p,
+                        cx,
+                    ),
                 )
                 .when(is_cancellable_scan, |el| {
                     el.child(
@@ -599,8 +629,8 @@ pub fn render_language_popover(
         .gap(px(4.0))
         .w(px(230.0))
         .max_w(px(260.0))
-        .p(px(8.0))
-        .rounded(px(14.0))
+        .p(px(6.0))
+        .rounded(px(16.0))
         .bg(p.bg_surface)
         .border_color(p.border_strong)
         .shadow(p.modal_shadows());
@@ -617,7 +647,7 @@ pub fn render_language_popover(
                 .min_h(px(28.0))
                 .px(px(10.0))
                 .py(px(7.0))
-                .rounded(px(10.0))
+                .rounded(concentric_radius(16.0, 6.0))
                 .bg(if active { p.accent_soft } else { p.bg_surface })
                 .text_size(p.text_xs_px())
                 .font_weight(if active {

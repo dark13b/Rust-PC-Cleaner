@@ -988,11 +988,11 @@ fn render_exact_duplicates_tab(
                                                 p,
                                             ))
                                             .child(pill_badge(
-                                                format!(
+                                                ltr_isolate(format!(
                                                     "{} copies · Save {}",
                                                     group.copies,
                                                     format_bytes(group.recoverable_bytes)
-                                                ),
+                                                )),
                                                 BadgeTone::Coral,
                                                 p,
                                             ))
@@ -1012,12 +1012,14 @@ fn render_exact_duplicates_tab(
                                                 ))
                                             }),
                                     )
-                                    .child(mono_text(p).text_color(p.text_muted).child(format!(
-                                        "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
-                                        format_bytes(group.file_size_bytes),
-                                        selected_count,
-                                        group.copies.saturating_sub(1)
-                                    ))),
+                                    .child(mono_text(p).text_color(p.text_muted).child(
+                                        ltr_isolate(format!(
+                                            "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
+                                            format_bytes(group.file_size_bytes),
+                                            selected_count,
+                                            group.copies.saturating_sub(1)
+                                        )),
+                                    )),
                             ),
                     )
                     .child(
