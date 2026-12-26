@@ -497,15 +497,35 @@ pub fn render_dry_run_modal(
                     }))
                     .when(remaining_blocked > 0, |el| {
                         el.child(
-                            div()
-                                .text_size(p.text_xs_px())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.danger_text)
-                                .child(t_fmt(
-                                    lang,
-                                    "modal.moreBlocked",
-                                    &[("count", remaining_blocked.to_string())],
-                                )),
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.danger_text)
+                                        .child(t_fmt(
+                                            lang,
+                                            "modal.moreBlocked",
+                                            &[("count", remaining_blocked.to_string())],
+                                        )),
+                                )
+                                .when(remaining_allowed == 0, |row| {
+                                    row.child(
+                                        secondary_button(
+                                            "modal-blocked-show-more",
+                                            "Show more (+60)",
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modal_preview_limit =
+                                                this.modal_preview_limit.saturating_add(60);
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
                         )
                     }),
             )

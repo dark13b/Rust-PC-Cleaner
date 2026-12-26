@@ -219,13 +219,12 @@ export function SqliteVacuumPanel({
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
       const vacuumed = Number(json.vacuumed_count || 0);
       const rawItems: any[] = Array.isArray(json.items) ? json.items : [];
+      const isItemFailed = (i: any) =>
+        i?.ok === false ||
+        Boolean(i?.error) ||
+        (typeof i?.status === 'string' && i.status !== 'vacuumed' && i.status !== 'ok');
       const failedItems: any[] = rawItems.length > 0
-        ? rawItems.filter(
-            (i: any) =>
-              i?.ok === false ||
-              Boolean(i?.error) ||
-              (typeof i?.status === 'string' && i.status !== 'vacuumed' && i.status !== 'ok')
-          )
+        ? rawItems.filter(isItemFailed)
         : Array.isArray(json.failed)
           ? json.failed
           : [];
@@ -233,8 +232,8 @@ export function SqliteVacuumPanel({
         rawItems
           .filter(
             (i: any) =>
-              i?.ok === true ||
-              (i?.ok !== false && !i?.error && (i?.status === 'vacuumed' || i?.status === 'ok'))
+              !isItemFailed(i) &&
+              (i?.ok === true || i?.status === 'vacuumed' || i?.status === 'ok')
           )
           .map((i: any) => String(i?.path || '').toLowerCase())
           .filter(Boolean)

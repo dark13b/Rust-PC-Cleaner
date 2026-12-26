@@ -421,8 +421,8 @@ pub struct AtlasDesktopApp {
     pub snapshot: AtlasSnapshot,
     pub snapshot_generation: u64,
     pub search_index_generation: u64,
-    pub settings_persist_rev: u64,
-    pub ui_prefs_persist_rev: u64,
+    pub latest_settings_rev: Arc<std::sync::atomic::AtomicU64>,
+    pub latest_prefs_rev: Arc<std::sync::atomic::AtomicU64>,
     pub persist_io_lock: Arc<Mutex<()>>,
     pub quarantine_busy: bool,
     pub modal_preview_limit: usize,
@@ -715,8 +715,8 @@ impl AtlasDesktopApp {
             snapshot: AtlasSnapshot::empty(),
             snapshot_generation: 0,
             search_index_generation: 0,
-            settings_persist_rev: 0,
-            ui_prefs_persist_rev: 0,
+            latest_settings_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            latest_prefs_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             persist_io_lock: Arc::new(Mutex::new(())),
             quarantine_busy: false,
             modal_preview_limit: 60,
@@ -941,8 +941,8 @@ impl AtlasDesktopApp {
         next: AtlasSettings,
         cx: &mut Context<Self>,
     ) {
-        self.settings_persist_rev = self.settings_persist_rev.wrapping_add(1);
-        let rev = self.settings_persist_rev;
+        let rev = self.latest_settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_rev = self.latest_settings_rev.clone();
         let data_dir = self.config.data_dir.clone();
         let io_lock = self.persist_io_lock.clone();
         cx.spawn(async move |this, cx| {
@@ -951,16 +951,20 @@ impl AtlasDesktopApp {
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        persist_settings(&data_dir, next)
+                        if latest_rev.load(Ordering::Acquire) != rev {
+                            return Ok(None);
+                        }
+                        persist_settings(&data_dir, next).map(Some)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.settings_persist_rev != rev {
+                if app.latest_settings_rev.load(Ordering::Acquire) != rev {
                     return;
                 }
                 match res {
-                    Ok(Ok(saved)) => app.snapshot.settings = saved,
+                    Ok(Ok(Some(saved))) => app.snapshot.settings = saved,
+                    Ok(Ok(None)) => return,
                     Ok(Err(e)) => {
                         app.snapshot.settings = prev;
                         app.push_toast(ToastVariant::Error, e, cx);
@@ -977,8 +981,8 @@ impl AtlasDesktopApp {
     }
 
     fn save_ui_prefs_async(&mut self, prev: UiPrefs, next: UiPrefs, cx: &mut Context<Self>) {
-        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
-        let rev = self.ui_prefs_persist_rev;
+        let rev = self.latest_prefs_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_rev = self.latest_prefs_rev.clone();
         let data_dir = self.config.data_dir.clone();
         let io_lock = self.persist_io_lock.clone();
         cx.spawn(async move |this, cx| {
@@ -987,16 +991,20 @@ impl AtlasDesktopApp {
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        save_ui_prefs(&data_dir, &next)
+                        if latest_rev.load(Ordering::Acquire) != rev {
+                            return Ok(None);
+                        }
+                        save_ui_prefs(&data_dir, &next).map(Some)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.ui_prefs_persist_rev != rev {
+                if app.latest_prefs_rev.load(Ordering::Acquire) != rev {
                     return;
                 }
                 match res {
-                    Ok(Ok(saved)) => app.snapshot.ui_prefs = saved,
+                    Ok(Ok(Some(saved))) => app.snapshot.ui_prefs = saved,
+                    Ok(Ok(None)) => return,
                     Ok(Err(e)) => {
                         app.snapshot.ui_prefs = prev;
                         app.push_toast(ToastVariant::Error, e, cx);
@@ -1022,10 +1030,10 @@ impl AtlasDesktopApp {
         next_prefs: UiPrefs,
         cx: &mut Context<Self>,
     ) {
-        self.settings_persist_rev = self.settings_persist_rev.wrapping_add(1);
-        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
-        let s_rev = self.settings_persist_rev;
-        let p_rev = self.ui_prefs_persist_rev;
+        let s_rev = self.latest_settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let p_rev = self.latest_prefs_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_s = self.latest_settings_rev.clone();
+        let latest_p = self.latest_prefs_rev.clone();
         let data_dir = self.config.data_dir.clone();
         let io_lock = self.persist_io_lock.clone();
         let prev_s_bg = prev_settings.clone();
@@ -1035,9 +1043,14 @@ impl AtlasDesktopApp {
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if latest_s.load(Ordering::Acquire) != s_rev
+                            || latest_p.load(Ordering::Acquire) != p_rev
+                        {
+                            return Ok(None);
+                        }
                         let saved_settings = persist_settings(&data_dir, next_settings)?;
                         match save_ui_prefs(&data_dir, &next_prefs) {
-                            Ok(saved_prefs) => Ok((saved_settings, saved_prefs)),
+                            Ok(saved_prefs) => Ok(Some((saved_settings, saved_prefs))),
                             Err(e) => {
                                 let _ = persist_settings(&data_dir, prev_s_bg);
                                 Err(e)
@@ -1047,14 +1060,17 @@ impl AtlasDesktopApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.settings_persist_rev != s_rev || app.ui_prefs_persist_rev != p_rev {
+                if app.latest_settings_rev.load(Ordering::Acquire) != s_rev
+                    || app.latest_prefs_rev.load(Ordering::Acquire) != p_rev
+                {
                     return;
                 }
                 match res {
-                    Ok(Ok((saved_s, saved_p))) => {
+                    Ok(Ok(Some((saved_s, saved_p)))) => {
                         app.snapshot.settings = saved_s;
                         app.snapshot.ui_prefs = saved_p;
                     }
+                    Ok(Ok(None)) => return,
                     Ok(Err(e)) => {
                         app.advanced_mode = prev_settings.advanced_mode;
                         app.snapshot.settings = prev_settings;
@@ -1813,8 +1829,8 @@ impl AtlasDesktopApp {
         prefs.lang = lang.code().to_string();
         self.lang = lang;
         self.snapshot.ui_prefs = prefs.clone();
-        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
-        let rev = self.ui_prefs_persist_rev;
+        let rev = self.latest_prefs_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_rev = self.latest_prefs_rev.clone();
         let data_dir = self.config.data_dir.clone();
         let io_lock = self.persist_io_lock.clone();
         let code = lang.code().to_string();
@@ -1825,21 +1841,25 @@ impl AtlasDesktopApp {
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
                         let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if latest_rev.load(Ordering::Acquire) != rev {
+                            return Ok(None);
+                        }
                         let saved = save_ui_prefs(&data_dir, &prefs)?;
                         if let Err(e) = save_persisted_lang_code(&data_dir, &code) {
                             let _ = save_ui_prefs(&data_dir, &prev_p_bg);
                             return Err(e);
                         }
-                        Ok::<UiPrefs, String>(saved)
+                        Ok::<Option<UiPrefs>, String>(Some(saved))
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.ui_prefs_persist_rev != rev {
+                if app.latest_prefs_rev.load(Ordering::Acquire) != rev {
                     return;
                 }
                 match res {
-                    Ok(Ok(saved)) => app.snapshot.ui_prefs = saved,
+                    Ok(Ok(Some(saved))) => app.snapshot.ui_prefs = saved,
+                    Ok(Ok(None)) => return,
                     Ok(Err(e)) => {
                         app.lang = prev_lang;
                         app.snapshot.ui_prefs = prev_prefs;

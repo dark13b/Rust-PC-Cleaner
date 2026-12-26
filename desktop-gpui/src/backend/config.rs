@@ -200,7 +200,13 @@ pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
     let Some(pipe_path) = validate_ipc_pipe_path(raw) else {
         return false;
     };
-    if !wait_named_pipe_with_timeout(&pipe_path, 300) {
+    const TOTAL_BUDGET: Duration = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    if !wait_named_pipe_with_timeout(&pipe_path, 150) {
+        return false;
+    }
+    let remaining = TOTAL_BUDGET.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
         return false;
     }
     if PIPE_HEALTH_IN_FLIGHT
@@ -221,7 +227,7 @@ pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
         PIPE_HEALTH_IN_FLIGHT.store(false, Ordering::Release);
         return false;
     }
-    rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
+    rx.recv_timeout(remaining).unwrap_or(false)
 }
 
 fn probe_ipc_pipe_health_blocking(pipe_path: &str) -> bool {
