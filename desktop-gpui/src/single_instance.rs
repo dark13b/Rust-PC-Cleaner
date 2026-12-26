@@ -29,6 +29,15 @@ pub fn focus_event_name_for_hash(hash: &str) -> String {
     format!(r"Local\ATLAS_Desktop_Focus_{hash}")
 }
 
+/// Parses the decimal `Flags` value from `HKCU\Control Panel\Accessibility\HighContrast`
+/// and checks bit 0 (`HCF_HIGHCONTRASTON = 1`).
+pub fn parse_high_contrast_flags(raw: &str) -> bool {
+    raw.trim()
+        .parse::<u32>()
+        .map(|flags| (flags & 1) != 0)
+        .unwrap_or(false)
+}
+
 pub enum AcquireOutcome {
     Primary(SingleInstanceGuard),
     AlreadyRunning,
@@ -184,6 +193,66 @@ mod imp {
     #[link(name = "shell32")]
     extern "system" {
         fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const REG_DWORD: u32 = 4;
+
+    /// Detects Windows OS High Contrast mode by inspecting
+    /// `HKCU\Control Panel\Accessibility\HighContrast` value `"Flags"` (`Flags & 1`, HCF_HIGHCONTRASTON).
+    pub fn detect_windows_high_contrast() -> bool {
+        let subkey = to_wide_null(r"Control Panel\Accessibility\HighContrast");
+        let value = to_wide_null("Flags");
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u16; 64];
+        let mut byte_len: u32 = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: Valid NUL-terminated UTF-16 key/value names and properly sized output buffer.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_DWORD,
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut byte_len,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        if reg_type == REG_DWORD && byte_len >= 4 {
+            let flags = u32::from_ne_bytes([
+                (buf[0] & 0xFF) as u8,
+                (buf[0] >> 8) as u8,
+                (buf[1] & 0xFF) as u8,
+                (buf[1] >> 8) as u8,
+            ]);
+            return (flags & 1) != 0;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let trimmed = &buf[..u16_len];
+        let nul_pos = trimmed
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(trimmed.len());
+        let text = String::from_utf16_lossy(&trimmed[..nul_pos]);
+        crate::single_instance::parse_high_contrast_flags(&text)
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -455,9 +524,12 @@ mod imp {
         let (_tx, rx) = mpsc::channel();
         TrayHandle { rx }
     }
+    pub fn detect_windows_high_contrast() -> bool {
+        false
+    }
 }
 
-pub use imp::{spawn_tray_thread, SingleInstanceGuard};
+pub use imp::{detect_windows_high_contrast, spawn_tray_thread, SingleInstanceGuard};
 
 #[cfg(test)]
 mod tests {
@@ -498,5 +570,16 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "second launch must wake primary instance focus event"
         );
+    }
+
+    #[test]
+    fn parse_high_contrast_flags_checks_bit_zero() {
+        assert!(!parse_high_contrast_flags(""));
+        assert!(!parse_high_contrast_flags("invalid"));
+        assert!(!parse_high_contrast_flags("0"));
+        assert!(!parse_high_contrast_flags("126"));
+        assert!(parse_high_contrast_flags("1"));
+        assert!(parse_high_contrast_flags("127"));
+        assert!(parse_high_contrast_flags("  127 \n"));
     }
 }

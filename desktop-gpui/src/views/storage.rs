@@ -1,4 +1,4 @@
-use super::overview::render_category_bars;
+use super::overview::{render_category_bars, render_partial_scan_notice};
 use super::primitives::{
     bento_card, card_header, core_p5, estimate_age_days, mono_path_text, mono_text, pill_badge,
     render_freshness_bar, render_precision_filter_bar, rtl_row, secondary_button,
@@ -1412,6 +1412,7 @@ pub(super) fn render_storage(
         .flex_col()
         .gap(px(18.0))
         .child(top_row)
+        .when_some(render_partial_scan_notice(app, p), |el, n| el.child(n))
         .when_some(focus_banner, |el, b| el.child(b))
         .child(treemap_card)
         .child(precision_and_files_card)

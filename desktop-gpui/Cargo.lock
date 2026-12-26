@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-desktop"
-version = "0.1.5"
+version = "0.1.612"
 dependencies = [
  "arabic_reshaper",
  "atlas-scanner",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-scanner"
-version = "0.1.5"
+version = "0.1.612"
 dependencies = [
  "axum",
  "blake3",

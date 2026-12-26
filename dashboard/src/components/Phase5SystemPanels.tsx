@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Database, Download, FileWarning,
-  Lock, Package, RefreshCw, RotateCcw, ShieldCheck, Smartphone,
+  Package, RefreshCw, RotateCcw, ShieldCheck, Smartphone,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useI18n } from '../i18n';
 import { ToastVariant, fmtTime } from '../types';
-import { Badge, BentoCard } from './UiPrimitives';
+import { Badge } from './UiPrimitives';
+import { CheckmarkDraw, useErrorShake } from './UxPrimitives';
 
 function fmtBytes(bytes?: number | null): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
@@ -26,6 +27,26 @@ function downloadJsonFile(obj: unknown, filename: string) {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+function PanelShell({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="rounded-xl border border-slate-200/80 bg-white px-5 py-4 min-w-0">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
+        {action && <div className="flex flex-wrap items-center gap-2">{action}</div>}
+      </div>
+      {children}
+    </section>
+  );
 }
 
 /* ==================== 3. BROKEN FILES & BAD EXTENSIONS ==================== */
@@ -48,6 +69,7 @@ export function CorruptFilesPanel() {
   const [totalBytes, setTotalBytes] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [limit, setLimit] = useState(25);
 
   const scan = async () => {
     setLoading(true);
@@ -63,6 +85,7 @@ export function CorruptFilesPanel() {
       setItems(Array.isArray(json.items) ? json.items : []);
       setScanned(Number(json.scanned_files || 0));
       setTotalBytes(Number(json.total_bytes || 0));
+      setLimit(25);
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));
     } finally {
@@ -71,23 +94,23 @@ export function CorruptFilesPanel() {
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.corruptTitle')}
-      subtitle={t('p5.corruptSub')}
       action={
         <button
           type="button"
           disabled={loading}
+          title={t('p5.corruptSub')}
           onClick={() => void scan()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
-          <FileWarning className={`h-3.5 w-3.5 ${loading ? 'animate-pulse' : ''}`} aria-hidden="true" />
+          <FileWarning className="h-3.5 w-3.5" aria-hidden="true" />
           {loading ? t('p5.scanning') : t('p5.scanBtn')}
         </button>
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>
@@ -101,31 +124,40 @@ export function CorruptFilesPanel() {
           <div className="text-slate-600 tabular-nums">
             {t('p5.corruptSummary', { count: items.length, scanned, size: fmtBytes(totalBytes) })}
           </div>
-          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200">
-            {items.slice(0, 100).map((it) => (
-              <div key={it.path} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+          <div className="divide-y divide-slate-100">
+            {items.slice(0, limit).map((it) => (
+              <div key={it.path} className="flex flex-wrap items-center justify-between gap-2 py-2">
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-slate-900 break-all" dir="ltr">{it.name}</span>
                     <Badge tone={it.issue_kind === 'extension_mismatch' ? 'amber' : 'coral'}>
                       {it.issue_kind.replace(/_/g, ' ')}
                     </Badge>
                     {it.suggested_ext && (
-                      <span className="font-mono text-[10px] text-blue-700" dir="ltr">→ .{it.suggested_ext}</span>
+                      <span className="font-mono text-[11px] text-blue-700" dir="ltr">→ .{it.suggested_ext}</span>
                     )}
                   </div>
-                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{it.path}</div>
+                  <div className="font-mono text-[11px] text-slate-500 truncate" dir="ltr">{it.path}</div>
                   <div className="text-[11px] text-slate-600">{it.reason}</div>
                 </div>
-                <span className="font-mono font-semibold text-slate-800 tabular-nums shrink-0" dir="ltr">
+                <span className="font-mono font-medium text-slate-900 tabular-nums shrink-0" dir="ltr">
                   {fmtBytes(it.size_bytes)}
                 </span>
               </div>
             ))}
           </div>
+          {limit < items.length && (
+            <button
+              type="button"
+              onClick={() => setLimit((n) => n + 25)}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              {t('common.showMore')} ({items.length - limit})
+            </button>
+          )}
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -208,17 +240,16 @@ export function SqliteVacuumPanel({
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.sqliteTitle')}
-      subtitle={t('p5.sqliteSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
+        <>
           {selected.size > 0 && (
             <button
               type="button"
               disabled={busy}
               onClick={() => void execute()}
-              className="rounded-xl bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+              className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
             >
               {busy ? t('p5.loading') : t('p5.sqliteRunBtn', { count: selected.size })}
             </button>
@@ -226,24 +257,25 @@ export function SqliteVacuumPanel({
           <button
             type="button"
             disabled={loading}
+            title={t('p5.sqliteSub')}
             onClick={() => void scan()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <Database className="h-3.5 w-3.5" aria-hidden="true" />
             {loading ? t('p5.scanning') : t('p5.scanBtn')}
           </button>
-        </div>
+        </>
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
       {resultMsg && (
-        <div role="status" className="mb-2 flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <div role="status" className="mb-2 flex items-center gap-2 rounded-lg bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
+          <CheckmarkDraw size={16} className="text-blue-700" />
           <span>{resultMsg}</span>
         </div>
       )}
@@ -254,11 +286,11 @@ export function SqliteVacuumPanel({
           <div className="text-slate-600 tabular-nums">
             {t('p5.sqliteSummary', { count: items.length, size: fmtBytes(estReclaim) })}
           </div>
-          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200">
+          <div className="divide-y divide-slate-100">
             {items.map((it) => (
               <label
                 key={it.path}
-                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 ${it.locked ? 'opacity-70' : 'cursor-pointer hover:bg-slate-50'}`}
+                className={`flex flex-wrap items-center justify-between gap-2 py-2 ${it.locked ? 'opacity-70' : 'cursor-pointer hover:bg-slate-50/80'}`}
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <input
@@ -270,16 +302,16 @@ export function SqliteVacuumPanel({
                     className="h-4 w-4 rounded accent-blue-700 shrink-0"
                   />
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900">{it.app}</span>
-                      <span className="font-mono text-[11px] text-slate-700" dir="ltr">{it.name}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-900">{it.app}</span>
+                      <span className="font-mono text-[11px] text-slate-600" dir="ltr">{it.name}</span>
                       {it.locked && <Badge tone="amber">{t('p5.sqliteLockedBadge')}</Badge>}
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{it.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 truncate" dir="ltr">{it.path}</div>
                   </div>
                 </div>
                 <div className="font-mono text-[11px] text-end tabular-nums shrink-0" dir="ltr">
-                  <div className="font-semibold text-slate-900">{fmtBytes(it.size_bytes)}</div>
+                  <div className="font-medium text-slate-900">{fmtBytes(it.size_bytes)}</div>
                   <div className="text-slate-500">+{fmtBytes(it.freelist_bytes)}</div>
                 </div>
               </label>
@@ -287,7 +319,7 @@ export function SqliteVacuumPanel({
           </div>
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -362,15 +394,15 @@ export function VssWslPanel({
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.vssWslTitle')}
-      subtitle={t('p5.vssWslSub')}
       action={
         <button
           type="button"
           disabled={loading}
+          title={t('p5.vssWslSub')}
           onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {loading ? t('p5.scanning') : t('p5.scanBtn')}
@@ -378,13 +410,13 @@ export function VssWslPanel({
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
       {notice && (
-        <div role="status" className="mb-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
+        <div role="status" className="mb-2 rounded-lg bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
           {notice}
         </div>
       )}
@@ -392,25 +424,25 @@ export function VssWslPanel({
       {data && (
         <div className="space-y-4 text-xs">
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2 font-semibold text-slate-900">
+            <div className="flex flex-wrap items-center gap-2 font-medium text-slate-900">
               <span>{t('p5.vssHeading')}</span>
               {data.vss.requires_elevation && <Badge tone="amber">{t('common.adminRequired')}</Badge>}
             </div>
             {data.vss.volumes.length === 0 ? (
               <p className="text-slate-500">{data.vss.note || t('p5.vssEmpty')}</p>
             ) : (
-              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+              <div className="divide-y divide-slate-100">
                 {data.vss.volumes.map((v) => (
-                  <div key={v.volume} className="p-3 space-y-1">
+                  <div key={v.volume} className="py-2 space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-slate-900" dir="ltr">{v.volume}</span>
+                      <span className="font-mono font-medium text-slate-900" dir="ltr">{v.volume}</span>
                       <span className="font-mono text-slate-700 tabular-nums" dir="ltr">
                         {fmtBytes(v.used_bytes)} / {fmtBytes(v.allocated_bytes)}
                         {v.max_bytes != null ? ` (max ${fmtBytes(v.max_bytes)})` : ''}
                       </span>
                     </div>
                     {v.recommended_command && (
-                      <code className="block rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 font-mono text-[10px] text-slate-800 break-all" dir="ltr">
+                      <code className="block rounded-lg bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-800 break-all" dir="ltr">
                         {v.recommended_command}
                       </code>
                     )}
@@ -420,32 +452,34 @@ export function VssWslPanel({
             )}
           </div>
 
-          <div className="space-y-2">
-            <div className="font-semibold text-slate-900">{t('p5.wslHeading')}</div>
+          <div className="space-y-2 border-t border-slate-100 pt-3">
+            <div className="font-medium text-slate-900">{t('p5.wslHeading')}</div>
             {data.wsl_vhdx.length === 0 ? (
               <p className="text-slate-500">{t('p5.wslEmpty')}</p>
             ) : (
-              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+              <div className="divide-y divide-slate-100">
                 {data.wsl_vhdx.map((w) => (
-                  <div key={w.path} className="p-3 space-y-2">
+                  <div key={w.path} className="py-2 space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-slate-900">{w.distro}</span>
-                        <Badge tone={w.is_running ? 'amber' : 'neutral'}>
-                          {w.is_running ? t('p5.wslRunning') : t('p5.wslStopped')}
-                        </Badge>
+                        <span className="font-medium text-slate-900">{w.distro}</span>
+                        {w.is_running ? (
+                          <Badge tone="amber">{t('p5.wslRunning')}</Badge>
+                        ) : (
+                          <span className="text-[11px] text-slate-500">{t('p5.wslStopped')}</span>
+                        )}
                       </div>
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums" dir="ltr">
+                      <span className="font-mono font-medium text-slate-900 tabular-nums" dir="ltr">
                         {fmtBytes(w.allocated_bytes)} / {fmtBytes(w.size_bytes)}
                       </span>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 break-all" dir="ltr">{w.path}</div>
+                    <div className="font-mono text-[11px] text-slate-500 break-all" dir="ltr">{w.path}</div>
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
                         disabled={busyPath === w.path || w.is_running}
                         onClick={() => void shrinkWsl(w.distro, w.path, 'set_sparse')}
-                        className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >
                         {t('p5.wslSetSparseBtn')}
                       </button>
@@ -453,7 +487,7 @@ export function VssWslPanel({
                         type="button"
                         disabled={busyPath === w.path}
                         onClick={() => void shrinkWsl(w.distro, w.path, 'compact_check')}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >
                         {t('p5.wslCompactCheckBtn')}
                       </button>
@@ -465,7 +499,7 @@ export function VssWslPanel({
           </div>
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -523,7 +557,7 @@ export function Winapp2ImportPanel({
   };
 
   return (
-    <BentoCard title={t('p5.winapp2Title')} subtitle={t('p5.winapp2Sub')}>
+    <PanelShell title={t('p5.winapp2Title')}>
       <div className="space-y-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <input
@@ -532,14 +566,14 @@ export function Winapp2ImportPanel({
             onChange={(e) => setPackName(e.target.value)}
             aria-label={t('p5.winapp2PackLabel')}
             placeholder="custom-winapp2"
-            className="w-48 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
+            className="w-48 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
             dir="ltr"
           />
           <button
             type="button"
             disabled={busy || !iniText.trim()}
             onClick={() => void submit(true)}
-            className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             {t('p5.winapp2PreviewBtn')}
           </button>
@@ -547,7 +581,7 @@ export function Winapp2ImportPanel({
             type="button"
             disabled={busy || !preview || preview.imported_count === 0}
             onClick={() => void submit(false)}
-            className="rounded-xl bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+            className="rounded-lg bg-blue-700 px-3 py-1.5 font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
           >
             {t('p5.winapp2SaveBtn')}
           </button>
@@ -556,45 +590,52 @@ export function Winapp2ImportPanel({
         <textarea
           rows={4}
           value={iniText}
-          onChange={(e) => { setIniText(e.target.value); setPreview(null); }}
+          onChange={(e) => {
+            setIniText(e.target.value);
+            setPreview(null);
+          }}
           aria-label={t('p5.winapp2Title')}
           placeholder="[Example App Cache*]&#10;FileKey1=%LocalAppData%\ExampleApp\Cache|*.*|RECURSE"
-          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[11px]"
+          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-[11px]"
           dir="ltr"
         />
 
         {error && (
-          <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+          <div role="alert" className="flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-rose-800">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
 
         {preview && (
-          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="blue">{t('p5.winapp2Imported', { count: preview.imported_count })}</Badge>
-              <Badge tone={preview.rejected_count > 0 ? 'coral' : 'neutral'}>
-                {t('p5.winapp2Rejected', { count: preview.rejected_count })}
-              </Badge>
-              <Badge tone="neutral">{t('p5.winapp2RegSkipped', { count: preview.skipped_regkeys_count })}</Badge>
+          <div className="space-y-2 border-t border-slate-100 pt-2.5">
+            <div className="flex flex-wrap items-center gap-3 text-slate-700">
+              <span>{t('p5.winapp2Imported', { count: preview.imported_count })}</span>
+              {preview.rejected_count > 0 ? (
+                <Badge tone="coral">{t('p5.winapp2Rejected', { count: preview.rejected_count })}</Badge>
+              ) : (
+                <span className="text-slate-500">{t('p5.winapp2Rejected', { count: 0 })}</span>
+              )}
+              <span className="text-slate-500">{t('p5.winapp2RegSkipped', { count: preview.skipped_regkeys_count })}</span>
             </div>
             {preview.rejected_rules.length > 0 && (
               <ul className="space-y-1 text-[11px] text-rose-800">
                 {preview.rejected_rules.map((r, i) => (
-                  <li key={`${r.section}-${i}`}>{r.section}: {r.reason}</li>
+                  <li key={`${r.section}-${i}`}>
+                    {r.section}: {r.reason}
+                  </li>
                 ))}
               </ul>
             )}
             {preview.toml_preview && (
-              <pre className="max-h-40 overflow-auto rounded-lg border border-slate-200 bg-white p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+              <pre className="max-h-40 overflow-auto rounded-lg bg-slate-50 p-2 font-mono text-[11px] text-slate-800" dir="ltr">
                 {preview.toml_preview}
               </pre>
             )}
           </div>
         )}
       </div>
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -625,9 +666,11 @@ export function PrivacyBlueprintsPanel({
   const { t } = useI18n();
   const [blueprints, setBlueprints] = useState<PrivacyBlueprint[] | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{ id: string; action: 'apply' | 'revert' } | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const bpShake = useErrorShake();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -647,6 +690,7 @@ export function PrivacyBlueprintsPanel({
   const mutate = async (id: string, action: 'apply' | 'revert') => {
     setBusyId(id);
     setError(null);
+    setConfirmAction(null);
     try {
       const res = await apiFetch(`/api/phase5/privacy/${action}`, {
         method: 'POST',
@@ -659,21 +703,22 @@ export function PrivacyBlueprintsPanel({
       await load();
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));
+      bpShake.triggerShake();
     } finally {
       setBusyId(null);
     }
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.privacyTitle')}
-      subtitle={t('p5.privacySub')}
       action={
         <button
           type="button"
           disabled={loading}
+          title={t('p5.privacySub')}
           onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
         >
           <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
           {loading ? t('p5.loading') : t('p5.refreshBtn')}
@@ -681,7 +726,7 @@ export function PrivacyBlueprintsPanel({
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className={`mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800 ${bpShake.shakeClass}`}>
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>
@@ -690,18 +735,17 @@ export function PrivacyBlueprintsPanel({
         <p className="text-xs text-slate-500">{t('p5.privacyHint')}</p>
       )}
       {blueprints !== null && blueprints.length > 0 && (
-        <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 text-xs">
+        <div className="divide-y divide-slate-100 text-xs">
           {blueprints.map((bp) => {
             const open = expandedId === bp.id;
+            const confirming = confirmAction?.id === bp.id ? confirmAction.action : null;
             return (
-              <div key={bp.id} className="p-3 space-y-2">
+              <div key={bp.id} className="py-2.5 space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900">{bp.title}</span>
-                      <Badge tone={bp.is_applied ? 'blue' : 'neutral'}>
-                        {bp.is_applied ? t('p5.privacyAppliedBadge') : t('p5.privacyDefaultBadge')}
-                      </Badge>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-900">{bp.title}</span>
+                      {bp.is_applied && <Badge tone="blue">{t('p5.privacyAppliedBadge')}</Badge>}
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-600">{bp.description}</p>
                   </div>
@@ -717,8 +761,8 @@ export function PrivacyBlueprintsPanel({
                       <button
                         type="button"
                         disabled={busyId === bp.id}
-                        onClick={() => void mutate(bp.id, 'revert')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                        onClick={() => setConfirmAction(confirming === 'revert' ? null : { id: bp.id, action: 'revert' })}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" aria-hidden="true" />
                         {t('p5.privacyRevertBtn')}
@@ -727,25 +771,51 @@ export function PrivacyBlueprintsPanel({
                       <button
                         type="button"
                         disabled={busyId === bp.id}
-                        onClick={() => void mutate(bp.id, 'apply')}
-                        className="rounded-lg bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                        onClick={() => setConfirmAction(confirming === 'apply' ? null : { id: bp.id, action: 'apply' })}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >
                         {t('p5.privacyApplyBtn')}
                       </button>
                     )}
                   </div>
                 </div>
+
+                {confirming && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px]">
+                    <span className="text-slate-700">
+                      {confirming === 'apply' ? t('p5.privacyApplyBtn') : t('p5.privacyRevertBtn')}: <strong>{bp.title}</strong>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyId === bp.id}
+                        onClick={() => void mutate(bp.id, confirming)}
+                        className="rounded-lg bg-blue-700 px-2.5 py-1 font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        {confirming === 'apply' ? t('p5.privacyApplyBtn') : t('p5.privacyRevertBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmAction(null)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {t('common.cancel')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {open && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
                     <div>
-                      <div className="text-[10px] font-semibold text-slate-500 mb-1">{t('p5.privacyApplyCode')}</div>
-                      <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+                      <div className="text-[11px] font-medium text-slate-500 mb-1">{t('p5.privacyApplyCode')}</div>
+                      <pre className="overflow-x-auto rounded-lg bg-slate-50 p-2 font-mono text-[11px] text-slate-800" dir="ltr">
                         {bp.code_preview}
                       </pre>
                     </div>
                     <div>
-                      <div className="text-[10px] font-semibold text-slate-500 mb-1">{t('p5.privacyRevertCode')}</div>
-                      <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] text-slate-800" dir="ltr">
+                      <div className="text-[11px] font-medium text-slate-500 mb-1">{t('p5.privacyRevertCode')}</div>
+                      <pre className="overflow-x-auto rounded-lg bg-slate-50 p-2 font-mono text-[11px] text-slate-800" dir="ltr">
                         {bp.revert_preview}
                       </pre>
                     </div>
@@ -756,7 +826,7 @@ export function PrivacyBlueprintsPanel({
           })}
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -841,16 +911,16 @@ export function UninstallSentinelCard({
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.sentinelTitle')}
-      subtitle={t('p5.sentinelSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
+        <>
           <button
             type="button"
             disabled={busy}
+            title={t('p5.sentinelSub')}
             onClick={() => void checkNow()}
-            className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             {t('p5.sentinelCheckBtn')}
           </button>
@@ -859,43 +929,39 @@ export function UninstallSentinelCard({
             disabled={busy}
             aria-pressed={enabled}
             onClick={() => void toggle()}
-            className={`rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-              enabled
-                ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-                : 'bg-blue-700 text-white hover:bg-blue-800'
-            }`}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
           >
             {enabled ? t('p5.disableBtn') : t('p5.enableBtn')}
           </button>
-        </div>
+        </>
       }
     >
       <div className="space-y-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-2 text-slate-600">
-          <Badge tone={enabled ? 'blue' : 'neutral'}>
+        <div className="flex flex-wrap items-center gap-3 text-slate-600">
+          <span className="font-medium text-slate-800">
             {enabled ? t('p5.sentinelActive') : t('p5.sentinelPaused')}
-          </Badge>
+          </span>
           {loaded && <span>{t('p5.sentinelTracked', { count: trackedApps })}</span>}
         </div>
         {events.length === 0 ? (
           <p className="text-slate-500">{t('p5.sentinelEmpty')}</p>
         ) : (
-          <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+          <ul className="divide-y divide-slate-100">
             {events.map((ev) => (
-              <li key={ev.event_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <li key={ev.event_id} className="flex flex-wrap items-center justify-between gap-2 py-2">
                 <div>
-                  <span className="font-semibold text-slate-900">{ev.app_name}</span>
-                  <div className="text-[10px] text-slate-500" dir="ltr">{fmtTime(ev.detected_at)}</div>
+                  <span className="font-medium text-slate-900">{ev.app_name}</span>
+                  <div className="text-[11px] text-slate-500" dir="ltr">{fmtTime(ev.detected_at)}</div>
                 </div>
                 <span className="font-mono text-[11px] text-slate-700 tabular-nums" dir="ltr">
-                  {ev.leftover_count} · {fmtBytes(ev.leftover_bytes)}
+                  {ev.leftover_count} ({fmtBytes(ev.leftover_bytes)})
                 </span>
               </li>
             ))}
           </ul>
         )}
       </div>
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -932,16 +998,15 @@ export function PackageAuditPanel() {
   };
 
   return (
-    <BentoCard
+    <PanelShell
       title={t('p5.packagesTitle')}
-      subtitle={t('p5.packagesSub')}
       action={
-        <div className="flex flex-wrap items-center gap-2">
+        <>
           {data?.winget_bundle_json && (
             <button
               type="button"
               onClick={() => downloadJsonFile(data.winget_bundle_json, 'apps-bundle.json')}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               {t('p5.wingetExportBtn')}
@@ -950,17 +1015,18 @@ export function PackageAuditPanel() {
           <button
             type="button"
             disabled={loading}
+            title={t('p5.packagesSub')}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <Package className="h-3.5 w-3.5" aria-hidden="true" />
             {loading ? t('p5.scanning') : t('p5.scanBtn')}
           </button>
-        </div>
+        </>
       }
     >
       {error && (
-        <div role="alert" className="mb-2 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+        <div role="alert" className="mb-2 flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>
@@ -971,19 +1037,21 @@ export function PackageAuditPanel() {
           <table className="w-full text-start">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
-                <th className="py-2 pe-3 font-semibold">{t('p5.pkgManagerCol')}</th>
-                <th className="py-2 pe-3 font-semibold">{t('common.status')}</th>
-                <th className="py-2 font-semibold text-end">{t('p5.pkgCountCol')}</th>
+                <th className="py-2 pe-3 font-medium">{t('p5.pkgManagerCol')}</th>
+                <th className="py-2 pe-3 font-medium">{t('common.status')}</th>
+                <th className="py-2 font-medium text-end">{t('p5.pkgCountCol')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {data.managers.map((m) => (
                 <tr key={m.manager}>
-                  <td className="py-2 pe-3 font-semibold text-slate-900 capitalize">{m.manager}</td>
+                  <td className="py-2 pe-3 font-medium text-slate-900 capitalize">{m.manager}</td>
                   <td className="py-2 pe-3">
-                    <Badge tone={m.available ? 'blue' : 'neutral'}>
-                      {m.available ? t('p5.available') : t('p5.unavailable')}
-                    </Badge>
+                    {m.available ? (
+                      <span className="text-slate-600">{t('p5.available')}</span>
+                    ) : (
+                      <Badge tone="neutral">{t('p5.unavailable')}</Badge>
+                    )}
                   </td>
                   <td className="py-2 font-mono text-end tabular-nums" dir="ltr">{m.package_count}</td>
                 </tr>
@@ -992,7 +1060,7 @@ export function PackageAuditPanel() {
           </table>
         </div>
       )}
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -1035,7 +1103,7 @@ export function AdbCorpseFinderPanel() {
   };
 
   return (
-    <BentoCard title={t('p5.adbTitle')} subtitle={t('p5.adbSub')}>
+    <PanelShell title={t('p5.adbTitle')}>
       <div className="space-y-3 text-xs">
         <div className="flex flex-wrap gap-2">
           <input
@@ -1044,21 +1112,21 @@ export function AdbCorpseFinderPanel() {
             onChange={(e) => setSerial(e.target.value)}
             placeholder={t('p5.adbSerialPlaceholder')}
             aria-label={t('p5.adbSerialPlaceholder')}
-            className="flex-1 min-w-[180px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
+            className="flex-1 min-w-[180px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px]"
             dir="ltr"
           />
           <button
             type="button"
             disabled={loading}
             onClick={() => void scan()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
             {loading ? t('p5.scanning') : t('p5.scanBtn')}
           </button>
         </div>
         {error && (
-          <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+          <div role="alert" className="flex items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-rose-800">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
@@ -1067,19 +1135,19 @@ export function AdbCorpseFinderPanel() {
           <p className="text-slate-500">{t('p5.adbEmpty', { count: pkgCount })}</p>
         )}
         {corpses !== null && corpses.length > 0 && (
-          <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+          <ul className="divide-y divide-slate-100">
             {corpses.map((c) => (
-              <li key={c.path} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <li key={c.path} className="flex flex-wrap items-center justify-between gap-2 py-2">
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold text-slate-900">{c.app_label}</span>
-                    <span className="font-mono text-[10px] text-slate-500" dir="ltr">{c.package_id}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">{c.app_label}</span>
+                    <span className="font-mono text-[11px] text-slate-500" dir="ltr">{c.package_id}</span>
                     {c.cleanable && <Badge tone="amber">{t('p5.adbCleanable')}</Badge>}
                   </div>
-                  <div className="font-mono text-[10px] text-slate-500 truncate" dir="ltr">{c.path}</div>
+                  <div className="font-mono text-[11px] text-slate-500 truncate" dir="ltr">{c.path}</div>
                   <div className="text-[11px] text-slate-600">{c.reason}</div>
                 </div>
-                <span className="font-mono font-semibold text-slate-900 tabular-nums shrink-0" dir="ltr">
+                <span className="font-mono font-medium text-slate-900 tabular-nums shrink-0" dir="ltr">
                   {fmtBytes(c.size_bytes)}
                 </span>
               </li>
@@ -1087,7 +1155,7 @@ export function AdbCorpseFinderPanel() {
           </ul>
         )}
       </div>
-    </BentoCard>
+    </PanelShell>
   );
 }
 
@@ -1110,8 +1178,12 @@ export function ContextMenuLockInspectorRow({
           setRegistered(d.registered);
         }
       })
-      .catch(() => { /* degrade quietly */ });
-    return () => { active = false; };
+      .catch(() => {
+        /* degrade quietly */
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const toggle = async () => {
@@ -1135,31 +1207,21 @@ export function ContextMenuLockInspectorRow({
   };
 
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
-      <div className="flex items-start gap-2.5">
-        <Lock className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
-        <div className="text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-slate-800">{t('p5.lockMenuLabel')}</span>
-            {registered !== null && (
-              <Badge tone={registered ? 'blue' : 'neutral'}>
-                {registered ? t('settings.contextMenuRegistered') : t('settings.contextMenuNotRegistered')}
-              </Badge>
-            )}
-          </div>
-          <p className="text-[11px] text-slate-500 mt-0.5">{t('p5.lockMenuHint')}</p>
-        </div>
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3">
+      <div className="text-xs">
+        <span className="font-medium text-slate-900" title={t('p5.lockMenuHint')}>
+          {t('p5.lockMenuLabel')}
+        </span>
+        {registered && (
+          <span className="ms-2 text-[11px] text-slate-500">{t('settings.contextMenuRegistered')}</span>
+        )}
       </div>
       <button
         type="button"
         disabled={busy}
         aria-label={`${t('p5.lockMenuLabel')}: ${registered ? t('p5.disableBtn') : t('p5.enableBtn')}`}
         onClick={() => void toggle()}
-        className={`rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
-          registered
-            ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-            : 'bg-blue-700 text-white hover:bg-blue-800'
-        }`}
+        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50 shrink-0"
       >
         {registered ? t('p5.disableBtn') : t('p5.enableBtn')}
       </button>

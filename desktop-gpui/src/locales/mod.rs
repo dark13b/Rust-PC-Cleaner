@@ -139,7 +139,12 @@ mod parity_tests {
                     loc_ph, en_ph,
                     "placeholder mismatch for key `{k}` in {lang:?}: expected {en_ph:?}, got {loc_ph:?} (value: `{loc_val}`)"
                 );
-                assert_eq!(t(lang, k), loc_val, "t({lang:?}, `{k}`) mismatch");
+                let expected = if lang == Lang::Ar {
+                    crate::arabic::shape_for_gpui(loc_val, true)
+                } else {
+                    loc_val.to_string()
+                };
+                assert_eq!(t(lang, k), expected, "t({lang:?}, `{k}`) mismatch");
 
                 if !en_ph.is_empty() {
                     let params: Vec<(&str, String)> = en_ph

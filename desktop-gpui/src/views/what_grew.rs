@@ -189,6 +189,20 @@ pub(super) fn render_what_grew_panel(
                 );
             } else {
                 let mut rows = div().flex().flex_col().gap(px(8.0));
+                let shown_wg = diff.entries.len().min(15);
+                rows = rows.child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t_fmt(
+                            lang,
+                            "common.showingOf",
+                            &[
+                                ("shown", shown_wg.to_string()),
+                                ("total", diff.entries.len().to_string()),
+                            ],
+                        )),
+                );
                 for (idx, row) in diff.entries.iter().take(15).enumerate() {
                     let inspect_path = row.path.clone();
                     let clean_path = row.path.clone();

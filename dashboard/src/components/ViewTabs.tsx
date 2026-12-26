@@ -26,15 +26,17 @@ export function ViewTabs<T extends string>({ label, items, value, onChange, chil
     if (!active) return;
 
     const move = (tab: HTMLButtonElement, animate: boolean) => {
-      const top = tab.offsetTop + 'px';
-      if (marker.style.transform === 'translateX(' + tab.offsetLeft + 'px)' && marker.style.width === tab.offsetWidth + 'px' &&
-          marker.style.top === top && marker.style.height === tab.offsetHeight + 'px') return;
+      const top = Math.max(0, tab.offsetTop + tab.offsetHeight - 2) + 'px';
+      const tx = 'translateX(' + tab.offsetLeft + 'px)';
+      const width = tab.offsetWidth + 'px';
+      if (marker.style.transform === tx && marker.style.width === width &&
+          marker.style.top === top && marker.style.height === '2px') return;
       const snap = !animate || marker.style.top !== top;
       if (snap) marker.style.transition = 'none';
       marker.style.top = top;
-      marker.style.height = tab.offsetHeight + 'px';
-      marker.style.width = tab.offsetWidth + 'px';
-      marker.style.transform = 'translateX(' + tab.offsetLeft + 'px)';
+      marker.style.height = '2px';
+      marker.style.width = width;
+      marker.style.transform = tx;
       if (snap) {
         void marker.offsetWidth;
         marker.style.transition = '';

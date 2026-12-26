@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.612] - 2026-12-25
+
+### Added
+- **25 Dashboard UX Micro-Interactions (`dashboard/`)**: Added accessible, `prefers-reduced-motion`-aware interaction polish including hold-to-confirm on Quarantine purge and Delete-on-Reboot, concentric corners, instant warmup tooltips, Dark Mode radial wipe, stage focus, rolling odometer tabular numbers, a 3-layer `ToastStack` preserving 1-click Undo, checkmark draw, delete row collapse, sliding tabs and nav pills, blurred icon swap, error shake, stacked chips fan-out, contextual row actions, drag-lift Favorites reordering, safe-triangle menu hover hook, staggered entrance, and BLAKE3 hex verification polish.
+- **Native GPUI Desktop Parity (`desktop-gpui/`)**: Added `concentric_radius` helpers, `HoldConfirmState` (with drag-off safety), `Cascadia Code` tabular numerics, `ToastQueue` with Undo action, `TooltipWarmupState`, copy checkmark swap, and modal backdrop/elevation tokens with full 8-language and Arabic RTL parity.
+
+### Fixed
+- **GPUI Formatting & Clippy Cleanliness (`desktop-gpui/`)**: Formatted `desktop-gpui/` with `cargo fmt --all`, removed a redundant `let` binding in `tab_pill` (`clippy::let_and_return`), and simplified `hold_danger_button` to accept `HoldConfirmState` directly (`clippy::too_many_arguments`) so `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` pass cleanly across both Rust workspaces.
+
+## [0.1.61] - 2026-12-24
+
+### Changed
+- **Minimalist Dashboard Redesign (Hybrid A+B+C)**: Simplified all 20 dashboard pages and 4 Simple Mode views with a calmer high-whitespace layout, flat surfaces without nested borders or gradients, one primary action per view, collapsible secondary filters, URL-synced tabs and filters, and full-row clickable lists with "Show more" pagination.
+- **Plain-Language Copy & Icon Discipline**: Removed redundant sublabels, eyebrow labels, KPI clutter, and decorative sparkles; moved secondary guidance into tooltips; enforced consistent terminology across all 8 locales (`en`, `ar`, `de`, `es`, `ja`, `ko`, `tr`, `zh`, including full Arabic RTL).
+- **Split-Pane Inspection & Sharp Charts**: Adopted split list/inspector layouts for Cleaners and Duplicate Finder, straight-line charts with square markers and isolated points, and unified layout-matched loading skeletons.
+
+## [0.1.6] - 2026-12-22
+
+### Performance
+- **Direct Raw NTFS `$MFT` Reader (`mft_raw.rs`)**: Elevated full-volume scans now stream `$MFT` cluster extents sequentially in 4 MiB chunks via `FSCTL_GET_NTFS_VOLUME_DATA`, extracting paths, allocated/compressed sizes, timestamps, and reparse/cloud flags directly from MFT records with zero per-file Win32 syscalls (with transparent fallback to `FSCTL_ENUM_USN_DATA` on unusual `$MFT` layouts).
+- **High-Throughput Win32 Directory Walker (`fs_meta.rs`, `walk.rs`)**: Non-elevated scans now enumerate directories with `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), eliminate per-file `CreateFileW` hardlink opens on small non-hardlink files while preserving full hardlink deduplication across `WinSxS`/`System32`/`pnpm`/`node_modules`/files ≥ 1 MiB, combine hardlink + compressed-size queries into a single metadata handle, batch per-directory and per-thread stats to eliminate `DashMap` lock contention, and parallelize recursion down to depth 5.
+- **Parallel Multi-Drive Scans & Faster Duplicate Verification (`mod.rs`, `duplicates.rs`)**: Multiple fixed volumes now scan concurrently while preserving deterministic drive ordering; BLAKE3 duplicate verification now deduplicates hardlinks up-front via the already-open file handle, reuses a thread-local 1 MiB read buffer, and switches `HashCache` to an `RwLock` for concurrent cache reads.
+
+### Fixed
+- **Native Desktop Arabic RTL Text Shaping (`desktop-gpui`)**: Added a pure-Rust Arabic Presentation Forms-B contextual shaper and visual BiDi reorderer (`arabic.rs`) to work around `gpui 0.2.2`'s Windows DirectWrite `DrawGlyphRun` ignoring `bidiLevel`, fixing reversed Arabic text (e.g. `ةيبرعلا` -> `العربية`) across the language menu, Command Palette, Settings, and all Arabic UI strings.
+- **Simplified Chinese Label Clarity**: Updated the Simplified Chinese (`zh`) selector label from `中文` to `简体中文` across both the native GPUI desktop and web dashboard.
+
 ## [0.1.5] - 2026-12-22
 
 ### Fixed
@@ -156,7 +183,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Light-mode Bento dashboard with Command Center, Storage Explorer (interactive Treemap), File Intelligence, Duplicate Finder, Forgotten Files, Project Observatory, Git Repositories, Worktree Manager, Scratch & AI Workspaces, Applications, Hardware Health, System Health, RAM & Performance, Security & Privacy, Cleanup Planner, Skills & Tools, Audit History, and Settings.
   - Interactive Storage Gravity Universe, Orbital Drive Solar System, floating dock, `Ctrl+K` Command Palette, Live Disk Inspector drawer, and full English / Arabic (RTL) localization.
 
-[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.612...HEAD
+[0.1.612]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.61...v0.1.612
+[0.1.61]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.6...v0.1.61
+[0.1.6]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.3.0...v0.1.4
 [1.3.0]: https://github.com/dark13b/Rust-PC-Cleaner/compare/v1.2.0...v1.3.0

@@ -291,7 +291,8 @@ describe('UI Security & Reliability Regression Suite (UI-01..UI-13, API-01, API-
     fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan/i }));
     await waitFor(() => expect(view.getByText(/PLAN-STALE-TEST/)).toBeTruthy());
 
-    // Deselect via PrecisionFilterBar must immediately dismiss the stale plan
+    // Deselect via PrecisionFilterBar (open collapsible Filters drawer first) must immediately dismiss the stale plan
+    fireEvent.click(view.getByRole('button', { name: /Filters/i }));
     fireEvent.click(view.getByRole('button', { name: /Deselect Matching/i }));
     expect(view.queryByText(/PLAN-STALE-TEST/)).toBeNull();
   });
@@ -418,8 +419,8 @@ describe('UI Security & Reliability Regression Suite (UI-01..UI-13, API-01, API-
       </I18nProvider>
     );
     fireEvent.click(view.getByRole('button', { name: 'Keep Newest' }));
-    // Only the 80 visible groups should be selected, NOT the 5 hidden groups beyond pagination
-    expect(view.getByRole('button', { name: /Move 80 Selected/i })).toBeTruthy();
+    // Only the 40 initially visible groups should be selected, NOT the 45 hidden groups beyond Show more cap
+    expect(view.getByRole('button', { name: /Move 40 Selected/i })).toBeTruthy();
 
     // Rescan (new generated_at) must clear stale selection
     const bundle2: AtlasBundle = {

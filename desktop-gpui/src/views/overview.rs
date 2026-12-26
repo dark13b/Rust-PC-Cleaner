@@ -8,7 +8,7 @@ use super::what_grew::render_what_grew_panel;
 use crate::app::AtlasDesktopApp;
 use crate::backend::{
     executable_safe_cleaners_bytes, is_executable_cleaner_item, p5_ollama_audit, p5_ollama_status,
-    p5_space_story, SpaceStory,
+    SpaceStory,
 };
 use crate::i18n::{t, t_fmt};
 use crate::nav::NavTab;
@@ -22,7 +22,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 const SPACE_STORY_SLICE_COLORS: [u32; 6] =
     [0x1d4ed8, 0x0284c7, 0x0d9488, 0xd97706, 0x64748b, 0x475569];
 
+/// Builds Space Story purely from in-memory state (background-loaded `app.space_story` or snapshot fallback).
+/// Performs ZERO disk I/O during `render()`.
 fn build_space_story_for_app(app: &AtlasDesktopApp) -> SpaceStory {
+    if let Some(ref story) = app.space_story {
+        if story.total_used_bytes > 0 || !story.slices.is_empty() {
+            return story.clone();
+        }
+    }
     let cache_key = format!(
         "{}|{}|{:.2}|{}|{}",
         app.config.data_dir.display(),
@@ -37,48 +44,81 @@ fn build_space_story_for_app(app: &AtlasDesktopApp) -> SpaceStory {
         }
     }
 
-    let disk_story = p5_space_story(&app.config.data_dir);
-    let story = if disk_story.total_used_bytes > 0 || !disk_story.slices.is_empty() {
-        disk_story
-    } else {
-        let cats: Vec<Value> = app
-            .snapshot
-            .categories
-            .iter()
-            .map(|c| {
-                json!({
-                    "category": c.category,
-                    "bytes": c.bytes,
-                    "gb": c.gb,
-                    "count": c.count,
-                })
+    let cats: Vec<Value> = app
+        .snapshot
+        .categories
+        .iter()
+        .map(|c| {
+            json!({
+                "category": c.category,
+                "bytes": c.bytes,
+                "gb": c.gb,
+                "count": c.count,
             })
-            .collect();
-        let fallback_storage = json!({
-            "summary": {
-                "total_capacity_gb": app.snapshot.summary.total_capacity_gb,
-                "total_used_gb": app.snapshot.summary.total_used_gb,
-                "low_risk_recoverable_gb": app.snapshot.summary.low_risk_recoverable_gb,
-                "estimated_recoverable_gb": app.snapshot.summary.estimated_recoverable_gb,
-            },
-            "categories": cats,
-        });
-        let dup_bytes: u64 = app
-            .snapshot
-            .duplicate_groups
-            .iter()
-            .map(|g| g.recoverable_bytes)
-            .sum();
-        let fallback_dups = json!({
-            "summary": {
-                "recoverable_bytes": dup_bytes,
-                "total_groups": app.snapshot.duplicate_groups.len(),
-            }
-        });
-        build_space_story(Some(&fallback_storage), Some(&fallback_dups))
-    };
+        })
+        .collect();
+    let fallback_storage = json!({
+        "summary": {
+            "total_capacity_gb": app.snapshot.summary.total_capacity_gb,
+            "total_used_gb": app.snapshot.summary.total_used_gb,
+            "low_risk_recoverable_gb": app.snapshot.summary.low_risk_recoverable_gb,
+            "estimated_recoverable_gb": app.snapshot.summary.estimated_recoverable_gb,
+        },
+        "categories": cats,
+    });
+    let dup_bytes: u64 = app
+        .snapshot
+        .duplicate_groups
+        .iter()
+        .map(|g| g.recoverable_bytes)
+        .sum();
+    let fallback_dups = json!({
+        "summary": {
+            "recoverable_bytes": dup_bytes,
+            "total_groups": app.snapshot.duplicate_groups.len(),
+        }
+    });
+    let story = build_space_story(Some(&fallback_storage), Some(&fallback_dups));
     core_p5().space_story_cache = Some((cache_key, story.clone()));
     story
+}
+
+/// Partial-scan amber notice shown when `snapshot.summary.inaccessible_dirs > 0`.
+pub(super) fn render_partial_scan_notice(app: &AtlasDesktopApp, p: ThemePalette) -> Option<Div> {
+    let skipped = app.snapshot.summary.inaccessible_dirs;
+    if app.initial_loading || skipped == 0 {
+        return None;
+    }
+    let lang = app.lang;
+    let is_rtl = lang.is_rtl();
+    let card = rtl_row(is_rtl)
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(p.warning_soft)
+        .border_color(p.warning_border)
+        .child(pill_badge("⚠", BadgeTone::Amber, p))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(220.0))
+                .text_size(p.text_xs_px())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.warning_text)
+                .child(t_fmt(
+                    lang,
+                    "overview.partialScanNotice",
+                    &[("count", skipped.to_string())],
+                )),
+        );
+    Some(if p.high_contrast {
+        card.border_2()
+    } else {
+        card.border_1()
+    })
 }
 
 fn target_tab_for_story_page(page: &str) -> NavTab {
@@ -1000,11 +1040,63 @@ fn render_quick_clean_simple(
                             .text_color(hero_fg)
                             .child(if has_safe_junk {
                                 t(lang, "quickClean.heroTitle")
+                            } else if needs_cleaner_scan {
+                                t(lang, "quickClean.heroNeedsCleanerCheck")
+                            } else if is_first_run {
+                                t(lang, "quickClean.heroFirstRunTitle")
                             } else {
                                 t(lang, "quickClean.heroEmptyTitle")
                             }),
                     )
-                    .child(
+                    .child({
+                        let step1_done = !is_first_run && active_report.is_some();
+                        let step1_active = is_scanning || is_first_run || needs_cleaner_scan;
+                        let step2_active = has_safe_junk
+                            || !app.selected_cleaner_paths.is_empty()
+                            || app.pending_preview.is_some();
+                        let step3_active = app.snapshot.history.last_restorable_item_count > 0;
+
+                        let pill_bg = |active: bool, done: bool| {
+                            if p.high_contrast {
+                                if active {
+                                    p.accent
+                                } else {
+                                    p.bg_surface_alt
+                                }
+                            } else if active {
+                                rgb(0xffffff)
+                            } else if done {
+                                rgba(0xffffff38)
+                            } else {
+                                rgba(0xffffff1a)
+                            }
+                        };
+                        let pill_fg = |active: bool| {
+                            if p.high_contrast {
+                                if active {
+                                    p.accent_fg
+                                } else {
+                                    p.text_primary
+                                }
+                            } else if active {
+                                rgb(0x1d4ed8)
+                            } else {
+                                hero_fg
+                            }
+                        };
+
+                        let s1_label = if step1_done {
+                            format!("✓ {}", t(lang, "quickClean.step1"))
+                        } else {
+                            t(lang, "quickClean.step1").to_string()
+                        };
+                        let s2_label = t(lang, "quickClean.step2").to_string();
+                        let s3_label = if step3_active {
+                            format!("↺ {}", t(lang, "quickClean.step3"))
+                        } else {
+                            t(lang, "quickClean.step3").to_string()
+                        };
+
                         rtl_row(is_rtl)
                             .flex_wrap()
                             .items_center()
@@ -1014,11 +1106,17 @@ fn render_quick_clean_simple(
                                     .px(px(11.0))
                                     .py(px(5.0))
                                     .rounded(px(999.0))
-                                    .bg(hero_pill_bg)
+                                    .bg(pill_bg(step1_active && !step2_active, step1_done))
+                                    .border_1()
+                                    .border_color(if step1_active || step1_done {
+                                        hero_fg
+                                    } else {
+                                        hero_pill_bg
+                                    })
                                     .text_size(p.text_xs_px())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hero_fg)
-                                    .child(t(lang, "quickClean.step1")),
+                                    .text_color(pill_fg(step1_active && !step2_active))
+                                    .child(s1_label),
                             )
                             .child(
                                 div()
@@ -1031,11 +1129,13 @@ fn render_quick_clean_simple(
                                     .px(px(11.0))
                                     .py(px(5.0))
                                     .rounded(px(999.0))
-                                    .bg(hero_pill_bg)
+                                    .bg(pill_bg(step2_active, false))
+                                    .border_1()
+                                    .border_color(if step2_active { hero_fg } else { hero_pill_bg })
                                     .text_size(p.text_xs_px())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hero_fg)
-                                    .child(t(lang, "quickClean.step2")),
+                                    .text_color(pill_fg(step2_active))
+                                    .child(s2_label),
                             )
                             .child(
                                 div()
@@ -1048,13 +1148,15 @@ fn render_quick_clean_simple(
                                     .px(px(11.0))
                                     .py(px(5.0))
                                     .rounded(px(999.0))
-                                    .bg(hero_pill_bg)
+                                    .bg(pill_bg(step3_active, false))
+                                    .border_1()
+                                    .border_color(if step3_active { hero_fg } else { hero_pill_bg })
                                     .text_size(p.text_xs_px())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hero_fg)
-                                    .child(t(lang, "quickClean.step3")),
-                            ),
-                    )
+                                    .text_color(pill_fg(step3_active))
+                                    .child(s3_label),
+                            )
+                    })
                     .child(
                         div()
                             .text_size(p.text_sm_px())
@@ -1206,7 +1308,7 @@ fn render_quick_clean_simple(
                     .py(px(10.0))
                     .text_size(p.text_xs_px())
                     .text_color(p.text_muted)
-                    .child("No safe executable cleaner items pending right now."),
+                    .child(t(lang, "quickClean.noSafeItems")),
             );
         }
     } else {
@@ -1215,14 +1317,14 @@ fn render_quick_clean_simple(
                 .py(px(10.0))
                 .text_size(p.text_xs_px())
                 .text_color(p.text_muted)
-                .child("Click 'Scan Cleaners' to inspect browser caches, Windows temp files, and safe reproducible build caches."),
+                .child(t(lang, "quickClean.scanCleanersHint")),
         );
     }
 
     let safe_cleaners_card = bento_card(p)
         .child(card_header(
             t(lang, "cleaners.tabSafe"),
-            Some("Reproducible caches and temporary junk — previewed before Recycle Bin"),
+            Some(t(lang, "quickClean.safeCleanersSub")),
             Some(
                 rtl_row(is_rtl)
                     .flex_wrap()
@@ -1281,8 +1383,8 @@ fn render_quick_clean_simple(
     let drives_card = (!app.snapshot.drives.is_empty()).then(|| {
         bento_card(p)
             .child(card_header(
-                "Local Drives & Capacity",
-                Some("Click any drive card to jump straight into its interactive Disk Map"),
+                t(lang, "quickClean.drivesTitle"),
+                Some(t(lang, "quickClean.drivesSub")),
                 Some(
                     div().child(
                         subtle_button(
@@ -1471,11 +1573,65 @@ fn render_quick_clean_simple(
         compress_card.border_1()
     };
 
+    let first_run_tip = (!app.simple_tip_dismissed
+        && (is_first_run || app.snapshot.history.total_sessions == 0))
+        .then(|| {
+            let tip = rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .rounded(px(14.0))
+                .bg(p.accent_soft)
+                .border_color(p.border_strong)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(240.0))
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent_text)
+                                .child(t(lang, "quickClean.firstRunTipTitle")),
+                        )
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .text_color(p.text_secondary)
+                                .child(t(lang, "quickClean.firstRunTipBody")),
+                        ),
+                )
+                .child(
+                    secondary_button(
+                        "qc-tip-dismiss",
+                        t(lang, "quickClean.firstRunTipDismiss"),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.simple_tip_dismissed = true;
+                        cx.notify();
+                    })),
+                );
+            if p.high_contrast {
+                tip.border_2()
+            } else {
+                tip.border_1()
+            }
+        });
+
     div()
         .flex()
         .flex_col()
         .gap(px(18.0))
         .child(render_freshness_bar(app, p))
+        .when_some(render_partial_scan_notice(app, p), |el, n| el.child(n))
+        .when_some(first_run_tip, |el, tip| el.child(tip))
         .when_some(render_undo_last_cleanup_bar(app, p, cx), |el, bar| {
             el.child(bar)
         })
@@ -1525,7 +1681,7 @@ fn render_command_center_advanced(
                             } else {
                                 rgb(0xffffff)
                             })
-                            .child("Welcome to ATLAS Command Center"),
+                            .child(t(lang, "overview.welcomeTitle")),
                     )
                     .child(
                         div()
@@ -1975,8 +2131,12 @@ fn render_command_center_advanced(
     let roadmap_card = bento_card(p)
         .child(card_header(
             t(lang, "overview.guidedRoadmap"),
-            Some("Safe, reversible steps — dry-run preview before every Recycle Bin action"),
-            Some(pill_badge("4 Steps", BadgeTone::Blue, p)),
+            Some(t(lang, "overview.roadmapSub")),
+            Some(pill_badge(
+                t(lang, "overview.roadmapStepsBadge"),
+                BadgeTone::Blue,
+                p,
+            )),
             p,
         ))
         .child(
@@ -2305,6 +2465,7 @@ fn render_command_center_advanced(
         .flex_col()
         .gap(px(18.0))
         .child(render_freshness_bar(app, p))
+        .when_some(render_partial_scan_notice(app, p), |el, n| el.child(n))
         .when_some(render_undo_last_cleanup_bar(app, p, cx), |el, bar| {
             el.child(bar)
         })
@@ -2319,12 +2480,47 @@ fn render_command_center_advanced(
         .child(render_ollama_auditor_card(app, p, cx))
 }
 
+fn render_initial_loading_card(app: &AtlasDesktopApp, p: ThemePalette) -> Div {
+    let lang = app.lang;
+    let bar_h = px(12.0);
+    let placeholder_bar = |w_pct: f32| {
+        div()
+            .w(relative(w_pct))
+            .h(bar_h)
+            .rounded(px(999.0))
+            .bg(p.track_bg)
+    };
+
+    div().flex().flex_col().gap(px(18.0)).child(
+        bento_card(p)
+            .child(card_header(
+                t(lang, "quickClean.loadingTitle"),
+                Some(t(lang, "quickClean.loadingSub")),
+                Some(pill_badge(t(lang, "p5.loading"), BadgeTone::Blue, p)),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .pt(px(6.0))
+                    .child(placeholder_bar(0.62))
+                    .child(placeholder_bar(0.84))
+                    .child(placeholder_bar(0.48)),
+            ),
+    )
+}
+
 /// Dispatches Simple Mode (`QuickCleanPage`) vs Advanced Mode (`CommandCenterPage`).
 pub(super) fn render_overview(
     app: &AtlasDesktopApp,
     p: ThemePalette,
     cx: &mut Context<AtlasDesktopApp>,
 ) -> Div {
+    if app.initial_loading {
+        return render_initial_loading_card(app, p);
+    }
     if app.advanced_mode {
         render_command_center_advanced(app, p, cx)
     } else {

@@ -83,7 +83,7 @@ export function ShortcutCheatSheetModal({
         <div className="p-5 space-y-4">
           {groups.map((group) => (
             <section key={group.title} className="space-y-1.5">
-              <h3 className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              <h3 className="text-xs font-medium text-slate-500">
                 {group.title}
               </h3>
               <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-slate-50/40">

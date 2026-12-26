@@ -1,6 +1,7 @@
 use super::primitives::{
     bento_card, card_header, chart_table_toggle, finite_clamp_f64, mono_text, pill_badge,
-    render_freshness_bar, rtl_row, secondary_button, subtle_button, truncate_str, BadgeTone,
+    primary_button, render_freshness_bar, rtl_row, secondary_button, subtle_button, truncate_str,
+    BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
@@ -42,11 +43,25 @@ pub(super) fn render_forgotten(
 
     // 1. Age Distribution (Vertical Bar Chart | Table toggle)
     let age_body = if fg.age_buckets.is_empty() {
-        div()
-            .py(px(16.0))
-            .text_size(p.text_xs_px())
-            .text_color(p.text_muted)
-            .child(t(lang, "common.noData"))
+        rtl_row(is_rtl)
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .py(px(12.0))
+            .child(
+                div()
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_muted)
+                    .child(t(lang, "common.noData")),
+            )
+            .child(
+                primary_button("fg-age-empty-scan", t(lang, "quickClean.ctaScanPc"), p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.trigger_storage_scan(cx);
+                    }),
+                ),
+            )
     } else if !app.forgotten_view_table {
         let max_gb = fg
             .age_buckets
@@ -272,13 +287,40 @@ pub(super) fn render_forgotten(
     let mut rows = div().flex().flex_col().gap(px(8.0));
     if fg.large_forgotten_files.is_empty() {
         rows = rows.child(
-            div()
-                .py(px(16.0))
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child(t(lang, "common.noData")),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t(lang, "common.noData")),
+                )
+                .child(
+                    primary_button("fg-rows-empty-scan", t(lang, "quickClean.ctaScanPc"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_storage_scan(cx);
+                        })),
+                ),
         );
     } else {
+        let shown_fg = fg.large_forgotten_files.len().min(80);
+        rows = rows.child(
+            div()
+                .text_size(p.text_xs_px())
+                .text_color(p.text_muted)
+                .child(t_fmt(
+                    lang,
+                    "common.showingOf",
+                    &[
+                        ("shown", shown_fg.to_string()),
+                        ("total", fg.large_forgotten_files.len().to_string()),
+                    ],
+                )),
+        );
         for (idx, file) in fg.large_forgotten_files.iter().take(80).enumerate() {
             let is_protected = is_protected_forgotten(file);
             let is_selected = !is_protected && app.selected_forgotten_paths.contains(&file.path);

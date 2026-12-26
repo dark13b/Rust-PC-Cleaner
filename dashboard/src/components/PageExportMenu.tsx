@@ -76,10 +76,11 @@ export function PageExportMenu({
 
       <Transition show={open} duration="--dropdown-close-dur">
         {state => (
-        <div data-origin={dir === 'rtl' ? 'top-left' : 'top-right'}
+        <div
+          data-origin={dir === 'rtl' ? 'top-left' : 'top-right'}
           id={id} role="menu"
           aria-label={t('export.menuLabel')}
-          className={'t-dropdown absolute end-0 mt-1.5 w-56 rounded-2xl border border-[#E5E2DC] bg-white shadow-xl p-1.5 z-50 ' + state}
+          className={'t-dropdown atlas-menu-surface atlas-scroll-pane absolute end-0 mt-1.5 w-56 border border-[#E5E2DC] bg-white shadow-xl z-50 ' + state}
         >
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 border-b border-slate-100 mb-1 truncate">
             {t('export.sectionHeader', { title })}
@@ -88,7 +89,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('pdf')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <Printer className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">
@@ -100,7 +101,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('csv')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <FileSpreadsheet className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">
@@ -112,7 +113,7 @@ export function PageExportMenu({
             type="button"
             role="menuitem" tabIndex={-1}
             onClick={() => handleExport('md')}
-            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+            className="atlas-menu-item w-full flex items-center gap-2.5 px-2.5 py-2 text-start text-xs font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
           >
             <FileText className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
             <div className="min-w-0">

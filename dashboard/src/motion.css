@@ -278,15 +278,345 @@
 @keyframes atlas-reveal { from { opacity: .4; translate: 0 var(--distance-micro); } }
 @keyframes atlas-pulse { from { opacity: .48; } to { opacity: 1; } }
 
+/* #25 Instant tooltip */
+.atlas-tooltip {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  max-width: 18rem;
+  padding: 0.375rem 0.625rem;
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.3;
+  background-color: #0F172A;
+  color: #F8FAFC;
+  border: 1px solid #334155;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.22);
+  opacity: 0;
+  transform: translate3d(0, 2px, 0) scale(0.97);
+  transition: opacity 120ms var(--ease-smooth-out), transform 120ms var(--ease-smooth-out);
+}
+.atlas-tooltip.is-ready {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+html.dark:not(.high-contrast) .atlas-tooltip {
+  background-color: #F1F5F9;
+  color: #0F172A;
+  border-color: #CBD5E1;
+}
+.high-contrast .atlas-tooltip {
+  background-color: #000000;
+  color: #FFFF00;
+  border: 2px solid #FFFF00;
+  box-shadow: none;
+}
+
+/* #2 Hold-to-confirm logical fill (RTL-aware) */
+.atlas-hold-fill {
+  transform-origin: left center;
+}
+[dir="rtl"] .atlas-hold-fill {
+  transform-origin: right center;
+}
+.atlas-hold-fill.is-holding {
+  transition: none;
+}
+.atlas-hold-fill.is-draining {
+  transition: transform 200ms var(--ease-smooth-out);
+}
+
+/* #8 Blurred icon swap (one-shot, <= 8px blur) */
+.atlas-icon-swap-item {
+  animation: atlas-icon-in 170ms var(--ease-smooth-out) both;
+}
+@keyframes atlas-icon-in {
+  from {
+    opacity: 0.15;
+    transform: scale(0.78);
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
+/* #10 Stage focus: shell subtly recedes behind open modal */
+.atlas-shell-stage {
+  transform-origin: center top;
+  transition: transform 220ms var(--ease-smooth-out);
+}
+.atlas-shell-stage[data-modal-open="true"] {
+  transform: scale(0.988);
+}
+.high-contrast .atlas-shell-stage[data-modal-open="true"] {
+  transform: none;
+}
+
+/* #11 Dark mode circular clip-path wipe (scoped strictly to theme toggle!) */
+html.atlas-theme-wiping::view-transition-old(root),
+html.atlas-theme-wiping::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html.atlas-theme-wiping::view-transition-new(root) {
+  animation: atlas-theme-wipe 380ms var(--ease-smooth-out) both;
+}
+@keyframes atlas-theme-wipe {
+  from {
+    clip-path: circle(0px at var(--atlas-wipe-x, 50%) var(--atlas-wipe-y, 50%));
+  }
+  to {
+    clip-path: circle(var(--atlas-wipe-r, 150vmax) at var(--atlas-wipe-x, 50%) var(--atlas-wipe-y, 50%));
+  }
+}
+
+/* #12 Rolling number odometer direction */
+.atlas-rolling {
+  display: inline-flex;
+  overflow: hidden;
+  vertical-align: bottom;
+}
+.atlas-rolling-value.roll-up {
+  display: inline-block;
+  animation: atlas-roll-up 180ms var(--ease-smooth-out) both;
+}
+.atlas-rolling-value.roll-down {
+  display: inline-block;
+  animation: atlas-roll-down 180ms var(--ease-smooth-out) both;
+}
+@keyframes atlas-roll-up {
+  from { opacity: 0.35; transform: translate3d(0, 0.55em, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes atlas-roll-down {
+  from { opacity: 0.35; transform: translate3d(0, -0.55em, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+/* #16 Stacked toast deck (persistent DOM smooth fan-out) */
+.atlas-toast-stack {
+  position: fixed;
+  z-index: 60;
+  inset-inline-end: 1.25rem;
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  display: grid;
+  justify-items: end;
+  align-items: end;
+  pointer-events: none;
+  width: min(28rem, calc(100vw - 2.5rem));
+}
+.atlas-toast-stack .atlas-toast-card {
+  position: relative;
+  grid-area: 1 / 1;
+  inset-inline-end: auto;
+  bottom: auto;
+  width: 100%;
+  max-width: 100%;
+  pointer-events: auto;
+  transform-origin: bottom center;
+  transition: transform 200ms var(--ease-smooth-out), opacity 180ms var(--ease-smooth-out);
+}
+.atlas-toast-stack:not([data-expanded="true"]) .atlas-toast-card:not([data-toast-index="0"]) {
+  pointer-events: none;
+}
+@media (max-width: 47.99rem) {
+  .atlas-toast-stack {
+    inset-inline: 0.75rem;
+    width: auto;
+    bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* #18 Checkmark SVG draw */
+.atlas-check-circle {
+  stroke-dasharray: 60;
+  stroke-dashoffset: 60;
+  animation: atlas-stroke-draw 260ms var(--ease-smooth-out) forwards;
+}
+.atlas-check-mark {
+  stroke-dasharray: 18;
+  stroke-dashoffset: 18;
+  animation: atlas-stroke-draw 200ms var(--ease-smooth-out) 140ms forwards;
+}
+@keyframes atlas-stroke-draw {
+  to { stroke-dashoffset: 0; }
+}
+
+/* #20 Delete collapse (non-virtualized rows ONLY) */
+.atlas-delete-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: opacity 140ms var(--ease-smooth-out), grid-template-rows 200ms var(--ease-smooth-out) 120ms;
+}
+.atlas-delete-collapse.is-collapsing {
+  opacity: 0;
+  grid-template-rows: 0fr;
+  pointer-events: none;
+}
+.atlas-delete-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* #21 Sliding pill indicator */
+.atlas-sliding-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: transform 200ms var(--ease-smooth-out), width 200ms var(--ease-smooth-out), opacity 120ms var(--ease-smooth-out);
+}
+.atlas-nav-indicator {
+  position: absolute;
+  inset-inline-start: 0.375rem;
+  top: 0;
+  width: 3px;
+  border-radius: 999px;
+  background-color: var(--atlas-accent);
+  pointer-events: none;
+  opacity: 0;
+  transition: transform 200ms var(--ease-smooth-out), height 200ms var(--ease-smooth-out), opacity 120ms var(--ease-smooth-out);
+}
+
+/* #24 Error shake (280ms horizontal) */
+.atlas-error-shake {
+  animation: atlas-shake 280ms var(--ease-smooth-out);
+}
+@keyframes atlas-shake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-5px, 0, 0); }
+  45% { transform: translate3d(5px, 0, 0); }
+  70% { transform: translate3d(-3px, 0, 0); }
+  88% { transform: translate3d(2px, 0, 0); }
+}
+
+/* #6 Pulse-to-confirm ring (one-shot 350ms) */
+.atlas-pulse-ring {
+  position: relative;
+}
+.atlas-pulse-ring::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 2px solid var(--atlas-accent);
+  opacity: 0.85;
+  pointer-events: none;
+  animation: atlas-ring-pulse 350ms var(--ease-smooth-out) forwards;
+}
+@keyframes atlas-ring-pulse {
+  from { transform: scale(0.96); opacity: 0.85; }
+  to { transform: scale(1.12); opacity: 0; }
+}
+
+/* #15 Stacked chips fan-out */
+.atlas-chip-overlap {
+  margin-inline-start: -0.5rem;
+  transition: margin-inline-start 180ms var(--ease-smooth-out), transform 180ms var(--ease-smooth-out);
+}
+.atlas-chip-stack:hover .atlas-chip-overlap,
+.atlas-chip-stack:focus-within .atlas-chip-overlap,
+.atlas-chip-stack[data-expanded="true"] .atlas-chip-overlap,
+button:hover .atlas-chip-overlap,
+button:focus-visible .atlas-chip-overlap {
+  margin-inline-start: 0.25rem;
+}
+html.dark:not(.high-contrast) .atlas-chip-item {
+  background-color: #1E293B;
+  color: #F1F5F9;
+  border-color: #475569;
+}
+html.dark:not(.high-contrast) .atlas-chip-item.bg-amber-50 {
+  background-color: #451A03;
+  color: #FDE68A;
+  border-color: #92400E;
+}
+html.dark:not(.high-contrast) .atlas-chip-item.bg-blue-50 {
+  background-color: #172554;
+  color: #BFDBFE;
+  border-color: #1D4ED8;
+}
+.high-contrast .atlas-chip-item {
+  background-color: #000000 !important;
+  color: #FFFFFF !important;
+  border: 1.5px solid #FFFFFF !important;
+}
+.high-contrast .atlas-chip-item.bg-amber-50 {
+  color: #FDE047 !important;
+  border-color: #FDE047 !important;
+}
+.high-contrast .atlas-chip-item.bg-blue-50 {
+  color: #7DD3FC !important;
+  border-color: #7DD3FC !important;
+}
+
+/* #17 Contextual row actions (always visible on touch devices) */
+@media (hover: hover) and (pointer: fine) {
+  .atlas-row-actions {
+    opacity: 0.22;
+    transform: translate3d(0, 0, 0);
+    transition: opacity 150ms var(--ease-smooth-out);
+  }
+  tr:hover .atlas-row-actions,
+  tr:focus-within .atlas-row-actions,
+  tr[data-swiped="true"] .atlas-row-actions,
+  [data-atlas-row]:hover .atlas-row-actions,
+  [data-atlas-row]:focus-within .atlas-row-actions,
+  [data-atlas-row][data-swiped="true"] .atlas-row-actions {
+    opacity: 1;
+  }
+}
+
+/* #22 Capped staggered entrance (top sections / first 5 rows only, <= 150ms total) */
+.atlas-stagger-item {
+  animation: atlas-reveal 180ms var(--ease-smooth-out) both;
+  animation-delay: min(120ms, calc(var(--stagger-i, 0) * 28ms));
+}
+
+/* #9 Scroll edge cues & rubber-band containment (NO gradients) */
+.atlas-scroll-pane {
+  overscroll-behavior: contain;
+  box-shadow: inset 0 1px 0 rgba(15, 23, 42, 0.06), inset 0 -1px 0 rgba(15, 23, 42, 0.06);
+}
+html.dark:not(.high-contrast) .atlas-scroll-pane {
+  box-shadow: inset 0 1px 0 rgba(241, 245, 249, 0.08), inset 0 -1px 0 rgba(241, 245, 249, 0.08);
+}
+
+/* #5 Global search results dropdown origin */
+#atlas-search-results {
+  transform-origin: top center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   #root *, #root *::before, #root *::after {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
   }
+  .atlas-check-circle, .atlas-check-mark {
+    stroke-dashoffset: 0 !important;
+  }
+  .atlas-shell-stage[data-modal-open="true"] {
+    transform: none !important;
+  }
+  ::view-transition-new(root), ::view-transition-old(root) {
+    animation: none !important;
+  }
 }
 .reduce-motion #root *, .reduce-motion #root *::before, .reduce-motion #root *::after {
   animation: none !important;
   transition: none !important;
   scroll-behavior: auto !important;
+}
+.reduce-motion .atlas-check-circle, .reduce-motion .atlas-check-mark {
+  stroke-dashoffset: 0 !important;
+}
+.reduce-motion .atlas-shell-stage[data-modal-open="true"] {
+  transform: none !important;
 }

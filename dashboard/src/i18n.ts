@@ -18,7 +18,7 @@ export const SUPPORTED_LANGUAGES: readonly LanguageMeta[] = [
   { code: 'ar', nativeName: 'العربية', englishName: 'Arabic', dir: 'rtl' },
   { code: 'de', nativeName: 'Deutsch', englishName: 'German', dir: 'ltr' },
   { code: 'es', nativeName: 'Español', englishName: 'Spanish', dir: 'ltr' },
-  { code: 'zh', nativeName: '中文', englishName: 'Simplified Chinese', dir: 'ltr' },
+  { code: 'zh', nativeName: '简体中文', englishName: 'Simplified Chinese', dir: 'ltr' },
   { code: 'tr', nativeName: 'Türkçe', englishName: 'Turkish', dir: 'ltr' },
   { code: 'ja', nativeName: '日本語', englishName: 'Japanese', dir: 'ltr' },
   { code: 'ko', nativeName: '한국어', englishName: 'Korean', dir: 'ltr' },
@@ -107,7 +107,7 @@ export const PAGE_GROUPS: Record<PageId, TranslationKey> = {
   performance: 'navGroup.system',
   security: 'navGroup.system',
   cleanup: 'navGroup.action',
-  cleaners: 'navGroup.action',
+  cleaners: 'navGroup.overview',
   tools: 'navGroup.action',
   history: 'navGroup.action',
   undo: 'navGroup.action',
@@ -218,4 +218,29 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
 
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext);
+}
+
+const NETWORK_ERR_RE = /^(failed to fetch|fetch failed|load failed|networkerror|network request failed|the network connection was lost|err_connection_refused)/i;
+const RAW_HTTP_ERR_RE = /^HTTP\s+(\d{3})$/i;
+
+export function isNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return NETWORK_ERR_RE.test(msg.trim());
+}
+
+export function formatActionableError(err: unknown, fallback: string, lang: Lang = 'en'): string {
+  if (isNetworkError(err)) {
+    return translate(lang, 'app.errorOffline');
+  }
+  const msg = (err instanceof Error ? err.message : typeof err === 'string' ? err : '').trim();
+  if (!msg) return fallback;
+  const httpMatch = RAW_HTTP_ERR_RE.exec(msg);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    return status >= 500
+      ? translate(lang, 'app.errorServer', { status })
+      : translate(lang, 'app.errorRequest', { status });
+  }
+  return msg;
 }

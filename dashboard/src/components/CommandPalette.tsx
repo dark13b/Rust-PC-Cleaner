@@ -128,11 +128,11 @@ export function CommandPalette({
                   }
                 }}
                 placeholder={t('spells.palettePlaceholder')}
-                className="flex-1 min-w-0 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
+                className="flex-1 min-w-0 rounded-lg bg-transparent px-1.5 py-1 text-sm text-slate-800 placeholder:text-slate-400 focus-visible:ring-2 focus-visible:ring-blue-600"
               />
               <button type="button" onClick={onClose} aria-label={t('a11y.closeDialog')} className="grid place-items-center size-9 rounded-lg hover:bg-slate-100"><X className="size-4" aria-hidden="true" /></button>
             </div>
-            <div className="max-h-[min(25rem,65dvh)] overflow-y-auto p-2 space-y-0.5">
+            <div className="atlas-scroll-pane max-h-[min(25rem,65dvh)] overflow-y-auto p-2 space-y-0.5">
               {!filtered.length && <p role="status" className="p-4 text-sm text-slate-600">{t('app.noCommands')}</p>}
               {filtered.map((item) => (
                 <button
@@ -143,7 +143,7 @@ export function CommandPalette({
                     item.run();
                     onClose();
                   }}
-                  className="w-full min-h-11 flex flex-wrap gap-x-3 items-center justify-between rounded-xl px-3 py-2 text-start text-sm text-slate-700 hover:bg-blue-50 transition-colors cursor-pointer"
+                  className="w-full min-h-11 flex flex-wrap gap-x-3 items-center justify-between rounded-lg px-3 py-2 text-start text-sm text-slate-700 hover:bg-blue-50 transition-colors cursor-pointer"
                   style={{ direction: dir }}
                 >
                   <span className="font-medium">{item.label}</span>

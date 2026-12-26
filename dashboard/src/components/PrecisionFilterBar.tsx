@@ -1,7 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useId, useMemo } from 'react';
 import { Filter, CheckSquare, Square, AlertCircle } from 'lucide-react';
 import { fmtGB } from '../types';
 import { useI18n } from '../i18n';
+import { useErrorShake } from './UxPrimitives';
 
 export interface PrecisionFilterItem {
   id: string;
@@ -253,8 +254,14 @@ export function PrecisionFilterBar({
   title?: string;
 }) {
   const { t } = useI18n();
+  const baseId = useId();
+  const errorId = `${baseId}-pattern-error`;
   const resolvedTitle = title || t('filter.defaultTitle');
   const { matched, error } = useMemo(() => filterPrecisionItems(items, filter), [items, filter]);
+  const { shakeClass, triggerShake } = useErrorShake();
+  useEffect(() => {
+    if (error) triggerShake();
+  }, [error, triggerShake]);
 
   const selectedBytes = useMemo(
     () => items.reduce((acc, it) => (selectedIds.has(it.id) ? acc + it.sizeBytes : acc), 0),
@@ -269,25 +276,25 @@ export function PrecisionFilterBar({
   return (
     <section
       aria-label={resolvedTitle}
-      className="precision-filter bento-card p-3.5 space-y-2.5 border-slate-200/90"
+      className="precision-filter border-y border-[#E6E4DF] py-3 space-y-2.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
-          <Filter className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+        <div className="flex items-center gap-2 text-xs font-medium text-slate-800">
+          <Filter className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
           <span>{resolvedTitle}</span>
           <span className="font-mono text-[11px] font-normal text-slate-500">
             {t('filter.matchingMeta', { count: matched.length, size: fmtGB(matchedBytes / 1_073_741_824) })}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-mono text-[11px] font-semibold text-blue-700" dir="ltr">
+          <span className="font-mono text-[11px] font-medium text-slate-700" dir="ltr">
             {t('filter.selectedMeta', { count: selectedIds.size, size: fmtGB(selectedBytes / 1_073_741_824) })}
           </span>
           <button
             type="button"
             disabled={matched.length === 0 || !!error}
             onClick={() => onSelectMatching(matched.map((m) => m.id))}
-            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E6E4DF] bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <CheckSquare className="h-3 w-3" aria-hidden="true" /> {t('filter.selectMatching')}
           </button>
@@ -295,7 +302,7 @@ export function PrecisionFilterBar({
             type="button"
             disabled={matched.length === 0 || !!error}
             onClick={() => onDeselectMatching(matched.map((m) => m.id))}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E6E4DF] bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <Square className="h-3 w-3" aria-hidden="true" /> {t('filter.deselectMatching')}
           </button>
@@ -310,103 +317,134 @@ export function PrecisionFilterBar({
       </div>
 
       <div className="precision-fields grid gap-2 text-xs">
-        <input
-          type="text"
-          aria-label={t('filter.includeExtAria')}
-          placeholder={t('filter.includeExtPlaceholder')}
-          value={filter.includeExts}
-          onChange={(e) => onChangeFilter({ ...filter, includeExts: e.target.value })}
-          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
-          dir="ltr"
-        />
-        <input
-          type="text"
-          aria-label={t('filter.excludeExtAria')}
-          placeholder={t('filter.excludeExtPlaceholder')}
-          value={filter.excludeExts}
-          onChange={(e) => onChangeFilter({ ...filter, excludeExts: e.target.value })}
-          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
-          dir="ltr"
-        />
-        <div className="flex gap-1">
-          <input
-            type="number"
-            min={0}
-            aria-label={t('filter.minSizeAria')}
-            placeholder={t('filter.minSizePlaceholder')}
-            value={filter.minSizeMb}
-            onChange={(e) => onChangeFilter({ ...filter, minSizeMb: e.target.value })}
-            className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
-            dir="ltr"
-          />
-          <input
-            type="number"
-            min={0}
-            aria-label={t('filter.maxSizeAria')}
-            placeholder={t('filter.maxSizePlaceholder')}
-            value={filter.maxSizeMb}
-            onChange={(e) => onChangeFilter({ ...filter, maxSizeMb: e.target.value })}
-            className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
-            dir="ltr"
-          />
-        </div>
-        <div className="flex gap-1">
-          <input
-            type="number"
-            min={0}
-            aria-label={t('filter.minAgeAria')}
-            placeholder={t('filter.minAgePlaceholder')}
-            value={filter.minAgeDays}
-            onChange={(e) => onChangeFilter({ ...filter, minAgeDays: e.target.value })}
-            className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
-            dir="ltr"
-          />
-          <input
-            type="number"
-            min={0}
-            aria-label={t('filter.maxAgeAria')}
-            placeholder={t('filter.maxAgePlaceholder')}
-            value={filter.maxAgeDays}
-            onChange={(e) => onChangeFilter({ ...filter, maxAgeDays: e.target.value })}
-            className="w-1/2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
-            dir="ltr"
-          />
-        </div>
-        <input
-          type="text"
-          aria-label={t('filter.folderScopeAria')}
-          placeholder={t('filter.folderScopePlaceholder')}
-          value={filter.folderScope}
-          onChange={(e) => onChangeFilter({ ...filter, folderScope: e.target.value })}
-          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
-          dir="ltr"
-        />
-        <div className="flex gap-1">
-          <select
-            aria-label={t('filter.patternModeAria')}
-            value={filter.patternMode}
-            onChange={(e) =>
-              onChangeFilter({ ...filter, patternMode: e.target.value as 'glob' | 'regex' })
-            }
-            className="rounded-lg border border-slate-200 bg-white px-1.5 py-1.5 text-[11px] text-slate-700"
-          >
-            <option value="glob">{t('filter.modeGlob')}</option>
-            <option value="regex">{t('filter.modeRegex')}</option>
-          </select>
+        <label className="flex flex-col gap-1 min-w-0">
+          <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.includeExtAria')}</span>
           <input
             type="text"
-            aria-label={t('filter.includePatternAria')}
-            placeholder={t('filter.includePatternPlaceholder')}
-            value={filter.includePattern}
-            onChange={(e) => onChangeFilter({ ...filter, includePattern: e.target.value })}
-            className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+            aria-label={t('filter.includeExtAria')}
+            placeholder={t('filter.includeExtPlaceholder')}
+            value={filter.includeExts}
+            onChange={(e) => onChangeFilter({ ...filter, includeExts: e.target.value })}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
             dir="ltr"
           />
+        </label>
+        <label className="flex flex-col gap-1 min-w-0">
+          <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.excludeExtAria')}</span>
+          <input
+            type="text"
+            aria-label={t('filter.excludeExtAria')}
+            placeholder={t('filter.excludeExtPlaceholder')}
+            value={filter.excludeExts}
+            onChange={(e) => onChangeFilter({ ...filter, excludeExts: e.target.value })}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
+            dir="ltr"
+          />
+        </label>
+        <div className="flex gap-1">
+          <label className="flex flex-col gap-1 w-1/2 min-w-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.minSizePlaceholder')}</span>
+            <input
+              type="number"
+              min={0}
+              aria-label={t('filter.minSizeAria')}
+              placeholder={t('filter.minSizePlaceholder')}
+              value={filter.minSizeMb}
+              onChange={(e) => onChangeFilter({ ...filter, minSizeMb: e.target.value })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+              dir="ltr"
+            />
+          </label>
+          <label className="flex flex-col gap-1 w-1/2 min-w-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.maxSizePlaceholder')}</span>
+            <input
+              type="number"
+              min={0}
+              aria-label={t('filter.maxSizeAria')}
+              placeholder={t('filter.maxSizePlaceholder')}
+              value={filter.maxSizeMb}
+              onChange={(e) => onChangeFilter({ ...filter, maxSizeMb: e.target.value })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+              dir="ltr"
+            />
+          </label>
+        </div>
+        <div className="flex gap-1">
+          <label className="flex flex-col gap-1 w-1/2 min-w-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.minAgePlaceholder')}</span>
+            <input
+              type="number"
+              min={0}
+              aria-label={t('filter.minAgeAria')}
+              placeholder={t('filter.minAgePlaceholder')}
+              value={filter.minAgeDays}
+              onChange={(e) => onChangeFilter({ ...filter, minAgeDays: e.target.value })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+              dir="ltr"
+            />
+          </label>
+          <label className="flex flex-col gap-1 w-1/2 min-w-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.maxAgePlaceholder')}</span>
+            <input
+              type="number"
+              min={0}
+              aria-label={t('filter.maxAgeAria')}
+              placeholder={t('filter.maxAgePlaceholder')}
+              value={filter.maxAgeDays}
+              onChange={(e) => onChangeFilter({ ...filter, maxAgeDays: e.target.value })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800"
+              dir="ltr"
+            />
+          </label>
+        </div>
+        <label className="flex flex-col gap-1 min-w-0">
+          <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.folderScopeAria')}</span>
+          <input
+            type="text"
+            aria-label={t('filter.folderScopeAria')}
+            placeholder={t('filter.folderScopePlaceholder')}
+            value={filter.folderScope}
+            onChange={(e) => onChangeFilter({ ...filter, folderScope: e.target.value })}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800"
+            dir="ltr"
+          />
+        </label>
+        <div className="flex gap-1 items-end">
+          <label className="flex flex-col gap-1 shrink-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.patternModeAria')}</span>
+            <select
+              aria-label={t('filter.patternModeAria')}
+              value={filter.patternMode}
+              onChange={(e) =>
+                onChangeFilter({ ...filter, patternMode: e.target.value as 'glob' | 'regex' })
+              }
+              className="rounded-lg border border-slate-200 bg-white px-1.5 py-1.5 text-[11px] text-slate-700"
+            >
+              <option value="glob">{t('filter.modeGlob')}</option>
+              <option value="regex">{t('filter.modeRegex')}</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 flex-1 min-w-0">
+            <span className="text-[11px] font-medium text-slate-600 truncate">{t('filter.includePatternAria')}</span>
+            <input
+              type="text"
+              aria-label={t('filter.includePatternAria')}
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
+              placeholder={t('filter.includePatternPlaceholder')}
+              value={filter.includePattern}
+              onChange={(e) => onChangeFilter({ ...filter, includePattern: e.target.value })}
+              className={`w-full min-w-0 rounded-lg border bg-white px-2 py-1.5 text-[11px] font-mono text-slate-800 ${
+                error ? `border-rose-400 ${shakeClass}` : 'border-slate-200'
+              }`}
+              dir="ltr"
+            />
+          </label>
         </div>
       </div>
 
       {error && (
-        <div role="alert" className="flex items-center gap-1.5 text-[11px] font-medium text-rose-700">
+        <div id={errorId} role="alert" className="flex items-center gap-1.5 text-[11px] font-medium text-rose-700">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{error}</span>
         </div>

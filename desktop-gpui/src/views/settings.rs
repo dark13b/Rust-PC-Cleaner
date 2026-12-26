@@ -1,7 +1,7 @@
 use super::primitives::{
     bento_card, card_header, danger_button, mono_text, pill_badge, primary_button, rtl_row,
-    secondary_button, subtle_button, switch_toggle, tab_bar_container, tab_pill, text_input,
-    BadgeTone,
+    secondary_button, subtle_button, switch_toggle, tab_bar_container, tab_pill,
+    text_input_with_error, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, Lang};
@@ -24,7 +24,7 @@ pub(super) fn render_settings(
     // 1. Interface Mode (Simple | Advanced)
     let mode_card = bento_card(p).child(card_header(
         t(lang, "settings.interfaceMode"),
-        Some("Switch between calm 4-tab Simple Mode and full 10-view Advanced Mode."),
+        Some(t(lang, "settings.interfaceModeSub")),
         Some(
             tab_bar_container(is_rtl, p)
                 .child(
@@ -55,13 +55,14 @@ pub(super) fn render_settings(
 
     // 2. Exclusions Editor (with explicit confirmation when clearing last rule)
     let excl_draft = app.input_value("settings.exclusion").to_string();
+    let excl_error = app.input_error("settings.exclusion");
     let mut excl_list = div().flex().flex_col().gap(px(6.0));
     if st.exclusions.is_empty() {
         excl_list = excl_list.child(
             div()
                 .text_size(p.text_xs_px())
                 .text_color(p.text_muted)
-                .child("No exclusion rules configured. Add folder paths or globs above to protect them from cleanup plans."),
+                .child(t(lang, "settings.exclusionsEmpty")),
         );
     } else {
         for (idx, rule) in st.exclusions.iter().enumerate() {
@@ -94,7 +95,7 @@ pub(super) fn render_settings(
     let exclusions_card = bento_card(p)
         .child(card_header(
             t(lang, "settings.exclusions"),
-            Some("Excluded paths and globs are strictly blocked from all dry-run plans and Recycle Bin actions."),
+            Some(t(lang, "settings.exclusionsSub")),
             Some(pill_badge(
                 format!("{} rule(s)", st.exclusions.len()),
                 if st.exclusions.is_empty() {
@@ -109,12 +110,13 @@ pub(super) fn render_settings(
         .child(
             rtl_row(is_rtl)
                 .flex_wrap()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
-                .child(div().flex_1().min_w(px(240.0)).child(text_input(
+                .child(div().flex_1().min_w(px(240.0)).child(text_input_with_error(
                     app,
                     "settings.exclusion",
                     t(lang, "settings.exclusionPlaceholder"),
+                    excl_error,
                     p,
                     cx,
                 )))
@@ -122,56 +124,70 @@ pub(super) fn render_settings(
                     let rule_val = excl_draft.clone();
                     primary_button("set-add-excl", t(lang, "settings.addExclusion"), p).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            if !rule_val.trim().is_empty() {
-                                this.add_exclusion_rule(rule_val.clone(), cx);
+                            if this.add_exclusion_rule(rule_val.clone(), cx) {
                                 this.clear_input("settings.exclusion", cx);
                             }
                         }),
                     )
                 }),
         )
-        .when(app.confirm_clear_last_exclusion && st.exclusions.len() == 1, |el| {
-            let final_rule = st.exclusions.first().cloned().unwrap_or_default();
-            el.child(
-                rtl_row(is_rtl)
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(p.warning_soft)
-                    .border_1()
-                    .border_color(p.warning_border)
-                    .child(
-                        div()
-                            .text_size(p.text_xs_px())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.warning_text)
-                            .child(format!(
-                                "Confirm removing your final exclusion rule \"{final_rule}\"?"
-                            )),
-                    )
-                    .child(
-                        rtl_row(is_rtl)
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                danger_button("set-confirm-rm-last", t(lang, "common.confirm"), p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.remove_exclusion_rule(0, cx);
-                                    })),
-                            )
-                            .child(
-                                secondary_button("set-cancel-rm-last", t(lang, "common.cancel"), p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_clear_last_exclusion = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-        })
+        .when(
+            app.confirm_clear_last_exclusion && st.exclusions.len() == 1,
+            |el| {
+                let final_rule = st.exclusions.first().cloned().unwrap_or_default();
+                el.child(
+                    rtl_row(is_rtl)
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(p.warning_soft)
+                        .border_1()
+                        .border_color(p.warning_border)
+                        .child(
+                            div()
+                                .text_size(p.text_xs_px())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.warning_text)
+                                .child(format!(
+                                    "Confirm removing your final exclusion rule \"{final_rule}\"?"
+                                )),
+                        )
+                        .child(
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    danger_button(
+                                        "set-confirm-rm-last",
+                                        t(lang, "common.confirm"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.remove_exclusion_rule(0, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    secondary_button(
+                                        "set-cancel-rm-last",
+                                        t(lang, "common.cancel"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.confirm_clear_last_exclusion = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            },
+        )
         .child(excl_list);
 
     // 3A. Appearance & Accessibility Card
@@ -271,8 +287,12 @@ pub(super) fn render_settings(
         .min_w(px(360.0))
         .child(card_header(
             t(lang, "settings.appearance"),
-            Some("Persisted locally in settings.json & ui_prefs.json across desktop and web."),
-            Some(pill_badge("WCAG AAA Ready", BadgeTone::Blue, p)),
+            Some(t(lang, "settings.appearanceSub")),
+            Some(pill_badge(
+                t(lang, "settings.hcPaletteBadge"),
+                BadgeTone::Blue,
+                p,
+            )),
             p,
         ))
         .child(
@@ -315,9 +335,7 @@ pub(super) fn render_settings(
                             div()
                                 .text_size(p.text_xs_px())
                                 .text_color(p.text_muted)
-                                .child(
-                                "Pure #000000 canvas, 2px #FFFFFF borders, #FFFF00 focus accents.",
-                            ),
+                                .child(t(lang, "settings.hcDesc")),
                         ),
                 )
                 .child(
@@ -426,7 +444,7 @@ pub(super) fn render_settings(
         .min_w(px(280.0))
         .child(card_header(
             t(lang, "settings.minProjectAge"),
-            Some("Protects active git repos and recently modified build directories (node_modules, target, .venv) from being flagged."),
+            Some(t(lang, "settings.minProjectAgeSub")),
             Some(pill_badge(
                 format!("{cur_proj_age} days"),
                 BadgeTone::Blue,
@@ -439,16 +457,20 @@ pub(super) fn render_settings(
             rtl_row(is_rtl)
                 .items_center()
                 .gap(px(8.0))
-                .child(secondary_button("set-page-dec", "-7 days", p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.set_min_project_age(cur_proj_age.saturating_sub(7).max(1), cx);
-                    },
-                )))
-                .child(secondary_button("set-page-inc", "+7 days", p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.set_min_project_age(cur_proj_age.saturating_add(7), cx);
-                    },
-                ))),
+                .child(
+                    secondary_button("set-page-dec", "-7 days", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_min_project_age(cur_proj_age.saturating_sub(7).max(1), cx);
+                        },
+                    )),
+                )
+                .child(
+                    secondary_button("set-page-inc", "+7 days", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_min_project_age(cur_proj_age.saturating_add(7), cx);
+                        },
+                    )),
+                ),
         );
 
     // 4. Windows OS Integrations Card
@@ -786,6 +808,10 @@ pub(super) fn render_settings(
                 }))
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(p.text_xs_px())
                         .font_weight(if active {
                             FontWeight::BOLD
@@ -797,7 +823,8 @@ pub(super) fn render_settings(
                         } else {
                             p.text_primary
                         })
-                        .child(format!("{} ({})", l.label(), l.code().to_uppercase())),
+                        .child(l.display_label())
+                        .child(format!("({})", l.code().to_uppercase())),
                 )
                 .when(l.is_rtl(), |el| {
                     el.child(pill_badge("RTL", BadgeTone::Violet, p))
@@ -811,7 +838,7 @@ pub(super) fn render_settings(
         .child(card_header(
             t(lang, "settings.language"),
             Some("Instant switching across all 8 locales with full Arabic RTL layout mirroring."),
-            Some(pill_badge(app.lang.label(), BadgeTone::Blue, p)),
+            Some(pill_badge(app.lang.display_label(), BadgeTone::Blue, p)),
             p,
         ))
         .child(lang_grid);
@@ -861,6 +888,7 @@ pub(super) fn render_settings(
 
     // 6C. Declarative Profile (`atlas-profile.toml`) Export / Import Card
     let profile_path_draft = app.input_value("settings.profile_path").to_string();
+    let profile_path_error = app.input_error("settings.profile_path");
     let profile_card =
         bento_card(p)
             .child(card_header(
@@ -872,7 +900,7 @@ pub(super) fn render_settings(
             .child(
                 rtl_row(is_rtl)
                     .flex_wrap()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.0))
                     .child(
                         primary_button("set-prof-export", t(lang, "p5.profileExportBtn"), p)
@@ -880,10 +908,11 @@ pub(super) fn render_settings(
                                 this.trigger_export_profile_toml(cx);
                             })),
                     )
-                    .child(div().flex_1().min_w(px(220.0)).child(text_input(
+                    .child(div().flex_1().min_w(px(220.0)).child(text_input_with_error(
                         app,
                         "settings.profile_path",
                         "Path to atlas-profile.toml (blank = data dir)...",
+                        profile_path_error,
                         p,
                         cx,
                     )))

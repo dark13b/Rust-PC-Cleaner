@@ -47,6 +47,25 @@
 
 ---
 
+## What's new in v0.1.612
+
+- **25 Dashboard UX Micro-Interactions**: Added hold-to-confirm guards on Quarantine purge and Delete-on-Reboot, concentric corners, instant warmup tooltips, Dark Mode radial wipe, stage focus, rolling odometer numbers, a 3-layer `ToastStack` preserving Undo, sliding tabs/nav pills, drag-lift Favorites reordering, stacked chips fan-out, contextual row actions, error shake, and BLAKE3 hex verification feedback.
+- **Native GPUI Desktop Parity & CI Fix**: Brought native parity to `desktop-gpui` (`concentric_radius`, `HoldConfirmState`, `Cascadia Code` tabular numerics, `ToastQueue` with Undo, `TooltipWarmupState`, copy checkmark swap, and modal backdrop/elevation) and fixed `desktop-gpui` formatting for clean CI and release builds.
+
+## What's new in v0.1.61
+
+- **Minimalist Dashboard Redesign**: Streamlined all 20 dashboard views and Simple Mode with a quieter, high-whitespace layout, one primary action per view, flat surfaces without nested borders or gradients, collapsible filters, and split-pane inspection for Cleaners and Duplicate Finder.
+- **Plain-Language Copy & Full 8-Language Parity**: Removed redundant sublabels and clutter, synced tabs and filters to the URL, and verified 100% translation parity across all 8 locales including full Arabic RTL.
+
+## What's new in v0.1.6
+
+Storage scanning is substantially faster across both standard and elevated modes:
+
+- **Elevated scans (Administrator)** now stream the raw NTFS `$MFT` sequentially in 4 MiB chunks with zero per-file Win32 syscalls (falling back cleanly to `FSCTL_ENUM_USN_DATA` when needed), while subsequent rescans continue using incremental USN deltas.
+- **Standard scans (non-elevated)** now use Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), skip unnecessary per-file `CreateFileW` handles on small files outside hardlink-heavy trees, combine hardlink + allocated-size lookups into one handle, batch stats per directory/thread, and scan multiple fixed drives concurrently.
+- **Duplicate verification** now deduplicates hardlinks up-front using the already-open file handle, reuses thread-local read buffers, and reads `HashCache` concurrently via `RwLock`.
+- **Native Desktop Localization**: Fixed reversed Arabic rendering in GPUI on Windows (proper connected RTL shaping across all Arabic views and the language picker) and updated the Simplified Chinese (`zh`) picker label to **`简体中文`**.
+
 ## What's new in v0.1.5
 
 The native Windows desktop now starts on systems where v0.1.4 reported a missing `TaskDialogIndirect` entry point. Download the [updated desktop executable](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest/download/atlas-desktop-windows-x64.exe). It requests Windows Common Controls v6 through its embedded manifest. No separate DLL download is required.
@@ -109,7 +128,7 @@ See [`docs/PHASE5_QOL_FEATURES_REPORT.md`](docs/PHASE5_QOL_FEATURES_REPORT.md) f
 
 ### Option A: Zero-Install Release Binary (Recommended)
 
-**Updating from 1.x?** This release uses the version number `0.1.5`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
+**Updating from 1.x?** This release uses the version number `0.1.612`. Version checks treat it as older than 1.x. Download the Windows binaries manually and keep matching files together in a new folder.
 
 1. Download **`atlas-windows-x64.exe`** (plus optional **`atlas-gui-windows-x64.exe`** / **`atlas-desktop-windows-x64.exe`**) and **`SHA256SUMS.txt`** from the [Latest GitHub Release](https://github.com/dark13b/Rust-PC-Cleaner/releases/latest).
 2. Verify checksum, SLSA provenance, and signature in PowerShell:

@@ -65,15 +65,15 @@ export function WhatGrewPanel({
       <div
         role="group"
         aria-label={t('diff.toggleAria')}
-        className="chart-switch inline-flex max-w-full items-stretch rounded-xl border border-slate-200 bg-white p-0.5 text-xs"
+        className="chart-switch inline-flex max-w-full items-stretch rounded-lg bg-slate-100 p-0.5 text-xs"
       >
         <button
           type="button"
           onClick={() => setBaseline('last_scan')}
           aria-pressed={baseline === 'last_scan'}
-          className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+          className={`rounded-md px-2.5 py-1 font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
             baseline === 'last_scan'
-              ? 'bg-blue-600 text-white'
+              ? 'bg-white text-slate-900 shadow-2xs'
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
@@ -83,9 +83,9 @@ export function WhatGrewPanel({
           type="button"
           onClick={() => setBaseline('last_week')}
           aria-pressed={baseline === 'last_week'}
-          className={`rounded-lg px-2.5 py-1 font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+          className={`rounded-md px-2.5 py-1 font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
             baseline === 'last_week'
-              ? 'bg-blue-600 text-white'
+              ? 'bg-white text-slate-900 shadow-2xs'
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
@@ -97,7 +97,7 @@ export function WhatGrewPanel({
         onClick={() => loadDiff(baseline)}
         disabled={loading}
         aria-label={t('diff.refreshAria')}
-        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+        className="inline-flex items-center gap-1 rounded-lg border border-[#E6E4DF] bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
       >
         <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
         <span>{t('diff.refresh')}</span>
@@ -122,7 +122,7 @@ export function WhatGrewPanel({
         ) : error ? (
           <div
             role="alert"
-            className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50/70 p-3.5 text-xs text-rose-800"
+            className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-lg bg-rose-50/70 p-3.5 text-xs text-rose-800"
           >
             <div className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -131,22 +131,22 @@ export function WhatGrewPanel({
             <button
               type="button"
               onClick={() => loadDiff(baseline)}
-              className="rounded-lg border border-rose-300 bg-white px-3 py-1 font-semibold text-rose-700 hover:bg-rose-50 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+              className="rounded-lg border border-rose-300 bg-white px-3 py-1 font-medium text-rose-700 hover:bg-rose-50 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
             >
               {t('diff.retry')}
             </button>
           </div>
         ) : !data || !data.available ? (
-          <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
+          <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center justify-between gap-4 py-3">
             <div className="space-y-1 min-w-0 flex-1 basis-60">
               <div className="flex flex-wrap items-center gap-2">
-                <TrendingUp className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-                <span className="text-xs font-semibold text-slate-900">
+                <TrendingUp className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+                <span className="text-sm font-medium text-slate-900">
                   {t('diff.notEnoughTitle')}
                 </span>
-                <Badge tone="neutral">
+                <span className="text-xs text-slate-500">
                   {t('diff.snapshotsSaved', { count: data?.snapshot_count ?? 0 })}
-                </Badge>
+                </span>
               </div>
               <p className="text-sm text-slate-600 max-w-2xl leading-relaxed">
                 {t('diff.notEnoughDesc')}
@@ -157,7 +157,7 @@ export function WhatGrewPanel({
                 type="button"
                 disabled={isScanning}
                 onClick={() => onTriggerRescan('storage')}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E4DF] bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 transition cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? 'animate-spin' : ''}`} aria-hidden="true" />
                 <span>{isScanning ? t('diff.scanning') : t('diff.runScanBtn')}</span>
@@ -167,28 +167,36 @@ export function WhatGrewPanel({
         ) : (
           <div className="space-y-3">
             {/* Summary strip */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E4DF] pb-2.5 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center gap-3">
                 <span>
                   {t('diff.baselineMeta', { time: fmtTime(data.baseline_timestamp) })}
                 </span>
-                <Badge tone="neutral">
+                <span className="text-slate-500">
                   {t('diff.snapshotsSaved', { count: data.snapshot_count })}
-                </Badge>
+                </span>
               </div>
               <div className="flex items-center gap-2">
-                <Badge tone={data.total_delta_bytes > 0 ? 'coral' : 'blue'}>
-                  <span>
+                {data.total_delta_bytes > 0 ? (
+                  <Badge tone="coral">
+                    <span>
+                      {t('diff.netDelta', {
+                        delta: `\u2066${formatDeltaBytes(data.total_delta_bytes)}\u2069`,
+                      })}
+                    </span>
+                  </Badge>
+                ) : (
+                  <span className="font-mono text-xs text-slate-700">
                     {t('diff.netDelta', {
                       delta: `\u2066${formatDeltaBytes(data.total_delta_bytes)}\u2069`,
                     })}
                   </span>
-                </Badge>
+                )}
               </div>
             </div>
 
             {showFallbackWeekNote && (
-              <p role="status" className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-3 py-1.5">
+              <p role="status" className="text-xs text-amber-800 bg-amber-50/70 rounded-lg px-3 py-1.5">
                 {t('diff.fallbackWeekNote')}
               </p>
             )}

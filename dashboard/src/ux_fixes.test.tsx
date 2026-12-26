@@ -3,7 +3,7 @@ import React, { useRef } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import App, { parseDeepLink } from './App';
-import { I18nProvider, loadLocale, translate, type Lang } from './i18n';
+import { I18nProvider, PAGE_GROUPS, formatActionableError, isNetworkError, loadLocale, translate, type Lang } from './i18n';
 import { AtlasAuthError, apiFetch, getAtlasToken, invalidateDatasetCache, resetAtlasAuthForTest } from './api';
 import {
   AtlasBundle,
@@ -11,16 +11,19 @@ import {
   isExecutableCleanerItem,
   isGuidedCliCleanerItem,
 } from './types';
-import { CleanersPanel } from './pages/CleanersAndOrganizer';
+import { CleanersPanel, SmartFolderOrganizerPanel } from './pages/CleanersAndOrganizer';
 import { QuickCleanPage } from './pages/QuickCleanPage';
 import { DiskMapPage } from './pages/DiskMapPage';
+import { DuplicatesPage } from './pages/DuplicatesPage';
 import { FileIntelligencePage } from './pages/FileIntelligencePage';
 import { ForgottenFilesPage } from './pages/ForgottenFilesPage';
-import { SettingsPage } from './pages/PlanningAndMeta';
+import { HistoryAndUndoPage } from './pages/HistoryAndUndo';
+import { CleanupPlannerPage, SettingsPage } from './pages/PlanningAndMeta';
+import { PerformancePage } from './pages/SystemAndSecurity';
 import { ToastBanner } from './components/ToastBanner';
 import { RecycleConfirmModal, useModalFocusTrap } from './components/InteractiveModals';
 import { CommandPalette } from './components/CommandPalette';
-import { UninstallLeftoversModal } from './components/StartupAndUninstallPanel';
+import { StartupManagerPanel, UninstallLeftoversModal } from './components/StartupAndUninstallPanel';
 
 const TEST_BUNDLE: AtlasBundle = {
   summary: { machine_name: 'TEST-PC', data_dir: 'C:\\Users\\Test\\AppData\\Local\\ATLAS\\data' },
@@ -291,7 +294,7 @@ describe('Phase 2 UX, A11y, Auth, Deep-Link & i18n Regression Suite', () => {
     await waitFor(() =>
       expect(view.getByText(/Sharing violation: file is in use by another process/i)).toBeTruthy()
     );
-    expect(view.getByText(/Estimated: 10 MB · Measured freed: 9\.8 MB/i)).toBeTruthy();
+    expect(view.getByText(/Estimated: 10 MB, measured freed: 9\.8 MB/i)).toBeTruthy();
     expect(onToast).toHaveBeenCalledWith(expect.stringContaining('1 skipped'), 'warning');
   });
 
@@ -825,5 +828,352 @@ describe('Phase 2 UX, A11y, Auth, Deep-Link & i18n Regression Suite', () => {
       const activeNav = simpleView.container.querySelector('nav button[aria-current="page"]');
       expect(activeNav?.textContent).toMatch(/Quick Clean/i);
     });
+  });
+
+  it('UX-Flows: DuplicatesPage & HistoryAndUndoPage render actionable empty states (no dead ends)', async () => {
+    const onRescan = vi.fn();
+    const onNavigate = vi.fn();
+    const dupView = render(
+      <I18nProvider>
+        <DuplicatesPage
+          bundle={TEST_BUNDLE}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={onNavigate}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+          onTriggerRescan={onRescan}
+        />
+      </I18nProvider>
+    );
+    expect(dupView.getByText(/No exact duplicates found/i)).toBeTruthy();
+    fireEvent.click(dupView.getByRole('button', { name: /Scan My PC/i }));
+    expect(onRescan).toHaveBeenCalledWith('storage');
+    dupView.unmount();
+
+    // Ignored groups hidden -> Manage in Settings CTA
+    const ignoredDupView = render(
+      <I18nProvider>
+        <DuplicatesPage
+          bundle={{
+            ...TEST_BUNDLE,
+            duplicates: {
+              summary: { verified_groups_count: 1, total_recoverable_gb: 0.5 },
+              verified_groups: [{ hash_sha256: 'abc123', copies: 2, recoverable_mb: 512, files: [] }],
+              duplicate_folders: [],
+            },
+          }}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={onNavigate}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+          onTriggerRescan={onRescan}
+          settings={{ ...DEFAULT_ATLAS_SETTINGS, ignored_duplicate_groups: ['abc123'] }}
+        />
+      </I18nProvider>
+    );
+    expect(ignoredDupView.getByText(/All duplicate groups are hidden/i)).toBeTruthy();
+    expect(ignoredDupView.getAllByRole('button', { name: /Manage in Settings/i }).length).toBeGreaterThanOrEqual(2);
+    expect(ignoredDupView.getByRole('button', { name: /Scan My PC/i })).toBeTruthy();
+    ignoredDupView.unmount();
+
+    // HistoryAndUndoPage uses ViewTabs (role="tabpanel" + ArrowRight) and shows Go to Quick Clean CTA when empty
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            total_sessions: 0,
+            returned_sessions: 0,
+            last_restorable_session_id: null,
+            last_restorable_item_count: 0,
+            last_restorable_bytes: 0,
+            sessions: [],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+    const histView = render(
+      <I18nProvider>
+        <HistoryAndUndoPage onRestored={vi.fn()} onNavigate={onNavigate} />
+      </I18nProvider>
+    );
+    expect(await histView.findByRole('button', { name: /Go to Quick Clean/i })).toBeTruthy();
+    expect(histView.getByRole('tabpanel')).toBeTruthy();
+    fireEvent.click(histView.getByRole('button', { name: /Go to Quick Clean/i }));
+    expect(onNavigate).toHaveBeenCalledWith('command');
+    histView.unmount();
+  });
+
+  it('UX-Flows: CleanersPanel keeps completion receipt visible during background rescan and attaches Undo toast action', async () => {
+    const scanResp = {
+      generated_at: '2026-04-01T00:00:00Z',
+      total_cleanable_bytes: 10_485_760,
+      total_cleanable_mb: 10,
+      total_items: 1,
+      reports: [
+        {
+          cleaner: 'temp',
+          min_age_days: 7,
+          scanned_roots: [],
+          total_cleanable_bytes: 10_485_760,
+          total_cleanable_mb: 10,
+          item_count: 1,
+          info_items: [],
+          notes: [],
+          items: [
+            {
+              id: 'T1',
+              cleaner: 'temp',
+              subcategory: 'tmp',
+              label: 'cache.tmp',
+              path: 'C:\\Temp\\cache.tmp',
+              size_bytes: 10_485_760,
+              size_mb: 10,
+              risk: 'safe',
+              preselected: true,
+              action_kind: 'recycle_file',
+              requires_admin: false,
+              info_only: false,
+              reason: 'Temp',
+              is_dir: false,
+            },
+          ],
+        },
+      ],
+    };
+
+    let resolveBackgroundScan!: (r: Response) => void;
+    const bgScanPromise = new Promise<Response>((resolve) => {
+      resolveBackgroundScan = resolve;
+    });
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(scanResp), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            plan_id: 'PLAN-PEAK',
+            items: [{ id: 'T1', kind: 'recycle_file', label: 'cache.tmp', target: 'C:\\Temp\\cache.tmp', size_mb: 10, exists_live: true, excluded_by_rule: false }],
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ moved_count: 1, failed_count: 0, freed_mb: 10, measured_freed_mb: 10, logs: [] }),
+          { status: 200 }
+        )
+      )
+      .mockReturnValueOnce(bgScanPromise);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onToast = vi.fn();
+    const onNavigate = vi.fn();
+    const view = render(
+      <I18nProvider>
+        <CleanersPanel onToast={onToast} onNavigate={onNavigate} />
+      </I18nProvider>
+    );
+
+    await waitFor(() => expect(view.getByText('cache.tmp')).toBeTruthy());
+    fireEvent.click(view.getByRole('button', { name: /Preview Dry-Run Plan \(1\)/i }));
+    await waitFor(() => expect(view.getByText(/Plan expires at/i)).toBeTruthy());
+    fireEvent.click(view.getByRole('button', { name: /Confirm Move to Recycle Bin/i }));
+
+    // While background rescan is still pending, completion receipt AND existing list remain visible (no skeleton wipe!)
+    // AND already-deleted selection is immediately cleared so user cannot re-preview deleted items
+    await waitFor(() => expect(view.getByText(/Safely moved 1 item/i)).toBeTruthy());
+    expect(view.getByText('cache.tmp')).toBeTruthy();
+    expect(view.queryByLabelText(/Checking for cleanup candidates/i)).toBeNull();
+    expect((view.getByRole('button', { name: /Preview Dry-Run Plan \(0\)/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Undo toast action wired to navigate('undo')
+    const toastCall = onToast.mock.calls.find((c) => c[1] === 'success' && c[2]?.label === 'Undo');
+    expect(toastCall).toBeTruthy();
+    toastCall![2].onClick();
+    expect(onNavigate).toHaveBeenCalledWith('undo');
+
+    // Finish background scan cleanly
+    resolveBackgroundScan(new Response(JSON.stringify({ ...scanResp, reports: [] }), { status: 200 }));
+    await waitFor(() => expect(view.getByText(/Safely moved 1 item/i)).toBeTruthy());
+  });
+
+  it('UX-Flows: StartupManagerPanel flips optimistically and rolls back on failure', async () => {
+    let rejectToggle!: (r: Response) => void;
+    const togglePromise = new Promise<Response>((resolve) => {
+      rejectToggle = resolve;
+    });
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/startup' && !init?.method) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              entries: [
+                {
+                  id: 'HKCU:DemoApp',
+                  scope: 'HKCU',
+                  name: 'DemoApp',
+                  command: 'C:\\Demo\\app.exe',
+                  enabled: true,
+                  impact: 'low',
+                  requires_admin: false,
+                },
+              ],
+              boot_duration: { available: false, source: 'none' },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/api/startup/toggle') return togglePromise;
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(
+      <I18nProvider>
+        <StartupManagerPanel />
+      </I18nProvider>
+    );
+    const toggle = (await view.findByRole('switch', { name: /DemoApp/i })) as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.click(toggle);
+    // Immediately flipped optimistically while network request is still pending
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    // Now fail the toggle request -> must roll back to 'true' and surface error alert
+    rejectToggle(new Response(JSON.stringify({ error: 'Access denied' }), { status: 500 }));
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+    expect((await view.findByRole('alert')).textContent).toContain('Access denied');
+  });
+
+  it('UX-Flows: SettingsPage validates exclusions & numeric ranges inline and supports keyboard arrow navigation on radiogroups', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({}), { status: 200 })));
+    const onSave = vi.fn().mockResolvedValue(true);
+    const view = render(
+      <I18nProvider>
+        <SettingsPage
+          bundle={TEST_BUNDLE}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+          settings={{ ...DEFAULT_ATLAS_SETTINGS, exclusions: ['D:\\Archives'] }}
+          onSaveSettings={onSave}
+        />
+      </I18nProvider>
+    );
+
+    // Duplicate exclusion shows inline alert instead of silently clearing
+    const exInput = view.getByLabelText(/User Exclusions/i) as HTMLInputElement;
+    fireEvent.change(exInput, { target: { value: 'D:\\Archives' } });
+    expect(exInput.getAttribute('aria-invalid')).toBe('true');
+    expect(view.getByRole('alert').textContent).toContain('already in your list');
+    fireEvent.click(view.getByRole('button', { name: /Add Rule/i }));
+    expect(exInput.value).toBe('D:\\Archives');
+
+    // Numeric input allows typing freely and validates range inline
+    const ageInput = view.getByLabelText(/Minimum inactive days/i) as HTMLInputElement;
+    fireEvent.change(ageInput, { target: { value: '999' } });
+    expect(ageInput.value).toBe('999');
+    expect(ageInput.getAttribute('aria-invalid')).toBe('true');
+
+    // Radiogroup supports ArrowRight keyboard selection
+    const themeGroup = view.getByRole('radiogroup', { name: /Appearance Theme/i });
+    fireEvent.keyDown(themeGroup, { key: 'ArrowRight' });
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ theme_mode: 'light' })));
+  });
+
+  it('UX-Flows: PerformancePage shows Disconnected / Retrying badge on live poll failure & offers ChartTableToggle', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
+    const view = render(
+      <I18nProvider>
+        <PerformancePage
+          bundle={{
+            ...TEST_BUNDLE,
+            performance: {
+              averages: { ram_percent: 45, cpu_percent: 12 },
+              snapshots: [{ sample: 1, ram_percent: 45, cpu_percent: 12, swap_percent: 5 }],
+              top_ram_grouped: [{ name: 'chrome.exe', ram_mb: 1200 }],
+            },
+          }}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    fireEvent.click(view.getByRole('button', { name: /Start Live Monitor/i }));
+    await waitFor(() => expect(view.getAllByText(/Disconnected \/ Retrying/i).length).toBeGreaterThan(0));
+
+    // Toggle Top RAM chart to accessible table view
+    const tableBtns = view.getAllByRole('button', { name: /Table view/i });
+    expect(tableBtns).toHaveLength(2);
+    fireEvent.click(tableBtns[1]);
+    expect(view.getByText('chrome.exe')).toBeTruthy();
+  });
+
+  it('UX-Flows: CleanupPlannerPage sticky bar, SmartFolderOrganizer badge, PAGE_GROUPS parity, and formatActionableError', () => {
+    // 1. Sidebar / Command Palette group parity for cleaners
+    expect(PAGE_GROUPS.cleaners).toBe('navGroup.overview');
+
+    // 2. Humanized errors & narrow network-error detection
+    expect(isNetworkError(new TypeError('Failed to fetch'))).toBe(true);
+    expect(isNetworkError(new Error('fetch failed'))).toBe(true);
+    expect(isNetworkError(new TypeError("Cannot read properties of undefined (reading 'x')"))).toBe(false);
+    expect(formatActionableError(new TypeError('Failed to fetch'), 'Fallback', 'en')).toMatch(/Cannot reach the local ATLAS service/i);
+    expect(formatActionableError(new Error('HTTP 500'), 'Fallback', 'en')).toMatch(/HTTP 500.*Retry/i);
+    expect(formatActionableError(new Error('Custom backend detail'), 'Fallback', 'en')).toBe('Custom backend detail');
+
+    // 3. SmartFolderOrganizerPanel accurate badge copy
+    const orgView = render(
+      <I18nProvider>
+        <SmartFolderOrganizerPanel />
+      </I18nProvider>
+    );
+    expect(orgView.getByText('Preview Before Moving')).toBeTruthy();
+    expect(orgView.queryByText('Dry-Run Preview Only')).toBeNull();
+    orgView.unmount();
+
+    // 4. CleanupPlannerPage sticky bottom bar appears when actions are selected
+    const planView = render(
+      <I18nProvider>
+        <CleanupPlannerPage
+          bundle={{
+            ...TEST_BUNDLE,
+            cleanup_plan: {
+              totals: { safe_gb: 2, total_recoverable_gb: 2 },
+              actions: [
+                {
+                  id: 'ACT-1',
+                  title: 'Clear temp caches',
+                  category: 'Temp',
+                  risk: 'safe',
+                  confidence: 'High',
+                  recoverable_gb: 2,
+                  paths: ['C:\\Temp\\a.tmp'],
+                },
+              ],
+            },
+          }}
+          favorites={[]}
+          onToggleFavorite={vi.fn()}
+          onNavigate={vi.fn()}
+          onInspectPath={vi.fn()}
+          onRequestRecycle={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(planView.getByText(/1 action\(s\) selected/i)).toBeTruthy();
+    planView.unmount();
   });
 });

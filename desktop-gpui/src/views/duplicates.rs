@@ -766,29 +766,91 @@ fn render_exact_duplicates_tab(
             )
         });
 
-    // 3. Group Cards List
-    let mut groups_col = div().flex().flex_col().gap(px(12.0));
-    if displayed.is_empty() {
-        groups_col = groups_col.child(
-            bento_card(p).child(
-                div()
-                    .text_size(p.text_xs_px())
-                    .text_color(p.text_muted)
-                    .child("No verified BLAKE3 duplicate groups found (or all groups ignored)."),
-            ),
-        );
-    } else {
-        for (g_idx, group) in displayed.iter().enumerate() {
-            // Apply precision filter: show group if filter is empty or at least one file matches
-            if !filter.is_empty()
-                && !group
+    // 3. Group Cards List (pre-filtered so empty filter results render a Reset Filters CTA)
+    let filtered_displayed: Vec<_> = displayed
+        .iter()
+        .filter(|group| {
+            filter.is_empty()
+                || group
                     .files
                     .iter()
                     .any(|f| filter.matches(&f.name, &f.path, group.file_size_bytes, f.age_days))
-            {
-                continue;
-            }
-
+        })
+        .collect();
+    let ignored_count = app.snapshot.settings.ignored_duplicate_groups.len();
+    let mut groups_col = div().flex().flex_col().gap(px(12.0));
+    if filtered_displayed.is_empty() {
+        let filter_hid_all = !displayed.is_empty() && !filter.is_empty();
+        let all_ignored = displayed.is_empty() && ignored_count > 0;
+        let msg = if filter_hid_all {
+            "No duplicate groups match your active precision filters."
+        } else if all_ignored {
+            "All detected duplicate groups are currently ignored."
+        } else {
+            "No verified BLAKE3 duplicate groups found yet."
+        };
+        groups_col = groups_col.child(
+            bento_card(p).child(
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_muted)
+                            .child(msg),
+                    )
+                    .child(
+                        rtl_row(is_rtl)
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(filter_hid_all, |el| {
+                                el.child(
+                                    primary_button("dup-empty-reset", t(lang, "filter.reset"), p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_precision_filter("dup", cx);
+                                        })),
+                                )
+                            })
+                            .when(ignored_count > 0, |el| {
+                                el.child(
+                                    secondary_button(
+                                        "dup-empty-ignored",
+                                        t(lang, "duplicates.manageIgnored"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.set_tab(NavTab::Settings, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!filter_hid_all, |el| {
+                                el.child(
+                                    primary_button(
+                                        "dup-empty-scan",
+                                        t(lang, "quickClean.ctaScanPc"),
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.trigger_storage_scan(cx);
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+            ),
+        );
+    } else {
+        for (g_idx, group) in filtered_displayed.into_iter().enumerate() {
             let selected_set = app.selected_dup_paths.get(&group.hash);
             let selected_count = selected_set.map(|s| s.len()).unwrap_or(0);
             let is_open = app.dup_expanded_groups.contains(&group.hash);
@@ -929,11 +991,11 @@ fn render_exact_duplicates_tab(
                                                 p,
                                             ))
                                             .child(pill_badge(
-                                                format!(
+                                                ltr_isolate(format!(
                                                     "{} copies · Save {}",
                                                     group.copies,
                                                     format_bytes(group.recoverable_bytes)
-                                                ),
+                                                )),
                                                 BadgeTone::Coral,
                                                 p,
                                             ))
@@ -953,12 +1015,14 @@ fn render_exact_duplicates_tab(
                                                 ))
                                             }),
                                     )
-                                    .child(mono_text(p).text_color(p.text_muted).child(format!(
-                                        "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
-                                        format_bytes(group.file_size_bytes),
-                                        selected_count,
-                                        group.copies.saturating_sub(1)
-                                    ))),
+                                    .child(mono_text(p).text_color(p.text_muted).child(
+                                        ltr_isolate(format!(
+                                            "BLAKE3: {short_hash}… · {} each · Selected: {}/{}",
+                                            format_bytes(group.file_size_bytes),
+                                            selected_count,
+                                            group.copies.saturating_sub(1)
+                                        )),
+                                    )),
                             ),
                     )
                     .child(

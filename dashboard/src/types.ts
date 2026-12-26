@@ -474,6 +474,7 @@ export interface CommonProps {
   bundle: AtlasBundle;
   favorites: string[];
   onToggleFavorite: (p: string) => void;
+  onReorderFavorites?: (next: string[]) => void;
   onNavigate: (p: PageId, drive?: string) => void;
   onInspectPath: (p: string) => void;
   onRequestRecycle: (paths: string[], duplicateOnly?: boolean) => void;

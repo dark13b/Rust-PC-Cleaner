@@ -5,6 +5,7 @@ use super::primitives::{
 };
 use crate::app::AtlasDesktopApp;
 use crate::i18n::{t, t_fmt};
+use crate::nav::NavTab;
 use crate::theme::{format_bytes, format_gb, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
 
@@ -174,11 +175,26 @@ fn render_undo_journal_tab(
     if h.sessions.is_empty() {
         sessions_col = sessions_col.child(
             bento_card(p).child(
-                div()
-                    .py(px(14.0))
-                    .text_size(p.text_xs_px())
-                    .text_color(p.text_muted)
-                    .child("No cleanup sessions recorded in journal.jsonl yet."),
+                rtl_row(is_rtl)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .py(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .text_size(p.text_xs_px())
+                            .text_color(p.text_muted)
+                            .child(t(lang, "history.emptySessions")),
+                    )
+                    .child(
+                        primary_button("hist-empty-qc", t(lang, "history.goToQuickClean"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_tab(NavTab::Overview, cx);
+                            })),
+                    ),
             ),
         );
     } else {
@@ -286,11 +302,9 @@ fn render_undo_journal_tab(
                                                 BadgeTone::Blue,
                                                 p,
                                             ))
-                                            .child(
-                                                mono_text(p)
-                                                    .text_color(p.text_secondary)
-                                                    .child(format_bytes(session.total_bytes)),
-                                            )
+                                            .child(mono_text(p).text_color(p.text_secondary).child(
+                                                ltr_isolate(format_bytes(session.total_bytes)),
+                                            ))
                                             .when(session.restorable_count > 0, |el| {
                                                 el.child(pill_badge(
                                                     format!(
@@ -416,7 +430,7 @@ fn render_undo_journal_tab(
                                 mono_text(p)
                                     .w(px(85.0))
                                     .text_color(p.text_secondary)
-                                    .child(format_bytes(item.size)),
+                                    .child(ltr_isolate(format_bytes(item.size))),
                             )
                             .child(div().w(px(95.0)).child(pill_badge(
                                 status_label,
@@ -516,11 +530,27 @@ fn render_audit_snapshots_tab(
     let mut table_rows = div().flex().flex_col().gap(px(6.0));
     if hist.is_empty() {
         table_rows = table_rows.child(
-            div()
-                .py(px(14.0))
-                .text_size(p.text_xs_px())
-                .text_color(p.text_muted)
-                .child("No historical audit snapshots recorded in audit_history.json yet."),
+            rtl_row(is_rtl)
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .text_size(p.text_xs_px())
+                        .text_color(p.text_muted)
+                        .child(t(lang, "history.emptySnapshots")),
+                )
+                .child(
+                    primary_button("hist-empty-scan", t(lang, "topbar.refreshAudit"), p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_storage_scan(cx);
+                        }),
+                    ),
+                ),
         );
     } else {
         table_rows = table_rows.child(
@@ -582,12 +612,12 @@ fn render_audit_snapshots_tab(
                                 mono_text(p)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child(format_gb(snap.total_used_gb)),
+                                    .child(ltr_isolate(format_gb(snap.total_used_gb))),
                             )
                             .when_some(delta_used.filter(|d| d.abs() >= 0.01), |el, d| {
                                 let sign = if d > 0.0 { "+" } else { "" };
                                 el.child(pill_badge(
-                                    format!("{sign}{d:.2} GB"),
+                                    ltr_isolate(format!("{sign}{d:.2} GB")),
                                     if d > 0.0 {
                                         BadgeTone::Coral
                                     } else {
@@ -601,19 +631,19 @@ fn render_audit_snapshots_tab(
                         mono_text(p)
                             .w(px(100.0))
                             .text_color(p.text_secondary)
-                            .child(format_gb(snap.total_free_gb)),
+                            .child(ltr_isolate(format_gb(snap.total_free_gb))),
                     )
                     .child(
                         mono_text(p)
                             .w(px(105.0))
                             .text_color(p.accent_text)
-                            .child(format_gb(snap.estimated_recoverable_gb)),
+                            .child(ltr_isolate(format_gb(snap.estimated_recoverable_gb))),
                     )
                     .child(
                         mono_text(p)
                             .w(px(95.0))
                             .text_color(p.text_secondary)
-                            .child(snap.files_inspected.to_string()),
+                            .child(ltr_isolate(snap.files_inspected.to_string())),
                     ),
             );
         }
@@ -833,11 +863,15 @@ fn render_quarantine_vault_tab(
                         el.child(
                             danger_button(
                                 "q-purge-exp",
-                                format!("Purge Expired ({})", expired_items.len()),
+                                t_fmt(
+                                    lang,
+                                    "p5.quarantinePurgeBtn",
+                                    &[("count", expired_items.len().to_string())],
+                                ),
                                 p,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_quarantine_purge_expired(cx);
+                                this.open_quarantine_purge_confirm(cx);
                             })),
                         )
                     })
