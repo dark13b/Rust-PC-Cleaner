@@ -217,12 +217,55 @@ export function SqliteVacuumPanel({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-      const msg = t('p5.sqliteDoneToast', {
-        count: Number(json.vacuumed_count || 0),
-        size: fmtBytes(Number(json.reclaimed_bytes || 0)),
-      });
-      setResultMsg(msg);
-      onToast?.(msg, 'success');
+      const vacuumed = Number(json.vacuumed_count || 0);
+      const rawItems: any[] = Array.isArray(json.items) ? json.items : [];
+      const isItemFailed = (i: any) =>
+        i?.ok === false ||
+        Boolean(i?.error) ||
+        (typeof i?.status === 'string' && i.status !== 'vacuumed' && i.status !== 'ok');
+      const failedItems: any[] = rawItems.length > 0
+        ? rawItems.filter(isItemFailed)
+        : Array.isArray(json.failed)
+          ? json.failed
+          : [];
+      const succeededPaths = new Set<string>(
+        rawItems
+          .filter(
+            (i: any) =>
+              !isItemFailed(i) &&
+              (i?.ok === true || i?.status === 'vacuumed' || i?.status === 'ok')
+          )
+          .map((i: any) => String(i?.path || '').toLowerCase())
+          .filter(Boolean)
+      );
+      if (succeededPaths.size > 0) {
+        setSelected((prev) => {
+          const next = new Set<string>();
+          for (const p of prev) {
+            if (!succeededPaths.has(p.toLowerCase())) next.add(p);
+          }
+          return next;
+        });
+      }
+      const failedCount = Number(json.failed_count ?? failedItems.length);
+      const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || null;
+      if (vacuumed === 0 && (failedCount > 0 || json.ok === false)) {
+        const errMsg = firstErr
+          ? `SQLite VACUUM failed (${failedCount || selected.size} failed): ${firstErr}`
+          : `SQLite VACUUM failed (${failedCount || selected.size} databases could not be vacuumed).`;
+        setError(errMsg);
+        onToast?.(errMsg, 'error');
+      } else {
+        const base = t('p5.sqliteDoneToast', {
+          count: vacuumed,
+          size: fmtBytes(Number(json.reclaimed_bytes || 0)),
+        });
+        const msg = failedCount > 0
+          ? `${base} (${failedCount} failed${firstErr ? `: ${firstErr}` : ''})`
+          : base;
+        setResultMsg(msg);
+        onToast?.(msg, failedCount > 0 || vacuumed === 0 ? 'warning' : 'success');
+      }
       await scan();
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));
@@ -760,7 +803,8 @@ export function PrivacyBlueprintsPanel({
                     {bp.is_applied ? (
                       <button
                         type="button"
-                        disabled={busyId === bp.id}
+                        disabled={busyId === bp.id || (bp as any).has_backup === false}
+                        title={(bp as any).has_backup === false ? 'No ATLAS backup recorded for this setting' : undefined}
                         onClick={() => setConfirmAction(confirming === 'revert' ? null : { id: bp.id, action: 'revert' })}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >

@@ -4,12 +4,14 @@ use super::models::{
     ClassificationItem, CleanupPlanActionItem, CleanupPlanDataset, ClutterCategorySummary,
     DriveItem, DuplicateFileEntry, DuplicateFolderItem, DuplicateGroupItem, FolderItem,
     ForgottenFileItem, ForgottenFilesDataset, InstalledAppItem, LargeFileItem,
-    OverlappingSoftwareItem, SpecialBucketItem, StorageTreeNode, SummarySnapshot,
-    UnnecessaryFilesSummary,
+    OverlappingSoftwareItem, SearchIndexFallbackInputs, SpecialBucketItem, StorageTreeNode,
+    SummarySnapshot, UnnecessaryFilesSummary,
 };
 use super::settings::{is_process_elevated, load_ui_prefs};
 use atlas_scanner::ai_advisor::load_ai_config;
-use atlas_scanner::cleaners::{scan_cleaners, AllCleanersReport, CleanerItem, CleanerOptions};
+use atlas_scanner::cleaners::{
+    scan_cleaners_with_data_dir, AllCleanersReport, CleanerItem, CleanerOptions,
+};
 use atlas_scanner::collectors::{
     collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
     collect_system_bootstrap, collect_system_full,
@@ -400,7 +402,7 @@ pub fn load_snapshot(
     let audit_history = parse_audit_history(&audit_hist_json);
     let classification_items = parse_classification(&class_json);
 
-    AtlasSnapshot {
+    let mut snap = AtlasSnapshot {
         summary,
         drives,
         categories,
@@ -422,7 +424,10 @@ pub fn load_snapshot(
         ui_prefs,
         ai_config,
         server_connected,
-    }
+        search_fallback_inputs: Arc::new(SearchIndexFallbackInputs::default()),
+    };
+    snap.search_fallback_inputs = Arc::new(SearchIndexFallbackInputs::from_snapshot(&snap));
+    snap
 }
 
 fn parse_unnecessary_files(val: &Value) -> UnnecessaryFilesSummary {
@@ -724,16 +729,19 @@ pub fn select_visible_cleaner_paths(
 }
 
 #[allow(dead_code)]
-pub fn run_cleaners_scan() -> Result<AllCleanersReport, String> {
-    run_cleaners_scan_with_age(None)
+pub fn run_cleaners_scan(data_dir: &Path) -> Result<AllCleanersReport, String> {
+    run_cleaners_scan_with_age(data_dir, None)
 }
 
-pub fn run_cleaners_scan_with_age(min_age_days: Option<u64>) -> Result<AllCleanersReport, String> {
+pub fn run_cleaners_scan_with_age(
+    data_dir: &Path,
+    min_age_days: Option<u64>,
+) -> Result<AllCleanersReport, String> {
     let opts = CleanerOptions {
         min_age_days,
         scan_roots: Vec::new(),
     };
-    scan_cleaners(None, &opts)
+    scan_cleaners_with_data_dir(None, &opts, Some(data_dir))
 }
 
 #[allow(dead_code)]
@@ -756,21 +764,33 @@ pub fn run_full_storage_scan_cancellable(
         return Err("Scan cancelled after storage phase.".to_string());
     }
     on_log("Classifying findings and updating cleanup plan...".to_string());
-    let _ = collect_classify_and_plan(data_dir, &|line| on_log(line));
+    collect_classify_and_plan(data_dir, &|line| on_log(line))
+        .map_err(|e| format!("Storage scan finished, but classification/plan update failed: {e}"))?;
     Ok("Storage scan completed and datasets refreshed.".to_string())
 }
 
+/// Structured outcome for `run_category_rescan` so required-phase failures fail hard
+/// while optional collector errors in `"all"` still allow a valid snapshot refresh with warnings (A15).
+#[derive(Clone, Debug)]
+pub struct CategoryScanOutcome {
+    pub message: String,
+    pub warnings: Vec<String>,
+}
+
 /// Runs a targeted category rescan (`"all"`, `"system"`, `"storage"`, `"git"`, `"software"`).
+/// Fails hard on required storage/classification errors and returns structured partial-success
+/// warnings for optional collectors (A15).
 pub fn run_category_rescan(
     data_dir: &Path,
     category: &str,
     cancel_flag: &Arc<AtomicBool>,
     on_log: impl Fn(String),
-) -> Result<String, String> {
+) -> Result<CategoryScanOutcome, String> {
     let cat = category.trim().to_ascii_lowercase();
     if cancel_flag.load(Ordering::Acquire) {
         return Err("Scan cancelled before start.".to_string());
     }
+    let mut partial_errors: Vec<String> = Vec::new();
     match cat.as_str() {
         "system" => {
             on_log("Collecting system hardware & OS telemetry...".to_string());
@@ -790,7 +810,9 @@ pub fn run_category_rescan(
         }
         _ => {
             on_log("Step 1/4: Collecting system telemetry...".to_string());
-            let _ = collect_system_full(data_dir, &|line| on_log(line));
+            if let Err(e) = collect_system_full(data_dir, &|line| on_log(line)) {
+                partial_errors.push(format!("system: {e}"));
+            }
             if cancel_flag.load(Ordering::Acquire) {
                 return Err("Audit cancelled during system phase.".to_string());
             }
@@ -800,24 +822,104 @@ pub fn run_category_rescan(
                 return Err("Audit cancelled during storage phase.".to_string());
             }
             on_log("Step 3/4: Auditing installed software & startup...".to_string());
-            let _ = collect_software_and_security(data_dir, &|line| on_log(line));
+            if let Err(e) = collect_software_and_security(data_dir, &|line| on_log(line)) {
+                partial_errors.push(format!("software: {e}"));
+            }
             if cancel_flag.load(Ordering::Acquire) {
                 return Err("Audit cancelled during software phase.".to_string());
             }
             on_log("Step 4/4: Auditing Git & developer caches...".to_string());
-            let _ = collect_git_and_dev(data_dir, &|line| on_log(line));
+            if let Err(e) = collect_git_and_dev(data_dir, &|line| on_log(line)) {
+                partial_errors.push(format!("git: {e}"));
+            }
         }
     }
     if cancel_flag.load(Ordering::Acquire) {
         return Err("Audit cancelled before final classification.".to_string());
     }
-    let _ = collect_classify_and_plan(data_dir, &|line| on_log(line));
-    Ok(format!("Audit ({cat}) completed and datasets refreshed."))
+    collect_classify_and_plan(data_dir, &|line| on_log(line))
+        .map_err(|e| format!("Audit ({cat}) failed during classification/plan update: {e}"))?;
+    let message = if partial_errors.is_empty() {
+        format!("Audit ({cat}) completed and datasets refreshed.")
+    } else {
+        format!(
+            "Audit ({cat}) refreshed with {} optional collector warning(s): {}",
+            partial_errors.len(),
+            partial_errors.join("; ")
+        )
+    };
+    Ok(CategoryScanOutcome {
+        message,
+        warnings: partial_errors,
+    })
 }
 
-pub fn build_local_search_index(
+impl SearchIndexFallbackInputs {
+    pub fn from_snapshot(snapshot: &AtlasSnapshot) -> Self {
+        use atlas_scanner::search::SearchRow;
+        let cap = snapshot.largest_dirs.len()
+            + snapshot.largest_files.len()
+            + snapshot.forgotten.large_forgotten_files.len()
+            + snapshot
+                .duplicate_groups
+                .iter()
+                .map(|g| g.files.len())
+                .sum::<usize>();
+        let mut rows = Vec::with_capacity(cap);
+        for (i, d) in snapshot.largest_dirs.iter().enumerate() {
+            let name = Path::new(&d.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| d.path.clone());
+            rows.push(SearchRow {
+                id: format!("dir-{i}"),
+                name,
+                path: d.path.clone(),
+                is_dir: true,
+                size_bytes: d.bytes,
+                mtime: 0,
+            });
+        }
+        for (i, f) in snapshot.largest_files.iter().enumerate() {
+            rows.push(SearchRow {
+                id: format!("file-{i}"),
+                name: f.name.clone(),
+                path: f.path.clone(),
+                is_dir: false,
+                size_bytes: f.bytes,
+                mtime: 0,
+            });
+        }
+        for (i, f) in snapshot.forgotten.large_forgotten_files.iter().enumerate() {
+            rows.push(SearchRow {
+                id: format!("fgt-{i}"),
+                name: f.name.clone(),
+                path: f.path.clone(),
+                is_dir: false,
+                size_bytes: f.bytes,
+                mtime: 0,
+            });
+        }
+        for (gi, g) in snapshot.duplicate_groups.iter().enumerate() {
+            for (fi, f) in g.files.iter().enumerate() {
+                rows.push(SearchRow {
+                    id: format!("dup-{gi}-{fi}"),
+                    name: f.name.clone(),
+                    path: f.path.clone(),
+                    is_dir: false,
+                    size_bytes: g.file_size_bytes,
+                    mtime: 0,
+                });
+            }
+        }
+        Self { rows }
+    }
+}
+
+pub fn build_local_search_index_from_inputs(
     data_dir: &Path,
-    snapshot: &AtlasSnapshot,
+    inputs: &SearchIndexFallbackInputs,
 ) -> atlas_scanner::search::SearchIndex {
     use atlas_scanner::index::VolumeIndex;
     use atlas_scanner::search::{SearchIndex, SearchRow};
@@ -866,68 +968,76 @@ pub fn build_local_search_index(
     };
 
     let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut push_unique =
-        |id: String, name: String, path: String, is_dir: bool, size_bytes: u64| {
-            if is_covered(&path) {
-                return;
-            }
-            let key = path.to_ascii_lowercase();
-            if seen_paths.insert(key) {
-                rows.push(SearchRow {
-                    id,
-                    name,
-                    path,
-                    is_dir,
-                    size_bytes,
-                    mtime: 0,
-                });
-            }
-        };
-
-    for (i, d) in snapshot.largest_dirs.iter().enumerate() {
-        let name = Path::new(&d.path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| d.path.clone());
-        push_unique(format!("dir-{i}"), name, d.path.clone(), true, d.bytes);
-    }
-    for (i, f) in snapshot.largest_files.iter().enumerate() {
-        push_unique(
-            format!("file-{i}"),
-            f.name.clone(),
-            f.path.clone(),
-            false,
-            f.bytes,
-        );
-    }
-    for (i, f) in snapshot.forgotten.large_forgotten_files.iter().enumerate() {
-        push_unique(
-            format!("fgt-{i}"),
-            f.name.clone(),
-            f.path.clone(),
-            false,
-            f.bytes,
-        );
-    }
-    for (gi, g) in snapshot.duplicate_groups.iter().enumerate() {
-        for (fi, f) in g.files.iter().enumerate() {
-            push_unique(
-                format!("dup-{gi}-{fi}"),
-                f.name.clone(),
-                f.path.clone(),
-                false,
-                g.file_size_bytes,
-            );
+    for row in &inputs.rows {
+        if is_covered(&row.path) {
+            continue;
+        }
+        let key = row.path.to_ascii_lowercase();
+        if seen_paths.insert(key) {
+            rows.push(row.clone());
         }
     }
 
     SearchIndex::new(rows)
 }
 
+#[allow(dead_code)]
+pub fn build_local_search_index(
+    data_dir: &Path,
+    snapshot: &AtlasSnapshot,
+) -> atlas_scanner::search::SearchIndex {
+    build_local_search_index_from_inputs(
+        data_dir,
+        &SearchIndexFallbackInputs::from_snapshot(snapshot),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_index_fallback_inputs_captures_snapshot_rows_without_cloning_tree() {
+        let mut snap = AtlasSnapshot::empty();
+        snap.largest_dirs.push(FolderItem {
+            path: r"Z:\BigDir".to_string(),
+            bytes: 4096,
+            gb: 0.0,
+            files: 2,
+        });
+        snap.largest_files.push(LargeFileItem {
+            name: "video.mkv".to_string(),
+            path: r"Z:\BigDir\video.mkv".to_string(),
+            bytes: 2048,
+            mb: 0.0,
+            gb: 0.0,
+            ext: "mkv".to_string(),
+            category: "Video".to_string(),
+            mtime: String::new(),
+            exists_verified: true,
+        });
+        snap.duplicate_groups.push(DuplicateGroupItem {
+            hash: "abc".to_string(),
+            copies: 2,
+            file_size_bytes: 1024,
+            recoverable_bytes: 1024,
+            category: "Binary".to_string(),
+            files: vec![DuplicateFileEntry {
+                path: r"Z:\dup1.bin".to_string(),
+                name: "dup1.bin".to_string(),
+                mtime: String::new(),
+                age_days: None,
+                width: None,
+                height: None,
+                is_recommended_keep: true,
+            }],
+        });
+        let inputs = SearchIndexFallbackInputs::from_snapshot(&snap);
+        assert_eq!(inputs.rows.len(), 3);
+        assert!(inputs.rows.iter().any(|r| r.path == r"Z:\BigDir" && r.is_dir));
+        assert!(inputs.rows.iter().any(|r| r.path == r"Z:\BigDir\video.mkv"));
+        assert!(inputs.rows.iter().any(|r| r.path == r"Z:\dup1.bin"));
+    }
 
     #[test]
     fn prune_cleaners_report_removes_recycled_paths_and_recalculates_totals() {

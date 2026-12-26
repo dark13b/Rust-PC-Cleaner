@@ -9,7 +9,9 @@ use atlas_scanner::action::{
 use atlas_scanner::cleaners::perceptual::{
     find_perceptual_groups, PerceptualConfig, PerceptualGroup,
 };
-use atlas_scanner::cleaners::{build_cleaner_plan, scan_cleaners, CleanerOptions};
+use atlas_scanner::cleaners::{
+    build_cleaner_plan, scan_cleaners_with_data_dir, CleanerOptions,
+};
 use atlas_scanner::journal::{restore_items, RestoreSummary};
 use atlas_scanner::snapshots::{compute_snapshot_diff, DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
@@ -38,7 +40,21 @@ pub fn preview_recycle_paths(
     Ok(summarize_recycle_preview(stored_plan, source_label))
 }
 
-/// Builds a dry-run preview directly from `atlas_scanner::cleaners::build_cleaner_plan`.
+/// Strict actionability predicate shared between preview and approval/execution (A06).
+/// Filters out `info`-only and non-recycle items so one informational package-cache row
+/// (e.g., pnpm/uv/conda) cannot trigger `WRONG_ACTION_KIND` and abort an entire batch.
+pub fn is_planned_item_actionable(i: &atlas_scanner::action::PlannedItem) -> bool {
+    i.blocked_reason.is_none()
+        && i.exists_live
+        && !i.excluded_by_rule
+        && matches!(
+            i.kind.as_str(),
+            "recycle_file" | "recycle_dir" | "recycle_duplicate"
+        )
+}
+
+/// Builds a dry-run preview directly from `atlas_scanner::cleaners::build_cleaner_plan`,
+/// optionally scoped to an exact set of scanned candidate IDs / paths (A01).
 pub fn preview_cleaners_plan(
     data_dir: &Path,
     category: Option<&str>,
@@ -57,6 +73,7 @@ pub fn preview_cleaners_plan(
 
 /// Builds a scoped dry-run preview strictly from the requested cleaner categories and/or
 /// explicit file paths (e.g. from checked Cleanup Planner actions).
+/// Reports per-category scan errors instead of swallowing them (A07, A34).
 pub fn preview_planner_selection(
     data_dir: &Path,
     cleaner_categories: &[String],
@@ -77,20 +94,26 @@ pub fn preview_planner_selection(
     };
     let mut seen: HashSet<String> = HashSet::new();
     let mut paths: Vec<String> = Vec::new();
+    let mut cat_errors: Vec<String> = Vec::new();
     for cat in cleaner_categories {
-        if let Ok(report) = scan_cleaners(Some(cat.as_str()), &opts) {
-            for group in &report.reports {
-                for item in &group.items {
-                    if !item.info_only
-                        && item.blocked_reason.is_none()
-                        && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
-                    {
-                        let key = item.path.trim().to_ascii_lowercase();
-                        if seen.insert(key) {
-                            paths.push(item.path.clone());
+        match scan_cleaners_with_data_dir(Some(cat.as_str()), &opts, Some(data_dir)) {
+            Ok(report) => {
+                for group in &report.reports {
+                    for item in &group.items {
+                        if !item.info_only
+                            && item.blocked_reason.is_none()
+                            && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir")
+                        {
+                            let key = item.path.trim().to_ascii_lowercase();
+                            if seen.insert(key) {
+                                paths.push(item.path.clone());
+                            }
                         }
                     }
                 }
+            }
+            Err(err) => {
+                cat_errors.push(format!("{cat}: {err}"));
             }
         }
     }
@@ -101,19 +124,33 @@ pub fn preview_planner_selection(
         }
     }
     if paths.is_empty() {
+        if !cat_errors.is_empty() {
+            return Err(format!(
+                "Selected cleaner categories failed to scan: {}",
+                cat_errors.join("; ")
+            ));
+        }
         return Err(
             "No eligible executable files matched the selected planner actions.".to_string(),
         );
     }
-    preview_recycle_paths(data_dir, &paths, source_label)
+    let mut preview = preview_recycle_paths(data_dir, &paths, source_label)?;
+    for err in cat_errors {
+        preview
+            .blocked_reasons
+            .push(format!("Category scan error ({err})"));
+    }
+    Ok(preview)
 }
 
 fn summarize_recycle_preview(stored_plan: StoredPlan, source_label: &str) -> RecyclePreview {
-    let is_allowed = |i: &atlas_scanner::action::PlannedItem| {
-        i.blocked_reason.is_none() && i.exists_live && !i.excluded_by_rule
-    };
+    let is_allowed = is_planned_item_actionable;
     let allowed_count = stored_plan.items.iter().filter(|i| is_allowed(i)).count();
-    let blocked_count = stored_plan.items.iter().filter(|i| !is_allowed(i)).count();
+    let blocked_count = stored_plan
+        .items
+        .iter()
+        .filter(|i| !is_allowed(i) && i.kind != "info")
+        .count();
     let total_bytes: u64 = stored_plan
         .items
         .iter()
@@ -132,12 +169,14 @@ fn summarize_recycle_preview(stored_plan: StoredPlan, source_label: &str) -> Rec
     let blocked_reasons = stored_plan
         .items
         .iter()
-        .filter(|i| !is_allowed(i))
+        .filter(|i| !is_allowed(i) && i.kind != "info")
         .map(|i| {
             let reason = i.blocked_reason.as_deref().unwrap_or(if !i.exists_live {
                 "File no longer exists"
-            } else {
+            } else if i.excluded_by_rule {
                 "Excluded by user rules"
+            } else {
+                "Advisory / non-recycle action"
             });
             format!("{}: {}", i.target, reason)
         })
@@ -266,7 +305,7 @@ pub fn execute_recycle_preview_with_report(
         .stored_plan
         .items
         .iter()
-        .filter(|i| i.blocked_reason.is_none() && i.exists_live && !i.excluded_by_rule)
+        .filter(|i| is_planned_item_actionable(i))
         .map(|item| item.id.clone())
         .collect();
     if item_ids.is_empty() {
@@ -515,6 +554,15 @@ fn format_system_time(st: SystemTime) -> Option<String> {
 }
 
 pub fn inspect_live_path(path: &str) -> LivePathInspection {
+    inspect_live_path_capped(path, 500)
+}
+
+/// Complete directory listing for Smart Organizer without the 120-entry pre-sort truncation (A37).
+pub fn inspect_live_path_complete(path: &str) -> LivePathInspection {
+    inspect_live_path_capped(path, 10_000)
+}
+
+fn inspect_live_path_capped(path: &str, max_children: usize) -> LivePathInspection {
     let trimmed = path.trim();
     let p = Path::new(trimmed);
     let parent_path = p.parent().map(|par| par.to_string_lossy().to_string());
@@ -547,6 +595,9 @@ pub fn inspect_live_path(path: &str) -> LivePathInspection {
     if is_dir {
         match fs::read_dir(p) {
             Ok(rd) => {
+                // Collect entries before sorting so large directories don't drop largest files
+                // via pre-sort truncation (A37), while keeping memory bounded.
+                const HARD_COLLECT_CAP: usize = 20_000;
                 for entry in rd.flatten() {
                     direct_item_count += 1;
                     let child_path = entry.path();
@@ -559,7 +610,7 @@ pub fn inspect_live_path(path: &str) -> LivePathInspection {
                     if !child_is_dir {
                         size_bytes = size_bytes.saturating_add(child_size);
                     }
-                    if children.len() < 120 {
+                    if children.len() < HARD_COLLECT_CAP {
                         children.push(LivePathChild {
                             name: entry.file_name().to_string_lossy().to_string(),
                             path: child_path.to_string_lossy().to_string(),
@@ -577,6 +628,9 @@ pub fn inspect_live_path(path: &str) -> LivePathInspection {
                         .then_with(|| b.size_bytes.cmp(&a.size_bytes))
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 });
+                if children.len() > max_children {
+                    children.truncate(max_children);
+                }
             }
             Err(e) => {
                 read_err = Some(e.to_string());
@@ -955,6 +1009,36 @@ mod tests {
         let err = execute_recycle_preview(&temp_dir, &preview)
             .expect_err("executing a fully blocked plan must return Err");
         assert!(err.contains("No eligible items"));
+    }
+
+    #[test]
+    fn planned_item_actionable_rejects_info_and_accepts_recycle_kinds() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas_gpui_actionable_test_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let data_dir = base.join("data");
+        let work_dir = base.join("work");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&work_dir);
+        let file = work_dir.join("sample.tmp");
+        let _ = std::fs::write(&file, b"demo");
+        let (mut plan, _) = build_recycle_plan_for_paths_with_data_dir(
+            &[file.to_string_lossy().to_string()],
+            Some(&data_dir),
+        );
+        let item = plan.items.first_mut().expect("planned item");
+        assert!(is_planned_item_actionable(item));
+        item.kind = "info".to_string();
+        assert!(!is_planned_item_actionable(item));
+        for kind in ["recycle_file", "recycle_dir", "recycle_duplicate"] {
+            item.kind = kind.to_string();
+            assert!(is_planned_item_actionable(item), "expected {kind} actionable");
+        }
+        item.blocked_reason = Some("protected".to_string());
+        assert!(!is_planned_item_actionable(item));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
