@@ -119,6 +119,18 @@ fn is_allowed_browser_vacuum_db(path: &Path) -> bool {
     !is_forbidden_db_name(path) && ALLOWED_BROWSER_VACUUM_DB_NAMES.iter().any(|a| name == *a)
 }
 
+fn can_safely_rollback(
+    before_identity: Option<(u32, u64)>,
+    current_identity: Option<(u32, u64)>,
+    locks_empty: bool,
+) -> bool {
+    locks_empty
+        && matches!(
+            (before_identity, current_identity),
+            (Some(before), Some(curr)) if before == curr
+        )
+}
+
 #[cfg(target_os = "windows")]
 fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -652,7 +664,8 @@ fn vacuum_one_db(
         }
     }
 
-    // Unique per-attempt recovery backup path so repeated runs never clobber an earlier backup.
+    // Unique per-attempt recovery backup path created via SQLite's consistent online
+    // `VACUUM INTO` snapshot (never raw fs::copy of a live DB) and validated with quick_check (A04).
     let backup_path = PathBuf::from(format!(
         "{}.atlas-bak-{}-{}",
         canonical.display(),
@@ -660,13 +673,24 @@ fn vacuum_one_db(
         journal::new_item_id()
     ));
     let backup_res = (|| -> Result<(), String> {
-        fs::copy(&canonical, &backup_path).map_err(|e| format!("copy failed: {e}"))?;
+        let escaped = backup_path.to_string_lossy().replace('\'', "''");
+        conn.exec(&format!("VACUUM INTO '{escaped}';"))
+            .map_err(|e| format!("SQLite online backup (VACUUM INTO) failed: {e}"))?;
         let bf = OpenOptions::new()
             .write(true)
             .open(&backup_path)
             .map_err(|e| format!("open backup for sync failed: {e}"))?;
         bf.sync_all()
             .map_err(|e| format!("sync_all on backup failed: {e}"))?;
+        drop(bf);
+        let bak_conn = sqlite_ffi::Conn::open(&backup_path, true)
+            .map_err(|e| format!("open backup for verification failed: {e}"))?;
+        let bak_check = bak_conn
+            .query_text("PRAGMA quick_check;")
+            .map_err(|e| format!("backup quick_check failed: {e}"))?;
+        if !bak_check.eq_ignore_ascii_case("ok") {
+            return Err(format!("backup quick_check returned: {bak_check}"));
+        }
         Ok(())
     })();
     if let Err(e) = backup_res {
@@ -677,7 +701,7 @@ fn vacuum_one_db(
             before_bytes,
             after_bytes: before_bytes,
             saved_bytes: 0,
-            error: Some(format!("Failed to create durable backup: {e}")),
+            error: Some(format!("Failed to create verified SQLite backup: {e}")),
         };
     }
 
@@ -692,14 +716,14 @@ fn vacuum_one_db(
     drop(conn);
 
     if let Err(err) = attempt {
-        // Verify identity and lock state before rolling back so we never overwrite newer
-        // contents written by another process (A04).
+        // Refuse automatic rollback unless BOTH before & current identities are verified equal
+        // and no locks exist; otherwise preserve backup and report uncertain state (A04).
         let current_identity = query_file_identity(&canonical);
-        let identity_ok = before_identity.is_none() || current_identity == before_identity;
         let current_locks = inspect_locking_processes(&canonical);
-        let msg = if !identity_ok || !current_locks.is_empty() {
+        let msg = if !can_safely_rollback(before_identity, current_identity, current_locks.is_empty())
+        {
             format!(
-                "VACUUM failed ({err}); skipped rollback because database identity changed or is now locked — backup preserved at '{}'",
+                "VACUUM failed ({err}); refused automatic rollback because database identity could not be verified as unchanged or is locked — verified backup preserved at '{}'",
                 backup_path.display()
             )
         } else {
@@ -935,5 +959,15 @@ mod tests {
             );
             assert!(validate_sqlite_vacuum_path(&home.join(".codex").join("data.sqlite")).is_err());
         }
+    }
+
+    #[test]
+    fn refuses_automatic_rollback_when_identity_missing_or_mismatched() {
+        assert!(!can_safely_rollback(None, Some((1, 42)), true));
+        assert!(!can_safely_rollback(None, None, true));
+        assert!(!can_safely_rollback(Some((1, 42)), None, true));
+        assert!(!can_safely_rollback(Some((1, 42)), Some((1, 99)), true));
+        assert!(!can_safely_rollback(Some((1, 42)), Some((1, 42)), false));
+        assert!(can_safely_rollback(Some((1, 42)), Some((1, 42)), true));
     }
 }

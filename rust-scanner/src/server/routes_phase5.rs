@@ -448,21 +448,29 @@ async fn api_compress_execute(
                     Json(json!({ "error": "Target path does not match the reviewed compression preview" })),
                 );
             }
-            if let Some(plan_algo_str) = item.category.strip_prefix("compress:ntfs_") {
-                if let Ok(plan_algo) = CompactAlgo::parse(plan_algo_str) {
-                    if req.algorithm.is_some() && plan_algo != algo {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({ "error": format!(
-                                "Algorithm '{}' does not match reviewed preview algorithm '{}'",
-                                algo.as_cli_flag(),
-                                plan_algo.as_cli_flag()
-                            ) })),
-                        );
-                    }
-                    algo = plan_algo;
-                }
+            let Some(plan_algo_str) = item.category.strip_prefix("compress:ntfs_") else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Stored compression plan is missing an explicit algorithm; build a new preview" })),
+                );
+            };
+            let Ok(plan_algo) = CompactAlgo::parse(plan_algo_str) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Stored compression plan has invalid algorithm '{plan_algo_str}'; build a new preview") })),
+                );
+            };
+            if req.algorithm.is_some() && plan_algo != algo {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!(
+                        "Algorithm '{}' does not match reviewed preview algorithm '{}'",
+                        algo.as_cli_flag(),
+                        plan_algo.as_cli_flag()
+                    ) })),
+                );
             }
+            algo = plan_algo;
             let _ = plans.take_valid(pid);
         }
     }
@@ -1139,10 +1147,30 @@ struct ExportPs1Req {
     paths: Option<Vec<String>>,
 }
 
+fn validate_export_ps1_inputs(
+    plan_id: Option<&str>,
+    supplied_paths: &[String],
+) -> Result<(), &'static str> {
+    if plan_id.is_some() && !supplied_paths.is_empty() {
+        return Err(
+            "Provide either plan_id or paths, not both, when exporting a PowerShell cleanup script.",
+        );
+    }
+    Ok(())
+}
+
 async fn api_plan_export_ps1(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExportPs1Req>,
 ) -> (StatusCode, Json<Value>) {
+    let supplied_paths = req.paths.unwrap_or_default();
+    if let Err(msg) = validate_export_ps1_inputs(req.plan_id.as_deref(), &supplied_paths) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        );
+    }
+
     let mut target_paths = Vec::new();
     let mut total_bytes = 0u64;
     let safety_ctx = crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir));
@@ -1188,7 +1216,6 @@ async fn api_plan_export_ps1(
             );
         }
     }
-    let supplied_paths = req.paths.unwrap_or_default();
     for p in &supplied_paths {
         match validate_local_fs_path(p) {
             Ok(clean) => {
@@ -1450,5 +1477,18 @@ async fn api_adb_corpses(Json(req): Json<AdbCorpsesReq>) -> (StatusCode, Json<Va
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("ADB CorpseFinder task failed: {e}") })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod a05_a12_tests {
+    use super::*;
+
+    #[test]
+    fn export_ps1_rejects_mixed_plan_id_and_paths() {
+        assert!(validate_export_ps1_inputs(Some("plan_1"), &[r"C:\Temp\a.tmp".to_string()]).is_err());
+        assert!(validate_export_ps1_inputs(Some("plan_1"), &[]).is_ok());
+        assert!(validate_export_ps1_inputs(None, &[r"C:\Temp\a.tmp".to_string()]).is_ok());
+        assert!(validate_export_ps1_inputs(None, &[]).is_ok());
     }
 }

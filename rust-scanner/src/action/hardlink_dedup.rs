@@ -153,6 +153,17 @@ fn create_hardlink_win32(link_path: &Path, existing_target: &Path) -> io::Result
     }
 }
 
+fn move_no_replace_win32(src: &Path, dst: &Path) -> io::Result<()> {
+    let w_src = to_wide_null(src.as_os_str());
+    let w_dst = to_wide_null(dst.as_os_str());
+    let ok = unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn move_replace_win32(src: &Path, dst: &Path) -> io::Result<()> {
     let w_src = to_wide_null(src.as_os_str());
     let w_dst = to_wide_null(dst.as_os_str());
@@ -447,37 +458,50 @@ fn link_one_duplicate(
         };
     }
 
-    // Verify staged backup still has the exact verified duplicate file identity before mutating.
-    let staged_matches = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&backup_path)
-        .ok()
-        .and_then(|bf| query_identity_handle(&bf).ok())
-        .is_some_and(|bi| bi.volume == d_id.volume && bi.index == d_id.index);
-    if !staged_matches {
-        let rb = fs::rename(&backup_path, &dup_canon);
-        let msg = match rb {
-            Ok(()) => "Duplicate identity changed during staging; original restored".to_string(),
-            Err(rb_err) => format!(
-                "Duplicate identity changed during staging; rollback FAILED ({rb_err}) — staged file preserved at '{}'",
-                backup_path.display()
-            ),
-        };
-        return HardlinkDedupItem {
-            path: dup_canon.to_string_lossy().to_string(),
-            status: "error".to_string(),
-            bytes: 0,
-            reason: Some(msg),
-        };
-    }
+    // Verify staged backup under a write-denying (FILE_SHARE_READ) handle: check BOTH
+    // file identity AND full BLAKE3 content digest against survivor before mutating (A02).
+    let staged_guard = (|| -> Result<File, String> {
+        let mut bf = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&backup_path)
+            .map_err(|e| format!("cannot open staged backup: {e}"))?;
+        let bi = query_identity_handle(&bf).map_err(|e| e.to_string())?;
+        if bi.volume != d_id.volume || bi.index != d_id.index {
+            return Err("staged backup identity mismatch".to_string());
+        }
+        let staged_digest = hash_file_blake3(&mut bf).map_err(|e| e.to_string())?;
+        if staged_digest != survivor.digest {
+            return Err("staged backup content changed after verification".to_string());
+        }
+        Ok(bf)
+    })();
+    let staged_handle = match staged_guard {
+        Ok(h) => h,
+        Err(why) => {
+            let msg = match move_no_replace_win32(&backup_path, &dup_canon) {
+                Ok(()) => format!("Staged backup check failed ({why}); original restored"),
+                Err(rb_err) => format!(
+                    "Staged backup check failed ({why}); non-replacing rollback FAILED ({rb_err}) — staged file preserved at '{}'",
+                    backup_path.display()
+                ),
+            };
+            return HardlinkDedupItem {
+                path: dup_canon.to_string_lossy().to_string(),
+                status: "error".to_string(),
+                bytes: 0,
+                reason: Some(msg),
+            };
+        }
+    };
 
     if let Err(e) = create_hardlink_win32(&dup_canon, &survivor.canon) {
-        let msg = match fs::rename(&backup_path, &dup_canon) {
+        drop(staged_handle);
+        let msg = match move_no_replace_win32(&backup_path, &dup_canon) {
             Ok(()) => format!("CreateHardLinkW failed (original restored): {e}"),
             Err(rb_err) => format!(
-                "CreateHardLinkW failed ({e}); rollback FAILED ({rb_err}) — original preserved at '{}'",
+                "CreateHardLinkW failed ({e}); non-replacing rollback FAILED ({rb_err}) — original preserved at '{}'",
                 backup_path.display()
             ),
         };
@@ -515,10 +539,35 @@ fn link_one_duplicate(
     .unwrap_or(false);
 
     if !link_verified {
-        let msg = match move_replace_win32(&backup_path, &dup_canon) {
+        drop(staged_handle);
+        // Only remove dup_canon before restoring if it is absent or still our own link;
+        // never blindly overwrite an unrelated file created at dup_canon (A02).
+        let dest_exists = fs::symlink_metadata(&dup_canon).is_ok();
+        let can_remove_dest = dest_exists
+            && OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&dup_canon)
+                .ok()
+                .and_then(|f| query_identity_handle(&f).ok())
+                .is_some_and(|di| {
+                    di.volume == survivor.identity.volume && di.index == survivor.identity.index
+                });
+        let rb_res = if !dest_exists {
+            move_no_replace_win32(&backup_path, &dup_canon)
+        } else if can_remove_dest {
+            fs::remove_file(&dup_canon).and_then(|_| move_no_replace_win32(&backup_path, &dup_canon))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination occupied by unexpected file",
+            ))
+        };
+        let msg = match rb_res {
             Ok(()) => "Hardlink verification failed; original restored".to_string(),
             Err(rb_err) => format!(
-                "Hardlink verification failed; rollback FAILED ({rb_err}) — original preserved at '{}'",
+                "Hardlink verification failed; rollback refused/failed ({rb_err}) — original preserved at '{}'",
                 backup_path.display()
             ),
         };
@@ -530,18 +579,8 @@ fn link_one_duplicate(
         };
     }
 
-    if let Err(e) = fs::remove_file(&backup_path) {
-        return HardlinkDedupItem {
-            path: dup_canon.to_string_lossy().to_string(),
-            status: "error".to_string(),
-            bytes: 0,
-            reason: Some(format!(
-                "Hardlink created, but failed to remove staged backup '{}': {e}",
-                backup_path.display()
-            )),
-        };
-    }
-
+    // Persist audit journal BEFORE deleting the staged backup so a journal failure
+    // preserves the backup on disk and reports uncertain/failed state (A02).
     if let Some(dd) = data_dir {
         if let Err(e) = journal::append_record(
             dd,
@@ -560,15 +599,30 @@ fn link_one_duplicate(
                 restored_item_id: None,
             },
         ) {
+            drop(staged_handle);
             return HardlinkDedupItem {
                 path: dup_canon.to_string_lossy().to_string(),
                 status: "error".to_string(),
-                bytes: survivor.size,
+                bytes: 0,
                 reason: Some(format!(
-                    "Hardlink created, but audit journal append failed: {e}"
+                    "Hardlink created, but audit journal append failed ({e}); staged backup preserved at '{}'",
+                    backup_path.display()
                 )),
             };
         }
+    }
+
+    drop(staged_handle);
+    if let Err(e) = fs::remove_file(&backup_path) {
+        return HardlinkDedupItem {
+            path: dup_canon.to_string_lossy().to_string(),
+            status: "error".to_string(),
+            bytes: 0,
+            reason: Some(format!(
+                "Hardlink created and journaled, but failed to remove staged backup '{}': {e}",
+                backup_path.display()
+            )),
+        };
     }
 
     HardlinkDedupItem {
@@ -880,5 +934,43 @@ mod tests {
             err.to_ascii_lowercase().contains("blocked"),
             "expected safety gate block, got: {err}"
         );
+    }
+
+    #[test]
+    fn move_no_replace_preserves_backup_when_destination_occupied() {
+        let dir = temp_dir("no_replace_rb");
+        let bak = dir.join("staged.bak");
+        let dst = dir.join("target.txt");
+        fs::write(&bak, b"original backup").unwrap();
+        fs::write(&dst, b"newer unrelated file").unwrap();
+
+        let err = move_no_replace_win32(&bak, &dst).unwrap_err();
+        assert!(err.raw_os_error().is_some());
+        assert_eq!(fs::read(&bak).unwrap(), b"original backup");
+        assert_eq!(fs::read(&dst).unwrap(), b"newer unrelated file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardlink_dedup_fails_closed_when_journal_unwritable() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let dir = temp_dir("unwritable_journal");
+        let bad_data = dir.join("bad_data");
+        // Make journal.jsonl a directory so append fails closed.
+        fs::create_dir_all(bad_data.join("journal.jsonl")).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"same content").unwrap();
+        fs::write(&b, b"same content").unwrap();
+
+        let err = execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, Some(&bad_data))
+            .unwrap_err();
+        assert!(err.contains("journal"));
+        let a_id = query_identity_handle(&File::open(&a).unwrap()).unwrap();
+        let b_id = query_identity_handle(&File::open(&b).unwrap()).unwrap();
+        assert_ne!(a_id.index, b_id.index, "must not mutate when journal unwritable");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

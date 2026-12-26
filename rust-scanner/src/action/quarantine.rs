@@ -503,7 +503,12 @@ pub fn quarantine_paths_with_options(
             Err(e) => {
                 if !moved_on_disk {
                     index.items.retain(|i| i.item_id != item_id);
-                    let _ = save_index(data_dir, &index);
+                    if let Err(se) = save_index(data_dir, &index) {
+                        errors.push((
+                            orig_str.clone(),
+                            format!("Failed to clean up pending quarantine index entry: {se}"),
+                        ));
+                    }
                 }
                 errors.push((orig_str, e));
             }
@@ -655,7 +660,12 @@ pub fn restore_quarantine_item(
             .filter(|i| i.session_id == session_id)
             .cloned()
             .collect();
-        let _ = write_session_manifest(session_dir, &session_items);
+        write_session_manifest(session_dir, &session_items).map_err(|e| {
+            format!(
+                "Restored item to '{}' and updated quarantine index, but session manifest update failed: {e}",
+                target_str
+            )
+        })?;
     }
 
     append_record(
@@ -728,6 +738,14 @@ pub fn purge_expired_quarantine(
             keep.push(item);
             continue;
         }
+        if item.state == "pending" {
+            errors.push(format!(
+                "Refusing to purge unresolved pending quarantine record '{}' ('{}'); reconcile or restore first",
+                item.item_id, item.vault_path
+            ));
+            keep.push(item);
+            continue;
+        }
         let vp = Path::new(&item.vault_path);
         // Guard against tampered index entries pointing outside a quarantine session dir or to symlinks.
         let safe_vault = vp
@@ -785,7 +803,7 @@ pub fn purge_expired_quarantine(
             Ok(()) => {
                 purged_count += 1;
                 freed_bytes = freed_bytes.saturating_add(confirmed_bytes);
-                let _ = append_record(
+                if let Err(je) = append_record(
                     data_dir,
                     &JournalRecord {
                         item_id: new_item_id(),
@@ -801,7 +819,12 @@ pub fn purge_expired_quarantine(
                         restored_path: None,
                         restored_item_id: None,
                     },
-                );
+                ) {
+                    errors.push(format!(
+                        "Purged '{}', but audit journal append failed: {je}",
+                        item.vault_path
+                    ));
+                }
             }
             Err(e) => {
                 errors.push(format!("{}: {e}", item.vault_path));

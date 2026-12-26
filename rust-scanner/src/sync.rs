@@ -594,8 +594,9 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
         "updated_files": updated_files,
         "removed_paths_count": unique_removed_bytes.len(),
         "pruned_duplicate_groups": pruned_groups,
+        "recycled_bytes_synced": moved_bytes,
         "bytes_moved_to_recycle_bin": moved_bytes,
-        "freed_bytes_synced": moved_bytes,
+        "freed_bytes_synced": 0,
     })
 }
 
@@ -778,7 +779,8 @@ mod tests {
         let res = sync_after_recycle(&["d:/videos/DUP_COPY.MP4".to_string()], &dir);
         assert_eq!(res["removed_paths_count"].as_u64(), Some(1));
         assert_eq!(res["pruned_duplicate_groups"].as_u64(), Some(1));
-        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(gb_bytes));
+        assert_eq!(res["recycled_bytes_synced"].as_u64(), Some(gb_bytes));
+        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(0));
 
         let dups = safe_read_json(&dir.join("duplicates.json")).unwrap();
         assert_eq!(dups["verified_groups"].as_array().unwrap().len(), 0);
@@ -878,7 +880,8 @@ mod tests {
 
         let res = sync_after_recycle(&[file_a.to_string()], &dir);
         assert_eq!(res["removed_paths_count"].as_u64(), Some(1));
-        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(2 * gb));
+        assert_eq!(res["recycled_bytes_synced"].as_u64(), Some(2 * gb));
+        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(0));
 
         // Ensure no leftover .tmp files exist in data_dir
         let tmp_files: Vec<_> = fs::read_dir(&dir)
@@ -1078,7 +1081,8 @@ mod tests {
             &dir,
         );
         assert_eq!(res["removed_paths_count"].as_u64(), Some(2));
-        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(gb + 512 * mb));
+        assert_eq!(res["recycled_bytes_synced"].as_u64(), Some(gb + 512 * mb));
+        assert_eq!(res["freed_bytes_synced"].as_u64(), Some(0));
 
         let storage = safe_read_json(&dir.join("storage.json")).unwrap();
         let remaining: Vec<&str> = storage["largest_files"]

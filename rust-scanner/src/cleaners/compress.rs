@@ -437,6 +437,7 @@ struct FolderCompressionStats {
     skipped_cloud_placeholders: usize,
     skipped_virtual_disks: usize,
     skipped_reparse_points: usize,
+    skipped_protected_files: usize,
     inventory_truncated: bool,
     unreadable_entries: usize,
     compressible_files: Vec<PathBuf>,
@@ -447,6 +448,7 @@ impl FolderCompressionStats {
         self.skipped_cloud_placeholders > 0
             || self.skipped_virtual_disks > 0
             || self.skipped_reparse_points > 0
+            || self.skipped_protected_files > 0
             || self.inventory_truncated
             || self.unreadable_entries > 0
     }
@@ -460,7 +462,11 @@ fn is_virtual_disk_file(path: &Path) -> bool {
 
 /// Walks a directory (without crossing reparse points, compressing virtual disks, or hydrating
 /// cloud placeholders) to measure compression stats and optionally collect eligible files.
-fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCompressionStats {
+fn measure_folder_compression_stats(
+    dir: &Path,
+    collect_files: bool,
+    data_dir: Option<&Path>,
+) -> FolderCompressionStats {
     let mut stack = vec![dir.to_path_buf()];
     let mut stats = FolderCompressionStats::default();
     let mut seen = 0usize;
@@ -504,6 +510,16 @@ fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCo
             }
             if is_virtual_disk_file(&p) {
                 stats.skipped_virtual_disks += 1;
+                continue;
+            }
+            // Individual per-file safety validation so fallback file-batching never passes
+            // protected or user-excluded files to compact.exe (A23).
+            let p_str = p.to_string_lossy();
+            let file_blocked = check_path_syntactic(&p_str).is_some()
+                || data_dir
+                    .is_some_and(|dd| crate::settings::check_user_exclusions(&p, dd).is_err());
+            if file_blocked {
+                stats.skipped_protected_files += 1;
                 continue;
             }
             if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
@@ -582,7 +598,7 @@ pub fn preview_compress_with_algo(
     algo: CompressionAlgo,
 ) -> Result<CompressPreview, BlockReason> {
     let (canonical, volume_root, filesystem) = validate_compress_target(path, data_dir)?;
-    let stats = measure_folder_compression_stats(&canonical, false);
+    let stats = measure_folder_compression_stats(&canonical, false, data_dir);
     let entropy = estimate_folder_entropy(&canonical);
     let now_secs = now_unix_secs();
     let age_days = stats
@@ -725,7 +741,7 @@ pub fn execute_compress_with_algo(
     let session_id = journal::new_session_id();
     let cmd_preview = format_compress_command_with_algo(&canonical, algo);
 
-    let before_stats = measure_folder_compression_stats(&canonical, true);
+    let before_stats = measure_folder_compression_stats(&canonical, true, data_dir);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
@@ -751,7 +767,7 @@ pub fn execute_compress_with_algo(
             ),
         }),
         Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
-            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let after_stats = measure_folder_compression_stats(&canonical, false, data_dir);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
             let measured_saved_bytes = allocated_before.saturating_sub(allocated_after);
@@ -865,7 +881,7 @@ pub fn undo_compress(
     let session_id = journal::new_session_id();
     let cmd_preview = format_decompress_command(&canonical);
 
-    let before_stats = measure_folder_compression_stats(&canonical, true);
+    let before_stats = measure_folder_compression_stats(&canonical, true, data_dir);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
@@ -892,7 +908,7 @@ pub fn undo_compress(
             ),
         }),
         Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
-            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let after_stats = measure_folder_compression_stats(&canonical, false, data_dir);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
 

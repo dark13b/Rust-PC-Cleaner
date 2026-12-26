@@ -703,8 +703,7 @@ pub fn toggle_startup_entry(
         // Fail closed when disabling if XML cannot be verified.
         let task_xml = query_single_scheduled_task_xml(&norm_task_name);
         validate_scheduled_task_toggle(&norm_task_name, enable, task_xml.as_deref())?;
-        let previous_enabled =
-            scheduled_task_enabled_from_xml(task_xml.as_deref()).unwrap_or(!enable);
+        let previous_enabled = scheduled_task_enabled_from_xml(task_xml.as_deref());
         let original_path = format!("{}\\Task\\{}", scope.as_str(), norm_task_name);
         let flag = if enable { "/ENABLE" } else { "/DISABLE" };
         let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
@@ -726,7 +725,7 @@ pub fn toggle_startup_entry(
                         plan_id: None,
                         result: "ok".to_string(),
                         error: None,
-                        restored_path: Some(encode_prev_startup_state(previous_enabled)),
+                        restored_path: previous_enabled.map(encode_prev_startup_state),
                         restored_item_id: None,
                     },
                 )
@@ -741,7 +740,7 @@ pub fn toggle_startup_entry(
                     scope: scope.as_str().to_string(),
                     name: norm_task_name,
                     enabled: enable,
-                    previous_enabled,
+                    previous_enabled: previous_enabled.unwrap_or(enable),
                     session_id,
                     item_id,
                     error: None,
@@ -936,12 +935,16 @@ fn verify_startup_journal_writable(data_dir: &Path) -> Result<(), String> {
 fn scheduled_task_enabled_from_xml(xml: Option<&str>) -> Option<bool> {
     let text = xml?;
     let lower = text.to_ascii_lowercase();
-    if lower.contains("<enabled>false</enabled>") {
+    let start = lower.find("<settings>")?;
+    let rest = &lower[start + "<settings>".len()..];
+    let end = rest.find("</settings>")?;
+    let settings_block = &rest[..end];
+    if settings_block.contains("<enabled>false</enabled>") {
         Some(false)
-    } else if lower.contains("<enabled>true</enabled>") {
+    } else if settings_block.contains("<enabled>true</enabled>") {
         Some(true)
     } else {
-        // Task Scheduler XML defaults `<Enabled>` to true when omitted.
+        // Task Scheduler XML defaults `<Settings><Enabled>` to true when omitted inside `<Settings>`.
         Some(true)
     }
 }
@@ -1026,4 +1029,45 @@ pub fn undo_startup_toggle(data_dir: &Path, item_id: &str) -> Result<StartupTogg
     .map_err(|e| format!("Startup undo applied, but restore journal append failed: {e}"))?;
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod a26_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_task_enabled_reads_settings_not_trigger_enabled() {
+        let enabled_task_with_disabled_trigger = r#"
+            <Task>
+              <Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>
+              <Settings><Enabled>true</Enabled></Settings>
+            </Task>
+        "#;
+        assert_eq!(
+            scheduled_task_enabled_from_xml(Some(enabled_task_with_disabled_trigger)),
+            Some(true)
+        );
+
+        let disabled_task = r#"
+            <Task>
+              <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+              <Settings><Enabled>false</Enabled></Settings>
+            </Task>
+        "#;
+        assert_eq!(scheduled_task_enabled_from_xml(Some(disabled_task)), Some(false));
+
+        let omitted_in_settings = r#"
+            <Task>
+              <Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>
+              <Settings><AllowStartOnDemand>true</AllowStartOnDemand></Settings>
+            </Task>
+        "#;
+        assert_eq!(
+            scheduled_task_enabled_from_xml(Some(omitted_in_settings)),
+            Some(true)
+        );
+
+        assert_eq!(scheduled_task_enabled_from_xml(None), None);
+        assert_eq!(scheduled_task_enabled_from_xml(Some("<Task></Task>")), None);
+    }
 }

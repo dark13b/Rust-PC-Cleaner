@@ -227,6 +227,7 @@ pub(super) async fn api_cleaners_compress_preview(
                     "plan_id": plan_id,
                     "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
                     "item_id": item.id,
+                    "algorithm": preview.algorithm,
                     "preview": preview,
                 })),
             )

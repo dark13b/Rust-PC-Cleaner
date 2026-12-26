@@ -219,8 +219,8 @@ where
 
     let locked_by = lock_inspector(path);
     if locked_by.is_empty() {
-        // Distinguish Restart Manager returning empty on an actually locked file from a truly
-        // unlocked file by probing an exclusive open (A14).
+        // Distinguish Restart Manager returning empty on an actually locked or inaccessible
+        // file from a truly unlocked file by probing an exclusive open (A14).
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -230,9 +230,9 @@ where
                 .share_mode(0)
                 .open(to_win32_path(path));
             if let Err(e) = probe {
-                if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!(
-                        "File appears locked ({e}), but Windows Restart Manager could not identify the locking process; close the owning application or inspect locks manually."
+                        "File could not be verified as unlocked ({e}), and Windows Restart Manager returned no lock owner; close any owning application or inspect locks manually."
                     ));
                 }
             }
