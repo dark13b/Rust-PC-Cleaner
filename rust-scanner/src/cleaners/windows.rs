@@ -7,8 +7,8 @@ use crate::mft;
 use crate::platform::resolve_system32_exe;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,6 +37,7 @@ pub struct WindowsCleanerRoots {
     pub delivery_optimization_caches: Vec<PathBuf>,
     pub crash_dump_dirs: Vec<(PathBuf, bool)>, // (path, requires_admin)
     pub wer_dirs: Vec<(PathBuf, bool)>,        // (path, requires_admin)
+    pub user_temp_dirs: Vec<PathBuf>,          // user %TEMP% / %TMP% / %LOCALAPPDATA%\Temp (A08)
     pub hiberfil_path: Option<PathBuf>,
     pub pagefile_path: Option<PathBuf>,
     pub include_dism: bool,
@@ -125,15 +126,42 @@ impl WindowsCleanerRoots {
             true,
         ));
 
+        let mut user_temp_dirs = Vec::new();
+        let mut seen_temp = HashSet::new();
+        let mut push_temp = |p: PathBuf| {
+            let norm = crate::safety::normalize_path_lower(&p.to_string_lossy());
+            if !norm.is_empty() && seen_temp.insert(norm) {
+                user_temp_dirs.push(p);
+            }
+        };
+        for var in ["TEMP", "TMP"] {
+            if let Ok(val) = env::var(var) {
+                if !val.trim().is_empty() {
+                    push_temp(PathBuf::from(val));
+                }
+            }
+        }
+        if let Some(ref local) = local_app_data {
+            push_temp(local.join("Temp"));
+        }
+
         Self {
             wu_download_cache,
             delivery_optimization_caches,
             crash_dump_dirs,
             wer_dirs,
+            user_temp_dirs,
             hiberfil_path: Some(sys_drive_root.join("hiberfil.sys")),
             pagefile_path: Some(sys_drive_root.join("pagefile.sys")),
             include_dism: true,
         }
+    }
+}
+
+fn is_windows_file_locked(path: &Path) -> bool {
+    match OpenOptions::new().read(true).write(true).share_mode(0).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33) | Some(5)),
     }
 }
 
@@ -149,6 +177,7 @@ fn scan_dir_files_for_windows(
     reason_prefix: &str,
     items: &mut Vec<CleanerItem>,
     next_id: &mut usize,
+    locked_skipped: &mut usize,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -213,6 +242,10 @@ fn scan_dir_files_for_windows(
             if age_days.unwrap_or(0) < min_age_days {
                 continue;
             }
+            if !system_blocked_info && is_windows_file_locked(&p) {
+                *locked_skipped += 1;
+                continue;
+            }
             let sz = meta.len();
             items.push(CleanerItem {
                 id: format!("{}-{}", id_prefix, *next_id),
@@ -262,6 +295,7 @@ pub fn scan_windows_cleaners_with_roots(
     let mut items = Vec::new();
     let mut info_items = Vec::new();
     let mut next_id = 1usize;
+    let mut locked_skipped = 0usize;
 
     // 1. Windows Update download cache (admin, moderate, never preselected)
     if let Some(ref wu_dir) = roots.wu_download_cache {
@@ -378,7 +412,7 @@ pub fn scan_windows_cleaners_with_roots(
         }
     }
 
-    // 4. Old crash dumps & WER reports
+    // 4. Old crash dumps, WER reports, and user Temp files (A08)
     for (dump_dir, requires_admin) in &roots.crash_dump_dirs {
         if dump_dir.is_dir() {
             scanned_roots.push(dump_dir.to_string_lossy().to_string());
@@ -393,6 +427,7 @@ pub fn scan_windows_cleaners_with_roots(
                 "Old Windows crash dump",
                 &mut items,
                 &mut next_id,
+                &mut locked_skipped,
             );
         }
     }
@@ -411,6 +446,26 @@ pub fn scan_windows_cleaners_with_roots(
                 "Old Windows Error Reporting (WER) archive",
                 &mut items,
                 &mut next_id,
+                &mut locked_skipped,
+            );
+        }
+    }
+
+    for temp_dir in &roots.user_temp_dirs {
+        if temp_dir.is_dir() {
+            scanned_roots.push(temp_dir.to_string_lossy().to_string());
+            scan_dir_files_for_windows(
+                temp_dir,
+                "user_temp",
+                "WIN-TMP",
+                false,
+                "safe",
+                min_age_days,
+                now_secs,
+                "User Temp file/folder",
+                &mut items,
+                &mut next_id,
+                &mut locked_skipped,
             );
         }
     }
@@ -471,6 +526,12 @@ pub fn scan_windows_cleaners_with_roots(
         "hiberfil.sys and pagefile.sys are reported as info-only and are NEVER cleanable."
             .to_string(),
     ];
+    if locked_skipped > 0 {
+        notes.push(format!(
+            "Skipped {} locked/in-use Windows Temp/dump file(s) safely.",
+            locked_skipped
+        ));
+    }
     for ex in EXPLICITLY_NOT_CLEANED {
         notes.push(format!("Explicitly NOT cleaned: {}", ex));
     }
@@ -1256,6 +1317,36 @@ Component Store Cleanup Recommended : Yes
         assert_eq!(a, Some((8.5 * 1024.0 * 1024.0 * 1024.0) as u64));
         assert_eq!(r, Some(2 * 1024 * 1024 * 1024));
         assert_eq!(rec, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_temp_discovery_emits_recycle_items_and_enforces_min_age() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_a08_usertemp_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("stale_temp.tmp");
+        fs::write(&f, vec![0x42u8; 2048]).unwrap();
+
+        let roots = WindowsCleanerRoots {
+            user_temp_dirs: vec![dir.clone()],
+            include_dism: false,
+            ..Default::default()
+        };
+        let rep0 = scan_windows_cleaners_with_roots(&roots, 0);
+        assert_eq!(rep0.items.len(), 1);
+        assert_eq!(rep0.items[0].subcategory, "user_temp");
+        assert_eq!(rep0.items[0].action_kind, "recycle_file");
+        assert!(rep0.items[0].preselected);
+        assert_eq!(rep0.total_cleanable_bytes, 2048);
+
+        // Brand-new file must be filtered out when min_age_days > 0.
+        let rep7 = scan_windows_cleaners_with_roots(&roots, 7);
+        assert!(rep7.items.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

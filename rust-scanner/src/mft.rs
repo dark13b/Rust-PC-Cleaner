@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,12 @@ fn active_helper_pipe_if_unprivileged() -> Option<String> {
         return None;
     }
     get_mft_helper_pipe()
+}
+
+/// Returns `true` if MFT/USN operations can run either directly (elevated) or via a configured
+/// read-only MFT helper Named Pipe (B01).
+pub fn has_mft_access() -> bool {
+    is_elevated() || get_mft_helper_pipe().is_some()
 }
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
@@ -668,6 +675,17 @@ impl JournalMetadata {
 /// Requires elevation and a local NTFS volume; returns `MftError::NotElevated` or `MftError::NotNtfs`
 /// otherwise so callers can seamlessly fall back to the rayon directory walker.
 pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
+    enumerate_mft_cancelable(drive, None)
+}
+
+/// Cancellable variant of [`enumerate_mft`] (B17).
+pub fn enumerate_mft_cancelable(
+    drive: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<MftScanResult, MftError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(MftError::Io("Scan cancelled by user".to_string()));
+    }
     if let Some(pipe) = active_helper_pipe_if_unprivileged() {
         let req = crate::platform::mft_helper::MftHelperRequest::EnumerateMft {
             drive: drive.to_string(),
@@ -694,10 +712,21 @@ pub fn enumerate_mft(drive: &str) -> Result<MftScanResult, MftError> {
             _ => Err(MftError::Io("Unexpected MFT helper response".to_string())),
         };
     }
-    enumerate_mft_local(drive)
+    enumerate_mft_local_cancelable(drive, cancel)
 }
 
 pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError> {
+    enumerate_mft_local_cancelable(drive, None)
+}
+
+pub(crate) fn enumerate_mft_local_cancelable(
+    drive: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<MftScanResult, MftError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err(MftError::Io("Scan cancelled by user".to_string()));
+    }
     // Fast path: direct sequential Raw NTFS $MFT read (zero per-file syscalls).
     // Falls back transparently to FSCTL_ENUM_USN_DATA on unusual $MFT layouts.
     match crate::mft_raw::enumerate_mft_raw_local(drive) {
@@ -732,6 +761,9 @@ pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError
     let mut reparse_skipped: u64 = 0;
 
     loop {
+        if is_cancelled() {
+            return Err(MftError::Io("Scan cancelled by user".to_string()));
+        }
         let mut bytes_returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
@@ -803,6 +835,9 @@ pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError
     let entries: Vec<MftEntry> = raw_records
         .into_par_iter()
         .filter_map(|rec| {
+            if is_cancelled() {
+                return None;
+            }
             let path = paths_map.get(&rec.frn)?.clone();
             let plower = path.to_lowercase();
             let in_recycle_bin = is_recycle_bin_path(&plower);
@@ -825,6 +860,10 @@ pub(crate) fn enumerate_mft_local(drive: &str) -> Result<MftScanResult, MftError
             })
         })
         .collect();
+
+    if is_cancelled() {
+        return Err(MftError::Io("Scan cancelled by user".to_string()));
+    }
 
     Ok(MftScanResult {
         volume,
@@ -1175,5 +1214,13 @@ mod tests {
         assert_eq!(combine_allocated_size(0, 0, 0, 100_000), 0);
         // Compressed file smaller than logical size
         assert_eq!(combine_allocated_size(4096, 0, 0, 65_536), 4096);
+    }
+
+    #[test]
+    fn has_mft_access_reflects_helper_pipe_configuration() {
+        let prev = get_mft_helper_pipe();
+        set_mft_helper_pipe(Some(r"\\.\pipe\atlas-mft-test-pipe".to_string()));
+        assert!(has_mft_access());
+        set_mft_helper_pipe(prev);
     }
 }

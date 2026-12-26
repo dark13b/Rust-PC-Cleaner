@@ -745,9 +745,11 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     fs::hard_link(&f1, &f2).unwrap();
     fs::write(&f3, &payload).unwrap();
 
-    let entries = read_dir_fast(&root).expect("read_dir_fast root");
+    let (entries, partial_root) = read_dir_fast(&root).expect("read_dir_fast root");
+    assert!(partial_root.is_none());
     assert_eq!(entries.len(), 4);
-    let sub_entries = read_dir_fast(&sub).expect("read_dir_fast empty_sub");
+    let (sub_entries, partial_sub) = read_dir_fast(&sub).expect("read_dir_fast empty_sub");
+    assert!(partial_sub.is_none());
     assert!(sub_entries.is_empty());
 
     let (vs1, fi1, n1, alloc1) =
@@ -774,5 +776,58 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     assert_eq!(dup_files, 1);
     assert_eq!(rec_bytes, payload.len() as u64);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn folder_dups_reuses_hash_cache_prunes_overlapping_roots_and_honors_cancel() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_b02_merkle_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let a = root.join("copy_a");
+    let b = root.join("copy_b");
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::create_dir_all(b.join("sub")).unwrap();
+    fs::write(a.join("sub").join("one.bin"), vec![0x11u8; 4096]).unwrap();
+    fs::write(a.join("sub").join("two.bin"), vec![0x22u8; 4096]).unwrap();
+    fs::write(b.join("sub").join("one.bin"), vec![0x11u8; 4096]).unwrap();
+    fs::write(b.join("sub").join("two.bin"), vec![0x22u8; 4096]).unwrap();
+
+    let fb = DashMap::new();
+    let ff = DashMap::new();
+    for p in [&a, &b, &a.join("sub"), &b.join("sub")] {
+        fb.insert(p.to_string_lossy().to_string(), 8192);
+        ff.insert(p.to_string_lossy().to_string(), 2);
+    }
+
+    let cache = std::sync::RwLock::new(super::hash_cache::HashCache::default());
+    let cancel = AtomicBool::new(false);
+    let groups = find_duplicate_folders_from_stats_with_options(
+        &fb,
+        &ff,
+        1024,
+        2,
+        50,
+        Some(&cancel),
+        Some(&cache),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].folders.len(), 2);
+    assert!(!cache.read().unwrap().is_empty());
+
+    // Cancellation stops folder duplicate verification immediately.
+    cancel.store(true, Ordering::Release);
+    let cancelled_groups = find_duplicate_folders_from_stats_with_options(
+        &fb,
+        &ff,
+        1024,
+        2,
+        50,
+        Some(&cancel),
+        Some(&cache),
+    );
+    assert!(cancelled_groups.is_empty());
     let _ = fs::remove_dir_all(&root);
 }

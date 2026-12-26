@@ -73,7 +73,7 @@ fn bench_rayon_walk(root: &Path) -> BenchmarkBackendStats {
     let bytes = AtomicU64::new(0);
 
     fn walk(dir: PathBuf, depth: usize, files: &AtomicU64, dirs: &AtomicU64, bytes: &AtomicU64) {
-        let Ok(entries) = read_dir_fast(&dir) else {
+        let Ok((entries, _partial_err)) = read_dir_fast(&dir) else {
             return;
         };
         let mut subdirs = Vec::new();

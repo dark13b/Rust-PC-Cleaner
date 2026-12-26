@@ -18,9 +18,9 @@ pub use bench::{benchmark_drive, BenchmarkBackendStats, BenchmarkReport};
 pub use duplicates::scan_dir_hardlinks_and_duplicates;
 pub use folder_dups::{
     diff_directories, find_duplicate_and_similar_folders, find_duplicate_folders_from_stats,
-    verify_backup_trees, BackupHashMismatch, BackupSizeMismatch, BackupVerifyReport,
-    DiffModifiedEntry, DirectoryDiffReport, DuplicateFolderGroup, FolderDuplicateReport,
-    SimilarFolderPair,
+    find_duplicate_folders_from_stats_with_options, verify_backup_trees, BackupHashMismatch,
+    BackupSizeMismatch, BackupVerifyReport, DiffModifiedEntry, DirectoryDiffReport,
+    DuplicateFolderGroup, FolderDuplicateReport, SimilarFolderPair,
 };
 pub use fs_meta::{
     fmt_gb, fmt_mb, format_inaccessible_notice, get_fixed_drives, inspect_file_for_scan,
@@ -28,12 +28,12 @@ pub use fs_meta::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT,
 };
-pub use walk::try_scan_drive_mft_or_usn;
+pub use walk::{try_scan_drive_mft_or_usn, try_scan_drive_mft_or_usn_cancelable};
 
 use classify::pro_tool_name;
 #[cfg(test)]
 use duplicates::verify_exact_duplicates;
-use duplicates::{verify_exact_duplicates_with_cache, DupCandidatesMap};
+use duplicates::{verify_exact_duplicates_with_shared_cache, DupCandidatesMap};
 use fs_meta::{iso_from_unix, win32_long_path};
 use walk::{
     ingest_volume_index, walk_dir, FileEntryRec, ForgottenFileEntry, ProAssetsMap, WalkCtx,
@@ -48,7 +48,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Serialize)]
 struct TreeNode {
@@ -295,23 +295,30 @@ pub fn run_storage_scan_with_summary_and_cancel(
         };
 
         let log_bridge = |msg: String| emit_log(msg);
-        let used_backend: &'static str =
-            match try_scan_drive_mft_or_usn(root, data_dir, &log_bridge) {
-                Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
-                    cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
-                    reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
-                    ingest_volume_index(&vol_idx, &ctx);
-                    backend_label
+        let used_backend: &'static str = match try_scan_drive_mft_or_usn_cancelable(
+            root,
+            data_dir,
+            cancel.as_deref(),
+            &log_bridge,
+        ) {
+            Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
+                cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
+                reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
+                ingest_volume_index(&vol_idx, &ctx);
+                backend_label
+            }
+            Err(reason) => {
+                if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("Scan cancelled by user".to_string());
                 }
-                Err(reason) => {
-                    emit_log(format!(
-                        "[RUST] {} using rayon walker fallback ({})",
-                        root, reason
-                    ));
-                    walk_dir(PathBuf::from(root), 0, None, &ctx);
-                    "rayon_walk"
-                }
-            };
+                emit_log(format!(
+                    "[RUST] {} using rayon walker fallback ({})",
+                    root, reason
+                ));
+                walk_dir(PathBuf::from(root), 0, None, &ctx);
+                "rayon_walk"
+            }
+        };
         if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err("Scan cancelled by user".to_string());
         }
@@ -324,9 +331,13 @@ pub fn run_storage_scan_with_summary_and_cancel(
         } else {
             0.0
         };
+        let fstype = crate::mft::query_volume_info_local(root)
+            .map(|v| v.fs_name)
+            .unwrap_or_else(|_| "Unknown".to_string());
         emit_log(format!(
-            "[RUST] Scanned {} [{}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
+            "[RUST] Scanned {} [{} / {}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
             root,
+            fstype,
             used_backend,
             df,
             fmt_gb(db),
@@ -336,7 +347,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
         Ok(serde_json::json!({
             "drive": root.trim_end_matches('\\'),
             "mountpoint": root,
-            "fstype": "NTFS",
+            "fstype": fstype,
             "backend": used_backend,
             "total_bytes": d_total,
             "used_bytes": d_used,
@@ -362,28 +373,35 @@ pub fn run_storage_scan_with_summary_and_cancel(
         }
         summaries
     } else {
-        // Scan multiple fixed drives concurrently while preserving deterministic drive order.
-        let results: Vec<Result<(serde_json::Value, Vec<String>), String>> = drives
-            .par_iter()
-            .map(|(root, d_total, d_used, d_free)| {
-                let logs = Mutex::new(Vec::new());
-                let emit = |msg: String| {
-                    if let Ok(mut g) = logs.lock() {
-                        g.push(msg);
-                    }
-                };
-                let summary = scan_one_drive(root, d_total, d_used, d_free, &emit)?;
-                let collected = logs.into_inner().unwrap_or_else(|e| e.into_inner());
-                Ok((summary, collected))
-            })
-            .collect();
-        let mut summaries = Vec::with_capacity(drives.len());
-        for res in results {
-            let (summary, logs) = res?;
-            for line in logs {
+        // Scan multiple fixed drives concurrently while streaming progress logs live (B16)
+        // and preserving deterministic drive order.
+        let (log_tx, log_rx) = std::sync::mpsc::channel::<String>();
+        let drives_ref = &drives;
+        let scan_one_ref = &scan_one_drive;
+        let results: Vec<Result<serde_json::Value, String>> = std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let tx = log_tx;
+                drives_ref
+                    .par_iter()
+                    .map(|(root, d_total, d_used, d_free)| {
+                        let tx_drive = tx.clone();
+                        let emit = |msg: String| {
+                            let _ = tx_drive.send(msg);
+                        };
+                        scan_one_ref(root, d_total, d_used, d_free, &emit)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            while let Ok(line) = log_rx.recv() {
                 on_log(line);
             }
-            summaries.push(summary);
+            worker
+                .join()
+                .unwrap_or_else(|_| vec![Err("Parallel drive scan thread panicked".to_string())])
+        });
+        let mut summaries = Vec::with_capacity(drives.len());
+        for res in results {
+            summaries.push(res?);
         }
         summaries
     };
@@ -396,12 +414,14 @@ pub fn run_storage_scan_with_summary_and_cancel(
     }
 
     check_cancelled()?;
-    let (verified_dups, total_dup_rec, total_dup_files) = verify_exact_duplicates_with_cache(
-        dup_candidates,
-        cancel.as_deref(),
-        Some(data_dir),
-        &on_log,
-    );
+    let shared_hash_cache = RwLock::new(hash_cache::HashCache::load(data_dir));
+    let (verified_dups, total_dup_rec, total_dup_files) =
+        verify_exact_duplicates_with_shared_cache(
+            dup_candidates,
+            cancel.as_deref(),
+            Some(&shared_hash_cache),
+            &on_log,
+        );
     check_cancelled()?;
 
     // Build deep interactive folder hierarchy (depth 4, top 25 children per node)
@@ -516,7 +536,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
     specials.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
 
     let now_iso = Utc::now().to_rfc3339();
-    let elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let inventory_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
     let total_cap: u64 = drives.iter().map(|d| d.1).sum();
     let total_used: u64 = drives.iter().map(|d| d.2).sum();
@@ -528,10 +548,88 @@ pub fn run_storage_scan_with_summary_and_cancel(
         on_log(format!("[RUST] Visibility notice: {}", notice));
     }
 
+    check_cancelled()?;
+    // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count)
+    // buckets using the shared hash cache and cancellation token (B02, B17).
+    on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
+    let dup_folder_groups = find_duplicate_folders_from_stats_with_options(
+        &folder_bytes,
+        &folder_files,
+        1_048_576,
+        2,
+        100,
+        cancel.as_deref(),
+        Some(&shared_hash_cache),
+    );
+    check_cancelled()?;
+
+    if let Ok(mut cache) = shared_hash_cache.into_inner() {
+        let _ = cache.save(data_dir);
+    }
+
+    let dup_folder_groups_count = dup_folder_groups.len();
+    let dup_folder_rec_bytes: u64 = dup_folder_groups.iter().map(|g| g.recoverable_bytes).sum();
+
+    const MAX_RETAINED_DUP_GROUPS: usize = 2000;
+    let verified_dup_groups_count = verified_dups.len();
+    let groups_truncated = verified_dup_groups_count > MAX_RETAINED_DUP_GROUPS;
+    let retained_dup_groups: Vec<_> = verified_dups
+        .into_iter()
+        .take(MAX_RETAINED_DUP_GROUPS)
+        .collect();
+    let retained_groups_count = retained_dup_groups.len();
+    let dups_out = serde_json::json!({
+        "generated_at": now_iso,
+        "scanner_engine": "Rust BLAKE3 Parallel Verifier",
+        "summary": {
+            "verified_groups_count": verified_dup_groups_count,
+            "retained_groups_count": retained_groups_count,
+            "groups_truncated": groups_truncated,
+            "verified_redundant_files": total_dup_files,
+            "total_recoverable_bytes": total_dup_rec,
+            "total_recoverable_gb": fmt_gb(total_dup_rec),
+            "near_duplicate_groups_count": 0,
+            "duplicate_folder_groups_count": dup_folder_groups_count,
+            "duplicate_folders_recoverable_bytes": dup_folder_rec_bytes,
+            "duplicate_folders_recoverable_gb": fmt_gb(dup_folder_rec_bytes),
+            "similar_folder_pairs_count": 0,
+        },
+        "verified_groups": retained_dup_groups,
+        "near_duplicates": [],
+        "duplicate_folders": dup_folder_groups.into_iter().take(100).collect::<Vec<_>>(),
+        "similar_folders": [],
+    });
+
+    // WS10: Save compact folder-size snapshot (top 3 levels + >500 MB) atomically, keeping last 12.
+    let snapshot_entries = folder_bytes.iter().map(|e| {
+        let p = e.key().clone();
+        let b = *e.value();
+        let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+        (p, b, f)
+    });
+    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
+        Ok((snap, pruned)) => {
+            on_log(format!(
+                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
+                snap.id, snap.folder_count, pruned
+            ));
+        }
+        Err(e) => {
+            on_log(format!(
+                "[RUST] Warning: failed to save storage snapshot: {}",
+                e
+            ));
+        }
+    }
+
+    // Measure end-to-end duration after all expensive phases complete (B18) and publish datasets
+    // together so cancellation mid-scan never leaves mismatched storage.json / duplicates.json.
+    let elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let storage_out = serde_json::json!({
         "generated_at": now_iso,
         "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
         "scan_duration_seconds": elapsed,
+        "inventory_duration_seconds": inventory_elapsed,
         "summary": {
             "drives_scanned": drives.len(),
             "total_capacity_gb": fmt_gb(total_cap),
@@ -560,57 +658,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
     check_cancelled()?;
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;
-
-    // WS10: Save compact folder-size snapshot (top 3 levels + >500 MB) atomically, keeping last 12.
-    let snapshot_entries = folder_bytes.iter().map(|e| {
-        let p = e.key().clone();
-        let b = *e.value();
-        let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
-        (p, b, f)
-    });
-    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
-        Ok((snap, pruned)) => {
-            on_log(format!(
-                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
-                snap.id, snap.folder_count, pruned
-            ));
-        }
-        Err(e) => {
-            on_log(format!(
-                "[RUST] Warning: failed to save storage snapshot: {}",
-                e
-            ));
-        }
-    }
-
-    check_cancelled()?;
-    // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count) buckets
-    on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
-    let dup_folder_groups =
-        find_duplicate_folders_from_stats(&folder_bytes, &folder_files, 1_048_576, 2, 200);
-    let dup_folder_groups_count = dup_folder_groups.len();
-    let dup_folder_rec_bytes: u64 = dup_folder_groups.iter().map(|g| g.recoverable_bytes).sum();
-
-    let verified_dup_groups_count = verified_dups.len();
-    let dups_out = serde_json::json!({
-        "generated_at": now_iso,
-        "scanner_engine": "Rust BLAKE3 Parallel Verifier",
-        "summary": {
-            "verified_groups_count": verified_dup_groups_count,
-            "verified_redundant_files": total_dup_files,
-            "total_recoverable_bytes": total_dup_rec,
-            "total_recoverable_gb": fmt_gb(total_dup_rec),
-            "near_duplicate_groups_count": 0,
-            "duplicate_folder_groups_count": dup_folder_groups_count,
-            "duplicate_folders_recoverable_bytes": dup_folder_rec_bytes,
-            "duplicate_folders_recoverable_gb": fmt_gb(dup_folder_rec_bytes),
-            "similar_folder_pairs_count": 0,
-        },
-        "verified_groups": verified_dups.into_iter().take(250).collect::<Vec<_>>(),
-        "near_duplicates": [],
-        "duplicate_folders": dup_folder_groups.into_iter().take(100).collect::<Vec<_>>(),
-        "similar_folders": [],
-    });
     atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
         .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
 
@@ -726,10 +773,11 @@ pub fn run_storage_scan_with_summary_and_cancel(
     let total_files_count = total_files.load(Ordering::Relaxed);
     let total_dirs_count = total_dirs.load(Ordering::Relaxed);
     let total_alloc_sz = total_alloc_bytes.load(Ordering::Relaxed);
+    let final_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
     on_log(format!(
         "[RUST] DONE in {:.1}s! {} files scanned, {:.2} GB allocated, {} verified BLAKE3 dup files ({:.2} GB recoverable), {} Recycle Bin deleted files excluded!",
-        elapsed,
+        final_elapsed,
         total_files_count,
         fmt_gb(total_alloc_sz),
         total_dup_files,
@@ -756,6 +804,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         recycle_bin_excluded_files: rb_f,
         inaccessible_folders: inacc_total,
         inaccessible_notice: inacc_notice,
-        elapsed_seconds: elapsed,
+        elapsed_seconds: final_elapsed,
     })
 }

@@ -463,12 +463,28 @@ pub fn validate_perceptual_delete_selection(
 }
 
 /// Finds visually similar image (and optionally video) groups across `roots`.
+/// Separates filesystem walk budget from media count, parallelizes decoding/hashing via Rayon,
+/// and uses exact pigeonhole band indexing for `max_distance <= 8` to avoid quadratic clustering (B13).
 pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<PerceptualGroup> {
-    let now_secs = now_unix_secs();
-    let mut entries: Vec<PerceptualMediaItem> = Vec::new();
-    let mut seen = 0usize;
+    use rayon::prelude::*;
+    use std::collections::HashMap;
 
-    for root in roots {
+    const MAX_PERCEPTUAL_WALK_ENTRIES: usize = 200_000;
+    let now_secs = now_unix_secs();
+
+    struct MediaCandidate {
+        path: PathBuf,
+        ext: String,
+        is_img: bool,
+        size_bytes: u64,
+        age_days: Option<u64>,
+        modified: Option<String>,
+    }
+
+    let mut candidates: Vec<MediaCandidate> = Vec::new();
+    let mut walk_seen = 0usize;
+
+    'outer: for root in roots {
         if !root.is_dir() {
             continue;
         }
@@ -478,9 +494,9 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
                 continue;
             };
             for entry in rd.flatten() {
-                seen += 1;
-                if seen > MAX_MEDIA_FILES {
-                    break;
+                walk_seen += 1;
+                if walk_seen > MAX_PERCEPTUAL_WALK_ENTRIES || candidates.len() >= MAX_MEDIA_FILES {
+                    break 'outer;
                 }
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -507,38 +523,49 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
                     continue;
                 }
 
-                let decoded = if is_img {
-                    decode_image_luma(&p).map(|(w, h, luma)| {
-                        let hash = match cfg.algorithm {
-                            PerceptualAlgo::DHash => dhash_from_luma(w, h, &luma),
-                            PerceptualAlgo::PHash => phash_from_luma(w, h, &luma),
-                        };
-                        (w, h, hash, "image")
-                    })
-                } else {
-                    hash_video_keyframe(&p, cfg.algorithm).map(|(w, h, hash)| (w, h, hash, "video"))
-                };
-
-                let Some((w, h, hash, kind)) = decoded else {
-                    continue;
-                };
                 let (_mt, age_days, modified) = metadata_age_and_last_used(&meta, now_secs);
-                entries.push(PerceptualMediaItem {
-                    path: p.to_string_lossy().to_string(),
-                    media_kind: kind.to_string(),
-                    format: ext,
-                    width: w,
-                    height: h,
+                candidates.push(MediaCandidate {
+                    path: p,
+                    ext,
+                    is_img,
                     size_bytes: meta.len(),
-                    modified,
                     age_days,
-                    hash,
-                    distance_to_primary: 0,
-                    is_primary: false,
+                    modified,
                 });
             }
         }
     }
+
+    let mut entries: Vec<PerceptualMediaItem> = candidates
+        .into_par_iter()
+        .filter_map(|c| {
+            let decoded = if c.is_img {
+                decode_image_luma(&c.path).map(|(w, h, luma)| {
+                    let hash = match cfg.algorithm {
+                        PerceptualAlgo::DHash => dhash_from_luma(w, h, &luma),
+                        PerceptualAlgo::PHash => phash_from_luma(w, h, &luma),
+                    };
+                    (w, h, hash, "image")
+                })
+            } else {
+                hash_video_keyframe(&c.path, cfg.algorithm).map(|(w, h, hash)| (w, h, hash, "video"))
+            };
+            let (w, h, hash, kind) = decoded?;
+            Some(PerceptualMediaItem {
+                path: c.path.to_string_lossy().to_string(),
+                media_kind: kind.to_string(),
+                format: c.ext,
+                width: w,
+                height: h,
+                size_bytes: c.size_bytes,
+                modified: c.modified,
+                age_days: c.age_days,
+                hash,
+                distance_to_primary: 0,
+                is_primary: false,
+            })
+        })
+        .collect();
 
     // Group visually similar items by direct distance to the highest-quality primary
     // (eliminates transitive Union-Find chaining of unrelated photos — SYS-15).
@@ -549,15 +576,51 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    // Exact multi-band pigeonhole index for max_distance <= 8 (9 disjoint 7-bit bands cover
+    // bits 0..63; any two hashes with Hamming distance <= 8 MUST match on >= 1 band).
+    let use_bands = cfg.max_distance <= 8;
+    let mut band_index: [HashMap<(bool, u8), Vec<usize>>; 9] = std::array::from_fn(|_| HashMap::new());
     let mut raw_clusters: Vec<Vec<PerceptualMediaItem>> = Vec::new();
+
     for item in entries {
-        if let Some(cluster) = raw_clusters.iter_mut().find(|cluster| {
-            let primary = &cluster[0];
-            primary.media_kind == item.media_kind
-                && hamming_distance(primary.hash, item.hash) <= cfg.max_distance
-        }) {
-            cluster.push(item);
+        let is_video = item.media_kind == "video";
+        let matched_idx = if use_bands {
+            let mut best: Option<usize> = None;
+            for band in 0..9usize {
+                let key = (is_video, ((item.hash >> (band * 7)) & 0x7F) as u8);
+                if let Some(indices) = band_index[band].get(&key) {
+                    for &ci in indices {
+                        if best.is_some_and(|b| ci >= b) {
+                            continue;
+                        }
+                        let primary = &raw_clusters[ci][0];
+                        if primary.media_kind == item.media_kind
+                            && hamming_distance(primary.hash, item.hash) <= cfg.max_distance
+                        {
+                            best = Some(ci);
+                        }
+                    }
+                }
+            }
+            best
         } else {
+            raw_clusters.iter().position(|cluster| {
+                let primary = &cluster[0];
+                primary.media_kind == item.media_kind
+                    && hamming_distance(primary.hash, item.hash) <= cfg.max_distance
+            })
+        };
+
+        if let Some(ci) = matched_idx {
+            raw_clusters[ci].push(item);
+        } else {
+            let ci = raw_clusters.len();
+            if use_bands {
+                for band in 0..9usize {
+                    let key = (is_video, ((item.hash >> (band * 7)) & 0x7F) as u8);
+                    band_index[band].entry(key).or_default().push(ci);
+                }
+            }
             raw_clusters.push(vec![item]);
         }
     }

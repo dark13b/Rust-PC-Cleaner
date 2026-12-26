@@ -1,6 +1,6 @@
 use crate::paths::resolve_data_dir_path;
 use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -8,6 +8,7 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -496,7 +497,68 @@ fn canonicalize_best_effort_norm(raw: &str) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
-fn collect_protected_roots(ctx: &SafetyContext) -> ProtectedRoots {
+const PROTECTED_ROOTS_CACHE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProtectedRootsCacheKey {
+    data_dir: Option<PathBuf>,
+    settings_dir: Option<PathBuf>,
+    user_home_override: Option<PathBuf>,
+    extra_exact_protected: Vec<PathBuf>,
+    extra_recursive_protected: Vec<PathBuf>,
+    env_fingerprint: Vec<Option<String>>,
+}
+
+static PROTECTED_ROOTS_CACHE: OnceLock<Mutex<HashMap<ProtectedRootsCacheKey, (Instant, Arc<ProtectedRoots>)>>> =
+    OnceLock::new();
+
+fn protected_roots_cache_key(ctx: &SafetyContext) -> ProtectedRootsCacheKey {
+    let env_fingerprint = [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "OneDrive",
+        "OneDriveConsumer",
+        "OneDriveCommercial",
+    ]
+    .iter()
+    .map(|k| env::var(k).ok())
+    .collect();
+    ProtectedRootsCacheKey {
+        data_dir: ctx.data_dir.clone(),
+        settings_dir: ctx.settings_dir.clone(),
+        user_home_override: ctx.user_home_override.clone(),
+        extra_exact_protected: ctx.extra_exact_protected.clone(),
+        extra_recursive_protected: ctx.extra_recursive_protected.clone(),
+        env_fingerprint,
+    }
+}
+
+fn collect_protected_roots(ctx: &SafetyContext) -> Arc<ProtectedRoots> {
+    let key = protected_roots_cache_key(ctx);
+    let cache = PROTECTED_ROOTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((created_at, roots)) = guard.get(&key) {
+            if created_at.elapsed() < PROTECTED_ROOTS_CACHE_TTL {
+                return Arc::clone(roots);
+            }
+        }
+    }
+    let computed = Arc::new(collect_protected_roots_uncached(ctx));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < PROTECTED_ROOTS_CACHE_TTL);
+        }
+        guard.insert(key, (Instant::now(), Arc::clone(&computed)));
+    }
+    computed
+}
+
+fn collect_protected_roots_uncached(ctx: &SafetyContext) -> ProtectedRoots {
     let mut recursive: Vec<String> = Vec::new();
     let mut exact_folders: HashSet<String> = HashSet::new();
 

@@ -146,7 +146,8 @@ fn is_path_blocked(path: &Path) -> bool {
 }
 
 /// Bounded read-only directory sizing that skips reparse points/cloud placeholders and counts locked files.
-fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize) {
+/// Returns `(bytes, newest_mtime, locked_count, truncated)`.
+fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize, bool) {
     let mut stack = vec![dir.to_path_buf()];
     let mut bytes = 0u64;
     let mut newest_mtime: Option<u64> = None;
@@ -166,7 +167,7 @@ fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usi
         for entry_res in rd {
             seen += 1;
             if seen > max_entries {
-                return (bytes, newest_mtime, locked);
+                return (bytes, newest_mtime, locked, true);
             }
             let entry = match entry_res {
                 Ok(e) => e,
@@ -193,7 +194,6 @@ fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usi
             if meta.is_dir() {
                 stack.push(p);
             } else {
-                // Probe readability only when needed? Skip opening files; count zero-error locks on metadata/read_dir.
                 if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
                     newest_mtime = Some(newest_mtime.map_or(mt, |prev| prev.max(mt)));
                 }
@@ -207,7 +207,56 @@ fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usi
             .and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix_secs)
     });
+    (bytes, mt, locked, false)
+}
+
+fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize) {
+    let (bytes, mt, locked, _) = dir_size_with_locks_ext(dir, max_entries);
     (bytes, mt, locked)
+}
+
+/// When `min_age_days > 0` and a cache directory has mixed ages (or exceeded the walk cap),
+/// collects individual files inside `dir` whose own age is `>= min_age_days` (A10).
+fn collect_aged_files_in_dir(
+    dir: &Path,
+    min_age_days: u64,
+    now_secs: u64,
+    max_entries: usize,
+) -> Vec<(PathBuf, u64, Option<u64>)> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(crate::safety::to_win32_path(&cur)) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > max_entries {
+                return out;
+            }
+            let p = cur.join(entry.file_name());
+            if is_path_blocked(&p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
+                continue;
+            };
+            if is_skipped_attrs(meta.file_attributes()) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else {
+                let mt = meta.modified().ok().and_then(system_time_to_unix_secs);
+                let age = mt.map(|m| age_days_from_unix_secs(m, now_secs)).unwrap_or(0);
+                if age >= min_age_days && meta.len() > 0 {
+                    out.push((p, meta.len(), mt));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,33 +437,62 @@ pub fn scan_browser_caches(opts: &CleanerOptions) -> CleanerScanReport {
         discovered.extend(discover_browser_caches_under(&p));
     }
 
+    let min_age_days = opts.min_age_days.unwrap_or(0);
     let mut items = Vec::new();
     for entry in discovered {
         let p = PathBuf::from(&entry.path);
-        let (_, mtime, _) = dir_size_with_locks(&p, 256);
+        let (_, mtime, _, truncated) = dir_size_with_locks_ext(&p, MAX_WALK_ENTRIES);
+        let dir_age = mtime.map(|m| age_days_from_unix_secs(m, now_secs));
         let reason = format!(
             "{} {} cache only (cookies/passwords/history/extensions never touched)",
             entry.browser, entry.cache_kind
         );
-        push_cleaner_item(
-            &mut items,
-            "BRW",
-            "browsers",
-            &entry.cache_kind,
-            format!("{} ({})", entry.browser, entry.cache_kind),
-            p,
-            entry.size_bytes,
-            mtime,
-            "safe",
-            true,
-            reason,
-            now_secs,
-        );
+        if min_age_days == 0 || (!truncated && dir_age.is_some_and(|a| a >= min_age_days)) {
+            push_cleaner_item(
+                &mut items,
+                "BRW",
+                "browsers",
+                &entry.cache_kind,
+                format!("{} ({})", entry.browser, entry.cache_kind),
+                p,
+                entry.size_bytes,
+                mtime,
+                "safe",
+                true,
+                reason,
+                now_secs,
+            );
+        } else {
+            // Directory contains newer files or exceeded walk cap: emit only individual files
+            // that satisfy `min_age_days` (A10).
+            for (fp, fsz, fmt) in
+                collect_aged_files_in_dir(&p, min_age_days, now_secs, MAX_WALK_ENTRIES)
+            {
+                let fname = fp
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "cache-file".to_string());
+                push_cleaner_item(
+                    &mut items,
+                    "BRW",
+                    "browsers",
+                    &entry.cache_kind,
+                    format!("{} ({}) — {}", entry.browser, entry.cache_kind, fname),
+                    fp,
+                    fsz,
+                    fmt,
+                    "safe",
+                    false,
+                    format!("{} (older than {} days)", reason, min_age_days),
+                    now_secs,
+                );
+            }
+        }
     }
     let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
     CleanerScanReport {
         cleaner: "browsers".to_string(),
-        min_age_days: opts.min_age_days.unwrap_or(0),
+        min_age_days,
         scanned_roots,
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
@@ -530,33 +608,60 @@ pub fn scan_messaging_caches(opts: &CleanerOptions) -> CleanerScanReport {
         ));
     }
 
+    let min_age_days = opts.min_age_days.unwrap_or(0);
     let mut items = Vec::new();
     for entry in discovered {
         let p = PathBuf::from(&entry.path);
-        let (_, mtime, _) = dir_size_with_locks(&p, 256);
+        let (_, mtime, _, truncated) = dir_size_with_locks_ext(&p, MAX_WALK_ENTRIES);
+        let dir_age = mtime.map(|m| age_days_from_unix_secs(m, now_secs));
         let reason = format!(
             "{} {} (session keys and chat databases hard-blocked)",
             entry.app, entry.cache_kind
         );
-        push_cleaner_item(
-            &mut items,
-            "MSG",
-            "messaging",
-            &entry.cache_kind,
-            format!("{} ({})", entry.app, entry.cache_kind),
-            p,
-            entry.size_bytes,
-            mtime,
-            "moderate",
-            true,
-            reason,
-            now_secs,
-        );
+        if min_age_days == 0 || (!truncated && dir_age.is_some_and(|a| a >= min_age_days)) {
+            push_cleaner_item(
+                &mut items,
+                "MSG",
+                "messaging",
+                &entry.cache_kind,
+                format!("{} ({})", entry.app, entry.cache_kind),
+                p,
+                entry.size_bytes,
+                mtime,
+                "moderate",
+                true,
+                reason,
+                now_secs,
+            );
+        } else {
+            for (fp, fsz, fmt) in
+                collect_aged_files_in_dir(&p, min_age_days, now_secs, MAX_WALK_ENTRIES)
+            {
+                let fname = fp
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "cache-file".to_string());
+                push_cleaner_item(
+                    &mut items,
+                    "MSG",
+                    "messaging",
+                    &entry.cache_kind,
+                    format!("{} ({}) — {}", entry.app, entry.cache_kind, fname),
+                    fp,
+                    fsz,
+                    fmt,
+                    "moderate",
+                    false,
+                    format!("{} (older than {} days)", reason, min_age_days),
+                    now_secs,
+                );
+            }
+        }
     }
     let total_cleanable_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
     CleanerScanReport {
         cleaner: "messaging".to_string(),
-        min_age_days: opts.min_age_days.unwrap_or(0),
+        min_age_days,
         scanned_roots,
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
@@ -1357,6 +1462,34 @@ mod tests {
         assert_eq!(cad.len(), 1);
         assert_eq!(cad[0].app, "Bambu Studio");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_cache_enforces_min_age_days_a10() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_a10_browser_age_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let cache_dir = root.join(r"Google\Chrome\User Data\Default\Cache\Cache_Data");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("fresh.bin"), vec![1u8; 4096]).unwrap();
+
+        let rep_all = scan_browser_caches(&CleanerOptions {
+            min_age_days: Some(0),
+            scan_roots: vec![root.clone()],
+        });
+        assert_eq!(rep_all.items.len(), 1);
+
+        let rep_30d = scan_browser_caches(&CleanerOptions {
+            min_age_days: Some(30),
+            scan_roots: vec![root.clone()],
+        });
+        assert!(
+            rep_30d.items.is_empty(),
+            "fresh cache files must not be returned when min_age_days=30"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

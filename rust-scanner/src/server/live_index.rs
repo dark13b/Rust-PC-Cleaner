@@ -1124,12 +1124,25 @@ impl ScopedWatcher {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_event(
         &mut self,
         action: u32,
         path: &Path,
         started: Instant,
     ) -> Option<u64> {
+        self.apply_event_detailed(action, path, started)
+            .and_then(|(_, frns)| frns.into_iter().next())
+    }
+
+    /// Applies a single scoped watcher event, handling directory subtree removal/rename (A36)
+    /// and returning `(drive, affected_frns)` for incremental publication (B12).
+    pub(crate) fn apply_event_detailed(
+        &mut self,
+        action: u32,
+        path: &Path,
+        started: Instant,
+    ) -> Option<(String, Vec<u64>)> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
             FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
@@ -1137,12 +1150,33 @@ impl ScopedWatcher {
         let path_str = path.to_string_lossy().replace('/', "\\");
         let drive = crate::search::drive_key(&path_str)?.to_ascii_uppercase();
         let volume = self.volumes.get_mut(&drive)?;
-        let path_lower = path_str.to_lowercase();
+        let path_lower = path_str.trim_end_matches('\\').to_lowercase();
         let frn = synthetic_frn(&path_lower);
+        let mut affected_frns: Vec<u64> = Vec::new();
 
-        let changed = match action {
+        match action {
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
-                volume.entries.remove(&frn).is_some()
+                if volume.entries.remove(&frn).is_some() {
+                    affected_frns.push(frn);
+                }
+                // A36: Also remove any stale descendant entries under a removed/renamed directory.
+                let prefix = format!("{path_lower}\\");
+                let descendant_frns: Vec<u64> = volume
+                    .entries
+                    .iter()
+                    .filter_map(|(&k, e)| {
+                        if e.path.to_lowercase().starts_with(&prefix) {
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for df in descendant_frns {
+                    if volume.entries.remove(&df).is_some() {
+                        affected_frns.push(df);
+                    }
+                }
             }
             FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME => {
                 let Ok(meta) = fs::symlink_metadata(path) else {
@@ -1158,25 +1192,43 @@ impl ScopedWatcher {
                 if mft::is_reparse_point(attrs)
                     || (!meta.is_dir() && mft::is_cloud_placeholder(attrs))
                 {
-                    volume.entries.remove(&frn).is_some()
+                    if volume.entries.remove(&frn).is_some() {
+                        affected_frns.push(frn);
+                    }
                 } else if let Some(entry) = scoped_entry_from_meta(path, &meta, attrs) {
+                    let is_dir = entry.is_dir;
                     volume.entries.insert(frn, entry);
-                    true
-                } else {
-                    false
+                    affected_frns.push(frn);
+                    // A36: When a directory is added or renamed into place, index its subtree.
+                    if is_dir
+                        && matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
+                    {
+                        let mut sub_entries = crate::index::VolumeEntries::default();
+                        walk_scoped_root(
+                            path,
+                            self.max_entries_per_root.min(4_096),
+                            &mut sub_entries,
+                        );
+                        for (&sfrn, sentry) in sub_entries.iter() {
+                            volume.entries.insert(sfrn, sentry.clone());
+                            if sfrn != frn {
+                                affected_frns.push(sfrn);
+                            }
+                        }
+                    }
                 }
             }
-            _ => false,
-        };
+            _ => {}
+        }
 
-        if changed {
+        if !affected_frns.is_empty() {
             volume.last_usn = volume.last_usn.saturating_add(1);
             let now_ms = epoch_ms();
             volume.updated_at_unix = now_ms / 1000;
             self.last_updated_ms.insert(drive.clone(), now_ms);
             self.last_change_to_publish_ms
-                .insert(drive, started.elapsed().as_millis() as u64);
-            Some(frn)
+                .insert(drive.clone(), started.elapsed().as_millis() as u64);
+            Some((drive, affected_frns))
         } else {
             None
         }
@@ -1215,28 +1267,66 @@ impl ScopedWatcher {
         Ok(())
     }
 
+    fn build_coverage(&self, drive: &str) -> VolumeCoverage {
+        let watched_roots: Vec<String> = self
+            .roots
+            .iter()
+            .filter(|r| {
+                crate::search::drive_key(&r.to_string_lossy())
+                    .is_some_and(|d| d.eq_ignore_ascii_case(drive))
+            })
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect();
+        let mut coverage = VolumeCoverage::new("partial", "non_elevated_scoped_watch");
+        coverage.watched_roots = watched_roots;
+        coverage.last_updated_ms = self.last_updated_ms.get(drive).copied();
+        coverage.last_change_to_publish_ms = self.last_change_to_publish_ms.get(drive).copied();
+        coverage.peak_working_set_bytes = Some(crate::index::process_peak_working_set_bytes());
+        coverage
+    }
+
     pub(crate) fn publish_to(&self, snapshots: &VolumeSnapshots) {
         for (drive, volume) in &self.volumes {
-            let watched_roots: Vec<String> = self
-                .roots
-                .iter()
-                .filter(|r| {
-                    crate::search::drive_key(&r.to_string_lossy())
-                        .is_some_and(|d| d.eq_ignore_ascii_case(drive))
-                })
-                .map(|r| r.to_string_lossy().into_owned())
-                .collect();
-            let mut coverage = VolumeCoverage::new("partial", "non_elevated_scoped_watch");
-            coverage.watched_roots = watched_roots;
-            coverage.last_updated_ms = self.last_updated_ms.get(drive).copied();
-            coverage.last_change_to_publish_ms = self.last_change_to_publish_ms.get(drive).copied();
-            coverage.peak_working_set_bytes = Some(crate::index::process_peak_working_set_bytes());
+            let coverage = self.build_coverage(drive);
             snapshots.publish(
                 drive,
                 Publication::Replace(Arc::new(volume.clone())),
                 coverage,
             );
         }
+    }
+
+    /// Publishes only a single drive incrementally (`Publication::Advance`) when `frns` are
+    /// provided, or replaces only that drive when `frns` is `None` (B12).
+    pub(crate) fn publish_drive_incremental(
+        &self,
+        snapshots: &VolumeSnapshots,
+        drive: &str,
+        from_usn: i64,
+        frns: Option<Vec<u64>>,
+    ) {
+        let Some(volume) = self.volumes.get(drive) else {
+            return;
+        };
+        let mut coverage = self.build_coverage(drive);
+        let pub_kind = match frns {
+            Some(mut changed) if !changed.is_empty() => {
+                changed.sort_unstable();
+                changed.dedup();
+                coverage.batch_size = changed.len();
+                Publication::Advance(
+                    Arc::new(volume.clone()),
+                    PublishedChange {
+                        from: from_usn,
+                        to: volume.last_usn,
+                        frns: Arc::from(changed),
+                    },
+                )
+            }
+            Some(_) => return,
+            None => Publication::Replace(Arc::new(volume.clone())),
+        };
+        snapshots.publish(drive, pub_kind, coverage);
     }
 }
 
@@ -1269,7 +1359,17 @@ async fn run_scoped_watcher(state: Arc<AppState>, roots: Vec<PathBuf>) {
         drop(tx);
 
         let mut last_persist = Instant::now();
-        while let Some((root, event)) = rx.recv().await {
+        while let Some(first) = rx.recv().await {
+            // B12: Batch bursty filesystem events over a short 75 ms window before publishing
+            // incrementally per changed drive instead of full-index Replace per event.
+            let mut batch = vec![first];
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            while batch.len() < 512 {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => break,
+                }
+            }
             let started = Instant::now();
             let w = Arc::clone(&watcher);
             let st = Arc::clone(&state);
@@ -1279,13 +1379,41 @@ async fn run_scoped_watcher(state: Arc<AppState>, roots: Vec<PathBuf>) {
             }
             let _ = tokio::task::spawn_blocking(move || {
                 let mut guard = w.lock().unwrap_or_else(|e| e.into_inner());
-                match event {
-                    None => guard.reconcile_root(&root, started),
-                    Some((action, path)) => {
-                        let _ = guard.apply_event(action, &path, started);
+                let prev_usns: BTreeMap<String, i64> = guard
+                    .volumes
+                    .iter()
+                    .map(|(d, v)| (d.clone(), v.last_usn))
+                    .collect();
+                let mut changed_by_drive: BTreeMap<String, Option<Vec<u64>>> = BTreeMap::new();
+
+                for (root, event) in batch {
+                    match event {
+                        None => {
+                            guard.reconcile_root(&root, started);
+                            if let Some(d) = crate::search::drive_key(&root.to_string_lossy()) {
+                                changed_by_drive.insert(d.to_ascii_uppercase(), None);
+                            }
+                        }
+                        Some((action, path)) => {
+                            if let Some((drive, frns)) =
+                                guard.apply_event_detailed(action, &path, started)
+                            {
+                                match changed_by_drive.get_mut(&drive) {
+                                    Some(None) => {} // already scheduled for full drive Replace
+                                    Some(Some(vec)) => vec.extend(frns),
+                                    None => {
+                                        changed_by_drive.insert(drive, Some(frns));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                guard.publish_to(&st.volume_snapshots);
+
+                for (drive, frns_opt) in changed_by_drive {
+                    let from_usn = prev_usns.get(&drive).copied().unwrap_or(0);
+                    guard.publish_drive_incremental(&st.volume_snapshots, &drive, from_usn, frns_opt);
+                }
                 if persist_now {
                     let _ = guard.save_all();
                 }

@@ -271,8 +271,11 @@ impl Drop for FindHandleGuard {
 /// High-throughput Win32 directory enumerator using `FindFirstFileExW` with
 /// `FindExInfoBasic` (skips 8.3 short names) and `FIND_FIRST_EX_LARGE_FETCH`
 /// (64 KiB kernel enumeration buffers). Returns metadata directly from `WIN32_FIND_DATAW`
-/// without per-entry `stat` calls.
-pub(super) fn read_dir_fast(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
+/// without per-entry `stat` calls, plus an optional partial-enumeration error if `FindNextFileW`
+/// terminated abnormally mid-directory (A41).
+pub(super) fn read_dir_fast(
+    dir: &Path,
+) -> std::io::Result<(Vec<FastDirEntry>, Option<std::io::Error>)> {
     let long_dir = win32_long_path(dir);
     let mut pattern: Vec<u16> = long_dir.as_os_str().encode_wide().collect();
     if pattern.last().copied() != Some(b'\\' as u16) {
@@ -295,13 +298,14 @@ pub(super) fn read_dir_fast(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         let err = unsafe { GetLastError() };
         if err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         return Err(std::io::Error::from_raw_os_error(err as i32));
     }
 
     let guard = FindHandleGuard(handle);
     let mut entries = Vec::with_capacity(32);
+    let mut partial_error = None;
 
     loop {
         let name_len = data
@@ -329,12 +333,13 @@ pub(super) fn read_dir_fast(dir: &Path) -> std::io::Result<Vec<FastDirEntry>> {
             if err == ERROR_NO_MORE_FILES {
                 break;
             }
-            // Stop cleanly on unexpected mid-enumeration errors while keeping entries read so far.
+            // Surface unexpected mid-enumeration errors while keeping entries read so far (A41).
+            partial_error = Some(std::io::Error::from_raw_os_error(err as i32));
             break;
         }
     }
 
-    Ok(entries)
+    Ok((entries, partial_error))
 }
 
 pub(super) fn allocated_file_size(path: &Path, logical_size: u64) -> u64 {
