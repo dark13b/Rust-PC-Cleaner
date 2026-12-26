@@ -18,11 +18,28 @@ use std::io::Read;
 #[cfg(target_os = "windows")]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+static SQLITE_VACUUM_LOCK: Mutex<()> = Mutex::new(());
+
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const MIN_RECLAIM_BYTES: u64 = 64 * 1024; // 64 KiB
+
+/// Explicit non-auth browser SQLite databases permitted for in-place VACUUM maintenance
+/// (never deleted). Keeps `safety.rs` deletion protections completely intact (A24).
+const ALLOWED_BROWSER_VACUUM_DB_NAMES: &[&str] = &[
+    "history",
+    "favicons",
+    "shortcuts",
+    "top sites",
+    "network action predictor",
+    "places.sqlite",
+    "favicons.sqlite",
+    "content-prefs.sqlite",
+    "permissions.sqlite",
+];
 
 const FORBIDDEN_DB_NAMES: &[&str] = &[
     "login data",
@@ -94,6 +111,41 @@ fn is_forbidden_db_name(path: &Path) -> bool {
     FORBIDDEN_DB_NAMES.iter().any(|f| name == *f)
 }
 
+fn is_allowed_browser_vacuum_db(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    !is_forbidden_db_name(path) && ALLOWED_BROWSER_VACUUM_DB_NAMES.iter().any(|a| name == *a)
+}
+
+#[cfg(target_os = "windows")]
+fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (idx != 0).then_some((info.dwVolumeSerialNumber, idx))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_file_identity(_path: &Path) -> Option<(u32, u64)> {
+    None
+}
+
 fn has_nonempty_wal(path: &Path) -> bool {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     fs::metadata(wal).map(|m| m.len() > 0).unwrap_or(false)
@@ -112,15 +164,21 @@ fn is_reparse_or_cloud_placeholder(_meta: &fs::Metadata) -> bool {
 
 /// Validates that a SQLite DB path is outside protected system/AI-agent/traversal roots.
 /// Allows `.sqlite` / `.sqlite3` / `.db` extensions even though `check_path_syntactic`
-/// classifies them as `protected_pro_asset` for deletion (VACUUM never deletes the DB).
+/// classifies them as `protected_pro_asset` for deletion, and allows explicitly allowlisted
+/// non-auth browser maintenance DBs (A24) since VACUUM never deletes the database.
 fn validate_sqlite_vacuum_path(path: &Path) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     let allow_pro_db = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .is_some_and(|e| matches!(e.as_str(), "sqlite" | "sqlite3" | "db"));
+    let allow_browser_db = is_allowed_browser_vacuum_db(path);
+    let is_exempt = |code: &str| {
+        (allow_pro_db && code == "protected_pro_asset")
+            || (allow_browser_db && code == "browser_profile_protected")
+    };
     if let Some(reason) = check_path_syntactic(&raw) {
-        if !(allow_pro_db && reason.code == "protected_pro_asset") {
+        if !is_exempt(reason.code) {
             return Err(format!("Blocked by safety gate: {}", reason.message));
         }
     }
@@ -135,7 +193,7 @@ fn validate_sqlite_vacuum_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(|r| format!("Cannot canonicalize '{}': {}", path.display(), r.message))?;
     let canon_str = canonical.to_string_lossy();
     if let Some(reason) = check_path_syntactic(&canon_str) {
-        if !(allow_pro_db && reason.code == "protected_pro_asset") {
+        if !is_exempt(reason.code) {
             return Err(format!("Blocked by safety gate: {}", reason.message));
         }
     }
@@ -548,27 +606,82 @@ fn vacuum_one_db(
         };
     }
 
-    let backup_path = PathBuf::from(format!("{}.atlas-bak", canonical.display()));
-    if let Err(e) = fs::copy(&canonical, &backup_path) {
+    let _vac_lock = SQLITE_VACUUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before_identity = query_file_identity(&canonical);
+
+    // Open and run pre-VACUUM quick_check BEFORE creating a backup or mutating the database.
+    // Failures here leave the database untouched and never trigger a backup overwrite (A04).
+    let conn = match sqlite_ffi::Conn::open(&canonical, false) {
+        Ok(c) => c,
+        Err(err) => {
+            return SqliteVacuumExecItem {
+                path: raw_path,
+                ok: false,
+                before_bytes,
+                after_bytes: before_bytes,
+                saved_bytes: 0,
+                error: Some(format!("Cannot open database for VACUUM: {err}")),
+            };
+        }
+    };
+    match conn.query_text("PRAGMA quick_check;") {
+        Ok(pre) if pre.eq_ignore_ascii_case("ok") => {}
+        Ok(pre) => {
+            return SqliteVacuumExecItem {
+                path: raw_path,
+                ok: false,
+                before_bytes,
+                after_bytes: before_bytes,
+                saved_bytes: 0,
+                error: Some(format!(
+                    "Pre-VACUUM quick_check failed (database untouched): {pre}"
+                )),
+            };
+        }
+        Err(err) => {
+            return SqliteVacuumExecItem {
+                path: raw_path,
+                ok: false,
+                before_bytes,
+                after_bytes: before_bytes,
+                saved_bytes: 0,
+                error: Some(format!(
+                    "Pre-VACUUM quick_check error (database untouched): {err}"
+                )),
+            };
+        }
+    }
+
+    // Unique per-attempt recovery backup path so repeated runs never clobber an earlier backup.
+    let backup_path = PathBuf::from(format!(
+        "{}.atlas-bak-{}-{}",
+        canonical.display(),
+        std::process::id(),
+        journal::new_item_id()
+    ));
+    let backup_res = (|| -> Result<(), String> {
+        fs::copy(&canonical, &backup_path).map_err(|e| format!("copy failed: {e}"))?;
+        let bf = OpenOptions::new()
+            .write(true)
+            .open(&backup_path)
+            .map_err(|e| format!("open backup for sync failed: {e}"))?;
+        bf.sync_all()
+            .map_err(|e| format!("sync_all on backup failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = backup_res {
+        let _ = fs::remove_file(&backup_path);
         return SqliteVacuumExecItem {
             path: raw_path,
             ok: false,
             before_bytes,
             after_bytes: before_bytes,
             saved_bytes: 0,
-            error: Some(format!("Failed to create atomic backup: {e}")),
+            error: Some(format!("Failed to create durable backup: {e}")),
         };
-    }
-    if let Ok(bf) = OpenOptions::new().write(true).open(&backup_path) {
-        let _ = bf.sync_all();
     }
 
     let attempt = (|| -> Result<(), String> {
-        let conn = sqlite_ffi::Conn::open(&canonical, false)?;
-        let pre = conn.query_text("PRAGMA quick_check;")?;
-        if !pre.eq_ignore_ascii_case("ok") {
-            return Err(format!("Pre-VACUUM quick_check failed: {pre}"));
-        }
         conn.exec("VACUUM;")?;
         let post = conn.query_text("PRAGMA quick_check;")?;
         if !post.eq_ignore_ascii_case("ok") {
@@ -576,17 +689,37 @@ fn vacuum_one_db(
         }
         Ok(())
     })();
+    drop(conn);
 
     if let Err(err) = attempt {
-        let restored = fs::copy(&backup_path, &canonical).is_ok();
-        let msg = if restored {
-            let _ = fs::remove_file(&backup_path);
-            format!("VACUUM failed ({err}); original database restored from backup")
-        } else {
+        // Verify identity and lock state before rolling back so we never overwrite newer
+        // contents written by another process (A04).
+        let current_identity = query_file_identity(&canonical);
+        let identity_ok = before_identity.is_none() || current_identity == before_identity;
+        let current_locks = inspect_locking_processes(&canonical);
+        let msg = if !identity_ok || !current_locks.is_empty() {
             format!(
-                "VACUUM failed ({err}); restore failed — backup preserved at '{}'",
+                "VACUUM failed ({err}); skipped rollback because database identity changed or is now locked — backup preserved at '{}'",
                 backup_path.display()
             )
+        } else {
+            let restored = fs::copy(&backup_path, &canonical)
+                .and_then(|_| {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&canonical)
+                        .and_then(|f| f.sync_all())
+                })
+                .is_ok();
+            if restored {
+                let _ = fs::remove_file(&backup_path);
+                format!("VACUUM failed ({err}); original database restored from backup")
+            } else {
+                format!(
+                    "VACUUM failed ({err}); restore failed — backup preserved at '{}'",
+                    backup_path.display()
+                )
+            }
         };
         return SqliteVacuumExecItem {
             path: raw_path,
@@ -654,8 +787,10 @@ pub fn execute_sqlite_vacuum(
         items.push(item);
     }
 
+    let ok = items.iter().all(|i| i.ok);
+
     SqliteVacuumExecReport {
-        ok: true,
+        ok,
         dry_run,
         session_id,
         vacuumed_count,
@@ -750,10 +885,42 @@ mod tests {
             .unwrap();
 
         let res = execute_sqlite_vacuum(&[db_path], false, None);
+        assert!(!res.ok, "report.ok must be false when all items fail");
         assert_eq!(res.vacuumed_count, 0);
         assert!(res.items[0].error.as_deref().unwrap().contains("locked"));
 
         drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allows_non_auth_browser_history_db_while_blocking_auth_dbs() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_sql_browser_{}_{}",
+            std::process::id(),
+            journal::new_item_id()
+        ));
+        let profile = root
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default");
+        fs::create_dir_all(&profile).unwrap();
+
+        let history = profile.join("History");
+        let login = profile.join("Login Data");
+        fs::write(&history, SQLITE_MAGIC).unwrap();
+        fs::write(&login, SQLITE_MAGIC).unwrap();
+
+        assert!(
+            validate_sqlite_vacuum_path(&history).is_ok(),
+            "allowlisted non-auth Chrome History DB should pass VACUUM validator"
+        );
+        assert!(
+            validate_sqlite_vacuum_path(&login).is_err(),
+            "credential DB Login Data must remain blocked"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 

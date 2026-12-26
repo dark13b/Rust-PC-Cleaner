@@ -177,6 +177,14 @@ pub(super) fn execute_plan_items_with_journal(
         }
     }
 
+    // B14: Initialize COM once for the entire batch so per-item recycle calls reuse the
+    // apartment instead of tearing down and reinitializing COM on every file.
+    let _batch_com = items
+        .iter()
+        .any(|it| matches!(it.kind.as_str(), "recycle_file" | "recycle_dir" | DUPLICATE_ACTION))
+        .then(super::recycle::ComGuard::init)
+        .and_then(Result::ok);
+
     // WS12 item 2: Each item runs isolated; a failure on one item NEVER aborts the remaining items.
     for it in items {
         if it.kind == "info" {
@@ -428,7 +436,17 @@ pub(super) fn execute_plan_items_with_journal(
                         if matches!(err, EffectError::Uncertain(_)) {
                             has_uncertain = true;
                         }
-                        let e = err.into_message();
+                        let mut e = err.into_message();
+                        let locks = crate::platform::file_locks::inspect_locking_processes(
+                            &canonical.canonical_path,
+                        );
+                        let locked_by: Vec<String> = locks
+                            .iter()
+                            .map(|l| format!("{} (PID {})", l.app_name, l.pid))
+                            .collect();
+                        if !locked_by.is_empty() {
+                            e = format!("{e} (Locked by: {})", locked_by.join(", "));
+                        }
                         failed += 1;
                         log_journal(
                             &it.kind,
@@ -438,9 +456,12 @@ pub(super) fn execute_plan_items_with_journal(
                             "error",
                             Some(e.clone()),
                         );
-                        logs.push(
-                            json!({"id": it.id, "target": it.target, "ok": false, "message": e}),
-                        );
+                        let mut log_entry =
+                            json!({"id": it.id, "target": it.target, "ok": false, "message": e});
+                        if !locked_by.is_empty() {
+                            log_entry["locked_by"] = json!(locked_by);
+                        }
+                        logs.push(log_entry);
                     }
                 }
             }
@@ -817,10 +838,16 @@ pub(super) fn execute_plan_items_with_journal(
                 }
             }
             "compress_folder" => {
-                match crate::cleaners::compress::execute_compress(
+                let algo = it
+                    .category
+                    .strip_prefix("compress:ntfs_")
+                    .and_then(|s| crate::cleaners::compress::CompactAlgo::parse(s).ok())
+                    .unwrap_or(crate::cleaners::compress::CompactAlgo::Lzx);
+                match crate::cleaners::compress::execute_compress_with_algo(
                     Path::new(it.target.trim()),
                     data_dir,
                     plan_id,
+                    algo,
                 ) {
                     Ok(res) if res.ok => {
                         succeeded += 1;

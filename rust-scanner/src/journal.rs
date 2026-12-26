@@ -1177,7 +1177,88 @@ fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
     }
 }
 
+/// Finds the best matching Recycle Bin entry using a pre-indexed path map (B15),
+/// preserving exact original path, deletion time, size, and ambiguity checks.
+fn find_matching_entry_index_indexed(
+    entries: &[RecycleBinEntry],
+    by_path: &std::collections::HashMap<String, Vec<usize>>,
+    claimed: &HashSet<usize>,
+    record: &JournalRecord,
+) -> Option<usize> {
+    let target_lower = normalize_path_lower(&record.original_path);
+    let candidates = by_path.get(&target_lower)?;
+    let record_unix = parse_rfc3339_unix_secs(&record.timestamp);
+    let is_dir_action = record.action_kind == "recycle_dir";
+
+    let mut best: Option<usize> = None;
+
+    for &idx in candidates {
+        if claimed.contains(&idx) {
+            continue;
+        }
+        let entry = &entries[idx];
+        match (record_unix, entry.deleted_unix_secs) {
+            (Some(rec_t), Some(del_t)) => {
+                if rec_t.abs_diff(del_t) > DELETION_TIME_TOLERANCE_SECS {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if !is_dir_action {
+            match entry.size_bytes {
+                Some(sz) if sz == record.size => {}
+                _ => continue,
+            }
+        } else if !entry.is_dir {
+            continue;
+        }
+
+        if best.is_some() {
+            return None;
+        }
+        best = Some(idx);
+    }
+
+    best
+}
+
+/// Checks only newly appended bytes of `journal.jsonl` since `since_offset` for a concurrent
+/// `restore` record matching `item_id` (avoids O(N * journal_size) full-journal reparses — B15).
+fn has_restore_record_since(data_dir: &Path, item_id: &str, since_offset: u64) -> bool {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let path = journal_path(data_dir);
+    let Ok(mut file) = fs::File::open(&path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len <= since_offset {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(since_offset)).is_err() {
+        return false;
+    }
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        if !line.contains(item_id) || !line.contains("\"restore\"") {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<JournalRecord>(&line) {
+            if rec.action_kind == "restore"
+                && rec.result == "ok"
+                && rec.restored_item_id.as_deref() == Some(item_id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Finds the best matching Recycle Bin entry by original path, deletion time, and size.
+#[allow(dead_code)]
 fn find_matching_entry_index(
     entries: &[RecycleBinEntry],
     claimed: &HashSet<usize>,
@@ -1451,6 +1532,9 @@ pub fn restore_items(
     session_id: Option<&str>,
     item_ids: Option<&[String]>,
 ) -> Result<RestoreSummary, String> {
+    let initial_journal_len = fs::metadata(journal_path(data_dir))
+        .map(|m| m.len())
+        .unwrap_or(0);
     let all_records = read_all_records(data_dir);
     let restored_ids: HashSet<String> = all_records
         .iter()
@@ -1498,7 +1582,16 @@ pub fn restore_items(
     } else {
         Vec::new()
     };
+    let mut entries_by_path: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for (idx, e) in entries.iter().enumerate() {
+        entries_by_path
+            .entry(e.original_path_lower.clone())
+            .or_default()
+            .push(idx);
+    }
     let mut claimed: HashSet<usize> = HashSet::new();
+    let mut restored_in_batch: HashSet<String> = HashSet::new();
 
     let restore_session_id = new_session_id();
     let mut results = Vec::with_capacity(targets.len());
@@ -1548,7 +1641,7 @@ pub fn restore_items(
             };
             match outcome {
                 Ok(()) => {
-                    let _ = append_record(
+                    if let Err(je) = append_record(
                         data_dir,
                         &JournalRecord {
                             item_id: new_item_id(),
@@ -1564,7 +1657,21 @@ pub fn restore_items(
                             restored_path: Some(dest_str.clone()),
                             restored_item_id: Some(rec.item_id.clone()),
                         },
-                    );
+                    ) {
+                        failed_count += 1;
+                        results.push(RestoreItemResult {
+                            item_id: rec.item_id.clone(),
+                            original_path: rec.original_path.clone(),
+                            restored_path: Some(dest_str),
+                            renamed_on_conflict: renamed,
+                            ok: false,
+                            error: Some(format!(
+                                "File moved back, but restore journal record could not be persisted: {je}"
+                            )),
+                        });
+                        continue;
+                    }
+                    restored_in_batch.insert(rec.item_id.clone());
                     restored_count += 1;
                     results.push(RestoreItemResult {
                         item_id: rec.item_id.clone(),
@@ -1607,7 +1714,9 @@ pub fn restore_items(
             continue;
         }
 
-        let Some(entry_idx) = find_matching_entry_index(&entries, &claimed, rec) else {
+        let Some(entry_idx) =
+            find_matching_entry_index_indexed(&entries, &entries_by_path, &claimed, rec)
+        else {
             failed_count += 1;
             let err_msg =
                 "Item not found in Recycle Bin (may have been emptied or already restored)"
@@ -1658,14 +1767,13 @@ pub fn restore_items(
             };
 
         let dest_str = dest_path.to_string_lossy().to_string();
+        let already_restored_in_batch = restored_in_batch.contains(&rec.item_id);
         let receipt_run = || -> Result<(), crate::action::receipts::EffectError> {
             use crate::action::receipts::EffectError;
-            // Another restore may have completed after this request read history.
-            if read_all_records(data_dir).iter().any(|r| {
-                r.action_kind == "restore"
-                    && r.result == "ok"
-                    && r.restored_item_id.as_deref() == Some(rec.item_id.as_str())
-            }) {
+            // Check only newly appended journal records since initial read (avoids full reparse — B15).
+            if already_restored_in_batch
+                || has_restore_record_since(data_dir, &rec.item_id, initial_journal_len)
+            {
                 return Err(EffectError::CleanAbort(
                     "Item was already restored".to_string(),
                 ));

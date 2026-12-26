@@ -676,6 +676,7 @@ pub fn toggle_startup_entry(
         ));
     }
 
+    verify_startup_journal_writable(data_dir)?;
     let session_id = new_session_id();
     let item_id = new_item_id();
     let action_kind = if enable {
@@ -702,6 +703,8 @@ pub fn toggle_startup_entry(
         // Fail closed when disabling if XML cannot be verified.
         let task_xml = query_single_scheduled_task_xml(&norm_task_name);
         validate_scheduled_task_toggle(&norm_task_name, enable, task_xml.as_deref())?;
+        let previous_enabled =
+            scheduled_task_enabled_from_xml(task_xml.as_deref()).unwrap_or(!enable);
         let original_path = format!("{}\\Task\\{}", scope.as_str(), norm_task_name);
         let flag = if enable { "/ENABLE" } else { "/DISABLE" };
         let mut cmd = Command::new(resolve_system32_exe("schtasks.exe"));
@@ -710,7 +713,7 @@ pub fn toggle_startup_entry(
         let res = crate::project_guard::run_command_with_timeout(&mut cmd, SCHTASKS_TIMEOUT);
         return match res {
             Some(out) if out.status.success() => {
-                let _ = append_record(
+                append_record(
                     data_dir,
                     &JournalRecord {
                         item_id: item_id.clone(),
@@ -723,16 +726,22 @@ pub fn toggle_startup_entry(
                         plan_id: None,
                         result: "ok".to_string(),
                         error: None,
-                        restored_path: None,
+                        restored_path: Some(encode_prev_startup_state(previous_enabled)),
                         restored_item_id: None,
                     },
-                );
+                )
+                .map_err(|e| {
+                    format!(
+                        "Scheduled task '{}' toggled, but audit journal append failed: {e}",
+                        norm_task_name
+                    )
+                })?;
                 Ok(StartupToggleResult {
                     ok: true,
                     scope: scope.as_str().to_string(),
                     name: norm_task_name,
                     enabled: enable,
-                    previous_enabled: !enable,
+                    previous_enabled,
                     session_id,
                     item_id,
                     error: None,
@@ -847,7 +856,7 @@ pub fn toggle_startup_entry(
 
     match write_res {
         Ok(()) => {
-            let _ = append_record(
+            append_record(
                 data_dir,
                 &JournalRecord {
                     item_id: item_id.clone(),
@@ -860,10 +869,16 @@ pub fn toggle_startup_entry(
                     plan_id: None,
                     result: "ok".to_string(),
                     error: None,
-                    restored_path: None,
+                    restored_path: Some(encode_prev_startup_state(prev.enabled)),
                     restored_item_id: None,
                 },
-            );
+            )
+            .map_err(|e| {
+                format!(
+                    "Startup entry '{}' updated, but audit journal append failed: {e}",
+                    trimmed_name
+                )
+            })?;
             Ok(StartupToggleResult {
                 ok: true,
                 scope: scope.as_str().to_string(),
@@ -907,6 +922,46 @@ pub fn toggle_startup_entry(
     }
 }
 
+fn verify_startup_journal_writable(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Audit data directory unavailable (fail-closed): {e}"))?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("journal.jsonl"))
+        .map_err(|e| format!("Audit journal is not writable (fail-closed): {e}"))?;
+    Ok(())
+}
+
+fn scheduled_task_enabled_from_xml(xml: Option<&str>) -> Option<bool> {
+    let text = xml?;
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<enabled>false</enabled>") {
+        Some(false)
+    } else if lower.contains("<enabled>true</enabled>") {
+        Some(true)
+    } else {
+        // Task Scheduler XML defaults `<Enabled>` to true when omitted.
+        Some(true)
+    }
+}
+
+fn encode_prev_startup_state(prev_enabled: bool) -> String {
+    format!("prev_enabled={prev_enabled}")
+}
+
+fn parse_prev_startup_state(restored_path: Option<&str>) -> Option<bool> {
+    let raw = restored_path?;
+    if let Some(val) = raw.strip_prefix("prev_enabled=") {
+        match val.trim() {
+            "true" => return Some(true),
+            "false" => return Some(false),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parses a startup journal `original_path` (`"{SCOPE}\\{Run|StartupFolder|Task}\\{Name}"`)
 /// back into `(scope, name)`.
 pub fn parse_startup_journal_path(original_path: &str) -> Option<(StartupScope, String)> {
@@ -940,11 +995,14 @@ pub fn undo_startup_toggle(data_dir: &Path, item_id: &str) -> Result<StartupTogg
     let (scope, name) = parse_startup_journal_path(&target.original_path)
         .ok_or_else(|| format!("Malformed startup journal path '{}'", target.original_path))?;
 
-    let restore_enable = target.action_kind == "startup_disable";
+    // Restore the exact recorded previous state when present; fall back to inverting action_kind
+    // only for legacy journal records written before A26.
+    let restore_enable = parse_prev_startup_state(target.restored_path.as_deref())
+        .unwrap_or_else(|| target.action_kind == "startup_disable");
     let res = toggle_startup_entry(data_dir, scope.as_str(), &name, restore_enable)?;
 
     // Record restore link in journal
-    let _ = append_record(
+    append_record(
         data_dir,
         &JournalRecord {
             item_id: new_item_id(),
@@ -964,7 +1022,8 @@ pub fn undo_startup_toggle(data_dir: &Path, item_id: &str) -> Result<StartupTogg
             }),
             restored_item_id: Some(target.item_id.clone()),
         },
-    );
+    )
+    .map_err(|e| format!("Startup undo applied, but restore journal append failed: {e}"))?;
 
     Ok(res)
 }

@@ -402,6 +402,8 @@ struct CompressExecuteReq {
     undo: bool,
     #[serde(default)]
     confirmed: bool,
+    #[serde(default)]
+    plan_id: Option<String>,
 }
 
 async fn api_compress_execute(
@@ -418,10 +420,52 @@ async fn api_compress_execute(
         Ok(clean) => PathBuf::from(clean),
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     };
-    let algo = match CompactAlgo::parse(req.algorithm.as_deref().unwrap_or("LZX")) {
+    let mut algo = match CompactAlgo::parse(req.algorithm.as_deref().unwrap_or("LZX")) {
         Ok(a) => a,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     };
+    let bound_plan_id = req.plan_id.clone();
+    if let Some(ref pid) = bound_plan_id {
+        if !req.undo && !req.is_game {
+            let mut plans = state.plans.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(plan) = plans.get_valid(pid) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Compression plan not found or expired; build a new preview" })),
+                );
+            };
+            let Some(item) = plan.items.iter().find(|i| i.kind == "compress_folder") else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Stored plan is not a folder compression preview" })),
+                );
+            };
+            let req_norm = crate::safety::normalize_path_lower(&path.to_string_lossy());
+            let plan_norm = crate::safety::normalize_path_lower(&item.target);
+            if req_norm != plan_norm {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Target path does not match the reviewed compression preview" })),
+                );
+            }
+            if let Some(plan_algo_str) = item.category.strip_prefix("compress:ntfs_") {
+                if let Ok(plan_algo) = CompactAlgo::parse(plan_algo_str) {
+                    if req.algorithm.is_some() && plan_algo != algo {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!(
+                                "Algorithm '{}' does not match reviewed preview algorithm '{}'",
+                                algo.as_cli_flag(),
+                                plan_algo.as_cli_flag()
+                            ) })),
+                        );
+                    }
+                    algo = plan_algo;
+                }
+            }
+            let _ = plans.take_valid(pid);
+        }
+    }
     let is_game = req.is_game;
     let undo = req.undo;
     let data_dir = state.data_dir.clone();
@@ -443,6 +487,7 @@ async fn api_compress_execute(
             let res = undo_compress(&path, Some(&data_dir)).map_err(|b| b.message)?;
             Ok(json!({
                 "ok": res.ok,
+                "unchanged": res.unchanged,
                 "algorithm": algo.as_cli_flag(),
                 "path": res.path,
                 "measured_saved_bytes": res.measured_saved_bytes,
@@ -452,10 +497,16 @@ async fn api_compress_execute(
                 "message": res.message,
             }))
         } else {
-            let res = execute_compress_with_algo(&path, Some(&data_dir), None, algo)
-                .map_err(|b| b.message)?;
+            let res = execute_compress_with_algo(
+                &path,
+                Some(&data_dir),
+                bound_plan_id.as_deref(),
+                algo,
+            )
+            .map_err(|b| b.message)?;
             Ok(json!({
                 "ok": res.ok,
+                "unchanged": res.unchanged,
                 "algorithm": algo.as_cli_flag(),
                 "path": res.path,
                 "measured_saved_bytes": res.measured_saved_bytes,
@@ -634,6 +685,7 @@ async fn api_quarantine_stage(
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
         }
     }
+    let requested_count = valid_paths.len();
     let ttl = req.ttl_days.unwrap_or(DEFAULT_TTL_DAYS);
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || quarantine_paths(&data_dir, &valid_paths, ttl, None))
@@ -641,10 +693,12 @@ async fn api_quarantine_stage(
     {
         Ok(Ok(out)) => {
             let staged_bytes: u64 = out.moved.iter().map(|i| i.size_bytes).sum();
+            let all_succeeded =
+                out.errors.is_empty() && (requested_count == 0 || !out.moved.is_empty());
             (
                 StatusCode::OK,
                 Json(json!({
-                    "ok": out.errors.is_empty(),
+                    "ok": all_succeeded,
                     "session_id": out.session_id,
                     "staged_count": out.moved.len(),
                     "staged_bytes": staged_bytes,
@@ -679,6 +733,7 @@ async fn api_quarantine_restore(
             Json(json!({ "error": "Explicit confirmation (confirmed: true) required" })),
         );
     }
+    let requested_count = req.item_ids.len();
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut restored_count = 0usize;
@@ -696,7 +751,7 @@ async fn api_quarantine_restore(
         Ok((restored_count, errors)) => (
             StatusCode::OK,
             Json(json!({
-                "ok": errors.is_empty(),
+                "ok": errors.is_empty() && (requested_count == 0 || restored_count > 0),
                 "restored_count": restored_count,
                 "errors": errors,
             })),
@@ -1090,22 +1145,49 @@ async fn api_plan_export_ps1(
 ) -> (StatusCode, Json<Value>) {
     let mut target_paths = Vec::new();
     let mut total_bytes = 0u64;
+    let safety_ctx = crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir));
 
     if let Some(ref pid) = req.plan_id {
-        let mut plans = state.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(plan) = plans.get_valid(pid) {
-            for it in &plan.items {
+        let plan_items = {
+            let mut plans = state.plans.lock().unwrap_or_else(|e| e.into_inner());
+            plans.get_valid(pid).map(|p| p.items.clone())
+        };
+        let Some(items) = plan_items else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Plan '{}' not found or expired; build a new preview before exporting.", pid)
+                })),
+            );
+        };
+        let mut skipped_non_recycle = 0usize;
+        for it in &items {
+            if !crate::action::is_cleaner_plan_item_actionable(it) {
                 if it.kind != "info" && it.blocked_reason.is_none() {
-                    target_paths.push(it.target.clone());
-                    total_bytes = total_bytes.saturating_add(
-                        it.snapshot_size_bytes
-                            .unwrap_or((it.size_mb * 1_048_576.0) as u64),
-                    );
+                    skipped_non_recycle += 1;
                 }
+                continue;
+            }
+            let pb = PathBuf::from(&it.target);
+            if crate::safety::check_deletable_with_context(&pb, &safety_ctx).is_ok() {
+                target_paths.push(it.target.clone());
+                total_bytes = total_bytes.saturating_add(
+                    it.snapshot_size_bytes
+                        .unwrap_or((it.size_mb * 1_048_576.0) as u64),
+                );
             }
         }
+        if target_paths.is_empty() && skipped_non_recycle > 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Plan contains only non-recycle actions (such as compression or git cleanup) which cannot be exported as a Recycle Bin PowerShell script."
+                })),
+            );
+        }
     }
-    let safety_ctx = crate::safety::SafetyContext::for_data_dir(Some(&state.data_dir));
     let supplied_paths = req.paths.unwrap_or_default();
     for p in &supplied_paths {
         match validate_local_fs_path(p) {
@@ -1161,6 +1243,16 @@ async fn api_plan_export_ps1(
                 }
             }
         }
+    }
+
+    if target_paths.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "No eligible recycle targets available to export. Build and review a cleanup plan with concrete file/folder targets first."
+            })),
+        );
     }
 
     let script = crate::cli::render_plan_powershell(&target_paths);

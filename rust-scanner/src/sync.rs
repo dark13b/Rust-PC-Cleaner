@@ -38,6 +38,7 @@ pub fn norm_win_path(path: &str) -> String {
     out.to_lowercase()
 }
 
+/// O(path depth) ancestor lookup against `recycled_set` with zero allocations (B23).
 fn is_recycled(path: &str, recycled_set: &HashSet<String>) -> bool {
     let np = norm_win_path(path);
     if np.is_empty() {
@@ -46,9 +47,17 @@ fn is_recycled(path: &str, recycled_set: &HashSet<String>) -> bool {
     if recycled_set.contains(&np) {
         return true;
     }
-    recycled_set
-        .iter()
-        .any(|r| np.starts_with(&format!("{}\\", r)))
+    let mut cur = np.as_str();
+    while let Some(pos) = cur.rfind('\\') {
+        cur = &cur[..pos];
+        if cur.len() <= 2 {
+            break;
+        }
+        if recycled_set.contains(cur) {
+            return true;
+        }
+    }
+    false
 }
 
 fn round_dp(v: f64, dp: i32) -> f64 {
@@ -192,18 +201,9 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                             json!(round_dp((v - removed_gb).max(0.0), 3)),
                         );
                     }
-                    if let Some(v) = s_sum.get("total_used_gb").and_then(|v| v.as_f64()) {
-                        s_sum.insert(
-                            "total_used_gb".to_string(),
-                            json!(round_dp((v - removed_gb).max(0.0), 3)),
-                        );
-                    }
-                    if let Some(v) = s_sum.get("total_free_gb").and_then(|v| v.as_f64()) {
-                        s_sum.insert(
-                            "total_free_gb".to_string(),
-                            json!(round_dp(v + removed_gb, 3)),
-                        );
-                    }
+                    // Moving items into the Windows Recycle Bin on the same volume does NOT
+                    // physically reclaim disk space (A17); do not fabricate total_used_gb /
+                    // total_free_gb changes here.
                 }
             }
 
@@ -555,39 +555,31 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
                     );
                     summary_changed = true;
                 }
-                if let Some(v) = kpis.get("total_used_gb").and_then(|v| v.as_f64()) {
-                    kpis.insert(
-                        "total_used_gb".to_string(),
-                        json!(round_dp((v - total_unique_removed_gb).max(0.0), 3)),
-                    );
-                    summary_changed = true;
-                }
-                if let Some(v) = kpis.get("total_free_gb").and_then(|v| v.as_f64()) {
-                    kpis.insert(
-                        "total_free_gb".to_string(),
-                        json!(round_dp(v + total_unique_removed_gb, 3)),
-                    );
-                    summary_changed = true;
-                }
+                // Moving to Recycle Bin does not physically free volume space (A17);
+                // keep total_used_gb and total_free_gb untouched.
             }
 
             if recoverable_delta_gb > 0.0 {
+                let mut new_est_rec: Option<f64> = None;
                 if let Some(v) = kpis
                     .get("estimated_recoverable_gb")
                     .and_then(|v| v.as_f64())
                 {
-                    kpis.insert(
-                        "estimated_recoverable_gb".to_string(),
-                        json!(round_dp((v - recoverable_delta_gb).max(0.0), 2)),
-                    );
+                    let updated = round_dp((v - recoverable_delta_gb).max(0.0), 2);
+                    kpis.insert("estimated_recoverable_gb".to_string(), json!(updated));
+                    new_est_rec = Some(updated);
                     summary_changed = true;
                 }
-                if let Some(v) = kpis.get("low_risk_recoverable_gb").and_then(|v| v.as_f64()) {
-                    kpis.insert(
-                        "low_risk_recoverable_gb".to_string(),
-                        json!(round_dp((v - recoverable_delta_gb).max(0.0), 2)),
-                    );
-                    summary_changed = true;
+                // Only clamp low_risk_recoverable_gb if it would exceed estimated_recoverable_gb;
+                // do not assume every recycled item belonged to the low-risk bucket (A17).
+                if let (Some(est), Some(low)) = (
+                    new_est_rec,
+                    kpis.get("low_risk_recoverable_gb").and_then(|v| v.as_f64()),
+                ) {
+                    if low > est {
+                        kpis.insert("low_risk_recoverable_gb".to_string(), json!(est));
+                        summary_changed = true;
+                    }
                 }
             }
 
@@ -597,11 +589,100 @@ pub fn sync_after_recycle(recycled_paths: &[String], data_dir: &Path) -> Value {
         }
     }
 
+    let moved_bytes = unique_removed_bytes.values().sum::<u64>();
     json!({
         "updated_files": updated_files,
         "removed_paths_count": unique_removed_bytes.len(),
         "pruned_duplicate_groups": pruned_groups,
-        "freed_bytes_synced": unique_removed_bytes.values().sum::<u64>(),
+        "bytes_moved_to_recycle_bin": moved_bytes,
+        "freed_bytes_synced": moved_bytes,
+    })
+}
+
+/// Reconciles cached datasets after items are restored from Recycle Bin or organizer undo (A18).
+/// Updates `storage.json` and `summary.json` with live restored file metadata and marks
+/// derived reports as needing refresh so UI/API consumers never silently serve stale post-recycle state.
+pub fn sync_after_restore(restored_paths: &[String], data_dir: &Path) -> Value {
+    let unique_paths: Vec<String> = {
+        let mut seen = HashSet::new();
+        restored_paths
+            .iter()
+            .filter(|p| {
+                let norm = norm_win_path(p);
+                !norm.is_empty() && seen.insert(norm)
+            })
+            .cloned()
+            .collect()
+    };
+    if unique_paths.is_empty() {
+        return json!({
+            "updated_files": [],
+            "restored_paths_count": 0,
+            "restored_bytes_synced": 0,
+        });
+    }
+
+    let mut restored_bytes: u64 = 0;
+    let mut existing_count: u64 = 0;
+    for p in &unique_paths {
+        if let Ok(meta) = std::fs::symlink_metadata(crate::safety::to_win32_path(Path::new(p))) {
+            existing_count += 1;
+            if meta.is_file() {
+                restored_bytes = restored_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut updated_files = Vec::new();
+    let restored_gb = (restored_bytes as f64) / 1_073_741_824.0;
+
+    let storage_path = data_dir.join("storage.json");
+    if let Some(mut storage) = safe_read_json(&storage_path) {
+        if let Some(s_sum) = storage.get_mut("summary").and_then(|v| v.as_object_mut()) {
+            if let Some(v) = s_sum.get("total_files_inspected").and_then(|v| v.as_u64()) {
+                s_sum.insert(
+                    "total_files_inspected".to_string(),
+                    json!(v.saturating_add(existing_count)),
+                );
+            }
+            if let Some(v) = s_sum.get("total_scanned_gb").and_then(|v| v.as_f64()) {
+                s_sum.insert(
+                    "total_scanned_gb".to_string(),
+                    json!(round_dp(v + restored_gb, 3)),
+                );
+            }
+            s_sum.insert("needs_rescan_after_restore".to_string(), json!(true));
+            if atomic_write_json(&storage_path, &storage).is_ok() {
+                updated_files.push("storage.json".to_string());
+            }
+        }
+    }
+
+    let summary_path = data_dir.join("summary.json");
+    if let Some(mut summary) = safe_read_json(&summary_path) {
+        if let Some(kpis) = summary.get_mut("kpis").and_then(|v| v.as_object_mut()) {
+            if let Some(v) = kpis.get("files_inspected").and_then(|v| v.as_u64()) {
+                kpis.insert(
+                    "files_inspected".to_string(),
+                    json!(v.saturating_add(existing_count)),
+                );
+            }
+            kpis.insert("needs_rescan_after_restore".to_string(), json!(true));
+            kpis.insert(
+                "last_restore_at".to_string(),
+                json!(crate::journal::now_rfc3339()),
+            );
+            if atomic_write_json(&summary_path, &summary).is_ok() {
+                updated_files.push("summary.json".to_string());
+            }
+        }
+    }
+
+    json!({
+        "updated_files": updated_files,
+        "restored_paths_count": existing_count,
+        "restored_bytes_synced": restored_bytes,
     })
 }
 
@@ -811,8 +892,9 @@ mod tests {
         assert_eq!(storage["largest_files"].as_array().unwrap().len(), 1);
         assert_eq!(storage["largest_files"][0]["path"].as_str(), Some(file_b));
         assert_eq!(storage["summary"]["total_scanned_gb"].as_f64(), Some(48.0));
-        assert_eq!(storage["summary"]["total_used_gb"].as_f64(), Some(198.0));
-        assert_eq!(storage["summary"]["total_free_gb"].as_f64(), Some(102.0));
+        // A17: Moving to Recycle Bin does not physically free disk space; total_used_gb & total_free_gb stay accurate.
+        assert_eq!(storage["summary"]["total_used_gb"].as_f64(), Some(200.0));
+        assert_eq!(storage["summary"]["total_free_gb"].as_f64(), Some(100.0));
         assert_eq!(storage["special_buckets"][0]["count"].as_u64(), Some(9));
         assert_eq!(
             storage["special_buckets"][0]["examples"]
@@ -823,15 +905,31 @@ mod tests {
         );
 
         let summary = safe_read_json(&dir.join("summary.json")).unwrap();
-        assert_eq!(summary["kpis"]["total_used_gb"].as_f64(), Some(198.0));
-        assert_eq!(summary["kpis"]["total_free_gb"].as_f64(), Some(102.0));
+        assert_eq!(summary["kpis"]["total_used_gb"].as_f64(), Some(200.0));
+        assert_eq!(summary["kpis"]["total_free_gb"].as_f64(), Some(100.0));
         assert_eq!(
             summary["kpis"]["estimated_recoverable_gb"].as_f64(),
             Some(8.0)
         );
+        // A17: low_risk_recoverable_gb is not blindly reduced when removed item risk is unknown.
         assert_eq!(
             summary["kpis"]["low_risk_recoverable_gb"].as_f64(),
-            Some(4.0)
+            Some(6.0)
+        );
+
+        // A18: sync_after_restore marks datasets for rescan and updates inspected counts.
+        let restored_file = dir.join("restored_sample.bin");
+        fs::write(&restored_file, vec![0u8; 4096]).unwrap();
+        let restore_sync = sync_after_restore(
+            &[restored_file.to_string_lossy().to_string()],
+            &dir,
+        );
+        assert_eq!(restore_sync["restored_paths_count"].as_u64(), Some(1));
+        assert_eq!(restore_sync["restored_bytes_synced"].as_u64(), Some(4096));
+        let summary_after = safe_read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(
+            summary_after["kpis"]["needs_rescan_after_restore"].as_bool(),
+            Some(true)
         );
 
         let _ = fs::remove_dir_all(&dir);

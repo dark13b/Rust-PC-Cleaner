@@ -219,6 +219,24 @@ where
 
     let locked_by = lock_inspector(path);
     if locked_by.is_empty() {
+        // Distinguish Restart Manager returning empty on an actually locked file from a truly
+        // unlocked file by probing an exclusive open (A14).
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let probe = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(to_win32_path(path));
+            if let Err(e) = probe {
+                if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+                    return Err(format!(
+                        "File appears locked ({e}), but Windows Restart Manager could not identify the locking process; close the owning application or inspect locks manually."
+                    ));
+                }
+            }
+        }
         return Err("File is not actively locked by any process; use Recycle Bin or Quarantine Vault instead.".to_string());
     }
 

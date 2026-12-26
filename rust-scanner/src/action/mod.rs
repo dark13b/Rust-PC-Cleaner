@@ -60,6 +60,20 @@ pub use recycle::{
     recycle_paths, recycle_paths_with_data_dir, recycle_paths_with_journal,
 };
 
+/// Consistent eligibility check for cleaner/recycle plan items (A06):
+/// only non-info recycle items (`recycle_file`, `recycle_dir`, `recycle_duplicate`)
+/// that exist live, are unblocked, and are not excluded by user rules.
+pub fn is_cleaner_plan_item_actionable(item: &PlannedItem) -> bool {
+    item.kind != "info"
+        && matches!(
+            item.kind.as_str(),
+            "recycle_file" | "recycle_dir" | "recycle_duplicate"
+        )
+        && item.exists_live
+        && item.blocked_reason.is_none()
+        && !item.excluded_by_rule
+}
+
 pub fn normalize_windows_path(p: &str) -> String {
     normalize_path_lower(p)
 }

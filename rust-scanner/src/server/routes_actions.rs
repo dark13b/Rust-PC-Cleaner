@@ -1068,15 +1068,32 @@ pub(super) async fn api_restore(
     let session_id = req.session_id;
     let item_ids = req.item_ids;
     let res = tokio::task::spawn_blocking(move || {
-        crate::journal::restore_items(&data_dir, session_id.as_deref(), item_ids.as_deref())
+        let summary = crate::journal::restore_items(
+            &data_dir,
+            session_id.as_deref(),
+            item_ids.as_deref(),
+        )?;
+        let restored_paths: Vec<String> = summary
+            .results
+            .iter()
+            .filter(|r| r.ok)
+            .filter_map(|r| r.restored_path.clone())
+            .collect();
+        let mut val = serde_json::to_value(&summary).unwrap_or_else(|_| json!({"ok": true}));
+        if !restored_paths.is_empty() {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "sync".to_string(),
+                    crate::sync::sync_after_restore(&restored_paths, &data_dir),
+                );
+            }
+        }
+        Ok::<_, String>(val)
     })
     .await;
 
     match res {
-        Ok(Ok(summary)) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({"ok": true}))),
-        ),
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)),
         Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

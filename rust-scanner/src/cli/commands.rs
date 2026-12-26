@@ -348,19 +348,23 @@ fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
         );
     };
 
+    const MAX_DIR_LOCK_FILES: usize = 64;
     let mut inspected: Vec<(String, Vec<crate::platform::file_locks::LockingProcess>)> = Vec::new();
+    let mut checked = 0usize;
+    let mut truncated = false;
     if meta.is_dir() {
         let mut stack = vec![target.to_path_buf()];
-        let mut checked = 0usize;
         while let Some(dir) = stack.pop() {
-            if checked >= 64 {
+            if checked >= MAX_DIR_LOCK_FILES {
+                truncated = true;
                 break;
             }
             let Ok(rd) = std::fs::read_dir(crate::safety::to_win32_path(&dir)) else {
                 continue;
             };
             for entry in rd.flatten() {
-                if checked >= 64 {
+                if checked >= MAX_DIR_LOCK_FILES {
+                    truncated = true;
                     break;
                 }
                 let p = entry.path();
@@ -382,6 +386,7 @@ fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
             }
         }
     } else {
+        checked = 1;
         let locks = crate::platform::file_locks::inspect_locking_processes(target);
         if !locks.is_empty() {
             inspected.push((target.to_string_lossy().to_string(), locks));
@@ -392,7 +397,7 @@ fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
         .iter()
         .map(|(p, procs)| json!({ "path": p, "locked_by": procs }))
         .collect();
-    let human = if inspected.is_empty() {
+    let mut human = if inspected.is_empty() {
         format!("No active file locks detected for '{}'.", target.display())
     } else {
         let mut lines = vec![format!("Active file locks under '{}':", target.display())];
@@ -405,10 +410,19 @@ fn cmd_check_locks(path: &Path, json_mode: bool) -> CliOutcome {
         }
         lines.join("\n")
     };
+    if truncated {
+        human.push_str(&format!(
+            "\nNote: Directory lock check stopped after inspecting {} files (limit reached).",
+            MAX_DIR_LOCK_FILES
+        ));
+    }
     CliOutcome::ok(
         json!({
             "path": target.to_string_lossy(),
             "locked_count": items.len(),
+            "inspected_files": checked,
+            "truncated": truncated,
+            "max_files": MAX_DIR_LOCK_FILES,
             "locks": items,
         }),
         human,
@@ -662,9 +676,17 @@ fn cmd_plan(
         let actionable_paths: Vec<String> = stored
             .items
             .iter()
-            .filter(|i| i.kind != "info" && i.blocked_reason.is_none())
+            .filter(|i| crate::action::is_cleaner_plan_item_actionable(i))
             .map(|i| i.target.clone())
             .collect();
+        if actionable_paths.is_empty() {
+            return CliOutcome::err(
+                EXIT_ERROR,
+                "PS1_EXPORT_EMPTY",
+                "Plan contains no exportable recycle targets for PowerShell script generation.",
+                json_mode,
+            );
+        }
         let script = render_plan_powershell(&actionable_paths);
         if let Err(e) = super::audit_digest::atomic_write_text(ps1_path, &script) {
             return CliOutcome::err(EXIT_ERROR, "PS1_EXPORT_FAILED", e, json_mode);

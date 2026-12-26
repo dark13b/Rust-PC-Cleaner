@@ -176,6 +176,20 @@ struct VerifiedSurvivor {
     identity: FileIdentity,
     size: u64,
     digest: String,
+    /// Held open with `FILE_SHARE_READ` for the duration of the dedup batch so no writer
+    /// can mutate or replace the survivor between verification and hardlink creation.
+    _guard_handle: File,
+}
+
+fn verify_audit_writable(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Audit data directory unavailable (fail-closed): {e}"))?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("journal.jsonl"))
+        .map_err(|e| format!("Audit journal is not writable (fail-closed): {e}"))?;
+    Ok(())
 }
 
 fn verify_survivor(survivor: &Path) -> Result<VerifiedSurvivor, String> {
@@ -204,13 +218,15 @@ fn verify_survivor(survivor: &Path) -> Result<VerifiedSurvivor, String> {
         .open(&canon)
         .map_err(|e| format!("Cannot open survivor '{}': {}", canon.display(), e))?;
     let id = query_identity_handle(&f).map_err(|e| e.to_string())?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
     let digest = hash_file_blake3(&mut f).map_err(|e| e.to_string())?;
     Ok(VerifiedSurvivor {
         canon,
         vol_root,
         identity: id,
-        size: meta.len(),
+        size,
         digest,
+        _guard_handle: f,
     })
 }
 
@@ -431,39 +447,103 @@ fn link_one_duplicate(
         };
     }
 
-    if let Err(e) = create_hardlink_win32(&dup_canon, &survivor.canon) {
-        let _ = fs::rename(&backup_path, &dup_canon);
+    // Verify staged backup still has the exact verified duplicate file identity before mutating.
+    let staged_matches = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&backup_path)
+        .ok()
+        .and_then(|bf| query_identity_handle(&bf).ok())
+        .is_some_and(|bi| bi.volume == d_id.volume && bi.index == d_id.index);
+    if !staged_matches {
+        let rb = fs::rename(&backup_path, &dup_canon);
+        let msg = match rb {
+            Ok(()) => "Duplicate identity changed during staging; original restored".to_string(),
+            Err(rb_err) => format!(
+                "Duplicate identity changed during staging; rollback FAILED ({rb_err}) — staged file preserved at '{}'",
+                backup_path.display()
+            ),
+        };
         return HardlinkDedupItem {
             path: dup_canon.to_string_lossy().to_string(),
             status: "error".to_string(),
             bytes: 0,
-            reason: Some(format!("CreateHardLinkW failed (original restored): {e}")),
+            reason: Some(msg),
+        };
+    }
+
+    if let Err(e) = create_hardlink_win32(&dup_canon, &survivor.canon) {
+        let msg = match fs::rename(&backup_path, &dup_canon) {
+            Ok(()) => format!("CreateHardLinkW failed (original restored): {e}"),
+            Err(rb_err) => format!(
+                "CreateHardLinkW failed ({e}); rollback FAILED ({rb_err}) — original preserved at '{}'",
+                backup_path.display()
+            ),
+        };
+        return HardlinkDedupItem {
+            path: dup_canon.to_string_lossy().to_string(),
+            status: "error".to_string(),
+            bytes: 0,
+            reason: Some(msg),
         };
     }
 
     let link_verified = (|| {
-        let kf = File::open(&survivor.canon).ok()?;
-        let df2 = File::open(&dup_canon).ok()?;
+        let kf = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&survivor.canon)
+            .ok()?;
+        let df2 = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&dup_canon)
+            .ok()?;
         let ki = query_identity_handle(&kf).ok()?;
         let di = query_identity_handle(&df2).ok()?;
-        Some(ki.volume == di.volume && ki.index == di.index && di.link_count >= 2)
+        Some(
+            ki.volume == survivor.identity.volume
+                && ki.index == survivor.identity.index
+                && di.volume == survivor.identity.volume
+                && di.index == survivor.identity.index
+                && di.link_count >= 2,
+        )
     })()
     .unwrap_or(false);
 
     if !link_verified {
-        let _ = move_replace_win32(&backup_path, &dup_canon);
+        let msg = match move_replace_win32(&backup_path, &dup_canon) {
+            Ok(()) => "Hardlink verification failed; original restored".to_string(),
+            Err(rb_err) => format!(
+                "Hardlink verification failed; rollback FAILED ({rb_err}) — original preserved at '{}'",
+                backup_path.display()
+            ),
+        };
         return HardlinkDedupItem {
             path: dup_canon.to_string_lossy().to_string(),
             status: "error".to_string(),
             bytes: 0,
-            reason: Some("Hardlink verification failed; original restored".to_string()),
+            reason: Some(msg),
         };
     }
 
-    let _ = fs::remove_file(&backup_path);
+    if let Err(e) = fs::remove_file(&backup_path) {
+        return HardlinkDedupItem {
+            path: dup_canon.to_string_lossy().to_string(),
+            status: "error".to_string(),
+            bytes: 0,
+            reason: Some(format!(
+                "Hardlink created, but failed to remove staged backup '{}': {e}",
+                backup_path.display()
+            )),
+        };
+    }
 
     if let Some(dd) = data_dir {
-        let _ = journal::append_record(
+        if let Err(e) = journal::append_record(
             dd,
             &JournalRecord {
                 item_id: journal::new_item_id(),
@@ -479,7 +559,16 @@ fn link_one_duplicate(
                 restored_path: Some(survivor.canon.to_string_lossy().to_string()),
                 restored_item_id: None,
             },
-        );
+        ) {
+            return HardlinkDedupItem {
+                path: dup_canon.to_string_lossy().to_string(),
+                status: "error".to_string(),
+                bytes: survivor.size,
+                reason: Some(format!(
+                    "Hardlink created, but audit journal append failed: {e}"
+                )),
+            };
+        }
     }
 
     HardlinkDedupItem {
@@ -499,6 +588,11 @@ pub fn execute_hardlink_dedup(
     dry_run: bool,
     data_dir: Option<&Path>,
 ) -> Result<HardlinkDedupReport, String> {
+    if !dry_run {
+        if let Some(dd) = data_dir {
+            verify_audit_writable(dd)?;
+        }
+    }
     let verified_survivor = verify_survivor(survivor)?;
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
     let session_id = journal::new_session_id();
@@ -523,8 +617,12 @@ pub fn execute_hardlink_dedup(
         items.push(item);
     }
 
+    let ok = items
+        .iter()
+        .all(|i| i.status == "linked" || i.status == "would_link");
+
     Ok(HardlinkDedupReport {
-        ok: true,
+        ok,
         dry_run,
         session_id,
         linked_count,
@@ -563,6 +661,10 @@ pub fn undo_hardlink_dedup(
         .map_err(|r| format!("Blocked by safety gate: {}", r.message))?;
     let _vol = require_ntfs_fixed_volume(&canonical)?;
 
+    if let Some(dd) = data_dir {
+        verify_audit_writable(dd)?;
+    }
+
     let mut src = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -582,7 +684,6 @@ pub fn undo_hardlink_dedup(
         });
     }
     let src_hash = hash_file_blake3(&mut src).map_err(|e| e.to_string())?;
-    drop(src);
 
     let parent = canonical
         .parent()
@@ -593,24 +694,34 @@ pub fn undo_hardlink_dedup(
         journal::new_item_id()
     ));
 
+    // Stream directly from the already-opened `src` handle (held with FILE_SHARE_READ)
+    // so the file cannot be mutated between verification and materialization.
     let copy_res = (|| -> Result<(), String> {
-        fs::copy(&canonical, &tmp_path).map_err(|e| format!("Copy failed: {e}"))?;
+        use std::io::{Seek, SeekFrom};
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Seek failed: {e}"))?;
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Create temp copy failed: {e}"))?;
+        io::copy(&mut src, &mut out_file).map_err(|e| format!("Copy failed: {e}"))?;
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Sync temp copy failed: {e}"))?;
+        if let Ok(mtime) = meta.modified() {
+            let _ = out_file.set_times(fs::FileTimes::new().set_modified(mtime));
+        }
+        drop(out_file);
         let mut tf = File::open(&tmp_path).map_err(|e| e.to_string())?;
         let tmp_hash = hash_file_blake3(&mut tf).map_err(|e| e.to_string())?;
         if tmp_hash != src_hash {
             return Err("BLAKE3 mismatch while materializing independent copy".to_string());
         }
-        drop(tf);
-        let tf_sync = OpenOptions::new()
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|e| e.to_string())?;
-        let _ = tf_sync.sync_all();
-        if let Ok(mtime) = meta.modified() {
-            let _ = tf_sync.set_times(fs::FileTimes::new().set_modified(mtime));
-        }
         Ok(())
     })();
+
+    drop(src);
 
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&tmp_path);
@@ -626,7 +737,7 @@ pub fn undo_hardlink_dedup(
         .map_err(|e| e.to_string())?;
 
     if let Some(dd) = data_dir {
-        let _ = journal::append_record(
+        journal::append_record(
             dd,
             &JournalRecord {
                 item_id: journal::new_item_id(),
@@ -642,7 +753,8 @@ pub fn undo_hardlink_dedup(
                 restored_path: Some(canonical.to_string_lossy().to_string()),
                 restored_item_id: None,
             },
-        );
+        )
+        .map_err(|e| format!("Hardlink broken into independent copy, but journal append failed: {e}"))?;
     }
 
     Ok(HardlinkUndoResult {
@@ -752,6 +864,7 @@ mod tests {
         fs::write(&b, b"BBBB1111").unwrap();
 
         let rep = execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, None).unwrap();
+        assert!(!rep.ok, "report.ok must be false when all items are blocked");
         assert_eq!(rep.linked_count, 0);
         assert_eq!(rep.items[0].status, "blocked");
         assert_eq!(fs::read(&b).unwrap(), b"BBBB1111");
