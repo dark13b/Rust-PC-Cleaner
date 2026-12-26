@@ -188,16 +188,28 @@ fn compare_keeper_preference(
     normalize_path_lower(&a.path).cmp(&normalize_path_lower(&b.path))
 }
 
-const MAX_DUPLICATE_GROUPS_RENDERED: usize = 50;
-
 #[derive(Default)]
 struct DupSortCache {
     generation: u64,
     sort_by: String,
     sort_asc: bool,
-    ignored_len: usize,
-    ignored_first: Option<String>,
+    ignored_fingerprint: u64,
     indices: Vec<usize>,
+}
+
+fn fingerprint_ignored_groups(ignored: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= ignored.len() as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for item in ignored {
+        for b in item.as_bytes() {
+            h ^= b.to_ascii_lowercase() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 thread_local! {
@@ -205,31 +217,32 @@ thread_local! {
         std::cell::RefCell::new(DupSortCache::default());
 }
 
-fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
-    let ignored_list = &app.snapshot.settings.ignored_duplicate_groups;
-    let ignored_len = ignored_list.len();
-    let ignored_first = ignored_list.first().cloned();
+fn sorted_visible_indices_cached(
+    generation: u64,
+    groups: &[DuplicateGroupItem],
+    ignored_list: &[String],
+    sort_by: &str,
+    sort_asc: bool,
+) -> Vec<usize> {
+    let ignored_fp = fingerprint_ignored_groups(ignored_list);
 
-    let indices = DUP_SORT_CACHE.with(|cell| {
+    DUP_SORT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let hit = cache.generation == app.snapshot_generation
-            && cache.sort_by == app.dup_sort_by
-            && cache.sort_asc == app.dup_sort_asc
-            && cache.ignored_len == ignored_len
-            && cache.ignored_first == ignored_first;
+        let hit = cache.generation == generation
+            && cache.sort_by == sort_by
+            && cache.sort_asc == sort_asc
+            && cache.ignored_fingerprint == ignored_fp;
         if !hit {
             let ignored: HashSet<String> = ignored_list
                 .iter()
                 .map(|h| h.to_ascii_lowercase())
                 .collect();
-            let mut idx_keys: Vec<(usize, String)> = app
-                .snapshot
-                .duplicate_groups
+            let mut idx_keys: Vec<(usize, String)> = groups
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| !ignored.contains(&g.hash.to_ascii_lowercase()))
                 .map(|(idx, g)| {
-                    let key = if app.dup_sort_by == "path" {
+                    let key = if sort_by == "path" {
                         g.files
                             .first()
                             .map(|f| f.path.to_ascii_lowercase())
@@ -242,30 +255,38 @@ fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
                 .collect();
 
             idx_keys.sort_by(|(ia, ka), (ib, kb)| {
-                let a = &app.snapshot.duplicate_groups[*ia];
-                let b = &app.snapshot.duplicate_groups[*ib];
-                let ord = match app.dup_sort_by.as_str() {
+                let a = &groups[*ia];
+                let b = &groups[*ib];
+                let ord = match sort_by {
                     "count" => a.copies.cmp(&b.copies),
                     "path" => ka.cmp(kb),
                     _ => a.recoverable_bytes.cmp(&b.recoverable_bytes),
                 };
-                if app.dup_sort_asc {
+                if sort_asc {
                     ord
                 } else {
                     ord.reverse()
                 }
             });
 
-            cache.generation = app.snapshot_generation;
-            cache.sort_by = app.dup_sort_by.clone();
-            cache.sort_asc = app.dup_sort_asc;
-            cache.ignored_len = ignored_len;
-            cache.ignored_first = ignored_first;
+            cache.generation = generation;
+            cache.sort_by = sort_by.to_string();
+            cache.sort_asc = sort_asc;
+            cache.ignored_fingerprint = ignored_fp;
             cache.indices = idx_keys.into_iter().map(|(i, _)| i).collect();
         }
         cache.indices.clone()
-    });
+    })
+}
 
+fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
+    let indices = sorted_visible_indices_cached(
+        app.snapshot_generation,
+        &app.snapshot.duplicate_groups,
+        &app.snapshot.settings.ignored_duplicate_groups,
+        &app.dup_sort_by,
+        app.dup_sort_asc,
+    );
     indices
         .into_iter()
         .filter_map(|idx| app.snapshot.duplicate_groups.get(idx))
@@ -1606,12 +1627,8 @@ fn render_perceptual_tab(
             ),
         );
     } else {
-        for (g_idx, grp) in app
-            .perceptual_groups
-            .iter()
-            .take(MAX_DUPLICATE_GROUPS_RENDERED)
-            .enumerate()
-        {
+        let perc_limit = app.perceptual_visible_limit.max(50);
+        for (g_idx, grp) in app.perceptual_groups.iter().take(perc_limit).enumerate() {
             let sel_set = app.selected_perceptual_paths.get(&grp.group_id);
             let total_items = grp.items.len();
             let algo_label = match grp.algorithm {
@@ -1791,6 +1808,20 @@ fn render_perceptual_tab(
                         p,
                     ))
                     .child(rows),
+            );
+        }
+        if app.perceptual_groups.len() > perc_limit {
+            let remaining = app.perceptual_groups.len().saturating_sub(perc_limit);
+            groups_col = groups_col.child(
+                secondary_button(
+                    "perc-show-more",
+                    format!("Show more groups (+50, {remaining} remaining)"),
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.perceptual_visible_limit = this.perceptual_visible_limit.saturating_add(50);
+                    cx.notify();
+                })),
             );
         }
     }
@@ -2309,7 +2340,8 @@ fn render_similar_audio_tab(
                     )),
             );
 
-            for (g_idx, grp) in rep.groups.iter().take(MAX_DUPLICATE_GROUPS_RENDERED).enumerate() {
+            let audio_limit = app.audio_visible_limit.max(50);
+            for (g_idx, grp) in rep.groups.iter().take(audio_limit).enumerate() {
                 let total_items = grp.items.len();
                 let mut rows = div().flex().flex_col().gap(px(8.0));
                 for (i_idx, it) in grp.items.iter().enumerate() {
@@ -2465,6 +2497,20 @@ fn render_similar_audio_tab(
                             p,
                         ))
                         .child(rows),
+                );
+            }
+            if rep.groups.len() > audio_limit {
+                let remaining = rep.groups.len().saturating_sub(audio_limit);
+                body = body.child(
+                    secondary_button(
+                        "aud-show-more",
+                        format!("Show more audio groups (+50, {remaining} remaining)"),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.audio_visible_limit = this.audio_visible_limit.saturating_add(50);
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -2727,6 +2773,25 @@ mod tests {
             choose_keeper_index(&refs, SmartDupPreset::PreferFolder, r"C:\Keep"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn dup_sort_cache_invalidates_when_ignored_set_changes_same_len_and_first() {
+        let mk = |h: &str, bytes: u64| DuplicateGroupItem {
+            hash: h.to_string(),
+            copies: 2,
+            file_size_bytes: bytes,
+            recoverable_bytes: bytes,
+            category: "Other".to_string(),
+            files: vec![],
+        };
+        let groups = vec![mk("A", 300), mk("B", 200), mk("C", 100)];
+        let ig1 = vec!["A".to_string(), "B".to_string()];
+        let ig2 = vec!["A".to_string(), "C".to_string()];
+        let r1 = sorted_visible_indices_cached(99, &groups, &ig1, "size", false);
+        assert_eq!(r1, vec![2]); // only C visible
+        let r2 = sorted_visible_indices_cached(99, &groups, &ig2, "size", false);
+        assert_eq!(r2, vec![1]); // only B visible
     }
 
     #[test]

@@ -23,8 +23,8 @@ use crate::backend::{
     toggle_ai_advisor, toggle_startup_item, undo_session, undo_single_item, undo_startup_item,
     unignore_dup_group, AtlasSnapshot, CorpseReport, InstalledAppItem, LaunchConfig,
     LivePathInspection, PackageAuditReport, PrivacyBlueprintView, QuarantineListing,
-    RecycleExecutionOutcome, RecyclePreview, ScheduledRebootDeletion, SearchIndexFallbackInputs,
-    SpaceStory, UiPrefs, UninstallSentinelStatus,
+    RecycleExecutionOutcome, RecyclePreview, ScheduledRebootDeletion, SpaceStory, UiPrefs,
+    UninstallSentinelStatus,
 };
 use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::{
@@ -421,7 +421,15 @@ pub struct AtlasDesktopApp {
     pub snapshot: AtlasSnapshot,
     pub snapshot_generation: u64,
     pub search_index_generation: u64,
+    pub settings_persist_rev: u64,
+    pub ui_prefs_persist_rev: u64,
+    pub persist_io_lock: Arc<Mutex<()>>,
     pub quarantine_busy: bool,
+    pub modal_preview_limit: usize,
+    pub modal_logs_limit: usize,
+    pub cleaner_expanded_limit: usize,
+    pub perceptual_visible_limit: usize,
+    pub audio_visible_limit: usize,
     pub cleaners_report: Option<AllCleanersReport>,
     pub busy_label: Option<SharedString>,
     pub active_scan_cancellable: bool,
@@ -627,6 +635,7 @@ impl AtlasDesktopApp {
                     }))
                 })
                 .await;
+            let mut expected_gen: Option<u64> = None;
             let _ = this.update(cx, |app, cx| {
                 app.initial_loading = false;
                 app.busy_label = None;
@@ -635,6 +644,7 @@ impl AtlasDesktopApp {
                         app.os_high_contrast = os_hc;
                         app.has_explicit_hc_pref = explicit_hc;
                         app.apply_loaded_snapshot(fresh, focus_path_boot.as_deref());
+                        expected_gen = Some(app.snapshot_generation);
                         if let Some(lock_path) = check_locks_boot.clone() {
                             app.open_inspector(lock_path, cx);
                         }
@@ -647,7 +657,8 @@ impl AtlasDesktopApp {
                 cx.notify();
             });
 
-            // Phase 2 startup (B24): lazily load optional & advanced panels without blocking startup.
+            // Phase 2 startup (B24, A19): lazily load optional & advanced panels without blocking
+            // startup, and drop stale completions if a newer scan/reload advanced `snapshot_generation`.
             let opt_outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -663,6 +674,11 @@ impl AtlasDesktopApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if let Some(gen) = expected_gen {
+                    if app.snapshot_generation != gen {
+                        return;
+                    }
+                }
                 if let Ok((diff, ctx_menu, locks_menu, adv, bps, story)) = opt_outcome {
                     app.what_grew_diff = Some(diff);
                     app.context_menu_status = ctx_menu;
@@ -699,7 +715,15 @@ impl AtlasDesktopApp {
             snapshot: AtlasSnapshot::empty(),
             snapshot_generation: 0,
             search_index_generation: 0,
+            settings_persist_rev: 0,
+            ui_prefs_persist_rev: 0,
+            persist_io_lock: Arc::new(Mutex::new(())),
             quarantine_busy: false,
+            modal_preview_limit: 60,
+            modal_logs_limit: 80,
+            cleaner_expanded_limit: 200,
+            perceptual_visible_limit: 50,
+            audio_visible_limit: 50,
             cleaners_report: None,
             busy_label: Some("Loading ATLAS datasets...".into()),
             active_scan_cancellable: false,
@@ -884,33 +908,67 @@ impl AtlasDesktopApp {
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
     }
 
-    /// Handles a forwarded Explorer activation path from a secondary instance (A28).
-    pub fn open_focus_path(&mut self, path: String, cx: &mut Context<Self>) {
-        let clean = path.trim().trim_end_matches("\\.").to_string();
-        if clean.is_empty() {
-            return;
+    /// Handles a structured Explorer activation request forwarded from a secondary instance (A28).
+    pub fn handle_activation_request(
+        &mut self,
+        req: crate::single_instance::ActivationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        match req {
+            crate::single_instance::ActivationRequest::FocusOnly => {}
+            crate::single_instance::ActivationRequest::FocusPath(path) => {
+                let clean = path.trim().trim_end_matches("\\.").to_string();
+                if !clean.is_empty() {
+                    self.active_tab = NavTab::Storage;
+                    self.storage_drill_path = Some(clean.clone());
+                    self.focused_drive = extract_windows_drive_root(&clean);
+                    cx.notify();
+                }
+            }
+            crate::single_instance::ActivationRequest::CheckLocks(path) => {
+                let clean = path.trim().trim_end_matches("\\.").to_string();
+                if !clean.is_empty() {
+                    self.open_inspector(clean, cx);
+                    cx.notify();
+                }
+            }
         }
-        self.active_tab = NavTab::Storage;
-        self.storage_drill_path = Some(clean.clone());
-        self.focused_drive = extract_windows_drive_root(&clean);
-        self.open_inspector(clean, cx);
-        cx.notify();
     }
 
-    fn persist_settings_async(&self, next: AtlasSettings, cx: &mut Context<Self>) {
+    fn persist_settings_async(
+        &mut self,
+        prev: AtlasSettings,
+        next: AtlasSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_persist_rev = self.settings_persist_rev.wrapping_add(1);
+        let rev = self.settings_persist_rev;
         let data_dir = self.config.data_dir.clone();
+        let io_lock = self.persist_io_lock.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| persist_settings(&data_dir, next)))
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        persist_settings(&data_dir, next)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.settings_persist_rev != rev {
+                    return;
+                }
                 match res {
                     Ok(Ok(saved)) => app.snapshot.settings = saved,
-                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Ok(Err(e)) => {
+                        app.snapshot.settings = prev;
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        app.snapshot.settings = prev;
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -918,20 +976,97 @@ impl AtlasDesktopApp {
         .detach();
     }
 
-    fn save_ui_prefs_async(&self, next: UiPrefs, cx: &mut Context<Self>) {
+    fn save_ui_prefs_async(&mut self, prev: UiPrefs, next: UiPrefs, cx: &mut Context<Self>) {
+        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
+        let rev = self.ui_prefs_persist_rev;
         let data_dir = self.config.data_dir.clone();
+        let io_lock = self.persist_io_lock.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| save_ui_prefs(&data_dir, &next)))
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        save_ui_prefs(&data_dir, &next)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.ui_prefs_persist_rev != rev {
+                    return;
+                }
                 match res {
                     Ok(Ok(saved)) => app.snapshot.ui_prefs = saved,
-                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Ok(Err(e)) => {
+                        app.snapshot.ui_prefs = prev;
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        app.snapshot.ui_prefs = prev;
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Serialized paired persistence for `settings.json` + `ui_prefs.json` with disk & in-memory
+    /// rollback on failure so mode changes never diverge across files or finish out of order (B08).
+    fn persist_settings_and_prefs_async(
+        &mut self,
+        prev_settings: AtlasSettings,
+        next_settings: AtlasSettings,
+        prev_prefs: UiPrefs,
+        next_prefs: UiPrefs,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_persist_rev = self.settings_persist_rev.wrapping_add(1);
+        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
+        let s_rev = self.settings_persist_rev;
+        let p_rev = self.ui_prefs_persist_rev;
+        let data_dir = self.config.data_dir.clone();
+        let io_lock = self.persist_io_lock.clone();
+        let prev_s_bg = prev_settings.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let saved_settings = persist_settings(&data_dir, next_settings)?;
+                        match save_ui_prefs(&data_dir, &next_prefs) {
+                            Ok(saved_prefs) => Ok((saved_settings, saved_prefs)),
+                            Err(e) => {
+                                let _ = persist_settings(&data_dir, prev_s_bg);
+                                Err(e)
+                            }
+                        }
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.settings_persist_rev != s_rev || app.ui_prefs_persist_rev != p_rev {
+                    return;
+                }
+                match res {
+                    Ok(Ok((saved_s, saved_p))) => {
+                        app.snapshot.settings = saved_s;
+                        app.snapshot.ui_prefs = saved_p;
+                    }
+                    Ok(Err(e)) => {
+                        app.advanced_mode = prev_settings.advanced_mode;
+                        app.snapshot.settings = prev_settings;
+                        app.snapshot.ui_prefs = prev_prefs;
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        app.advanced_mode = prev_settings.advanced_mode;
+                        app.snapshot.settings = prev_settings;
+                        app.snapshot.ui_prefs = prev_prefs;
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1571,14 +1706,21 @@ impl AtlasDesktopApp {
                 if self.history_sub_tab == 2 {
                     self.history_sub_tab = 0;
                 }
-                let mut next_settings = self.snapshot.settings.clone();
+                let prev_settings = self.snapshot.settings.clone();
+                let mut next_settings = prev_settings.clone();
                 next_settings.advanced_mode = true;
-                self.snapshot.settings = next_settings.clone();
-                let mut prefs = self.snapshot.ui_prefs.clone();
+                let prev_prefs = self.snapshot.ui_prefs.clone();
+                let mut prefs = prev_prefs.clone();
                 prefs.advanced_mode = true;
+                self.snapshot.settings = next_settings.clone();
                 self.snapshot.ui_prefs = prefs.clone();
-                self.persist_settings_async(next_settings, cx);
-                self.save_ui_prefs_async(prefs, cx);
+                self.persist_settings_and_prefs_async(
+                    prev_settings,
+                    next_settings,
+                    prev_prefs,
+                    prefs,
+                    cx,
+                );
                 let tab_name = target.label_for(self.lang, true).to_string();
                 let msg = t_fmt(
                     self.lang,
@@ -1628,9 +1770,11 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_advanced_mode(&mut self, advanced: bool, cx: &mut Context<Self>) {
-        let mut next_settings = self.snapshot.settings.clone();
+        let prev_settings = self.snapshot.settings.clone();
+        let mut next_settings = prev_settings.clone();
         next_settings.advanced_mode = advanced;
-        let mut prefs = self.snapshot.ui_prefs.clone();
+        let prev_prefs = self.snapshot.ui_prefs.clone();
+        let mut prefs = prev_prefs.clone();
         prefs.advanced_mode = advanced;
         self.snapshot.settings = next_settings.clone();
         self.snapshot.ui_prefs = prefs.clone();
@@ -1645,8 +1789,13 @@ impl AtlasDesktopApp {
         } else if advanced && self.history_sub_tab == 2 {
             self.history_sub_tab = 0;
         }
-        self.persist_settings_async(next_settings, cx);
-        self.save_ui_prefs_async(prefs, cx);
+        self.persist_settings_and_prefs_async(
+            prev_settings,
+            next_settings,
+            prev_prefs,
+            prefs,
+            cx,
+        );
         let msg = if advanced {
             t(self.lang, "toast.modeAdvanced")
         } else {
@@ -1658,28 +1807,49 @@ impl AtlasDesktopApp {
 
     pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
         self.lang_menu_open = false;
-        let mut prefs = self.snapshot.ui_prefs.clone();
+        let prev_lang = self.lang;
+        let prev_prefs = self.snapshot.ui_prefs.clone();
+        let mut prefs = prev_prefs.clone();
         prefs.lang = lang.code().to_string();
         self.lang = lang;
         self.snapshot.ui_prefs = prefs.clone();
+        self.ui_prefs_persist_rev = self.ui_prefs_persist_rev.wrapping_add(1);
+        let rev = self.ui_prefs_persist_rev;
         let data_dir = self.config.data_dir.clone();
+        let io_lock = self.persist_io_lock.clone();
         let code = lang.code().to_string();
+        let prev_p_bg = prev_prefs.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let saved = save_ui_prefs(&data_dir, &prefs)?;
-                        save_persisted_lang_code(&data_dir, &code)?;
+                        if let Err(e) = save_persisted_lang_code(&data_dir, &code) {
+                            let _ = save_ui_prefs(&data_dir, &prev_p_bg);
+                            return Err(e);
+                        }
                         Ok::<UiPrefs, String>(saved)
                     }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.ui_prefs_persist_rev != rev {
+                    return;
+                }
                 match res {
                     Ok(Ok(saved)) => app.snapshot.ui_prefs = saved,
-                    Ok(Err(e)) => app.push_toast(ToastVariant::Error, e, cx),
-                    Err(p) => app.push_toast(ToastVariant::Error, format_panic_payload(p), cx),
+                    Ok(Err(e)) => {
+                        app.lang = prev_lang;
+                        app.snapshot.ui_prefs = prev_prefs;
+                        app.push_toast(ToastVariant::Error, e, cx);
+                    }
+                    Err(p) => {
+                        app.lang = prev_lang;
+                        app.snapshot.ui_prefs = prev_prefs;
+                        app.push_toast(ToastVariant::Error, format_panic_payload(p), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1695,11 +1865,12 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        let mut prefs = self.snapshot.ui_prefs.clone();
+        let prev_prefs = self.snapshot.ui_prefs.clone();
+        let mut prefs = prev_prefs.clone();
         prefs.theme_mode = mode.as_str().to_string();
         self.theme_mode = mode;
         self.snapshot.ui_prefs = prefs.clone();
-        self.save_ui_prefs_async(prefs, cx);
+        self.save_ui_prefs_async(prev_prefs, prefs, cx);
         let msg = match mode {
             ThemeMode::Dark => t(self.lang, "toast.darkEnabled").to_string(),
             ThemeMode::Light => t(self.lang, "toast.lightEnabled").to_string(),
@@ -1715,23 +1886,25 @@ impl AtlasDesktopApp {
         } else {
             ThemeMode::Dark
         };
-        let mut st = self.snapshot.settings.clone();
+        let prev_st = self.snapshot.settings.clone();
+        let mut st = prev_st.clone();
         st.high_contrast = false;
         self.high_contrast = false;
         self.has_explicit_hc_pref = true;
         self.snapshot.settings = st.clone();
-        self.persist_settings_async(st, cx);
+        self.persist_settings_async(prev_st, st, cx);
         self.set_theme_mode(next, cx);
     }
 
     pub fn toggle_high_contrast(&mut self, cx: &mut Context<Self>) {
         let next_hc = !self.high_contrast;
-        let mut st = self.snapshot.settings.clone();
+        let prev_st = self.snapshot.settings.clone();
+        let mut st = prev_st.clone();
         st.high_contrast = next_hc;
         self.high_contrast = next_hc;
         self.has_explicit_hc_pref = true;
         self.snapshot.settings = st.clone();
-        self.persist_settings_async(st, cx);
+        self.persist_settings_async(prev_st, st, cx);
         let msg = if self.high_contrast {
             t(self.lang, "toast.hcEnabled")
         } else {
@@ -1742,11 +1915,12 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_chart_palette(&mut self, palette: ChartPaletteId, cx: &mut Context<Self>) {
-        let mut st = self.snapshot.settings.clone();
+        let prev_st = self.snapshot.settings.clone();
+        let mut st = prev_st.clone();
         st.chart_palette = Some(palette.as_str().to_string());
         self.chart_palette = palette;
         self.snapshot.settings = st.clone();
-        self.persist_settings_async(st, cx);
+        self.persist_settings_async(prev_st, st, cx);
         self.push_toast(
             ToastVariant::Success,
             format!("Chart palette: {}", palette.label()),
@@ -1756,11 +1930,12 @@ impl AtlasDesktopApp {
     }
 
     pub fn set_font_scale(&mut self, scale: u16, cx: &mut Context<Self>) {
-        let mut next = self.snapshot.settings.clone();
+        let prev_st = self.snapshot.settings.clone();
+        let mut next = prev_st.clone();
         let clamped = scale.clamp(90, 150);
         next.font_scale = clamped;
         self.snapshot.settings = next.clone();
-        self.persist_settings_async(next, cx);
+        self.persist_settings_async(prev_st, next, cx);
         self.push_toast(
             ToastVariant::Success,
             format!("Font scale saved ({clamped}%)."),
@@ -1804,13 +1979,14 @@ impl AtlasDesktopApp {
         self.search_index_generation = self.search_index_generation.wrapping_add(1);
         let gen = self.search_index_generation;
         let data_dir = self.config.data_dir.clone();
-        let inputs = SearchIndexFallbackInputs::from_snapshot(&self.snapshot);
+        // B11: O(1) Arc clone of fallback inputs precomputed on the background snapshot loader thread.
+        let inputs = Arc::clone(&self.snapshot.search_fallback_inputs);
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        Arc::new(build_local_search_index_from_inputs(&data_dir, inputs))
+                        Arc::new(build_local_search_index_from_inputs(&data_dir, &inputs))
                     }))
                 })
                 .await;
@@ -2027,7 +2203,8 @@ impl AtlasDesktopApp {
     }
 
     pub fn toggle_favorite(&mut self, path: String, cx: &mut Context<Self>) {
-        let mut prefs = self.snapshot.ui_prefs.clone();
+        let prev_prefs = self.snapshot.ui_prefs.clone();
+        let mut prefs = prev_prefs.clone();
         if let Some(pos) = prefs
             .favorites
             .iter()
@@ -2038,7 +2215,7 @@ impl AtlasDesktopApp {
             prefs.favorites.push(path);
         }
         self.snapshot.ui_prefs = prefs.clone();
-        self.save_ui_prefs_async(prefs, cx);
+        self.save_ui_prefs_async(prev_prefs, prefs, cx);
         cx.notify();
     }
 
@@ -2493,7 +2670,14 @@ impl AtlasDesktopApp {
                             app.rebuild_search_index_async(cx);
                         }
                         match res {
-                            Ok(msg) => app.push_toast(ToastVariant::Success, msg, cx),
+                            Ok(outcome) => {
+                                let variant = if outcome.warnings.is_empty() {
+                                    ToastVariant::Success
+                                } else {
+                                    ToastVariant::Warning
+                                };
+                                app.push_toast(variant, outcome.message, cx);
+                            }
                             Err(err) => app.push_toast(ToastVariant::Warning, err, cx),
                         }
                     }

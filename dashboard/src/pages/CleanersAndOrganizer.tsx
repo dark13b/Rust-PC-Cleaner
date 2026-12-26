@@ -1407,9 +1407,19 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
+      const serverAlgoRaw = data?.algorithm ?? data?.preview?.algorithm;
+      const serverAlgo = typeof serverAlgoRaw === 'string' && serverAlgoRaw.trim()
+        ? serverAlgoRaw.trim().toUpperCase()
+        : null;
+      if (!serverAlgo) {
+        throw new Error('Server preview did not return a bound compression algorithm. Please update the backend or retry.');
+      }
+      if (serverAlgo !== algo) {
+        throw new Error(`Compression preview returned algorithm ${serverAlgo}, which does not match requested ${algo}.`);
+      }
       setPreviewData({
         ...data,
-        algorithm: (data?.algorithm || data?.preview?.algorithm || algo) as 'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX',
+        algorithm: serverAlgo as 'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX',
       });
       const inlineEnt = data?.entropy ?? data?.preview;
       if (inlineEnt && typeof inlineEnt.entropy_bits_per_byte === 'number') {
@@ -1430,9 +1440,13 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
 
   const runExecute = async () => {
     if (!previewData || busy || execResult) return;
+    if (!previewData.algorithm || previewData.algorithm !== algo) {
+      setError('Selected compression algorithm changed since preview. Please re-run preview first.');
+      return;
+    }
     setExecuting(true);
     setError(null);
-    const previewAlgo = previewData.algorithm || algo;
+    const previewAlgo = previewData.algorithm;
     try {
       const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',

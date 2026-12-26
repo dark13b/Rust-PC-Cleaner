@@ -1012,6 +1012,36 @@ mod tests {
     }
 
     #[test]
+    fn planned_item_actionable_rejects_info_and_accepts_recycle_kinds() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas_gpui_actionable_test_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let data_dir = base.join("data");
+        let work_dir = base.join("work");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&work_dir);
+        let file = work_dir.join("sample.tmp");
+        let _ = std::fs::write(&file, b"demo");
+        let (mut plan, _) = build_recycle_plan_for_paths_with_data_dir(
+            &[file.to_string_lossy().to_string()],
+            Some(&data_dir),
+        );
+        let item = plan.items.first_mut().expect("planned item");
+        assert!(is_planned_item_actionable(item));
+        item.kind = "info".to_string();
+        assert!(!is_planned_item_actionable(item));
+        for kind in ["recycle_file", "recycle_dir", "recycle_duplicate"] {
+            item.kind = kind.to_string();
+            assert!(is_planned_item_actionable(item), "expected {kind} actionable");
+        }
+        item.blocked_reason = Some("protected".to_string());
+        assert!(!is_planned_item_actionable(item));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn sanitize_csv_formula_guards_dde_prefixes() {
         assert_eq!(
             sanitize_csv_formula("=CMD|'/C calc'!A0"),

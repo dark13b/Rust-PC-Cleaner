@@ -279,13 +279,13 @@ export function DuplicatesPage({
   const runHardlinkDedup = async () => {
     if (selectedList.length === 0 || hardlinkBusy) return;
     setHardlinkBusy(true);
+    let linkedTotal = 0;
+    let failedTotal = 0;
+    let savedTotal = 0;
+    let firstFailureReason: string | null = null;
+    const linkedPaths: string[] = [];
+    const selSet = new Set(selectedList);
     try {
-      let linkedTotal = 0;
-      let failedTotal = 0;
-      let savedTotal = 0;
-      let firstFailureReason: string | null = null;
-      const linkedPaths: string[] = [];
-      const selSet = new Set(selectedList);
       for (const group of displayedGroups) {
         const live = (group.files || []).filter((f: DuplicateFileEntry) => f.path && liveExists[f.path] !== false);
         const dupPaths = live.filter((f: DuplicateFileEntry) => selSet.has(f.path)).map((f: DuplicateFileEntry) => f.path);
@@ -331,17 +331,6 @@ export function DuplicatesPage({
         }
         failedTotal += groupFailed;
       }
-      if (linkedPaths.length > 0) {
-        setLastHardlinked(linkedPaths);
-        const linkedSet = new Set(linkedPaths);
-        setSelectedCopies((prev) => {
-          const next: Record<string, boolean> = {};
-          for (const [k, v] of Object.entries(prev)) {
-            if (v && !linkedSet.has(k)) next[k] = true;
-          }
-          return next;
-        });
-      }
       if (linkedTotal === 0 && failedTotal > 0) {
         const msg = firstFailureReason
           ? `Hardlink deduplication failed (${failedTotal} failed): ${firstFailureReason}`
@@ -365,8 +354,24 @@ export function DuplicatesPage({
         );
       }
     } catch (e: any) {
-      onToast?.(formatActionableError(e, t('p5.unavailable'), lang), 'error');
+      const errMsg = formatActionableError(e, t('p5.unavailable'), lang);
+      if (linkedTotal > 0) {
+        onToast?.(`Partially linked ${linkedTotal} file(s) before error: ${errMsg}`, 'warning');
+      } else {
+        onToast?.(errMsg, 'error');
+      }
     } finally {
+      if (linkedPaths.length > 0) {
+        const linkedSet = new Set(linkedPaths);
+        setLastHardlinked((prev) => Array.from(new Set([...prev, ...linkedPaths])));
+        setSelectedCopies((prev) => {
+          const next: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (v && !linkedSet.has(k)) next[k] = true;
+          }
+          return next;
+        });
+      }
       setHardlinkBusy(false);
     }
   };
@@ -374,10 +379,10 @@ export function DuplicatesPage({
   const runHardlinkUndo = async () => {
     if (lastHardlinked.length === 0 || hardlinkBusy) return;
     setHardlinkBusy(true);
+    let undone = 0;
+    const undoneSet = new Set<string>();
+    let firstErr: string | null = null;
     try {
-      let undone = 0;
-      const remaining: string[] = [];
-      let firstErr: string | null = null;
       for (const path of lastHardlinked) {
         const res = await apiFetch('/api/phase5/duplicates/hardlink-undo', {
           method: 'POST',
@@ -387,22 +392,30 @@ export function DuplicatesPage({
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.unlinked && json.ok !== false && !json.error) {
           undone += 1;
-        } else {
-          remaining.push(path);
-          if (!firstErr) firstErr = json.error || json.reason || json.message || `HTTP ${res.status}`;
+          undoneSet.add(path);
+        } else if (!firstErr) {
+          firstErr = json.error || json.reason || json.message || `HTTP ${res.status}`;
         }
       }
-      setLastHardlinked(remaining);
-      if (undone === 0 && remaining.length > 0) {
-        onToast?.(`Hardlink undo failed (${remaining.length} failed${firstErr ? `: ${firstErr}` : ''})`, 'error');
-      } else if (remaining.length > 0) {
-        onToast?.(`${t('p5.hardlinkUndoToast', { count: undone })} (${remaining.length} failed${firstErr ? `: ${firstErr}` : ''})`, 'warning');
+      const remainingCount = lastHardlinked.length - undoneSet.size;
+      if (undone === 0 && remainingCount > 0) {
+        onToast?.(`Hardlink undo failed (${remainingCount} failed${firstErr ? `: ${firstErr}` : ''})`, 'error');
+      } else if (remainingCount > 0) {
+        onToast?.(`${t('p5.hardlinkUndoToast', { count: undone })} (${remainingCount} failed${firstErr ? `: ${firstErr}` : ''})`, 'warning');
       } else {
         onToast?.(t('p5.hardlinkUndoToast', { count: undone }), 'success');
       }
     } catch (e: any) {
-      onToast?.(formatActionableError(e, t('p5.unavailable'), lang), 'error');
+      const errMsg = formatActionableError(e, t('p5.unavailable'), lang);
+      if (undone > 0) {
+        onToast?.(`Partially undid ${undone} hardlink(s) before error: ${errMsg}`, 'warning');
+      } else {
+        onToast?.(errMsg, 'error');
+      }
     } finally {
+      if (undoneSet.size > 0) {
+        setLastHardlinked((prev) => prev.filter((p) => !undoneSet.has(p)));
+      }
       setHardlinkBusy(false);
     }
   };

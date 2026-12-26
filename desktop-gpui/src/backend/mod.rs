@@ -29,8 +29,8 @@ pub use models::{
     DriveItem, DuplicateFileEntry, DuplicateFolderItem, DuplicateGroupItem, FolderItem,
     ForgottenFileItem, ForgottenFilesDataset, InstalledAppItem, LargeFileItem, LivePathChild,
     LivePathInspection, OverlappingSoftwareItem, RecycleExecutionOutcome, RecycleLogEntry,
-    RecyclePreview, SpecialBucketItem, StorageTreeNode, SummarySnapshot, UiPrefs,
-    UnnecessaryFilesSummary,
+    RecyclePreview, SearchIndexFallbackInputs, SpecialBucketItem, StorageTreeNode, SummarySnapshot,
+    UiPrefs, UnnecessaryFilesSummary,
 };
 #[allow(unused_imports)]
 pub use settings::{
@@ -44,6 +44,6 @@ pub use snapshot::{
     build_local_search_index, build_local_search_index_from_inputs, executable_safe_cleaners_bytes,
     is_executable_cleaner_item, is_guided_cli_cleaner_item, load_snapshot, prune_cleaners_report,
     run_category_rescan, run_cleaners_scan, run_cleaners_scan_with_age, run_full_storage_scan,
-    run_full_storage_scan_cancellable, select_visible_cleaner_paths, SearchIndexFallbackInputs,
+    run_full_storage_scan_cancellable, select_visible_cleaner_paths, CategoryScanOutcome,
     CLEANER_INITIAL_LIMIT,
 };

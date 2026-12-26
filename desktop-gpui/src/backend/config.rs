@@ -170,22 +170,57 @@ pub fn probe_loopback_health(server_url: Option<&str>) -> bool {
     is_200 && body.contains("ok")
 }
 
+static PIPE_HEALTH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn wait_named_pipe_with_timeout(pipe_path: &str, timeout_ms: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+    let wide: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and `WaitNamedPipeW` only reads it.
+    unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) != 0 }
+}
+
+#[cfg(not(windows))]
+fn wait_named_pipe_with_timeout(_pipe_path: &str, _timeout_ms: u32) -> bool {
+    true
+}
+
 /// Probes `/api/health` over a local Windows Named Pipe (`#96`, zero TCP sockets)
-/// with a hard 300ms response deadline so a stalled pipe cannot hang startup.
+/// with a bounded 300ms wait and single-flight guard so a stalled pipe cannot hang startup
+/// or leak unbounded threads (B22).
 pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
+    use std::sync::atomic::Ordering;
     let Some(raw) = ipc_pipe else {
         return false;
     };
     let Some(pipe_path) = validate_ipc_pipe_path(raw) else {
         return false;
     };
+    if !wait_named_pipe_with_timeout(&pipe_path, 300) {
+        return false;
+    }
+    if PIPE_HEALTH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("atlas-pipe-health".to_string())
         .spawn(move || {
             let ok = probe_ipc_pipe_health_blocking(&pipe_path);
+            PIPE_HEALTH_IN_FLIGHT.store(false, Ordering::Release);
             let _ = tx.send(ok);
         });
+    if spawn_res.is_err() {
+        PIPE_HEALTH_IN_FLIGHT.store(false, Ordering::Release);
+        return false;
+    }
     rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
 }
 

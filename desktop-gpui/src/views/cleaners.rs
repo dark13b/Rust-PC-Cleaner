@@ -795,9 +795,9 @@ fn render_safe_cleaners_tab(
             .map(|it| it.size_bytes)
             .sum();
         let is_expanded = app.cleaners_expanded_cats.contains(&cat.cleaner);
-        const CLEANER_EXPANDED_CAP: usize = 200;
+        let expanded_cap = app.cleaner_expanded_limit.max(200);
         let limit = if is_expanded {
-            visible_items.len().min(CLEANER_EXPANDED_CAP)
+            visible_items.len().min(expanded_cap)
         } else {
             CLEANER_INITIAL_LIMIT
         };
@@ -1111,38 +1111,60 @@ fn render_safe_cleaners_tab(
         if visible_items.len() > CLEANER_INITIAL_LIMIT {
             let cleaner_name = cat.cleaner.clone();
             let total_vis = visible_items.len();
+            let shown_vis = limit.min(total_vis);
+            let more_in_expanded = is_expanded && total_vis > shown_vis;
             rows = rows.child(
                 rtl_row(is_rtl)
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .pt(px(4.0))
                     .child(
                         div()
                             .text_size(p.text_xs_px())
                             .text_color(p.text_muted)
-                            .child(if is_expanded {
+                            .child(if is_expanded && !more_in_expanded {
                                 format!("Showing all {total_vis} items")
                             } else {
                                 format!(
-                                    "Showing {} of {total_vis} items ({} hidden)",
-                                    CLEANER_INITIAL_LIMIT,
-                                    total_vis.saturating_sub(CLEANER_INITIAL_LIMIT)
+                                    "Showing {shown_vis} of {total_vis} items ({} hidden)",
+                                    total_vis.saturating_sub(shown_vis)
                                 )
                             }),
                     )
                     .child(
-                        secondary_button(
-                            format!("cln-exp-{c_idx}"),
-                            if is_expanded {
-                                t(lang, "common.showLess").to_string()
-                            } else {
-                                format!("{} ({total_vis})", t(lang, "common.showAll"))
-                            },
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_cleaner_category_expanded(&cleaner_name, cx);
-                        })),
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(more_in_expanded, |el| {
+                                el.child(
+                                    secondary_button(
+                                        format!("cln-more-{c_idx}"),
+                                        "Show more (+200)",
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cleaner_expanded_limit =
+                                            this.cleaner_expanded_limit.saturating_add(200);
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                secondary_button(
+                                    format!("cln-exp-{c_idx}"),
+                                    if is_expanded {
+                                        t(lang, "common.showLess").to_string()
+                                    } else {
+                                        format!("{} ({total_vis})", t(lang, "common.showAll"))
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_cleaner_category_expanded(&cleaner_name, cx);
+                                })),
+                            ),
                     ),
             );
         }

@@ -1005,6 +1005,31 @@ mod tests {
     }
 
     #[test]
+    fn typed_planner_action_route_separates_manual_from_automatic_categories() {
+        let mk = |cat: &str, title: &str| sample_action("CLN-1", title, cat);
+        assert_eq!(
+            classify_planner_action_route(&mk("Duplicates", "Remove duplicates")),
+            PlannerActionRoute::Duplicates
+        );
+        assert_eq!(
+            classify_planner_action_route(&mk("Temp & Caches", "Clear temporary files")),
+            PlannerActionRoute::CleanerCategories(&["windows"])
+        );
+        assert_eq!(
+            classify_planner_action_route(&mk("Windows", "Empty Recycle Bin")),
+            PlannerActionRoute::ManualOnly
+        );
+        assert_eq!(
+            classify_planner_action_route(&mk("Old Installers", "Remove old installers")),
+            PlannerActionRoute::ManualOnly
+        );
+        assert_eq!(
+            classify_planner_action_route(&mk("Git Worktrees", "Remove inactive Git worktrees")),
+            PlannerActionRoute::ManualOnly
+        );
+    }
+
+    #[test]
     fn planner_action_mapping_scopes_to_selected_categories_only() {
         let ai = sample_action(
             "a1",

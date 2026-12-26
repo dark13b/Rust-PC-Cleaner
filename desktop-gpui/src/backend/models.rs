@@ -335,6 +335,13 @@ pub struct LivePathInspection {
     pub error: Option<String>,
 }
 
+/// Lightweight precomputed fallback rows stored behind an `Arc` on `AtlasSnapshot`
+/// so rebuilding the search index off-thread never walks or clones snapshot collections on the UI thread (B11).
+#[derive(Clone, Debug, Default)]
+pub struct SearchIndexFallbackInputs {
+    pub rows: Vec<atlas_scanner::search::SearchRow>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AtlasSnapshot {
     pub summary: SummarySnapshot,
@@ -358,6 +365,7 @@ pub struct AtlasSnapshot {
     pub ui_prefs: UiPrefs,
     pub ai_config: AiConfig,
     pub server_connected: bool,
+    pub search_fallback_inputs: std::sync::Arc<SearchIndexFallbackInputs>,
 }
 
 impl AtlasSnapshot {
@@ -397,6 +405,7 @@ impl AtlasSnapshot {
             ui_prefs: UiPrefs::default(),
             ai_config: AiConfig::default(),
             server_connected: false,
+            search_fallback_inputs: std::sync::Arc::new(SearchIndexFallbackInputs::default()),
         }
     }
 }

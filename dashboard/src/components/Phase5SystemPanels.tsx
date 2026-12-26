@@ -218,11 +218,36 @@ export function SqliteVacuumPanel({
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
       const vacuumed = Number(json.vacuumed_count || 0);
-      const failedItems: any[] = Array.isArray(json.items)
-        ? json.items.filter((i: any) => i?.status && i.status !== 'vacuumed' && i.status !== 'ok')
+      const rawItems: any[] = Array.isArray(json.items) ? json.items : [];
+      const failedItems: any[] = rawItems.length > 0
+        ? rawItems.filter(
+            (i: any) =>
+              i?.ok === false ||
+              Boolean(i?.error) ||
+              (typeof i?.status === 'string' && i.status !== 'vacuumed' && i.status !== 'ok')
+          )
         : Array.isArray(json.failed)
           ? json.failed
           : [];
+      const succeededPaths = new Set<string>(
+        rawItems
+          .filter(
+            (i: any) =>
+              i?.ok === true ||
+              (i?.ok !== false && !i?.error && (i?.status === 'vacuumed' || i?.status === 'ok'))
+          )
+          .map((i: any) => String(i?.path || '').toLowerCase())
+          .filter(Boolean)
+      );
+      if (succeededPaths.size > 0) {
+        setSelected((prev) => {
+          const next = new Set<string>();
+          for (const p of prev) {
+            if (!succeededPaths.has(p.toLowerCase())) next.add(p);
+          }
+          return next;
+        });
+      }
       const failedCount = Number(json.failed_count ?? failedItems.length);
       const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || null;
       if (vacuumed === 0 && (failedCount > 0 || json.ok === false)) {
