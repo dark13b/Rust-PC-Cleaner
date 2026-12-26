@@ -292,6 +292,7 @@ pub fn p5_execute_compress_algo(
         compress_or_undo_game_with_algo(&clean_path, undo, true, Some(data_dir), algo)
             .map(|res| CompressExecutionResult {
                 ok: res.ok,
+                unchanged: res.ok && res.measured_saved_bytes == 0,
                 session_id: res.session_id,
                 path: res.install_dir,
                 command: res.command_preview,

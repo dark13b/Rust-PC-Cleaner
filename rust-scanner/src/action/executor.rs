@@ -916,6 +916,10 @@ pub(super) fn execute_plan_items_with_journal(
         }
     }
 
+    if succeeded > 0 {
+        crate::cleaners::invalidate_cleaner_scan_cache();
+    }
+
     let mut measured_freed_bytes: u64 = 0;
     for (vol, before) in &volume_free_before {
         if let Some(after) = query_volume_free_bytes(vol) {
