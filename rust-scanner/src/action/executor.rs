@@ -858,6 +858,7 @@ pub(super) fn execute_plan_items_with_journal(
                             "id": it.id,
                             "target": res.path,
                             "ok": true,
+                            "algorithm": algo.as_cli_flag(),
                             "measured_saved_bytes": res.measured_saved_bytes,
                             "measured_saved_mb": res.measured_saved_mb,
                             "message": res.message
@@ -869,6 +870,8 @@ pub(super) fn execute_plan_items_with_journal(
                             "id": it.id,
                             "target": res.path,
                             "ok": false,
+                            "algorithm": algo.as_cli_flag(),
+                            "unchanged": res.unchanged,
                             "message": res.message
                         }));
                     }

@@ -653,6 +653,7 @@ pub fn restore_quarantine_item(
     index.items[pos].restored_to = Some(target_str.clone());
     save_index(data_dir, &index)?;
 
+    let mut manifest_err: Option<String> = None;
     if let Some(session_dir) = vault_path.parent() {
         let session_items: Vec<QuarantineItem> = index
             .items
@@ -660,15 +661,12 @@ pub fn restore_quarantine_item(
             .filter(|i| i.session_id == session_id)
             .cloned()
             .collect();
-        write_session_manifest(session_dir, &session_items).map_err(|e| {
-            format!(
-                "Restored item to '{}' and updated quarantine index, but session manifest update failed: {e}",
-                target_str
-            )
-        })?;
+        if let Err(e) = write_session_manifest(session_dir, &session_items) {
+            manifest_err = Some(e);
+        }
     }
 
-    append_record(
+    let journal_err = append_record(
         data_dir,
         &JournalRecord {
             item_id: restore_id,
@@ -685,12 +683,29 @@ pub fn restore_quarantine_item(
             restored_item_id: Some(item_id.to_string()),
         },
     )
-    .map_err(|e| {
-        format!(
-            "Restored item to '{}' and updated quarantine index, but journal append failed: {e}",
-            target_str
-        )
-    })?;
+    .err();
+
+    match (manifest_err, journal_err) {
+        (Some(me), Some(je)) => {
+            return Err(format!(
+                "Restored item to '{}' and updated quarantine index, but session manifest ({me}) and journal append ({je}) failed",
+                target_str
+            ));
+        }
+        (Some(me), None) => {
+            return Err(format!(
+                "Restored item to '{}' and recorded journal entry, but session manifest update failed: {me}",
+                target_str
+            ));
+        }
+        (None, Some(je)) => {
+            return Err(format!(
+                "Restored item to '{}' and updated quarantine index, but journal append failed: {je}",
+                target_str
+            ));
+        }
+        (None, None) => {}
+    }
 
     Ok(QuarantineRestoreOutcome {
         ok: true,

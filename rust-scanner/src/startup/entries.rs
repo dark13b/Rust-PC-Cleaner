@@ -939,10 +939,14 @@ fn scheduled_task_enabled_from_xml(xml: Option<&str>) -> Option<bool> {
     let rest = &lower[start + "<settings>".len()..];
     let end = rest.find("</settings>")?;
     let settings_block = &rest[..end];
-    if settings_block.contains("<enabled>false</enabled>") {
-        Some(false)
-    } else if settings_block.contains("<enabled>true</enabled>") {
-        Some(true)
+    if let Some(en_start) = settings_block.find("<enabled>") {
+        let after = &settings_block[en_start + "<enabled>".len()..];
+        let en_end = after.find("</enabled>")?;
+        match after[..en_end].trim() {
+            "false" => Some(false),
+            "true" => Some(true),
+            _ => None,
+        }
     } else {
         // Task Scheduler XML defaults `<Settings><Enabled>` to true when omitted inside `<Settings>`.
         Some(true)
@@ -1065,6 +1069,16 @@ mod a26_tests {
         assert_eq!(
             scheduled_task_enabled_from_xml(Some(omitted_in_settings)),
             Some(true)
+        );
+
+        let disabled_with_whitespace = r#"
+            <Task>
+              <Settings><Enabled> false </Enabled></Settings>
+            </Task>
+        "#;
+        assert_eq!(
+            scheduled_task_enabled_from_xml(Some(disabled_with_whitespace)),
+            Some(false)
         );
 
         assert_eq!(scheduled_task_enabled_from_xml(None), None);

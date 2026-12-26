@@ -1256,6 +1256,7 @@ fn refresh_restored_ids_incremental(
         .map_err(|e| format!("Failed to seek journal for restore check: {e}"))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
+    let mut consumed = *cursor;
     loop {
         line.clear();
         let n = reader
@@ -1264,6 +1265,12 @@ fn refresh_restored_ids_incremental(
         if n == 0 {
             break;
         }
+        // Only advance cursor past complete newline-terminated lines so a concurrent
+        // partial append is re-read once completed (B15).
+        if !line.ends_with('\n') {
+            break;
+        }
+        consumed = consumed.saturating_add(n as u64);
         if !line.contains("\"restore\"") {
             continue;
         }
@@ -1275,9 +1282,7 @@ fn refresh_restored_ids_incremental(
             }
         }
     }
-    *cursor = reader
-        .stream_position()
-        .map_err(|e| format!("Failed to record journal cursor position: {e}"))?;
+    *cursor = consumed;
     Ok(())
 }
 
