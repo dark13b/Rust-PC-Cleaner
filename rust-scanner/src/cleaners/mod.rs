@@ -346,13 +346,18 @@ struct CleanerCacheKey {
 }
 
 const CLEANER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const CLEANER_CACHE_MAX_ENTRIES: usize = 8;
+
+static CLEANER_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static CLEANER_SCAN_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<CleanerCacheKey, (std::time::Instant, AllCleanersReport)>>,
 > = std::sync::OnceLock::new();
 
-/// Clears cached cleaner scan reports (e.g., after executing a cleanup batch).
+/// Clears cached cleaner scan reports and advances the generation counter so any in-flight scan
+/// started before invalidation cannot repopulate stale results (B03).
 pub fn invalidate_cleaner_scan_cache() {
+    CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     if let Some(cache) = CLEANER_SCAN_CACHE.get() {
         if let Ok(mut g) = cache.lock() {
             g.clear();
@@ -384,19 +389,22 @@ fn canonical_norm_key(path: &str) -> String {
 /// Deduplicates overlapping actionable cleaner items across reports by canonical path and
 /// ancestor/descendant containment so the same bytes are never counted twice and a batch
 /// never tries to recycle a child after its parent directory (A11).
+/// Only unblocked actionable items participate in overlap suppression, and report totals are
+/// always recomputed after deduplication.
 fn deduplicate_cleaner_reports(reports: &mut [CleanerScanReport]) {
     let mut seen_exact: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut kept_dir_prefixes: Vec<String> = Vec::new();
 
-    // First pass: collect all actionable directory roots in report priority order
+    // First pass: collect all unblocked actionable targets in report priority order
     // (dedicated cleaners appear before generic rule packs), removing exact duplicates and
-    // descendants of already-selected directory targets.
+    // descendants of already-selected unblocked directory targets.
     for report in reports.iter_mut() {
         let mut filtered = Vec::with_capacity(report.items.len());
         for item in report.items.drain(..) {
-            let is_fs_recycle =
-                !item.info_only && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
-            if !is_fs_recycle {
+            let is_actionable_fs = !item.info_only
+                && item.blocked_reason.is_none()
+                && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
+            if !is_actionable_fs {
                 filtered.push(item);
                 continue;
             }
@@ -422,14 +430,16 @@ fn deduplicate_cleaner_reports(reports: &mut [CleanerScanReport]) {
         report.items = filtered;
     }
 
-    // Second pass: if a later report added a parent directory whose child was added earlier,
-    // drop the child so parent+child are never both in the same batch.
-    if !kept_dir_prefixes.is_empty() {
-        for report in reports.iter_mut() {
+    // Second pass: if a later report added an unblocked parent directory whose child was added
+    // earlier, drop the child so parent+child are never both in the same batch; always recompute
+    // report counts and totals (including for file-only deduplication).
+    for report in reports.iter_mut() {
+        if !kept_dir_prefixes.is_empty() {
             report.items.retain(|item| {
-                let is_fs_recycle = !item.info_only
+                let is_actionable_fs = !item.info_only
+                    && item.blocked_reason.is_none()
                     && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
-                if !is_fs_recycle {
+                if !is_actionable_fs {
                     return true;
                 }
                 let key = canonical_norm_key(&item.path);
@@ -437,15 +447,15 @@ fn deduplicate_cleaner_reports(reports: &mut [CleanerScanReport]) {
                     .iter()
                     .any(|parent| key.starts_with(parent.as_str()))
             });
-            report.item_count = report.items.len();
-            report.total_cleanable_bytes = report
-                .items
-                .iter()
-                .filter(|i| !i.info_only)
-                .map(|i| i.size_bytes)
-                .sum();
-            report.total_cleanable_mb = bytes_to_mb(report.total_cleanable_bytes);
         }
+        report.item_count = report.items.len();
+        report.total_cleanable_bytes = report
+            .items
+            .iter()
+            .filter(|i| !i.info_only)
+            .map(|i| i.size_bytes)
+            .sum();
+        report.total_cleanable_mb = bytes_to_mb(report.total_cleanable_bytes);
     }
 }
 
@@ -455,6 +465,7 @@ pub fn scan_cleaners_with_data_dir(
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
 ) -> Result<AllCleanersReport, String> {
+    let start_gen = CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     let cat = category.unwrap_or("all").trim().to_lowercase();
     let mut reports = Vec::new();
     let scan_community = |opts: &CleanerOptions| match data_dir {
@@ -635,15 +646,25 @@ pub fn scan_cleaners_with_data_dir(
         reports,
     };
 
-    let cache = CLEANER_SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 16 {
+    if CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == start_gen {
+        let cache = CLEANER_SCAN_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
             guard.retain(|_, (ts, _)| ts.elapsed() < CLEANER_CACHE_TTL);
+            if guard.len() >= CLEANER_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                cleaner_cache_key(&cat, opts, data_dir),
+                (std::time::Instant::now(), result.clone()),
+            );
         }
-        guard.insert(
-            cleaner_cache_key(&cat, opts, data_dir),
-            (std::time::Instant::now(), result.clone()),
-        );
     }
 
     Ok(result)
@@ -686,6 +707,8 @@ pub fn build_cleaner_plan_from_report(
 ) -> Result<(StoredPlan, Value), String> {
     let plan_id = generate_plan_id();
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
+    let now_secs = now_unix_secs();
+    let req_min_age = opts.min_age_days.unwrap_or(0);
 
     let mut planned_items: Vec<PlannedItem> = Vec::new();
     let mut excluded_by_rules_count = 0usize;
@@ -704,30 +727,51 @@ pub fn build_cleaner_plan_from_report(
                             .as_ref()
                             .and_then(|m| m.modified().ok())
                             .and_then(system_time_to_unix_secs);
-                        match check_deletable_with_context(p, &safety_ctx) {
-                            Ok(_) => (
+                        // B03: Revalidate live age when planning from cached results so freshly
+                        // modified targets cannot bypass `min_age_days`.
+                        let too_fresh = req_min_age > 0
+                            && mtime.is_some_and(|mt| age_days_from_unix_secs(mt, now_secs) < req_min_age);
+                        if too_fresh {
+                            (
                                 sz,
                                 mtime,
-                                (item.blocked_reason.clone(), None, None, None),
-                                false,
-                            ),
-                            Err(reason) => {
-                                let is_ex = reason.code == "user_excluded";
-                                if is_ex {
-                                    excluded_by_rules_count += 1;
-                                }
-                                let hint = reason.resolved_remediation_hint();
                                 (
+                                    Some(format!(
+                                        "Target was modified within the last {} day(s)",
+                                        req_min_age
+                                    )),
+                                    Some("target_too_recent".to_string()),
+                                    None,
+                                    None,
+                                ),
+                                false,
+                            )
+                        } else {
+                            match check_deletable_with_context(p, &safety_ctx) {
+                                Ok(_) => (
                                     sz,
                                     mtime,
+                                    (item.blocked_reason.clone(), None, None, None),
+                                    false,
+                                ),
+                                Err(reason) => {
+                                    let is_ex = reason.code == "user_excluded";
+                                    if is_ex {
+                                        excluded_by_rules_count += 1;
+                                    }
+                                    let hint = reason.resolved_remediation_hint();
                                     (
-                                        Some(reason.message),
-                                        Some(reason.code.to_string()),
-                                        reason.offending_path,
-                                        Some(hint),
-                                    ),
-                                    is_ex,
-                                )
+                                        sz,
+                                        mtime,
+                                        (
+                                            Some(reason.message),
+                                            Some(reason.code.to_string()),
+                                            reason.offending_path,
+                                            Some(hint),
+                                        ),
+                                        is_ex,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2518,6 +2562,66 @@ Driver Version:      01/15/2025 31.0.15.5123
         assert_eq!(reports[0].total_cleanable_bytes, 4096);
         assert_eq!(reports[1].item_count, 0);
         assert_eq!(reports[1].total_cleanable_bytes, 0);
+
+        // File-only deduplication must still recompute totals (no directory prefixes present).
+        let mut file_only = vec![
+            CleanerScanReport {
+                cleaner: "a".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("a", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+            CleanerScanReport {
+                cleaner: "b".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("b", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+        ];
+        deduplicate_cleaner_reports(&mut file_only);
+        assert_eq!(file_only[0].item_count, 1);
+        assert_eq!(file_only[1].item_count, 0);
+        assert_eq!(file_only[1].total_cleanable_bytes, 0);
+
+        // A blocked parent directory must NOT suppress an executable unblocked child.
+        let mut blocked_parent = make_item("a", &parent_dir, true, 4096);
+        blocked_parent.blocked_reason = Some("blocked".to_string());
+        let mut blocked_reports = vec![
+            CleanerScanReport {
+                cleaner: "a".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![blocked_parent],
+                info_items: vec![],
+                notes: vec![],
+            },
+            CleanerScanReport {
+                cleaner: "b".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("b", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+        ];
+        deduplicate_cleaner_reports(&mut blocked_reports);
+        assert_eq!(blocked_reports[1].item_count, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

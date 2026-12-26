@@ -228,6 +228,8 @@ fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {
 }
 
 /// Removes duplicate and descendant paths so Merkle traversal never walks overlapping roots (B02).
+/// Preserves descendants whose relative depth from an ancestor root is `>= MAX_MERKLE_DEPTH`
+/// so deep candidates are never silently dropped.
 fn prune_overlapping_roots(mut dirs: Vec<String>) -> Vec<String> {
     dirs.sort_by(|a, b| {
         a.len()
@@ -238,9 +240,21 @@ fn prune_overlapping_roots(mut dirs: Vec<String>) -> Vec<String> {
     let mut roots_lower_prefix: Vec<String> = Vec::with_capacity(dirs.len());
     for d in dirs {
         let dl = d.to_lowercase().trim_end_matches('\\').to_string();
-        if roots_lower_prefix.iter().any(|r| {
-            dl == *r || dl.starts_with(&format!("{}\\", r))
-        }) {
+        let covered_by_ancestor = roots_lower_prefix.iter().any(|r| {
+            if dl == *r {
+                return true;
+            }
+            if let Some(tail) = dl
+                .strip_prefix(r.as_str())
+                .and_then(|s| s.strip_prefix('\\'))
+            {
+                let rel_depth = tail.split('\\').filter(|c| !c.is_empty()).count();
+                rel_depth < MAX_MERKLE_DEPTH
+            } else {
+                false
+            }
+        });
+        if covered_by_ancestor {
             continue;
         }
         roots_lower_prefix.push(dl);

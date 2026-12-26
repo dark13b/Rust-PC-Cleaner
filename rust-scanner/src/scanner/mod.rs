@@ -557,7 +557,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
         &folder_files,
         1_048_576,
         2,
-        100,
+        200,
         cancel.as_deref(),
         Some(&shared_hash_cache),
     );
@@ -622,45 +622,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         }
     }
 
-    // Measure end-to-end duration after all expensive phases complete (B18) and publish datasets
-    // together so cancellation mid-scan never leaves mismatched storage.json / duplicates.json.
-    let elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    let storage_out = serde_json::json!({
-        "generated_at": now_iso,
-        "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
-        "scan_duration_seconds": elapsed,
-        "inventory_duration_seconds": inventory_elapsed,
-        "summary": {
-            "drives_scanned": drives.len(),
-            "total_capacity_gb": fmt_gb(total_cap),
-            "total_used_gb": fmt_gb(total_used),
-            "total_free_gb": fmt_gb(total_free),
-            "total_scanned_gb": fmt_gb(total_alloc_bytes.load(Ordering::Relaxed)),
-            "total_files_inspected": total_files.load(Ordering::Relaxed),
-            "total_dirs_inspected": total_dirs.load(Ordering::Relaxed),
-            "cloud_only_files_skipped": cloud_skipped.load(Ordering::Relaxed),
-            "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
-            "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
-            "recycle_bin_excluded_files": rb_f,
-            "inaccessible_dirs_count": inacc_total,
-            "inaccessible_folders": inacc_total,
-            "inaccessible_notice": inacc_notice,
-        },
-        "drives": drive_summaries,
-        "by_category": by_cat,
-        "top_extensions": top_exts,
-        "special_buckets": specials,
-        "largest_files": largest_files_json,
-        "largest_dirs": top_dirs,
-        "hierarchy": hierarchy,
-        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
-    });
-    check_cancelled()?;
-    atomic_write_json(&data_dir.join("storage.json"), &storage_out)
-        .map_err(|e| format!("Failed to write storage.json: {}", e))?;
-    atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
-        .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
-
     // Forgotten files (verified existing)
     let mut fg_vec = forgotten_files
         .into_inner()
@@ -701,8 +662,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
             })
         }).collect::<Vec<_>>(),
     });
-    atomic_write_json(&data_dir.join("forgotten_files.json"), &forgotten_out)
-        .map_err(|e| format!("Failed to write forgotten_files.json: {}", e))?;
 
     // Professional assets
     let mut assets_list = Vec::new();
@@ -751,8 +710,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         "assets_by_type": assets_list,
         "project_caches": pc_list.into_iter().take(80).collect::<Vec<_>>(),
     });
-    atomic_write_json(&data_dir.join("projects.json"), &projects_out)
-        .map_err(|e| format!("Failed to write projects.json: {}", e))?;
 
     let unnec_out = serde_json::json!({
         "generated_at": now_iso,
@@ -767,13 +724,56 @@ pub fn run_storage_scan_with_summary_and_cancel(
         },
         "dev_dirs": [],
     });
+
+    check_cancelled()?;
+    // Measure end-to-end duration after all postprocessing completes (B18) so storage.json,
+    // ScanSummary, and the completion log all report the exact same duration.
+    let final_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let storage_out = serde_json::json!({
+        "generated_at": now_iso,
+        "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
+        "scan_duration_seconds": final_elapsed,
+        "inventory_duration_seconds": inventory_elapsed,
+        "summary": {
+            "drives_scanned": drives.len(),
+            "total_capacity_gb": fmt_gb(total_cap),
+            "total_used_gb": fmt_gb(total_used),
+            "total_free_gb": fmt_gb(total_free),
+            "total_scanned_gb": fmt_gb(total_alloc_bytes.load(Ordering::Relaxed)),
+            "total_files_inspected": total_files.load(Ordering::Relaxed),
+            "total_dirs_inspected": total_dirs.load(Ordering::Relaxed),
+            "cloud_only_files_skipped": cloud_skipped.load(Ordering::Relaxed),
+            "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
+            "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
+            "recycle_bin_excluded_files": rb_f,
+            "inaccessible_dirs_count": inacc_total,
+            "inaccessible_folders": inacc_total,
+            "inaccessible_notice": inacc_notice,
+        },
+        "drives": drive_summaries,
+        "by_category": by_cat,
+        "top_extensions": top_exts,
+        "special_buckets": specials,
+        "largest_files": largest_files_json,
+        "largest_dirs": top_dirs,
+        "hierarchy": hierarchy,
+        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
+    });
+
+    atomic_write_json(&data_dir.join("storage.json"), &storage_out)
+        .map_err(|e| format!("Failed to write storage.json: {}", e))?;
+    atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
+        .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
+    atomic_write_json(&data_dir.join("forgotten_files.json"), &forgotten_out)
+        .map_err(|e| format!("Failed to write forgotten_files.json: {}", e))?;
+    atomic_write_json(&data_dir.join("projects.json"), &projects_out)
+        .map_err(|e| format!("Failed to write projects.json: {}", e))?;
     atomic_write_json(&data_dir.join("unnecessary_files.json"), &unnec_out)
         .map_err(|e| format!("Failed to write unnecessary_files.json: {}", e))?;
 
     let total_files_count = total_files.load(Ordering::Relaxed);
     let total_dirs_count = total_dirs.load(Ordering::Relaxed);
     let total_alloc_sz = total_alloc_bytes.load(Ordering::Relaxed);
-    let final_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
     on_log(format!(
         "[RUST] DONE in {:.1}s! {} files scanned, {:.2} GB allocated, {} verified BLAKE3 dup files ({:.2} GB recoverable), {} Recycle Bin deleted files excluded!",

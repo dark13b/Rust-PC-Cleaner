@@ -146,13 +146,15 @@ fn is_path_blocked(path: &Path) -> bool {
 }
 
 /// Bounded read-only directory sizing that skips reparse points/cloud placeholders and counts locked files.
-/// Returns `(bytes, newest_mtime, locked_count, truncated)`.
+/// Returns `(bytes, newest_mtime, locked_count, incomplete)` where `incomplete` is true if any
+/// read/metadata error, skipped entry, missing file mtime, or walk-cap truncation occurred (A10).
 fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize, bool) {
     let mut stack = vec![dir.to_path_buf()];
     let mut bytes = 0u64;
     let mut newest_mtime: Option<u64> = None;
     let mut locked = 0usize;
     let mut seen = 0usize;
+    let mut incomplete = false;
 
     while let Some(cur) = stack.pop() {
         let rd = match fs::read_dir(crate::safety::to_win32_path(&cur)) {
@@ -161,6 +163,7 @@ fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>,
                 if is_locked_io_err(&e) {
                     locked += 1;
                 }
+                incomplete = true;
                 continue;
             }
         };
@@ -175,6 +178,7 @@ fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>,
                     if is_locked_io_err(&e) {
                         locked += 1;
                     }
+                    incomplete = true;
                     continue;
                 }
             };
@@ -185,10 +189,12 @@ fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>,
                     if is_locked_io_err(&e) {
                         locked += 1;
                     }
+                    incomplete = true;
                     continue;
                 }
             };
             if is_skipped_attrs(meta.file_attributes()) {
+                incomplete = true;
                 continue;
             }
             if meta.is_dir() {
@@ -196,6 +202,8 @@ fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>,
             } else {
                 if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
                     newest_mtime = Some(newest_mtime.map_or(mt, |prev| prev.max(mt)));
+                } else {
+                    incomplete = true;
                 }
                 bytes = bytes.saturating_add(meta.len());
             }
@@ -207,7 +215,7 @@ fn dir_size_with_locks_ext(dir: &Path, max_entries: usize) -> (u64, Option<u64>,
             .and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix_secs)
     });
-    (bytes, mt, locked, false)
+    (bytes, mt, locked, incomplete)
 }
 
 fn dir_size_with_locks(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize) {

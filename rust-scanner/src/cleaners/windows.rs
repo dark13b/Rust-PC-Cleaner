@@ -43,6 +43,31 @@ pub struct WindowsCleanerRoots {
     pub include_dism: bool,
 }
 
+fn is_safe_user_temp_root(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return None;
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    let canon_meta = fs::symlink_metadata(&canon).ok()?;
+    if !canon_meta.is_dir()
+        || (canon_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return None;
+    }
+    // Reject drive roots, Windows/Program Files/ProgramData, user profile root, and broad
+    // Known Folders (Desktop/Documents/Downloads/Pictures/Videos/Music/OneDrive/AppData root).
+    let canon_str = canon.to_string_lossy();
+    let stripped = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+    if crate::safety::check_path_syntactic(stripped).is_some() {
+        return None;
+    }
+    Some(canon)
+}
+
 impl WindowsCleanerRoots {
     pub fn from_env() -> Self {
         let sys_root = env::var("SystemRoot")
@@ -129,9 +154,12 @@ impl WindowsCleanerRoots {
         let mut user_temp_dirs = Vec::new();
         let mut seen_temp = HashSet::new();
         let mut push_temp = |p: PathBuf| {
-            let norm = crate::safety::normalize_path_lower(&p.to_string_lossy());
+            let Some(canon) = is_safe_user_temp_root(&p) else {
+                return;
+            };
+            let norm = crate::safety::normalize_path_lower(&canon.to_string_lossy());
             if !norm.is_empty() && seen_temp.insert(norm) {
-                user_temp_dirs.push(p);
+                user_temp_dirs.push(canon);
             }
         };
         for var in ["TEMP", "TMP"] {
@@ -452,22 +480,23 @@ pub fn scan_windows_cleaners_with_roots(
     }
 
     for temp_dir in &roots.user_temp_dirs {
-        if temp_dir.is_dir() {
-            scanned_roots.push(temp_dir.to_string_lossy().to_string());
-            scan_dir_files_for_windows(
-                temp_dir,
-                "user_temp",
-                "WIN-TMP",
-                false,
-                "safe",
-                min_age_days,
-                now_secs,
-                "User Temp file/folder",
-                &mut items,
-                &mut next_id,
-                &mut locked_skipped,
-            );
-        }
+        let Some(safe_temp) = is_safe_user_temp_root(temp_dir) else {
+            continue;
+        };
+        scanned_roots.push(safe_temp.to_string_lossy().to_string());
+        scan_dir_files_for_windows(
+            &safe_temp,
+            "user_temp",
+            "WIN-TMP",
+            false,
+            "safe",
+            min_age_days,
+            now_secs,
+            "User Temp file/folder",
+            &mut items,
+            &mut next_id,
+            &mut locked_skipped,
+        );
     }
 
     // 5. Info-only system files: hiberfil.sys & pagefile.sys (NEVER cleanable)
@@ -1346,6 +1375,15 @@ Component Store Cleanup Recommended : Yes
         // Brand-new file must be filtered out when min_age_days > 0.
         let rep7 = scan_windows_cleaners_with_roots(&roots, 7);
         assert!(rep7.items.is_empty());
+
+        // A08: Relative paths and protected/broad system roots must be rejected.
+        let unsafe_roots = WindowsCleanerRoots {
+            user_temp_dirs: vec![PathBuf::from("relative\\temp"), PathBuf::from(r"C:\Windows")],
+            include_dism: false,
+            ..Default::default()
+        };
+        let rep_unsafe = scan_windows_cleaners_with_roots(&unsafe_roots, 0);
+        assert!(rep_unsafe.items.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

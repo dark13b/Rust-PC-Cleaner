@@ -189,8 +189,13 @@ fn run_git_in(repo: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn discover_git_repos() -> Vec<PathBuf> {
+fn discover_git_repos_bounded(
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> (Vec<PathBuf>, bool) {
+    use std::sync::atomic::Ordering;
     let mut found: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
     let skip_dirs: HashSet<&str> = [
         "windows",
         "program files",
@@ -224,7 +229,18 @@ fn discover_git_repos() -> Vec<PathBuf> {
 
     let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().map(|r| (r, 0)).collect();
     while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            truncated = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
         if depth > 4 || found.len() >= 150 {
+            if found.len() >= 150 {
+                truncated = true;
+            }
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -250,7 +266,7 @@ fn discover_git_repos() -> Vec<PathBuf> {
             }
         }
     }
-    found
+    (found, truncated)
 }
 
 /// Issue #120: read-only Git object/LFS footprint for one repo. `count_objects` is the stdout of
@@ -329,16 +345,20 @@ pub fn collect_git_and_dev_cancelable(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let audit_started = Instant::now();
+    let audit_deadline = audit_started + GIT_AUDIT_DEADLINE;
 
     let git_available = run_cmd_quiet("git", &["--version"]).is_some();
     let mut repos: Vec<Value> = Vec::new();
     let mut all_worktrees: Vec<Value> = Vec::new();
     let mut remote_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut git_maintenance: Vec<Value> = Vec::new();
+    let mut discovery_truncated = false;
+    let skipped_repos = std::sync::atomic::AtomicUsize::new(0);
 
     if git_available {
         on_log("[RUST] Discovering Git repositories & worktrees...".to_string());
-        let repo_paths = discover_git_repos();
+        let (repo_paths, disc_trunc) = discover_git_repos_bounded(cancel, audit_deadline);
+        discovery_truncated = disc_trunc;
 
         struct RepoAuditOut {
             repo_json: Value,
@@ -350,7 +370,8 @@ pub fn collect_git_and_dev_cancelable(
         let audited: Vec<RepoAuditOut> = repo_paths
             .into_par_iter()
             .filter_map(|rpath| {
-                if is_cancelled() || audit_started.elapsed() >= GIT_AUDIT_DEADLINE {
+                if is_cancelled() || Instant::now() >= audit_deadline {
+                    skipped_repos.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 let rstr = rpath.to_string_lossy().to_string();
@@ -486,7 +507,11 @@ pub fn collect_git_and_dev_cancelable(
                             continue;
                         }
                         let is_primary = idx == 0;
-                        let exists = Path::new(&wt_path).exists();
+                        let meta_res = fs::symlink_metadata(&wt_path);
+                        let exists = meta_res.is_ok();
+                        let path_missing = meta_res
+                            .as_ref()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
                         let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) =
                             (total_mb, uncommitted, untracked);
                         let mut wt_status_verified = status_verified;
@@ -497,11 +522,16 @@ pub fn collect_git_and_dev_cancelable(
                         if !is_primary {
                             wt_dirty = 0;
                             wt_untracked = 0;
-                            if !exists || prunable {
+                            if path_missing || prunable {
                                 wt_size_mb = 0.0;
-                                wt_status_verified = true;
+                                wt_status_verified = false;
                                 status = "Missing / Orphaned";
                                 rec = "Candidate for metadata prune (requires approval)";
+                            } else if !exists {
+                                wt_size_mb = 0.0;
+                                wt_status_verified = false;
+                                status = "Unverified (Path Inaccessible)";
+                                rec = "Inspect manually — worktree path could not be queried";
                             } else {
                                 let wp = Path::new(&wt_path);
                                 wt_size_mb = fmt_mb(dir_size_bytes_capped(wp, 5000));
@@ -699,6 +729,9 @@ pub fn collect_git_and_dev_cancelable(
         })
         .count();
 
+    let incomplete_count = skipped_repos.load(Ordering::Relaxed);
+    let truncated = discovery_truncated || incomplete_count > 0;
+
     let git_out = json!({
         "generated_at": now,
         "summary": {
@@ -713,6 +746,8 @@ pub fn collect_git_and_dev_cancelable(
             "total_stashes": total_stashes,
             "duplicate_clones_count": duplicate_clones.len(),
             "inactive_repos_count": inactive_repos,
+            "truncated": truncated,
+            "incomplete_count": incomplete_count,
         },
         "repositories": repos,
         "duplicate_clones": duplicate_clones,

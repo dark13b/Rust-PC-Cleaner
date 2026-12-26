@@ -497,7 +497,7 @@ fn canonicalize_best_effort_norm(raw: &str) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
-const PROTECTED_ROOTS_CACHE_TTL: Duration = Duration::from_secs(10);
+const PROTECTED_ROOTS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ProtectedRootsCacheKey {
@@ -512,6 +512,15 @@ struct ProtectedRootsCacheKey {
 static PROTECTED_ROOTS_CACHE: OnceLock<Mutex<HashMap<ProtectedRootsCacheKey, (Instant, Arc<ProtectedRoots>)>>> =
     OnceLock::new();
 
+/// Clears the cached protected-root metadata (e.g. after environment or settings changes, B04).
+pub fn invalidate_protected_roots_cache() {
+    if let Some(cache) = PROTECTED_ROOTS_CACHE.get() {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+        }
+    }
+}
+
 fn protected_roots_cache_key(ctx: &SafetyContext) -> ProtectedRootsCacheKey {
     let env_fingerprint = [
         "SystemRoot",
@@ -519,11 +528,15 @@ fn protected_roots_cache_key(ctx: &SafetyContext) -> ProtectedRootsCacheKey {
         "ProgramFiles(x86)",
         "ProgramData",
         "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
         "LOCALAPPDATA",
         "APPDATA",
         "OneDrive",
         "OneDriveConsumer",
         "OneDriveCommercial",
+        "ATLAS_DATA_DIR",
+        "ATLAS_PORTABLE",
     ]
     .iter()
     .map(|k| env::var(k).ok())

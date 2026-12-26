@@ -1156,25 +1156,30 @@ impl ScopedWatcher {
 
         match action {
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
-                if volume.entries.remove(&frn).is_some() {
+                let removed = volume.entries.remove(&frn);
+                let might_be_dir = removed.as_ref().is_none_or(|e| e.is_dir);
+                if removed.is_some() {
                     affected_frns.push(frn);
                 }
-                // A36: Also remove any stale descendant entries under a removed/renamed directory.
-                let prefix = format!("{path_lower}\\");
-                let descendant_frns: Vec<u64> = volume
-                    .entries
-                    .iter()
-                    .filter_map(|(&k, e)| {
-                        if e.path.to_lowercase().starts_with(&prefix) {
-                            Some(k)
-                        } else {
-                            None
+                // A36 & B12: Only scan for descendants when the removed target was a directory
+                // (or unknown), never on ordinary single-file deletions.
+                if might_be_dir {
+                    let prefix = format!("{path_lower}\\");
+                    let descendant_frns: Vec<u64> = volume
+                        .entries
+                        .iter()
+                        .filter_map(|(&k, e)| {
+                            if e.path.to_lowercase().starts_with(&prefix) {
+                                Some(k)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for df in descendant_frns {
+                        if volume.entries.remove(&df).is_some() {
+                            affected_frns.push(df);
                         }
-                    })
-                    .collect();
-                for df in descendant_frns {
-                    if volume.entries.remove(&df).is_some() {
-                        affected_frns.push(df);
                     }
                 }
             }
@@ -1196,6 +1201,18 @@ impl ScopedWatcher {
                         affected_frns.push(frn);
                     }
                 } else if let Some(entry) = scoped_entry_from_meta(path, &meta, attrs) {
+                    // B12: Skip no-op modification events when metadata is unchanged.
+                    if action == FILE_ACTION_MODIFIED {
+                        if let Some(prev) = volume.entries.get(&frn) {
+                            if prev.is_dir == entry.is_dir
+                                && prev.attributes == entry.attributes
+                                && prev.allocated_size == entry.allocated_size
+                                && prev.mtime == entry.mtime
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     let is_dir = entry.is_dir;
                     volume.entries.insert(frn, entry);
                     affected_frns.push(frn);

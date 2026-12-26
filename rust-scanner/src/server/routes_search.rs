@@ -89,7 +89,10 @@ fn fallback_from_storage(
             return false;
         }
         match live.coverage.get(root) {
-            Some(cov) if cov.status == "partial" && !cov.watched_roots.is_empty() => {
+            Some(cov) if cov.status == "partial" => {
+                if cov.watched_roots.is_empty() {
+                    return false;
+                }
                 cov.watched_roots.iter().any(|wr| {
                     let wr_low = wr.replace('/', "\\").trim_end_matches('\\').to_lowercase();
                     path_key == wr_low
