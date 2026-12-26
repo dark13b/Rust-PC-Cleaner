@@ -3,7 +3,7 @@ use super::primitives::{
     primary_button, rtl_row, secondary_button, subtle_button, text_input, truncate_str, BadgeTone,
 };
 use crate::app::AtlasDesktopApp;
-use crate::i18n::{progress_text, t, t_fmt, Lang};
+use crate::i18n::{t, t_fmt, Lang};
 use crate::nav::NavTab;
 use crate::theme::{concentric_radius, format_bytes, ThemePalette};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, SharedString};
@@ -158,7 +158,7 @@ pub fn render_dry_run_modal(
         let done = progress.processed.min(total);
         let fraction = done as f32 / total.max(1) as f32;
         let heading = if progress.checked < total {
-            progress_text(
+            t_fmt(
                 lang,
                 "modal.progressChecking",
                 &[
@@ -167,9 +167,9 @@ pub fn render_dry_run_modal(
                 ],
             )
         } else if done == total {
-            progress_text(lang, "modal.progressFinishing", &[])
+            t_fmt(lang, "modal.progressFinishing", &[])
         } else {
-            progress_text(lang, "modal.progressMoving", &[])
+            t_fmt(lang, "modal.progressMoving", &[])
         };
         div()
             .flex()
@@ -205,7 +205,7 @@ pub fn render_dry_run_modal(
                 rtl_row(is_rtl)
                     .text_color(p.text_primary)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(progress_text(
+                    .child(t_fmt(
                         lang,
                         "modal.progressCount",
                         &[
@@ -219,7 +219,7 @@ pub fn render_dry_run_modal(
                 rtl_row(is_rtl)
                     .text_size(p.text_xs_px())
                     .text_color(p.text_secondary)
-                    .child(progress_text(
+                    .child(t_fmt(
                         lang,
                         "modal.progressResults",
                         &[

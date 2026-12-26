@@ -203,25 +203,6 @@ pub fn t_fmt(lang: Lang, key: &'static str, params: &[(&str, String)]) -> String
     }
 }
 
-// GPUI 0.2 on Windows paints glyphs in logical order. Shape just the static
-// Arabic progress labels and keep each run of decimal digits in reading order.
-pub(crate) fn progress_text(lang: Lang, key: &'static str, params: &[(&str, String)]) -> String {
-    let text = t_fmt(lang, key, params);
-    #[cfg(windows)]
-    if lang == Lang::Ar {
-        use arabic_reshaper::ArabicReshaper;
-        use std::sync::OnceLock;
-        use unicode_bidi::{BidiInfo, Level};
-        static SHAPER: OnceLock<ArabicReshaper<'static>> = OnceLock::new();
-        let shaped = SHAPER.get_or_init(ArabicReshaper::new).reshape(&text);
-        let bidi = BidiInfo::new(&shaped, Some(Level::rtl()));
-        if let Some(line) = bidi.paragraphs.first() {
-            return bidi.reorder_line(line, line.range.clone()).into_owned();
-        }
-    }
-    text
-}
-
 #[cfg(all(test, windows))]
 #[test]
 fn progress_keeps_digits_in_order_inside_arabic_labels() {
@@ -230,12 +211,15 @@ fn progress_keeps_digits_in_order_inside_arabic_labels() {
         ("total", "1144".into()),
         ("left", "435".into()),
     ];
-    let label = progress_text(Lang::Ar, "modal.progressCount", &counts);
-    assert!(label.starts_with("435"));
+    let label = t_fmt(Lang::Ar, "modal.progressCount", &counts);
+    assert!(
+        label.trim_start_matches('\u{202d}').starts_with("435"),
+        "{label:?}"
+    );
     assert!(label.contains("1144") && label.contains("709"));
     assert_eq!(
-        progress_text(Lang::En, "modal.progressCount", &counts),
-        t_fmt(Lang::En, "modal.progressCount", &counts)
+        t_fmt(Lang::En, "modal.progressCount", &counts),
+        "Processed 709 of 1144 · 435 remaining"
     );
 }
 

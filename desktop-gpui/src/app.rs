@@ -3064,8 +3064,7 @@ impl AtlasDesktopApp {
             ..Default::default()
         };
         self.recycle_progress = Some(initial);
-        self.busy_label =
-            Some(crate::i18n::progress_text(self.lang, "modal.progressMoving", &[]).into());
+        self.busy_label = Some(crate::i18n::t_fmt(self.lang, "modal.progressMoving", &[]).into());
 
         // Coalesce updates without queuing a UI event per path. Only the worker owns
         // the slot, so completion (including a panic) also stops this timer.
