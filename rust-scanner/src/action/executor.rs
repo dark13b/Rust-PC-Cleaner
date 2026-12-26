@@ -21,7 +21,7 @@ use std::time::Instant;
 
 #[cfg(test)]
 pub(crate) fn execute_plan_items(items: Vec<PlannedItem>) -> Value {
-    execute_plan_items_with_journal(items, None, None, None)
+    execute_plan_items_with_journal(items, None, None, None, &|_| {})
 }
 
 type ApprovalCheck<'a> = &'a dyn Fn(&PlannedItem) -> Option<String>;
@@ -31,6 +31,7 @@ pub(super) fn execute_plan_items_with_journal(
     data_dir: Option<&Path>,
     plan_id: Option<&str>,
     check_approval: Option<ApprovalCheck<'_>>,
+    report: &dyn Fn(super::CleanupProgress),
 ) -> Value {
     let t0 = Instant::now();
     let session_id = journal::new_session_id();
@@ -171,14 +172,29 @@ pub(super) fn execute_plan_items_with_journal(
         let path_part = it.target.split("||").next().unwrap_or(&it.target);
         let norm = normalize_path_lower(path_part);
         if let Some(vol) = extract_volume_root(&norm) {
-            if let Some(bytes) = query_volume_free_bytes(&vol) {
-                volume_free_before.entry(vol).or_insert(bytes);
+            if let std::collections::hash_map::Entry::Vacant(slot) = volume_free_before.entry(vol) {
+                if let Some(bytes) = query_volume_free_bytes(slot.key()) {
+                    slot.insert(bytes);
+                }
             }
         }
     }
 
     // WS12 item 2: Each item runs isolated; a failure on one item NEVER aborts the remaining items.
-    for it in items {
+    let total = items.len();
+    let notify = |processed, failed| {
+        report(super::CleanupProgress {
+            total,
+            checked: total,
+            processed,
+            failed,
+        });
+    };
+    for (index, it) in items.into_iter().enumerate() {
+        // Report the previous item here so all early-continue branches are counted.
+        if index > 0 {
+            notify(index, failed);
+        }
         if it.kind == "info" {
             continue;
         }
@@ -886,6 +902,7 @@ pub(super) fn execute_plan_items_with_journal(
         }
     }
 
+    notify(total, failed);
     let mut measured_freed_bytes: u64 = 0;
     for (vol, before) in &volume_free_before {
         if let Some(after) = query_volume_free_bytes(vol) {

@@ -203,6 +203,26 @@ pub fn t_fmt(lang: Lang, key: &'static str, params: &[(&str, String)]) -> String
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn progress_keeps_digits_in_order_inside_arabic_labels() {
+    let counts = [
+        ("done", "709".into()),
+        ("total", "1144".into()),
+        ("left", "435".into()),
+    ];
+    let label = t_fmt(Lang::Ar, "modal.progressCount", &counts);
+    assert!(
+        label.trim_start_matches('\u{202d}').starts_with("435"),
+        "{label:?}"
+    );
+    assert!(label.contains("1144") && label.contains("709"));
+    assert_eq!(
+        t_fmt(Lang::En, "modal.progressCount", &counts),
+        "Processed 709 of 1144 · 435 remaining"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

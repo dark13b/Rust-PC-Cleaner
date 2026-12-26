@@ -133,6 +133,11 @@ export const ja: Partial<TranslationDict> = {
   'modal.recycleSubtitle': '確認後に対象項目のみ移動します。',
   'modal.recycleMoved': '{moved} 件をごみ箱へ移動しました（{freed} MB を解放）。',
   'modal.recycleFailed': '（{failed} 件スキップ/失敗）',
+  'modal.progressChecking': '安全確認 {checked} / {total}',
+  'modal.progressMoving': 'ごみ箱に移動中',
+  'modal.progressFinishing': '結果を更新中…',
+  'modal.progressCount': '処理済み {done} / {total} 件 · 残り {left} 件',
+  'modal.progressResults': '移動済み {moved} 件 · 未移動 {failed} 件',
   'modal.moving': '移動中...',
   'modal.moveItemsBtn': 'ごみ箱に移動（{count}）',
 

@@ -130,14 +130,18 @@ fn open_checked(path: &Path, share: u32) -> Result<CheckedFile, String> {
             .share_mode(share)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&canonical)?;
-        if !regular_local_file(&handle.metadata()?) {
+        let metadata = handle.metadata()?;
+        if !regular_local_file(&metadata) {
             return Err(io::Error::other("file changed before verification"));
         }
         // The scan hashes the default stream. Named streams can hold different data.
         ensure_no_named_streams(&canonical)?;
         let identity = identity(&handle)?;
         let mut hasher = blake3::Hasher::new();
-        io::copy(&mut handle, &mut hasher)?;
+        // Read the complete locked stream on every check, with fewer Windows reads.
+        let capacity = metadata.len().clamp(8192, 1024 * 1024) as usize;
+        let mut reader = io::BufReader::with_capacity(capacity, &mut handle);
+        io::copy(&mut reader, &mut hasher)?;
         Ok(CheckedFile {
             handle,
             identity,
@@ -278,10 +282,10 @@ pub(super) fn attach_proofs(
             let raw_key = normalize_path_lower(path);
             if requested.contains(&key) || requested.contains(&raw_key) {
                 groups_by_path
-                    .entry(key)
+                    .entry(key.clone())
                     .or_insert_with(Vec::new)
                     .push(group);
-                if raw_key != canonical_key(path) {
+                if raw_key != key {
                     groups_by_path
                         .entry(raw_key)
                         .or_insert_with(Vec::new)
@@ -672,6 +676,18 @@ mod tests {
                 .unwrap()
                 .contains("survivor"));
         }
+    }
+
+    #[test]
+    fn buffered_verification_reads_the_tail_after_multiple_full_buffers() {
+        let fixture = Fixture::new();
+        let mut bytes = vec![0x61; 2 * 1024 * 1024 + 1];
+        fs::write(&fixture.copy, &bytes).unwrap();
+        fs::write(&fixture.keeper, &bytes).unwrap();
+        assert!(verify_pair_paranoia(&fixture.copy, &fixture.keeper, false).unwrap());
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&fixture.keeper, &bytes).unwrap();
+        assert!(!verify_pair_paranoia(&fixture.copy, &fixture.keeper, false).unwrap());
     }
 
     #[test]

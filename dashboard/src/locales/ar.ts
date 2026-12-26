@@ -133,6 +133,11 @@ export const ar: TranslationDict = {
   'modal.recycleSubtitle': 'ستُنقل العناصر المؤهلة فقط بعد التأكيد.',
   'modal.recycleMoved': 'تم نقل {moved} عنصر إلى سلة المحذوفات (تم تحرير {freed} ميجابايت).',
   'modal.recycleFailed': '({failed} تم تجاوزه/فشل)',
+  'modal.progressChecking': 'فحص الأمان {checked} من {total}',
+  'modal.progressMoving': 'النقل إلى سلة المحذوفات',
+  'modal.progressFinishing': 'جارٍ تحديث النتائج…',
+  'modal.progressCount': 'تمت معالجة {done} من {total} · المتبقي {left}',
+  'modal.progressResults': 'تم نقل {moved} · تعذّر نقل {failed}',
   'modal.moving': 'جارٍ النقل...',
   'modal.moveItemsBtn': 'نقل إلى سلة المحذوفات ({count})',
 

@@ -133,6 +133,11 @@ export const tr: Partial<TranslationDict> = {
   'modal.recycleSubtitle': 'Onaydan sonra yalnızca uygun öğeler taşınır.',
   'modal.recycleMoved': '{moved} öğe Geri Dönüşüm Kutusu’na taşındı ({freed} MB boşaltıldı).',
   'modal.recycleFailed': '({failed} atlandı/başarısız)',
+  'modal.progressChecking': 'Güvenlik denetimi {checked} / {total}',
+  'modal.progressMoving': 'Geri Dönüşüm Kutusu’na taşınıyor',
+  'modal.progressFinishing': 'Sonuçlar güncelleniyor…',
+  'modal.progressCount': 'İşlenen {done} / {total} · Kalan {left}',
+  'modal.progressResults': 'Taşınan {moved} · Taşınamayan {failed}',
   'modal.moving': 'Taşınıyor...',
   'modal.moveItemsBtn': 'Geri Dönüşüm Kutusu’na taşı ({count})',
 

@@ -41,6 +41,7 @@ use crate::views::{
     OrganizerCachedScan, PaletteAction, PrecisionFilterState, ToastNotification, ToastVariant,
     TreemapEnterAction,
 };
+use atlas_scanner::action::CleanupProgress;
 use atlas_scanner::ai_advisor::{LlmProvider, MetadataPreview};
 use atlas_scanner::cleaners::compress::{CompressExecutionResult, CompressPreview};
 use atlas_scanner::cleaners::perceptual::{PerceptualAlgo, PerceptualConfig, PerceptualGroup};
@@ -441,9 +442,9 @@ pub struct AtlasDesktopApp {
 
     // Modals & Inspector Drawer
     pub pending_preview: Option<RecyclePreview>,
+    pub recycle_progress: Option<CleanupProgress>,
     pub last_recycle_outcome: Option<RecycleExecutionOutcome>,
     pub recycle_modal_open: bool,
-    pub recycle_executing: bool,
     pub recycle_logs_expanded: bool,
     pub pending_restore: Option<PendingRestoreRequest>,
     pub last_restore_summary: Option<RestoreSummary>,
@@ -706,9 +707,9 @@ impl AtlasDesktopApp {
             selected_dup_paths: HashMap::new(),
             selected_perceptual_paths: HashMap::new(),
             pending_preview: None,
+            recycle_progress: None,
             last_recycle_outcome: None,
             recycle_modal_open: false,
-            recycle_executing: false,
             recycle_logs_expanded: false,
             pending_restore: None,
             last_restore_summary: None,
@@ -880,7 +881,7 @@ impl AtlasDesktopApp {
 
     pub fn any_modal_open(&self) -> bool {
         self.recycle_modal_open
-            || self.recycle_executing
+            || self.recycle_progress.is_some()
             || self.pending_preview.is_some()
             || self.last_recycle_outcome.is_some()
             || self.restore_modal_open
@@ -2881,7 +2882,7 @@ impl AtlasDesktopApp {
     // --- Recycle Preview & Execution (stays open post-execution) ---
 
     pub fn close_recycle_modal(&mut self, cx: &mut Context<Self>) {
-        if self.recycle_executing {
+        if self.recycle_progress.is_some() {
             return;
         }
         self.recycle_modal_open = false;
@@ -3046,7 +3047,7 @@ impl AtlasDesktopApp {
     }
 
     pub fn confirm_pending_recycle(&mut self, cx: &mut Context<Self>) {
-        if self.recycle_executing || self.busy_label.is_some() {
+        if self.recycle_progress.is_some() || self.busy_label.is_some() {
             self.push_toast(
                 ToastVariant::Warning,
                 "Another operation is currently in progress.",
@@ -3058,8 +3059,37 @@ impl AtlasDesktopApp {
         let Some(preview) = self.pending_preview.clone() else {
             return;
         };
-        self.recycle_executing = true;
-        self.busy_label = Some("Moving approved items to Recycle Bin...".into());
+        let initial = CleanupProgress {
+            total: preview.allowed_count,
+            ..Default::default()
+        };
+        self.recycle_progress = Some(initial);
+        self.busy_label = Some(crate::i18n::t_fmt(self.lang, "modal.progressMoving", &[]).into());
+
+        // Coalesce updates without queuing a UI event per path. Only the worker owns
+        // the slot, so completion (including a panic) also stops this timer.
+        let progress = Arc::new(Mutex::new(initial));
+        let slot = Arc::downgrade(&progress);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let Some(latest) = slot.upgrade().and_then(|v| v.lock().ok().map(|p| *p)) else {
+                break;
+            };
+            if this
+                .update(cx, |app, cx| {
+                    if app.recycle_progress.is_some() && app.recycle_progress != Some(latest) {
+                        app.recycle_progress = Some(latest);
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         let data_dir = self.config.data_dir.clone();
         let server_url = self.config.server_url.clone();
         let ipc_pipe = self.config.ipc_pipe.clone();
@@ -3070,7 +3100,12 @@ impl AtlasDesktopApp {
                 .background_executor()
                 .spawn(async move {
                     catch_unwind(AssertUnwindSafe(|| {
-                        let res = execute_recycle_preview_with_report(&data_dir, &preview);
+                        let res =
+                            execute_recycle_preview_with_report(&data_dir, &preview, &|event| {
+                                if let Ok(mut slot) = progress.lock() {
+                                    *slot = event;
+                                }
+                            });
                         let snap =
                             load_snapshot(&data_dir, server_url.as_deref(), ipc_pipe.as_deref());
                         let story = p5_space_story(&data_dir);
@@ -3080,7 +3115,7 @@ impl AtlasDesktopApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_label = None;
-                app.recycle_executing = false;
+                app.recycle_progress = None;
                 app.pending_preview = None;
                 match outcome {
                     Ok((res, snap, story)) => {
@@ -4895,7 +4930,7 @@ impl Render for AtlasDesktopApp {
                     || this.pending_preview.is_some()
                     || this.last_recycle_outcome.is_some()
                 {
-                    if !this.recycle_executing {
+                    if this.recycle_progress.is_none() {
                         this.close_recycle_modal(cx);
                     }
                 } else if this.restore_modal_open

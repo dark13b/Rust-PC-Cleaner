@@ -145,7 +145,7 @@ pub fn render_dry_run_modal(
     if !modal_stays_open_during_execution(
         app.recycle_modal_open,
         app.pending_preview.is_some() || app.last_recycle_outcome.is_some(),
-        app.recycle_executing,
+        app.recycle_progress.is_some(),
     ) {
         return None;
     }
@@ -153,7 +153,82 @@ pub fn render_dry_run_modal(
     let is_rtl = lang.is_rtl();
     let is_busy = app.busy_label.is_some();
 
-    let modal_body = if let Some(outcome) = &app.last_recycle_outcome {
+    let modal_body = if let Some(progress) = app.recycle_progress {
+        let total = progress.total;
+        let done = progress.processed.min(total);
+        let fraction = done as f32 / total.max(1) as f32;
+        let heading = if progress.checked < total {
+            t_fmt(
+                lang,
+                "modal.progressChecking",
+                &[
+                    ("checked", progress.checked.to_string()),
+                    ("total", total.to_string()),
+                ],
+            )
+        } else if done == total {
+            t_fmt(lang, "modal.progressFinishing", &[])
+        } else {
+            t_fmt(lang, "modal.progressMoving", &[])
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                rtl_row(is_rtl)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(p.text_primary)
+                            .text_size(p.text_card_title_px())
+                            .font_weight(FontWeight::BOLD)
+                            .child(heading),
+                    )
+                    .child(pill_badge(
+                        format!("{}%", done * 100 / total.max(1)),
+                        BadgeTone::Blue,
+                        p,
+                    )),
+            )
+            .child(
+                rtl_row(is_rtl)
+                    .w_full()
+                    .h(px(10.0))
+                    .rounded(px(5.0))
+                    .bg(p.track_bg)
+                    .overflow_hidden()
+                    .child(div().h_full().w(gpui::relative(fraction)).bg(p.accent)),
+            )
+            .child(
+                rtl_row(is_rtl)
+                    .text_color(p.text_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t_fmt(
+                        lang,
+                        "modal.progressCount",
+                        &[
+                            ("done", done.to_string()),
+                            ("total", total.to_string()),
+                            ("left", (total - done).to_string()),
+                        ],
+                    )),
+            )
+            .child(
+                rtl_row(is_rtl)
+                    .text_size(p.text_xs_px())
+                    .text_color(p.text_secondary)
+                    .child(t_fmt(
+                        lang,
+                        "modal.progressResults",
+                        &[
+                            ("moved", done.saturating_sub(progress.failed).to_string()),
+                            ("failed", progress.failed.to_string()),
+                        ],
+                    )),
+            )
+    } else if let Some(outcome) = &app.last_recycle_outcome {
         let (title_key, badge_tone) = if outcome.succeeded_count == 0 {
             ("modal.execFailed", BadgeTone::Coral)
         } else if outcome.failed_count > 0 {
@@ -332,7 +407,7 @@ pub fn render_dry_run_modal(
                     ),
             )
     } else if let Some(preview) = &app.pending_preview {
-        let is_executing = app.recycle_executing;
+        let is_executing = app.recycle_progress.is_some();
         let can_confirm = preview.allowed_count > 0 && !is_busy && !is_executing;
         let remaining_allowed = preview
             .allowed_count
@@ -573,7 +648,7 @@ pub fn render_dry_run_modal(
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _, _, cx| {
-                if !this.recycle_executing && this.busy_label.is_none() {
+                if this.recycle_progress.is_none() && this.busy_label.is_none() {
                     this.close_recycle_modal(cx);
                 }
             }))

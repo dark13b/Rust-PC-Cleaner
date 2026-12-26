@@ -144,6 +144,7 @@ pub struct AppState {
     pub scan_state: Mutex<ScanState>,
     pub scan_cancel: Arc<AtomicBool>,
     pub plans: Mutex<PlanStore>,
+    recycle_progress: DashMap<String, crate::action::CleanupProgress>,
     pub storage_delta_tx: broadcast::Sender<FolderSizeDelta>,
     pub dataset_cache: DashMap<String, (SystemTime, u64, Arc<Value>)>,
     index_cache: Mutex<volume_cache::PersistedIndexCache>,
@@ -174,6 +175,7 @@ impl AppState {
             scan_state: Mutex::new(ScanState::default()),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             plans: Mutex::new(PlanStore::default()),
+            recycle_progress: DashMap::new(),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
             index_cache: Mutex::default(),
@@ -205,6 +207,7 @@ impl AppState {
             scan_state: Mutex::new(ScanState::default()),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             plans: Mutex::new(PlanStore::default()),
+            recycle_progress: DashMap::new(),
             storage_delta_tx,
             dataset_cache: DashMap::new(),
             index_cache: Mutex::default(),
@@ -325,6 +328,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/recycle/plan", post(api_recycle_plan))
         .route("/api/recycle", post(api_recycle))
         .route("/api/operations/{id}", get(api_operation_status))
+        .route(
+            "/api/operations/{id}/progress",
+            get(routes_actions::api_recycle_progress),
+        )
         .route("/api/danger/plan", post(api_danger_plan))
         .route("/api/danger/delete", post(api_danger_delete))
         .route("/api/section-prompt/plan", post(api_section_prompt_plan))

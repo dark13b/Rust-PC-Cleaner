@@ -24,7 +24,10 @@ use std::time::Duration;
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 
-pub use approval::{execute_approved_selection, ApprovalError, ApprovedSelection, PlanRoute};
+pub use approval::{
+    execute_approved_selection, execute_approved_selection_with_progress, ApprovalError,
+    ApprovedSelection, CleanupProgress, PlanRoute,
+};
 pub use danger::{
     execute_approved_danger_delete, expected_danger_confirmation_phrase,
     permanent_delete_paths_with_journal, verify_danger_confirmation_phrase,

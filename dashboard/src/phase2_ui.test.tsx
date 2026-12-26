@@ -221,6 +221,42 @@ describe('Phase 2 UI (#73, #94, #139, #169)', () => {
     expect(await modal.findByText('Locked by: Code.exe (PID 9988)')).toBeTruthy();
   });
 
+  it('keeps progress separate from the final receipt and submits the reviewed selection once', async () => {
+    const paths = ['C:\\Temp\\a.tmp', 'C:\\Temp\\b.tmp', 'C:\\Temp\\c.tmp'];
+    let finish!: (r: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const done = vi.fn();
+    let submissions = 0;
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      switch (String(input)) {
+        case '/api/recycle/plan':
+          return Response.json({ plan_id: 'plan-test', expires_in_seconds: 900,
+            items: paths.map((target, i) => ({ id: String(i), kind: 'recycle_file', target,
+              exists_live: true, excluded_by_rule: false, size_mb: 1, label: target })) });
+        case '/api/recycle':
+          submissions++;
+          return pending;
+        case '/api/operations/plan-test/progress':
+          return Response.json({ total: 3, checked: 3, processed: 2, failed: 1 });
+        default: return Response.json({});
+      }
+    });
+    const modal = render(<I18nProvider><RecycleConfirmModal paths={paths} onCancel={vi.fn()} onDone={done} /></I18nProvider>);
+    const button = await modal.findByRole('button', { name: /Move to Recycle Bin/i });
+    fireEvent.click(button);
+    expect(await modal.findByText('Processed 2 of 3 · 1 remaining')).toBeTruthy();
+    expect(modal.getByRole('progressbar').getAttribute('value')).toBe('2');
+    expect(modal.getByText('Moved 1 · Not moved 1')).toBeTruthy();
+    expect(done).not.toHaveBeenCalled();
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    const signal = fetcher.mock.calls.find(([u]) => String(u).endsWith('/progress'))?.[1]?.signal;
+    finish(Response.json({ succeeded: 2, failed: 1 }));
+    await waitFor(() => expect(modal.queryByRole('progressbar')).toBeNull());
+    expect(done).toHaveBeenCalledOnce();
+    expect(signal?.aborted).toBe(true);
+    expect(submissions).toBe(1);
+  });
+
   it('#169 makes zero update-check requests on mount and renders verified SHA-256 sums on click', async () => {
     const calledUrls: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {

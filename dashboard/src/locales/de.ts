@@ -133,6 +133,11 @@ export const de: Partial<TranslationDict> = {
   'modal.recycleSubtitle': 'Nur zulässige Elemente werden nach Bestätigung verschoben.',
   'modal.recycleMoved': '{moved} Element(e) in den Papierkorb verschoben ({freed} MB freigegeben).',
   'modal.recycleFailed': '({failed} übersprungen/fehlgeschlagen)',
+  'modal.progressChecking': 'Sicherheitsprüfung {checked} von {total}',
+  'modal.progressMoving': 'In den Papierkorb verschieben',
+  'modal.progressFinishing': 'Ergebnisse werden aktualisiert…',
+  'modal.progressCount': '{done} von {total} bearbeitet · Noch {left}',
+  'modal.progressResults': 'Verschoben {moved} · Nicht verschoben {failed}',
   'modal.moving': 'Wird verschoben...',
   'modal.moveItemsBtn': 'In den Papierkorb verschieben ({count})',
 
