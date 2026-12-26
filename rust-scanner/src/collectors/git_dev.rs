@@ -247,6 +247,12 @@ fn discover_git_repos_bounded(
             continue;
         };
         for entry in rd.flatten() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || std::time::Instant::now() >= deadline
+            {
+                truncated = true;
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };

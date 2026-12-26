@@ -354,14 +354,16 @@ static CLEANER_SCAN_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<CleanerCacheKey, (std::time::Instant, AllCleanersReport)>>,
 > = std::sync::OnceLock::new();
 
-/// Clears cached cleaner scan reports and advances the generation counter so any in-flight scan
-/// started before invalidation cannot repopulate stale results (B03).
+/// Clears cached cleaner scan reports and advances the generation counter under the cache mutex
+/// so any in-flight scan started before invalidation cannot race and repopulate stale results (B03).
 pub fn invalidate_cleaner_scan_cache() {
-    CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    if let Some(cache) = CLEANER_SCAN_CACHE.get() {
-        if let Ok(mut g) = cache.lock() {
-            g.clear();
-        }
+    let cache = CLEANER_SCAN_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = cache.lock() {
+        CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        g.clear();
+    } else {
+        CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -452,7 +454,7 @@ fn deduplicate_cleaner_reports(reports: &mut [CleanerScanReport]) {
         report.total_cleanable_bytes = report
             .items
             .iter()
-            .filter(|i| !i.info_only)
+            .filter(|i| !i.info_only && i.blocked_reason.is_none())
             .map(|i| i.size_bytes)
             .sum();
         report.total_cleanable_mb = bytes_to_mb(report.total_cleanable_bytes);
@@ -646,10 +648,10 @@ pub fn scan_cleaners_with_data_dir(
         reports,
     };
 
-    if CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == start_gen {
-        let cache = CLEANER_SCAN_CACHE
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut guard) = cache.lock() {
+    let cache = CLEANER_SCAN_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == start_gen {
             guard.retain(|_, (ts, _)| ts.elapsed() < CLEANER_CACHE_TTL);
             if guard.len() >= CLEANER_CACHE_MAX_ENTRIES {
                 if let Some(oldest_key) = guard
@@ -728,9 +730,11 @@ pub fn build_cleaner_plan_from_report(
                             .and_then(|m| m.modified().ok())
                             .and_then(system_time_to_unix_secs);
                         // B03: Revalidate live age when planning from cached results so freshly
-                        // modified targets cannot bypass `min_age_days`.
+                        // modified (or unreadable-mtime) targets cannot bypass `min_age_days`.
                         let too_fresh = req_min_age > 0
-                            && mtime.is_some_and(|mt| age_days_from_unix_secs(mt, now_secs) < req_min_age);
+                            && mtime.map_or(true, |mt| {
+                                age_days_from_unix_secs(mt, now_secs) < req_min_age
+                            });
                         if too_fresh {
                             (
                                 sz,

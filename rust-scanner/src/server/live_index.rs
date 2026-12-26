@@ -1157,13 +1157,13 @@ impl ScopedWatcher {
         match action {
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
                 let removed = volume.entries.remove(&frn);
-                let might_be_dir = removed.as_ref().is_none_or(|e| e.is_dir);
+                let was_dir = removed.as_ref().is_some_and(|e| e.is_dir);
                 if removed.is_some() {
                     affected_frns.push(frn);
                 }
-                // A36 & B12: Only scan for descendants when the removed target was a directory
-                // (or unknown), never on ordinary single-file deletions.
-                if might_be_dir {
+                // A36 & B12: Only scan for descendants when the removed target was a known directory,
+                // never on single-file or unindexed removals.
+                if was_dir {
                     let prefix = format!("{path_lower}\\");
                     let descendant_frns: Vec<u64> = volume
                         .entries
