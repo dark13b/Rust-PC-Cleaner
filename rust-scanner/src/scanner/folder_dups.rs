@@ -1,7 +1,8 @@
-use super::duplicates::full_blake3;
+use super::duplicates::{full_blake3, full_blake3_cancelable_cached};
 use super::fs_meta::{
     fmt_mb, query_hardlink_identity, should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT,
 };
+use super::hash_cache::HashCache;
 use dashmap::DashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 // ============================================================================
 // WS12 #4 â€” Duplicate & Similar Folders (Merkle Tree from child BLAKE3 hashes)
 // ============================================================================
@@ -61,8 +64,10 @@ fn compute_dir_merkle(
     dir: &Path,
     depth: usize,
     out_nodes: &mut Vec<DirMerkleNode>,
+    cancel: Option<&AtomicBool>,
+    hash_cache: Option<&RwLock<HashCache>>,
 ) -> Option<DirMerkleNode> {
-    if depth >= MAX_MERKLE_DEPTH {
+    if depth >= MAX_MERKLE_DEPTH || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
     }
     let dir_meta = fs::symlink_metadata(dir).ok()?;
@@ -79,6 +84,9 @@ fn compute_dir_merkle(
     let mut complete = true;
 
     for entry_res in rd {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
         let Ok(entry) = entry_res else {
             complete = false;
             continue;
@@ -103,7 +111,8 @@ fn compute_dir_merkle(
                 complete = false;
                 continue;
             }
-            if let Some(child) = compute_dir_merkle(&path, depth + 1, out_nodes) {
+            if let Some(child) = compute_dir_merkle(&path, depth + 1, out_nodes, cancel, hash_cache)
+            {
                 total_files += child.total_files;
                 total_bytes = total_bytes.saturating_add(child.total_bytes);
                 for (h, sz) in &child.file_hashes {
@@ -123,7 +132,9 @@ fn compute_dir_merkle(
                 complete = false;
                 continue;
             };
-            let Some(hash) = full_blake3(&path.to_string_lossy()) else {
+            let Some(hash) =
+                full_blake3_cancelable_cached(&path.to_string_lossy(), cancel, hash_cache)
+            else {
                 complete = false;
                 continue;
             };
@@ -216,6 +227,42 @@ fn is_ancestor_or_descendant(a: &str, b: &str) -> bool {
     al == bl || bl.starts_with(&a_pref) || al.starts_with(&b_pref)
 }
 
+/// Removes duplicate and descendant paths so Merkle traversal never walks overlapping roots (B02).
+/// Preserves descendants whose relative depth from an ancestor root is `>= MAX_MERKLE_DEPTH`
+/// so deep candidates are never silently dropped.
+fn prune_overlapping_roots(mut dirs: Vec<String>) -> Vec<String> {
+    dirs.sort_by(|a, b| {
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    });
+    let mut roots: Vec<String> = Vec::with_capacity(dirs.len());
+    let mut roots_lower_prefix: Vec<String> = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        let dl = d.to_lowercase().trim_end_matches('\\').to_string();
+        let covered_by_ancestor = roots_lower_prefix.iter().any(|r| {
+            if dl == *r {
+                return true;
+            }
+            if let Some(tail) = dl
+                .strip_prefix(r.as_str())
+                .and_then(|s| s.strip_prefix('\\'))
+            {
+                let rel_depth = tail.split('\\').filter(|c| !c.is_empty()).count();
+                rel_depth < MAX_MERKLE_DEPTH
+            } else {
+                false
+            }
+        });
+        if covered_by_ancestor {
+            continue;
+        }
+        roots_lower_prefix.push(dl);
+        roots.push(d);
+    }
+    roots
+}
+
 /// Given folder `(bytes, file_count)` maps from a full storage scan, groups candidate
 /// directories that share identical `(total_bytes, file_count)` and verifies exact identity
 /// in parallel using `compute_dir_merkle` (BLAKE3 Merkle tree).
@@ -226,6 +273,31 @@ pub fn find_duplicate_folders_from_stats(
     min_files: u64,
     max_candidate_buckets: usize,
 ) -> Vec<DuplicateFolderGroup> {
+    find_duplicate_folders_from_stats_with_options(
+        folder_bytes,
+        folder_files,
+        min_bytes,
+        min_files,
+        max_candidate_buckets,
+        None,
+        None,
+    )
+}
+
+/// Cancellable, hash-cache-backed variant of [`find_duplicate_folders_from_stats`] that
+/// eliminates overlapping root traversals (B02, B17).
+pub fn find_duplicate_folders_from_stats_with_options(
+    folder_bytes: &DashMap<String, u64>,
+    folder_files: &DashMap<String, u64>,
+    min_bytes: u64,
+    min_files: u64,
+    max_candidate_buckets: usize,
+    cancel: Option<&AtomicBool>,
+    hash_cache: Option<&RwLock<HashCache>>,
+) -> Vec<DuplicateFolderGroup> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Vec::new();
+    }
     let mut by_sig: HashMap<(u64, u64), Vec<String>> = HashMap::new();
     for entry in folder_bytes.iter() {
         let path = entry.key();
@@ -259,23 +331,47 @@ pub fn find_duplicate_folders_from_stats(
     });
     candidate_buckets.truncate(max_candidate_buckets);
 
-    let candidate_dirs: Vec<String> = candidate_buckets
+    let candidate_dirs_raw: Vec<String> = candidate_buckets
         .into_iter()
         .flat_map(|(_, dirs)| dirs.into_iter().take(16))
         .collect();
+    let candidate_set: HashSet<String> = candidate_dirs_raw
+        .iter()
+        .map(|d| d.to_lowercase().trim_end_matches('\\').to_string())
+        .collect();
+    let top_roots = prune_overlapping_roots(candidate_dirs_raw);
 
-    let nodes: Vec<DirMerkleNode> = candidate_dirs
+    let nodes: Vec<DirMerkleNode> = top_roots
         .into_par_iter()
-        .filter_map(|dir_str| {
+        .flat_map(|dir_str| {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Vec::new();
+            }
             let p = Path::new(&dir_str);
             if !p.is_dir() {
-                return None;
+                return Vec::new();
             }
-            let mut ignored_children = Vec::new();
-            compute_dir_merkle(p, 0, &mut ignored_children)
+            let mut local_nodes = Vec::new();
+            if let Some(root_node) =
+                compute_dir_merkle(p, 0, &mut local_nodes, cancel, hash_cache)
+            {
+                local_nodes.push(root_node);
+            }
+            local_nodes
+                .into_iter()
+                .filter(|n| {
+                    (n.total_files as u64) >= min_files
+                        && n.total_bytes >= min_bytes
+                        && candidate_set
+                            .contains(&n.path.to_lowercase().trim_end_matches('\\').to_string())
+                })
+                .collect::<Vec<_>>()
         })
-        .filter(|n| (n.total_files as u64) >= min_files && n.total_bytes >= min_bytes)
         .collect();
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Vec::new();
+    }
 
     let mut by_merkle: HashMap<String, Vec<&DirMerkleNode>> = HashMap::new();
     for node in &nodes {
@@ -335,7 +431,7 @@ pub fn find_duplicate_and_similar_folders(
     let threshold = similarity_threshold.clamp(0.0, 1.0);
     let min_f = min_files.max(1);
     let mut nodes: Vec<DirMerkleNode> = Vec::new();
-    let _ = compute_dir_merkle(root, 0, &mut nodes);
+    let _ = compute_dir_merkle(root, 0, &mut nodes, None, None);
 
     nodes.retain(|n| n.total_files >= min_f);
 

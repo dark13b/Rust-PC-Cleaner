@@ -189,8 +189,13 @@ fn run_git_in(repo: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn discover_git_repos() -> Vec<PathBuf> {
+fn discover_git_repos_bounded(
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> (Vec<PathBuf>, bool) {
+    use std::sync::atomic::Ordering;
     let mut found: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
     let skip_dirs: HashSet<&str> = [
         "windows",
         "program files",
@@ -224,13 +229,30 @@ fn discover_git_repos() -> Vec<PathBuf> {
 
     let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().map(|r| (r, 0)).collect();
     while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            truncated = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
         if depth > 4 || found.len() >= 150 {
+            if found.len() >= 150 {
+                truncated = true;
+            }
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || std::time::Instant::now() >= deadline
+            {
+                truncated = true;
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -250,7 +272,7 @@ fn discover_git_repos() -> Vec<PathBuf> {
             }
         }
     }
-    found
+    (found, truncated)
 }
 
 /// Issue #120: read-only Git object/LFS footprint for one repo. `count_objects` is the stdout of
@@ -303,255 +325,353 @@ pub(super) fn git_maintenance_entry(repo: &Path, count_objects: Option<&str>) ->
 /// Native Rust Git repositories, worktrees, AI workspaces, and dev package cache collector.
 /// Gracefully skips git commands if `git.exe` is not installed.
 pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<(), String> {
+    collect_git_and_dev_cancelable(data_dir, None, on_log)
+}
+
+/// Cancellable, parallel, deadline-bounded Git & dev environment collector (B07, A32, B17).
+pub fn collect_git_and_dev_cancelable(
+    data_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_log: &impl Fn(String),
+) -> Result<(), String> {
+    use rayon::prelude::*;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const GIT_AUDIT_DEADLINE: Duration = Duration::from_secs(45);
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err("Git collector cancelled by user".to_string());
+    }
+
     let _ = ensure_data_dirs(data_dir);
     let now = Utc::now().to_rfc3339();
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let audit_started = Instant::now();
+    let audit_deadline = audit_started + GIT_AUDIT_DEADLINE;
 
     let git_available = run_cmd_quiet("git", &["--version"]).is_some();
     let mut repos: Vec<Value> = Vec::new();
     let mut all_worktrees: Vec<Value> = Vec::new();
     let mut remote_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut git_maintenance: Vec<Value> = Vec::new();
+    let mut discovery_truncated = false;
+    let skipped_repos = std::sync::atomic::AtomicUsize::new(0);
 
     if git_available {
         on_log("[RUST] Discovering Git repositories & worktrees...".to_string());
-        let repo_paths = discover_git_repos();
-        for rpath in repo_paths {
-            let rstr = rpath.to_string_lossy().to_string();
-            let name = rpath
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| rstr.clone());
-            git_maintenance.extend(git_maintenance_entry(
-                &rpath,
-                run_git_in(&rpath, &["count-objects", "-v"]).as_deref(),
-            ));
-            let total_mb = fmt_mb(dir_size_bytes_capped(&rpath, 8000));
-            let git_dir_mb = fmt_mb(dir_size_bytes_capped(&rpath.join(".git"), 4000));
+        let (repo_paths, disc_trunc) = discover_git_repos_bounded(cancel, audit_deadline);
+        discovery_truncated = disc_trunc;
 
-            let branch = run_git_in(&rpath, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .unwrap_or_else(|| "HEAD".to_string());
-            let detached = branch == "HEAD";
+        struct RepoAuditOut {
+            repo_json: Value,
+            worktrees: Vec<Value>,
+            primary_remote_pair: Option<(String, String)>,
+            maintenance: Option<Value>,
+        }
 
-            let mut remotes: serde_json::Map<String, Value> = serde_json::Map::new();
-            let mut primary_remote: Option<String> = None;
-            if let Some(rem_out) = run_git_in(&rpath, &["remote", "-v"]) {
-                for ln in rem_out.lines() {
-                    let parts: Vec<&str> = ln.split_whitespace().collect();
-                    if parts.len() >= 2 && !remotes.contains_key(parts[0]) {
-                        if primary_remote.is_none() {
-                            primary_remote = Some(parts[1].to_string());
+        let audited: Vec<RepoAuditOut> = repo_paths
+            .into_par_iter()
+            .filter_map(|rpath| {
+                if is_cancelled() || Instant::now() >= audit_deadline {
+                    skipped_repos.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                let rstr = rpath.to_string_lossy().to_string();
+                let name = rpath
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rstr.clone());
+                let maintenance = git_maintenance_entry(
+                    &rpath,
+                    run_git_in(&rpath, &["count-objects", "-v"]).as_deref(),
+                );
+                let total_mb = fmt_mb(dir_size_bytes_capped(&rpath, 8000));
+                let git_dir_mb = fmt_mb(dir_size_bytes_capped(&rpath.join(".git"), 4000));
+
+                let branch = run_git_in(&rpath, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_else(|| "HEAD".to_string());
+                let detached = branch == "HEAD";
+
+                let mut remotes: serde_json::Map<String, Value> = serde_json::Map::new();
+                let mut primary_remote: Option<String> = None;
+                if let Some(rem_out) = run_git_in(&rpath, &["remote", "-v"]) {
+                    for ln in rem_out.lines() {
+                        let parts: Vec<&str> = ln.split_whitespace().collect();
+                        if parts.len() >= 2 && !remotes.contains_key(parts[0]) {
+                            if primary_remote.is_none() {
+                                primary_remote = Some(parts[1].to_string());
+                            }
+                            remotes.insert(parts[0].to_string(), json!(parts[1]));
                         }
-                        remotes.insert(parts[0].to_string(), json!(parts[1]));
                     }
                 }
-            }
-            if let Some(ref prem) = primary_remote {
-                let key = prem.to_lowercase().trim_end_matches(".git").to_string();
-                remote_map.entry(key).or_default().push(rstr.clone());
-            }
+                let primary_remote_pair = primary_remote.as_ref().map(|prem| {
+                    (
+                        prem.to_lowercase().trim_end_matches(".git").to_string(),
+                        rstr.clone(),
+                    )
+                });
 
-            let mut uncommitted = 0u64;
-            let mut untracked = 0u64;
-            if let Some(st_out) = run_git_in(&rpath, &["status", "--porcelain"]) {
-                for ln in st_out.lines() {
-                    if ln.starts_with("??") {
-                        untracked += 1;
-                    } else if !ln.trim().is_empty() {
-                        uncommitted += 1;
+                // A32: Require a successful `git status --porcelain` before declaring clean.
+                let mut uncommitted = 0u64;
+                let mut untracked = 0u64;
+                let status_verified = match run_git_in(&rpath, &["status", "--porcelain"]) {
+                    Some(st_out) => {
+                        for ln in st_out.lines() {
+                            if ln.starts_with("??") {
+                                untracked += 1;
+                            } else if !ln.trim().is_empty() {
+                                uncommitted += 1;
+                            }
+                        }
+                        true
                     }
-                }
-            }
-
-            let (last_commit_iso, days_since_commit) =
-                match run_git_in(&rpath, &["log", "-1", "--format=%ct"])
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    Some(ts) => {
-                        let iso = DateTime::<Utc>::from_timestamp(ts as i64, 0)
-                            .map(|d| d.to_rfc3339())
-                            .unwrap_or_default();
-                        let days = now_ts.saturating_sub(ts) / 86400;
-                        (Some(iso), Some(days))
-                    }
-                    None => (None, None),
+                    None => false,
                 };
-            let last_commit_msg =
-                run_git_in(&rpath, &["log", "-1", "--format=%s"]).unwrap_or_default();
 
-            let stash_count = run_git_in(&rpath, &["stash", "list"])
-                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-                .unwrap_or(0);
-
-            let local_branches: Vec<String> =
-                run_git_in(&rpath, &["branch", "--format=%(refname:short)"])
-                    .map(|s| {
-                        s.lines()
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-            let merged_branches: Vec<String> = run_git_in(&rpath, &["branch", "--merged"])
-                .map(|s| filter_safe_merged_branches(&s, &branch))
-                .unwrap_or_default();
-            let is_clean_working_tree = uncommitted == 0 && untracked == 0;
-            let safe_prunable_merged_branches: Vec<String> = if is_clean_working_tree {
-                merged_branches.clone()
-            } else {
-                Vec::new()
-            };
-            let merged_set: HashSet<&str> = merged_branches.iter().map(|s| s.as_str()).collect();
-
-            // Worktrees
-            let mut repo_wts: Vec<Value> = Vec::new();
-            if let Some(wt_out) = run_git_in(&rpath, &["worktree", "list", "--porcelain"]) {
-                for (idx, blk) in wt_out.split("\n\n").enumerate() {
-                    let mut wt_path = String::new();
-                    let mut head = String::new();
-                    let mut wt_branch = String::new();
-                    let mut wt_detached = false;
-                    let mut locked = false;
-                    let mut prunable = false;
-
-                    for ln in blk.lines() {
-                        if let Some(rest) = ln.strip_prefix("worktree ") {
-                            wt_path = rest.trim().to_string();
-                        } else if let Some(rest) = ln.strip_prefix("HEAD ") {
-                            head = rest.trim().chars().take(10).collect();
-                        } else if let Some(rest) = ln.strip_prefix("branch ") {
-                            wt_branch = rest.trim().replace("refs/heads/", "");
-                        } else if ln.trim() == "detached" {
-                            wt_detached = true;
-                        } else if ln.starts_with("locked") {
-                            locked = true;
-                        } else if ln.starts_with("prunable") {
-                            prunable = true;
+                // Combine timestamp + subject into a single `git log -1` call (B07).
+                let (last_commit_iso, days_since_commit, last_commit_msg) =
+                    match run_git_in(&rpath, &["log", "-1", "--format=%ct%n%s"]) {
+                        Some(out) => {
+                            let mut lines = out.lines();
+                            let ts_opt = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+                            let msg = lines.next().unwrap_or_default().to_string();
+                            match ts_opt {
+                                Some(ts) => {
+                                    let iso = DateTime::<Utc>::from_timestamp(ts as i64, 0)
+                                        .map(|d| d.to_rfc3339())
+                                        .unwrap_or_default();
+                                    let days = now_ts.saturating_sub(ts) / 86400;
+                                    (Some(iso), Some(days), msg)
+                                }
+                                None => (None, None, msg),
+                            }
                         }
-                    }
-                    if wt_path.is_empty() {
-                        continue;
-                    }
-                    let is_primary = idx == 0;
-                    let exists = Path::new(&wt_path).exists();
-                    let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) =
-                        (total_mb, uncommitted, untracked);
-                    let mut status = "Active";
-                    let mut rec = "Retain (Primary worktree)";
-                    let mut is_merged = false;
+                        None => (None, None, String::new()),
+                    };
 
-                    if !is_primary {
-                        wt_dirty = 0;
-                        wt_untracked = 0;
-                        if !exists || prunable {
-                            wt_size_mb = 0.0;
-                            status = "Missing / Orphaned";
-                            rec = "Candidate for metadata prune (requires approval)";
-                        } else {
-                            let wp = Path::new(&wt_path);
-                            wt_size_mb = fmt_mb(dir_size_bytes_capped(wp, 5000));
-                            if let Some(wst) = run_git_in(wp, &["status", "--porcelain"]) {
-                                for sl in wst.lines() {
-                                    if sl.starts_with("??") {
-                                        wt_untracked += 1;
-                                    } else if !sl.trim().is_empty() {
-                                        wt_dirty += 1;
-                                    }
+                let stash_count = run_git_in(&rpath, &["stash", "list"])
+                    .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                    .unwrap_or(0);
+
+                let local_branches: Vec<String> =
+                    run_git_in(&rpath, &["branch", "--format=%(refname:short)"])
+                        .map(|s| {
+                            s.lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                let merged_branches: Vec<String> = run_git_in(&rpath, &["branch", "--merged"])
+                    .map(|s| filter_safe_merged_branches(&s, &branch))
+                    .unwrap_or_default();
+                let is_clean_working_tree = status_verified && uncommitted == 0 && untracked == 0;
+                let safe_prunable_merged_branches: Vec<String> = if is_clean_working_tree {
+                    merged_branches.clone()
+                } else {
+                    Vec::new()
+                };
+                let merged_set: HashSet<&str> =
+                    merged_branches.iter().map(|s| s.as_str()).collect();
+
+                // Worktrees
+                let mut repo_wts: Vec<Value> = Vec::new();
+                if let Some(wt_out) = run_git_in(&rpath, &["worktree", "list", "--porcelain"]) {
+                    for (idx, blk) in wt_out.split("\n\n").enumerate() {
+                        if is_cancelled() || audit_started.elapsed() >= GIT_AUDIT_DEADLINE {
+                            break;
+                        }
+                        let mut wt_path = String::new();
+                        let mut head = String::new();
+                        let mut wt_branch = String::new();
+                        let mut wt_detached = false;
+                        let mut locked = false;
+                        let mut prunable = false;
+
+                        for ln in blk.lines() {
+                            if let Some(rest) = ln.strip_prefix("worktree ") {
+                                wt_path = rest.trim().to_string();
+                            } else if let Some(rest) = ln.strip_prefix("HEAD ") {
+                                head = rest.trim().chars().take(10).collect();
+                            } else if let Some(rest) = ln.strip_prefix("branch ") {
+                                wt_branch = rest.trim().replace("refs/heads/", "");
+                            } else if ln.trim() == "detached" {
+                                wt_detached = true;
+                            } else if ln.starts_with("locked") {
+                                locked = true;
+                            } else if ln.starts_with("prunable") {
+                                prunable = true;
+                            }
+                        }
+                        if wt_path.is_empty() {
+                            continue;
+                        }
+                        let is_primary = idx == 0;
+                        let meta_res = fs::symlink_metadata(&wt_path);
+                        let exists = meta_res.is_ok();
+                        let path_missing = meta_res
+                            .as_ref()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        let (mut wt_size_mb, mut wt_dirty, mut wt_untracked) =
+                            (total_mb, uncommitted, untracked);
+                        let mut wt_status_verified = status_verified;
+                        let mut status = "Active";
+                        let mut rec = "Retain (Primary worktree)";
+                        let mut is_merged = false;
+
+                        if !is_primary {
+                            wt_dirty = 0;
+                            wt_untracked = 0;
+                            if path_missing || prunable {
+                                wt_size_mb = 0.0;
+                                wt_status_verified = false;
+                                status = "Missing / Orphaned";
+                                rec = "Candidate for metadata prune (requires approval)";
+                            } else if !exists {
+                                wt_size_mb = 0.0;
+                                wt_status_verified = false;
+                                status = "Unverified (Path Inaccessible)";
+                                rec = "Inspect manually — worktree path could not be queried";
+                            } else {
+                                let wp = Path::new(&wt_path);
+                                wt_size_mb = fmt_mb(dir_size_bytes_capped(wp, 5000));
+                                wt_status_verified =
+                                    match run_git_in(wp, &["status", "--porcelain"]) {
+                                        Some(wst) => {
+                                            for sl in wst.lines() {
+                                                if sl.starts_with("??") {
+                                                    wt_untracked += 1;
+                                                } else if !sl.trim().is_empty() {
+                                                    wt_dirty += 1;
+                                                }
+                                            }
+                                            true
+                                        }
+                                        None => false,
+                                    };
+                                is_merged = !wt_branch.is_empty()
+                                    && merged_set.contains(wt_branch.as_str());
+                                if !wt_status_verified {
+                                    status = "Unverified (Git Status Failed)";
+                                    rec = "Inspect manually — git status check failed; refusing to mark clean";
+                                } else if wt_dirty > 0 || wt_untracked > 0 {
+                                    status = "Dirty (Uncommitted Work)";
+                                    rec = "PROTECT — Contains uncommitted/untracked changes; inspect before touching";
+                                } else if locked {
+                                    status = "Locked";
+                                    rec = "Investigate — Worktree is explicitly locked";
+                                } else if is_merged {
+                                    status = "Completed (Merged)";
+                                    rec = "Safe removal candidate (branch already merged, clean working tree) — requires approval";
+                                } else {
+                                    status = "Active";
+                                    rec = "Retain — Active secondary worktree";
                                 }
                             }
-                            is_merged =
-                                !wt_branch.is_empty() && merged_set.contains(wt_branch.as_str());
-                            if wt_dirty > 0 || wt_untracked > 0 {
-                                status = "Dirty (Uncommitted Work)";
-                                rec = "PROTECT â€” Contains uncommitted/untracked changes; inspect before touching";
-                            } else if locked {
-                                status = "Locked";
-                                rec = "Investigate â€” Worktree is explicitly locked";
-                            } else if is_merged {
-                                status = "Completed (Merged)";
-                                rec = "Safe removal candidate (branch already merged, clean working tree) â€” requires approval";
-                            } else {
-                                status = "Active";
-                                rec = "Retain â€” Active secondary worktree";
-                            }
                         }
+
+                        repo_wts.push(json!({
+                            "repo_name": name,
+                            "repo_root": rstr,
+                            "path": wt_path,
+                            "head": head,
+                            "branch": wt_branch,
+                            "detached": wt_detached,
+                            "locked": locked,
+                            "prunable": prunable,
+                            "is_primary": is_primary,
+                            "exists": exists,
+                            "size_mb": wt_size_mb,
+                            "dirty_changes": wt_dirty,
+                            "untracked_files": wt_untracked,
+                            "status_verified": wt_status_verified,
+                            "is_merged": is_merged,
+                            "status": status,
+                            "recommendation": rec,
+                        }));
                     }
-
-                    repo_wts.push(json!({
-                        "repo_name": name,
-                        "repo_root": rstr,
-                        "path": wt_path,
-                        "head": head,
-                        "branch": wt_branch,
-                        "detached": wt_detached,
-                        "locked": locked,
-                        "prunable": prunable,
-                        "is_primary": is_primary,
-                        "exists": exists,
-                        "size_mb": wt_size_mb,
-                        "dirty_changes": wt_dirty,
-                        "untracked_files": wt_untracked,
-                        "is_merged": is_merged,
-                        "status": status,
-                        "recommendation": rec,
-                    }));
                 }
+
+                let activity = if !status_verified {
+                    "Unverified (Git Status Failed)"
+                } else if uncommitted > 0 || untracked > 0 {
+                    "Active (Uncommitted/Unpushed Work)"
+                } else if days_since_commit.map(|d| d <= 30).unwrap_or(false) {
+                    "Active"
+                } else if days_since_commit.map(|d| d <= 180).unwrap_or(false) {
+                    "Moderate"
+                } else if days_since_commit.map(|d| d > 180).unwrap_or(false) {
+                    "Inactive / Archive Candidate"
+                } else {
+                    "Empty / Unknown"
+                };
+
+                let wt_cnt = repo_wts.len();
+                let repo_json = json!({
+                    "name": name,
+                    "path": rstr,
+                    "total_mb": total_mb,
+                    "git_dir_mb": git_dir_mb,
+                    "remotes": remotes,
+                    "primary_remote": primary_remote,
+                    "current_branch": branch,
+                    "detached_head": detached,
+                    "last_commit_date": last_commit_iso,
+                    "last_commit_message": last_commit_msg,
+                    "days_since_commit": days_since_commit,
+                    "status_verified": status_verified,
+                    "uncommitted_changes": uncommitted,
+                    "untracked_files": untracked,
+                    "unpushed_commits": Value::Null,
+                    "local_branches_count": local_branches.len(),
+                    "local_branches": local_branches.into_iter().take(30).collect::<Vec<_>>(),
+                    "merged_branches_count": merged_branches.len(),
+                    "merged_branches": merged_branches.into_iter().take(20).collect::<Vec<_>>(),
+                    "is_clean_working_tree": is_clean_working_tree,
+                    "safe_prunable_merged_branches_count": safe_prunable_merged_branches.len(),
+                    "safe_prunable_merged_branches": safe_prunable_merged_branches
+                        .into_iter()
+                        .take(20)
+                        .collect::<Vec<_>>(),
+                    "stale_branches_count": 0,
+                    "stale_branches": [],
+                    "gone_upstream_count": 0,
+                    "stash_count": stash_count,
+                    "tag_count": 0,
+                    "submodules_count": 0,
+                    "has_lfs": false,
+                    "worktrees_count": wt_cnt,
+                    "activity_status": activity,
+                });
+
+                Some(RepoAuditOut {
+                    repo_json,
+                    worktrees: repo_wts,
+                    primary_remote_pair,
+                    maintenance,
+                })
+            })
+            .collect();
+
+        if is_cancelled() {
+            return Err("Git collector cancelled by user".to_string());
+        }
+
+        for item in audited {
+            if let Some(m) = item.maintenance {
+                git_maintenance.push(m);
             }
-
-            let activity = if uncommitted > 0 || untracked > 0 {
-                "Active (Uncommitted/Unpushed Work)"
-            } else if days_since_commit.map(|d| d <= 30).unwrap_or(false) {
-                "Active"
-            } else if days_since_commit.map(|d| d <= 180).unwrap_or(false) {
-                "Moderate"
-            } else if days_since_commit.map(|d| d > 180).unwrap_or(false) {
-                "Inactive / Archive Candidate"
-            } else {
-                "Empty / Unknown"
-            };
-
-            let wt_cnt = repo_wts.len();
-            all_worktrees.extend(repo_wts);
-
-            repos.push(json!({
-                "name": name,
-                "path": rstr,
-                "total_mb": total_mb,
-                "git_dir_mb": git_dir_mb,
-                "remotes": remotes,
-                "primary_remote": primary_remote,
-                "current_branch": branch,
-                "detached_head": detached,
-                "last_commit_date": last_commit_iso,
-                "last_commit_message": last_commit_msg,
-                "days_since_commit": days_since_commit,
-                "uncommitted_changes": uncommitted,
-                "untracked_files": untracked,
-                "unpushed_commits": 0,
-                "local_branches_count": local_branches.len(),
-                "local_branches": local_branches.into_iter().take(30).collect::<Vec<_>>(),
-                "merged_branches_count": merged_branches.len(),
-                "merged_branches": merged_branches.into_iter().take(20).collect::<Vec<_>>(),
-                "is_clean_working_tree": is_clean_working_tree,
-                "safe_prunable_merged_branches_count": safe_prunable_merged_branches.len(),
-                "safe_prunable_merged_branches": safe_prunable_merged_branches
-                    .into_iter()
-                    .take(20)
-                    .collect::<Vec<_>>(),
-                "stale_branches_count": 0,
-                "stale_branches": [],
-                "gone_upstream_count": 0,
-                "stash_count": stash_count,
-                "tag_count": 0,
-                "submodules_count": 0,
-                "has_lfs": false,
-                "worktrees_count": wt_cnt,
-                "activity_status": activity,
-            }));
+            if let Some((k, p)) = item.primary_remote_pair {
+                remote_map.entry(k).or_default().push(p);
+            }
+            all_worktrees.extend(item.worktrees);
+            repos.push(item.repo_json);
         }
     } else {
         on_log(
@@ -615,6 +735,9 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
         })
         .count();
 
+    let incomplete_count = skipped_repos.load(Ordering::Relaxed);
+    let truncated = discovery_truncated || incomplete_count > 0;
+
     let git_out = json!({
         "generated_at": now,
         "summary": {
@@ -629,6 +752,8 @@ pub fn collect_git_and_dev(data_dir: &Path, on_log: &impl Fn(String)) -> Result<
             "total_stashes": total_stashes,
             "duplicate_clones_count": duplicate_clones.len(),
             "inactive_repos_count": inactive_repos,
+            "truncated": truncated,
+            "incomplete_count": incomplete_count,
         },
         "repositories": repos,
         "duplicate_clones": duplicate_clones,

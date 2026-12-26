@@ -4,7 +4,8 @@ use super::classify::{
 use super::duplicates::DupCandidatesMap;
 use super::fs_meta::{
     allocated_file_size, fmt_mb, query_hardlink_and_allocated, read_dir_fast,
-    should_skip_cloud_placeholder, CLOUD_FLAGS, DAY_SECS, FILE_ATTRIBUTE_REPARSE_POINT,
+    should_skip_cloud_placeholder, win32_long_path, CLOUD_FLAGS, DAY_SECS,
+    FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::index_delta::JournalPatch;
@@ -23,6 +24,9 @@ pub(super) type ProAssetsMap = DashMap<String, Mutex<ProAssetBucket>>;
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_BUFFERED_TOP_ITEMS: usize = 2000;
 const MAX_DUP_SIZE_BUCKETS: usize = 200_000;
+/// Cap per-size-bucket candidates collected during walk/ingest (verification inspects up to 40
+/// files per size group, so retaining 64 bounds memory on drives with huge identical-size sets, B19).
+const MAX_DUP_CANDIDATES_PER_BUCKET: usize = 64;
 /// Files at or above 1 MiB always have hardlink identity checked during directory walks
 /// so large hardlinked files are never double-counted; smaller files are checked in known
 /// hardlink-heavy trees (WinSxS, System32, pnpm, node_modules, scoop, etc.).
@@ -303,8 +307,8 @@ pub(super) fn walk_dir(
     if depth >= MAX_WALK_DEPTH || ctx.is_cancelled() {
         return;
     }
-    let entries = match read_dir_fast(&dir) {
-        Ok(e) => e,
+    let (entries, partial_err) = match read_dir_fast(&dir) {
+        Ok(res) => res,
         Err(_) => {
             ctx.d_inacc.fetch_add(1, Ordering::Relaxed);
             ctx.inaccessible_count.fetch_add(1, Ordering::Relaxed);
@@ -316,6 +320,15 @@ pub(super) fn walk_dir(
             return;
         }
     };
+    if let Some(err) = partial_err {
+        ctx.d_inacc.fetch_add(1, Ordering::Relaxed);
+        ctx.inaccessible_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut v) = ctx.inaccessible_sample.lock() {
+            if v.len() < 120 {
+                v.push(format!("{} (partial read: {})", dir.to_string_lossy(), err));
+            }
+        }
+    }
 
     let dir_str = dir.to_string_lossy().to_string();
     let dir_lower = dir_str.to_lowercase();
@@ -534,13 +547,15 @@ pub(super) fn walk_dir(
                     && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
                         || ctx.dup_candidates.contains_key(&logical_sz))
                 {
-                    let pstr = get_pstr(&mut pstr_cache);
-                    ctx.dup_candidates
+                    let bucket = ctx
+                        .dup_candidates
                         .entry(logical_sz)
-                        .or_insert_with(|| Mutex::new(Vec::new()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((pstr, mtime, ctime));
+                        .or_insert_with(|| Mutex::new(Vec::new()));
+                    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < MAX_DUP_CANDIDATES_PER_BUCKET {
+                        let pstr = get_pstr(&mut pstr_cache);
+                        guard.push((pstr, mtime, ctime));
+                    }
                 }
 
                 // Age buckets
@@ -837,19 +852,31 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                     };
                 }
 
-                if alloc_sz >= 256 * 1024
+                // Key duplicate candidates by logical size consistently with `walk_dir` (A35):
+                // for compressed/sparse files, resolve logical size so identical content with
+                // different compression states enters the same bucket.
+                let dup_logical_sz = if (entry.attributes & (0x800 | 0x200)) != 0 {
+                    std::fs::symlink_metadata(win32_long_path(path))
+                        .map(|m| m.len())
+                        .unwrap_or(alloc_sz)
+                } else {
+                    alloc_sz
+                };
+                if dup_logical_sz >= 256 * 1024
                     && !plower.contains("\\node_modules\\")
                     && !plower.contains("\\.git\\")
                     && !plower.contains("\\appdata\\local\\temp\\")
                     && (ctx.dup_candidates.len() < MAX_DUP_SIZE_BUCKETS
-                        || ctx.dup_candidates.contains_key(&alloc_sz))
+                        || ctx.dup_candidates.contains_key(&dup_logical_sz))
                 {
-                    ctx.dup_candidates
-                        .entry(alloc_sz)
-                        .or_insert_with(|| Mutex::new(Vec::new()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((entry.path.clone(), mtime, ctime));
+                    let bucket = ctx
+                        .dup_candidates
+                        .entry(dup_logical_sz)
+                        .or_insert_with(|| Mutex::new(Vec::new()));
+                    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < MAX_DUP_CANDIDATES_PER_BUCKET {
+                        guard.push((entry.path.clone(), mtime, ctime));
+                    }
                 }
 
                 let age_days = if ctx.now_unix > mtime {
@@ -926,22 +953,53 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
         .for_each(|local| local.flush_into(ctx));
 }
 
-/// Attempts an elevated local-NTFS MFT + USN incremental scan for `drive_root`.
-/// Falls back cleanly with `Err(MftError)` when non-elevated, non-NTFS, or journal is unavailable.
+/// Attempts an elevated or helper-backed local-NTFS MFT + USN incremental scan for `drive_root`.
+/// Falls back cleanly with `Err(MftError)` when non-elevated without helper, non-NTFS, or journal is unavailable.
 #[allow(clippy::type_complexity)]
 pub fn try_scan_drive_mft_or_usn(
     drive_root: &str,
     data_dir: &Path,
     on_log: &impl Fn(String),
 ) -> Result<(VolumeIndex, &'static str, u64, u64, Vec<FolderSizeDelta>), MftError> {
-    if !mft::is_elevated() {
+    try_scan_drive_mft_or_usn_cancelable(drive_root, data_dir, None, on_log)
+}
+
+/// Cancellable, helper-aware MFT + USN scan (B01, B17).
+#[allow(clippy::type_complexity)]
+pub fn try_scan_drive_mft_or_usn_cancelable(
+    drive_root: &str,
+    data_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    on_log: &impl Fn(String),
+) -> Result<(VolumeIndex, &'static str, u64, u64, Vec<FolderSizeDelta>), MftError> {
+    let check_cancelled = || -> Result<(), MftError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            Err(MftError::Io("Scan cancelled by user".to_string()))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    if !mft::has_mft_access() {
         return Err(MftError::NotElevated);
     }
     let vol = mft::query_volume_info(drive_root)?;
     if !vol.is_ntfs {
         return Err(MftError::NotNtfs(vol.fs_name));
     }
+    check_cancelled()?;
     let journal = mft::query_usn_journal(drive_root)?;
+
+    let open_journal_meta = |deltas_empty: bool| -> Result<Option<mft::JournalMetadata>, MftError> {
+        if deltas_empty {
+            return Ok(None);
+        }
+        match mft::JournalMetadata::open(drive_root) {
+            Ok(m) => Ok(Some(m)),
+            Err(MftError::NotElevated) if mft::get_mft_helper_pipe().is_some() => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
 
     // Try incremental USN delta update against persisted LZ4 index
     let previous = VolumeIndex::load(data_dir, vol.volume_serial, journal.journal_id)
@@ -949,6 +1007,7 @@ pub fn try_scan_drive_mft_or_usn(
         .flatten()
         .filter(|idx| idx.version == crate::index::INDEX_VERSION);
     if let Some(mut idx) = previous {
+        check_cancelled()?;
         match mft::read_usn_deltas(
             drive_root,
             journal.journal_id,
@@ -956,12 +1015,21 @@ pub fn try_scan_drive_mft_or_usn(
             DEFAULT_MAX_USN_DELTAS,
         ) {
             Ok((deltas, next_usn)) => {
-                let metadata = mft::JournalMetadata::open(drive_root)?;
+                check_cancelled()?;
+                let metadata = open_journal_meta(deltas.is_empty())?;
                 match JournalPatch::prepare(
                     &idx,
                     &deltas,
                     next_usn,
-                    |_, delta| metadata.read(delta),
+                    |path, delta| {
+                        if let Some(ref m) = metadata {
+                            m.read(delta)
+                        } else if delta.is_dir {
+                            Some((0, 0, 0))
+                        } else {
+                            mft::resolve_file_metadata(Path::new(path), delta.attributes)
+                        }
+                    },
                     |_| false,
                 ) {
                     Ok(patch) => {
@@ -1022,8 +1090,10 @@ pub fn try_scan_drive_mft_or_usn(
         }
     }
 
+    check_cancelled()?;
     // Full MFT enumeration + persist LZ4 index
-    let scan = mft::enumerate_mft(drive_root)?;
+    let scan = mft::enumerate_mft_cancelable(drive_root, cancel)?;
+    check_cancelled()?;
     let mut idx = VolumeIndex::from_mft_scan(&scan);
     let (deltas, next_usn) = mft::read_usn_deltas(
         drive_root,
@@ -1031,12 +1101,21 @@ pub fn try_scan_drive_mft_or_usn(
         idx.last_usn,
         DEFAULT_MAX_USN_DELTAS,
     )?;
-    let metadata = mft::JournalMetadata::open(drive_root)?;
+    check_cancelled()?;
+    let metadata = open_journal_meta(deltas.is_empty())?;
     let patch = JournalPatch::prepare(
         &idx,
         &deltas,
         next_usn,
-        |_, delta| metadata.read(delta),
+        |path, delta| {
+            if let Some(ref m) = metadata {
+                m.read(delta)
+            } else if delta.is_dir {
+                Some((0, 0, 0))
+            } else {
+                mft::resolve_file_metadata(Path::new(path), delta.attributes)
+            }
+        },
         |_| false,
     )
     .map_err(|gap| MftError::Io(gap.reason().into()))?;

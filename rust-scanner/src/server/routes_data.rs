@@ -1,7 +1,7 @@
 use super::routes_actions::system_time_to_iso;
 use super::{round_dp, unix_now_f64, AppState, ScanState, DATASETS, SIMPLE_DATASETS};
 use crate::collectors::{
-    collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
+    collect_classify_and_plan, collect_git_and_dev_cancelable, collect_software_and_security,
     collect_system_full, collect_tools_registry,
 };
 use crate::paths::safe_read_json;
@@ -950,9 +950,11 @@ pub(super) async fn api_rescan_trigger(
             )
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "git" => collect_git_and_dev(&data_dir, &push_log)
-                .and_then(|_| check_cancel())
-                .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
+            "git" => {
+                collect_git_and_dev_cancelable(&data_dir, Some(&bg_state.scan_cancel), &push_log)
+                    .and_then(|_| check_cancel())
+                    .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
+            }
             "software" => collect_software_and_security(&data_dir, &push_log)
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
@@ -971,7 +973,13 @@ pub(super) async fn api_rescan_trigger(
                             )
                         })
                         .and_then(|_| check_cancel())
-                        .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
+                        .and_then(|_| {
+                            collect_git_and_dev_cancelable(
+                                &data_dir,
+                                Some(&bg_state.scan_cancel),
+                                &push_log,
+                            )
+                        })
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_software_and_security(&data_dir, &push_log))
                         .and_then(|_| check_cancel())

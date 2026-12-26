@@ -603,12 +603,25 @@ pub fn find_audio_dup_groups(roots: &[PathBuf], cfg: &AudioDupConfig) -> Vec<Aud
 }
 
 fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, Vec<AudioDupGroup>) {
-    let now_secs = now_unix_secs();
-    let mut entries = Vec::new();
-    let mut scanned_files = 0usize;
-    let mut seen = 0usize;
+    use rayon::prelude::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for root in roots {
+    const MAX_AUDIO_WALK_ENTRIES: usize = 200_000;
+    let now_secs = now_unix_secs();
+
+    struct AudioCandidate {
+        path: PathBuf,
+        name: String,
+        size_bytes: u64,
+        age_days: Option<u64>,
+        modified: Option<String>,
+    }
+
+    let mut candidates = Vec::new();
+    let mut walk_seen = 0usize;
+
+    'outer: for root in roots {
         if !root.is_dir() {
             continue;
         }
@@ -618,9 +631,9 @@ fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, V
                 continue;
             };
             for entry in rd.flatten() {
-                seen += 1;
-                if seen > MAX_AUDIO_FILES {
-                    break;
+                walk_seen += 1;
+                if walk_seen > MAX_AUDIO_WALK_ENTRIES || candidates.len() >= MAX_AUDIO_FILES {
+                    break 'outer;
                 }
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -640,37 +653,57 @@ fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, V
                     }
                     continue;
                 }
-                let Some(ameta) = parse_audio_metadata(&p) else {
-                    continue;
-                };
-                scanned_files += 1;
-                let (_mt, age_days, modified) = metadata_age_and_last_used(&meta, now_secs);
-                if age_days.unwrap_or(0) < cfg.min_age_days {
+                let ext = p
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !AUDIO_EXTS.contains(&ext.as_str()) {
                     continue;
                 }
-                let energy_sig = compute_energy_signature(&p, ameta.audio_data_offset, meta.len());
-                let name = entry.file_name().to_string_lossy().to_string();
-                entries.push(AudioDupItem {
-                    path: p.to_string_lossy().to_string(),
-                    name,
-                    format: ameta.format,
+                let (_mt, age_days, modified) = metadata_age_and_last_used(&meta, now_secs);
+                candidates.push(AudioCandidate {
+                    path: p,
+                    name: entry.file_name().to_string_lossy().to_string(),
                     size_bytes: meta.len(),
-                    duration_secs: ameta.duration_secs,
-                    bitrate_kbps: ameta.bitrate_kbps,
-                    title: ameta.title,
-                    artist: ameta.artist,
-                    similarity_pct: 100,
-                    is_primary: false,
-                    sample_rate_hz: ameta.sample_rate_hz,
-                    lossless: ameta.lossless,
-                    modified,
                     age_days,
-                    energy_sig,
-                    similarity_reason: String::new(),
+                    modified,
                 });
             }
         }
     }
+
+    let scanned_files_atomic = AtomicUsize::new(0);
+    let mut entries: Vec<AudioDupItem> = candidates
+        .into_par_iter()
+        .filter_map(|c| {
+            let ameta = parse_audio_metadata(&c.path)?;
+            scanned_files_atomic.fetch_add(1, Ordering::Relaxed);
+            if c.age_days.unwrap_or(0) < cfg.min_age_days {
+                return None;
+            }
+            let energy_sig =
+                compute_energy_signature(&c.path, ameta.audio_data_offset, c.size_bytes);
+            Some(AudioDupItem {
+                path: c.path.to_string_lossy().to_string(),
+                name: c.name,
+                format: ameta.format,
+                size_bytes: c.size_bytes,
+                duration_secs: ameta.duration_secs,
+                bitrate_kbps: ameta.bitrate_kbps,
+                title: ameta.title,
+                artist: ameta.artist,
+                similarity_pct: 100,
+                is_primary: false,
+                sample_rate_hz: ameta.sample_rate_hz,
+                lossless: ameta.lossless,
+                modified: c.modified,
+                age_days: c.age_days,
+                energy_sig,
+                similarity_reason: String::new(),
+            })
+        })
+        .collect();
+    let scanned_files = scanned_files_atomic.load(Ordering::Relaxed);
 
     entries.sort_by(|a, b| {
         b.lossless
@@ -689,17 +722,54 @@ fn scan_audio_groups_inner(roots: &[PathBuf], cfg: &AudioDupConfig) -> (usize, V
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    // Bucket clusters by quantized duration (bucket width = max(duration_tolerance_secs, 1.0))
+    // so unrelated audio tracks of different durations are not compared quadratically (B13).
+    let bucket_width = cfg.duration_tolerance_secs.max(1.0);
+    let mut by_dur_bucket: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut no_dur_clusters: Vec<usize> = Vec::new();
     let mut clusters: Vec<Vec<AudioDupItem>> = Vec::new();
+
     for mut item in entries {
-        let matched = clusters.iter_mut().find_map(|c| {
-            let (reason, pct) = match_audio_pair(&c[0], &item, cfg)?;
-            Some((c, reason, pct))
-        });
-        if let Some((cluster, reason, pct)) = matched {
+        let mut best: Option<(usize, String, u8)> = None;
+        let check_cluster = |ci: usize, best: &mut Option<(usize, String, u8)>| {
+            if best.as_ref().is_some_and(|(b, _, _)| ci >= *b) {
+                return;
+            }
+            if let Some((reason, pct)) = match_audio_pair(&clusters[ci][0], &item, cfg) {
+                *best = Some((ci, reason, pct));
+            }
+        };
+
+        if let Some(dur) = item.duration_secs {
+            let b = (dur / bucket_width).floor() as i64;
+            for nb in (b - 1)..=(b + 1) {
+                if let Some(indices) = by_dur_bucket.get(&nb) {
+                    for &ci in indices {
+                        check_cluster(ci, &mut best);
+                    }
+                }
+            }
+            for &ci in &no_dur_clusters {
+                check_cluster(ci, &mut best);
+            }
+        } else {
+            for ci in 0..clusters.len() {
+                check_cluster(ci, &mut best);
+            }
+        }
+
+        if let Some((ci, reason, pct)) = best {
             item.similarity_reason = reason;
             item.similarity_pct = pct;
-            cluster.push(item);
+            clusters[ci].push(item);
         } else {
+            let ci = clusters.len();
+            if let Some(dur) = item.duration_secs {
+                let b = (dur / bucket_width).floor() as i64;
+                by_dur_bucket.entry(b).or_default().push(ci);
+            } else {
+                no_dur_clusters.push(ci);
+            }
             clusters.push(vec![item]);
         }
     }

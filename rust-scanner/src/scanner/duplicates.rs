@@ -134,17 +134,41 @@ pub(super) fn verify_exact_duplicates(
     verify_exact_duplicates_with_cache(dup_candidates, cancel, None, on_log)
 }
 
+#[cfg(test)]
 pub(super) fn verify_exact_duplicates_with_cache(
     dup_candidates: DupCandidatesMap,
     cancel: Option<&AtomicBool>,
     data_dir: Option<&Path>,
     on_log: &impl Fn(String),
 ) -> (Vec<serde_json::Value>, u64, u64) {
+    let hash_cache = data_dir.map(|d| RwLock::new(super::hash_cache::HashCache::load(d)));
+    let res = verify_exact_duplicates_with_shared_cache(
+        dup_candidates,
+        cancel,
+        hash_cache.as_ref(),
+        on_log,
+    );
+    let is_cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if !is_cancelled {
+        if let (Some(d), Some(cache)) = (data_dir, hash_cache) {
+            if let Ok(mut c) = cache.into_inner() {
+                let _ = c.save(d);
+            }
+        }
+    }
+    res
+}
+
+pub(super) fn verify_exact_duplicates_with_shared_cache(
+    dup_candidates: DupCandidatesMap,
+    cancel: Option<&AtomicBool>,
+    hash_cache: Option<&RwLock<super::hash_cache::HashCache>>,
+    on_log: &impl Fn(String),
+) -> (Vec<serde_json::Value>, u64, u64) {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
     if is_cancelled() {
         return (Vec::new(), 0, 0);
     }
-    let hash_cache = data_dir.map(|d| RwLock::new(super::hash_cache::HashCache::load(d)));
     // === PARALLEL BLAKE3 DUPLICATE VERIFICATION (DEEP & LIVE-EXISTENCE VERIFIED) ===
     on_log("[RUST] Verifying exact duplicates in parallel via BLAKE3...".to_string());
     let mut size_groups: Vec<(u64, Vec<DupCandidateEntry>)> = dup_candidates
@@ -204,7 +228,7 @@ pub(super) fn verify_exact_duplicates_with_cache(
                         return Vec::new();
                     }
                     if let Some(fh) =
-                        full_blake3_cancelable_cached(&item.0, cancel, hash_cache.as_ref())
+                        full_blake3_cancelable_cached(&item.0, cancel, hash_cache)
                     {
                         fmap.entry(fh).or_default().push(item);
                     }
@@ -266,14 +290,6 @@ pub(super) fn verify_exact_duplicates_with_cache(
             groups
         })
         .collect();
-
-    if !is_cancelled() {
-        if let (Some(d), Some(cache)) = (data_dir, hash_cache) {
-            if let Ok(mut c) = cache.into_inner() {
-                let _ = c.save(d);
-            }
-        }
-    }
 
     let mut verified_dups = dup_groups_raw;
     verified_dups.sort_by(|a, b| {
