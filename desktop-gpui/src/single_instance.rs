@@ -337,13 +337,27 @@ mod imp {
         mutex: isize,
         focus_event: isize,
         shutdown_event: isize,
+        activation_file: std::path::PathBuf,
+    }
+
+    fn activation_file_for_hash(hash: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("atlas-gpui-activate-{hash}.txt"))
     }
 
     impl SingleInstanceGuard {
+        #[allow(dead_code)]
         pub fn acquire(seed: &str) -> AcquireOutcome {
+            Self::acquire_with_activation(seed, None)
+        }
+
+        pub fn acquire_with_activation(
+            seed: &str,
+            activation_path: Option<&str>,
+        ) -> AcquireOutcome {
             let hash = instance_hash(seed);
             let m_name = to_wide_null(&mutex_name_for_hash(&hash));
             let e_name = to_wide_null(&focus_event_name_for_hash(&hash));
+            let activation_file = activation_file_for_hash(&hash);
             let mutex = unsafe { CreateMutexW(ptr::null(), 0, m_name.as_ptr()) };
             if mutex.is_null() {
                 // Fail open rather than blocking launch if Win32 rejects mutex creation.
@@ -351,9 +365,13 @@ mod imp {
                     mutex: 0,
                     focus_event: 0,
                     shutdown_event: 0,
+                    activation_file,
                 });
             }
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                if let Some(p) = activation_path.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = std::fs::write(&activation_file, p.as_bytes());
+                }
                 unsafe {
                     let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_name.as_ptr());
                     if !ev.is_null() {
@@ -364,21 +382,24 @@ mod imp {
                 }
                 return AcquireOutcome::AlreadyRunning;
             }
+            let _ = std::fs::remove_file(&activation_file);
             let focus_event = unsafe { CreateEventW(ptr::null(), 0, 0, e_name.as_ptr()) };
             let shutdown_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
             AcquireOutcome::Primary(Self {
                 mutex: mutex as isize,
                 focus_event: focus_event as isize,
                 shutdown_event: shutdown_event as isize,
+                activation_file,
             })
         }
 
-        pub fn spawn_focus_listener(&self) -> Option<Receiver<()>> {
+        pub fn spawn_focus_listener(&self) -> Option<Receiver<Option<String>>> {
             if self.focus_event == 0 || self.shutdown_event == 0 {
                 return None;
             }
             let focus_h = self.focus_event;
             let shut_h = self.shutdown_event;
+            let activation_file = self.activation_file.clone();
             let (tx, rx) = mpsc::channel();
             thread::Builder::new()
                 .name("atlas-gpui-focus".to_string())
@@ -388,7 +409,12 @@ mod imp {
                         let wait =
                             unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                         if wait == WAIT_OBJECT_0 {
-                            if tx.send(()).is_err() {
+                            let forwarded = std::fs::read_to_string(&activation_file)
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            let _ = std::fs::remove_file(&activation_file);
+                            if tx.send(forwarded).is_err() {
                                 break;
                             }
                         } else {
@@ -510,10 +536,17 @@ mod imp {
     use super::*;
     pub struct SingleInstanceGuard;
     impl SingleInstanceGuard {
+        #[allow(dead_code)]
         pub fn acquire(_seed: &str) -> AcquireOutcome {
             AcquireOutcome::Primary(Self)
         }
-        pub fn spawn_focus_listener(&self) -> Option<Receiver<()>> {
+        pub fn acquire_with_activation(
+            _seed: &str,
+            _activation_path: Option<&str>,
+        ) -> AcquireOutcome {
+            AcquireOutcome::Primary(Self)
+        }
+        pub fn spawn_focus_listener(&self) -> Option<Receiver<Option<String>>> {
             None
         }
     }

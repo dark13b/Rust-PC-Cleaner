@@ -6,7 +6,7 @@ use super::primitives::{
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::{
-    inspect_live_path, is_executable_cleaner_item, is_guided_cli_cleaner_item,
+    inspect_live_path_complete, is_executable_cleaner_item, is_guided_cli_cleaner_item,
     p5_audit_vss_and_wsl, p5_estimate_entropy, p5_execute_sqlite_vacuum, p5_import_winapp2,
     p5_preview_compress_algo, p5_scan_corrupt_files, p5_scan_sqlite_vacuum, p5_wsl_set_sparse,
     CompactAlgo, CLEANER_INITIAL_LIMIT,
@@ -292,7 +292,7 @@ fn trigger_organizer_inspect(
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    let info = inspect_live_path(&trimmed);
+                    let info = inspect_live_path_complete(&trimmed);
                     if !info.exists || !info.is_dir {
                         return Err(info.error.unwrap_or_else(|| {
                             "Folder not found or not a directory.".to_string()
@@ -303,7 +303,7 @@ fn trigger_organizer_inspect(
                     let mut subdirs = Vec::new();
                     for ch in info.children {
                         if ch.is_dir {
-                            if subdirs.len() < 20 {
+                            if subdirs.len() < 200 {
                                 subdirs.push(ch.path);
                             }
                         } else {
@@ -316,7 +316,7 @@ fn trigger_organizer_inspect(
                         }
                     }
                     for sub in subdirs {
-                        let sub_info = inspect_live_path(&sub);
+                        let sub_info = inspect_live_path_complete(&sub);
                         for entry in sub_info.children {
                             existing_dest_paths.push(entry.path);
                         }
@@ -795,8 +795,9 @@ fn render_safe_cleaners_tab(
             .map(|it| it.size_bytes)
             .sum();
         let is_expanded = app.cleaners_expanded_cats.contains(&cat.cleaner);
+        const CLEANER_EXPANDED_CAP: usize = 200;
         let limit = if is_expanded {
-            visible_items.len()
+            visible_items.len().min(CLEANER_EXPANDED_CAP)
         } else {
             CLEANER_INITIAL_LIMIT
         };
@@ -2064,23 +2065,48 @@ fn trigger_sqlite_vacuum(app: &mut AtlasDesktopApp, cx: &mut Context<AtlasDeskto
             core_p5().sqlite_loading = false;
             match res {
                 Ok(report) => {
-                    core_p5().sqlite_selected.clear();
-                    app.push_toast(
-                        if report.ok {
-                            ToastVariant::Success
-                        } else {
+                    let failed_count = report.items.iter().filter(|i| !i.ok).count();
+                    let vacuumed = report.vacuumed_count;
+                    if vacuumed == 0 && (failed_count > 0 || !report.ok) {
+                        let first_err = report
+                            .items
+                            .iter()
+                            .find(|i| !i.ok)
+                            .and_then(|i| i.error.as_deref())
+                            .unwrap_or("SQLite VACUUM failed for all selected databases.");
+                        app.push_toast(
+                            ToastVariant::Error,
+                            format!("SQLite VACUUM failed ({failed_count} failed): {first_err}"),
+                            cx,
+                        );
+                    } else {
+                        let succeeded_paths: HashSet<String> = report
+                            .items
+                            .iter()
+                            .filter(|i| i.ok)
+                            .map(|i| i.path.to_ascii_lowercase())
+                            .collect();
+                        core_p5()
+                            .sqlite_selected
+                            .retain(|p| !succeeded_paths.contains(&p.to_ascii_lowercase()));
+                        let variant = if failed_count > 0 || !report.ok || vacuumed == 0 {
                             ToastVariant::Warning
-                        },
-                        t_fmt(
+                        } else {
+                            ToastVariant::Success
+                        };
+                        let mut msg = t_fmt(
                             lang,
                             "p5.sqliteDoneToast",
                             &[
-                                ("count", report.vacuumed_count.to_string()),
+                                ("count", vacuumed.to_string()),
                                 ("size", format_bytes(report.reclaimed_bytes)),
                             ],
-                        ),
-                        cx,
-                    );
+                        );
+                        if failed_count > 0 {
+                            msg.push_str(&format!(" ({failed_count} failed)"));
+                        }
+                        app.push_toast(variant, msg, cx);
+                    }
                     trigger_sqlite_scan(cx);
                 }
                 Err(_) => {

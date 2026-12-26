@@ -900,12 +900,22 @@ fn render_quick_clean_simple(
         .as_ref()
         .or(app.snapshot.cleaners_cached.as_ref());
 
+    let safe_candidate_paths: Vec<String> = if let Some(rep) = active_report {
+        rep.reports
+            .iter()
+            .flat_map(|cat| cat.items.iter())
+            .filter(|it| is_executable_cleaner_item(it) && it.risk == "safe" && !it.requires_admin)
+            .map(|it| it.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let safe_reclaim_gb = if let Some(rep) = active_report {
         (executable_safe_cleaners_bytes(rep) as f64) / 1_073_741_824.0
     } else {
         0.0
     };
-    let has_safe_junk = !is_first_run && safe_reclaim_gb > 0.001;
+    let has_safe_junk = !is_first_run && safe_reclaim_gb > 0.001 && !safe_candidate_paths.is_empty();
 
     let hero_fg = if p.high_contrast {
         p.text_primary
@@ -971,18 +981,21 @@ fn render_quick_clean_simple(
                 st.bg(rgb(0xeff6ff))
             }
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if this.busy_label.is_some() {
-                return;
-            }
-            if has_safe_junk {
-                this.open_cleaners_plan_preview(None, cx);
-            } else if needs_cleaner_scan {
-                this.trigger_cleaners_scan(cx);
-            } else {
-                this.trigger_storage_scan(cx);
-            }
-        }))
+        .on_click({
+            let safe_paths = safe_candidate_paths.clone();
+            cx.listener(move |this, _, _, cx| {
+                if this.busy_label.is_some() {
+                    return;
+                }
+                if has_safe_junk {
+                    this.open_dry_run_preview(safe_paths.clone(), "Quick Clean (Safe)", cx);
+                } else if needs_cleaner_scan {
+                    this.trigger_cleaners_scan(cx);
+                } else {
+                    this.trigger_storage_scan(cx);
+                }
+            })
+        })
         .child(cta_label);
 
     let mut hero = div()
@@ -1232,8 +1245,9 @@ fn render_quick_clean_simple(
             }
             any_safe = true;
             let bytes: u64 = safe_items.iter().map(|it| it.size_bytes).sum();
-            let cat_id = cat.cleaner.clone();
+            let cat_safe_paths: Vec<String> = safe_items.iter().map(|it| it.path.clone()).collect();
             let cat_label = cat.cleaner.replace('_', " ");
+            let cat_preview_label = format!("Quick Clean ({cat_label})");
 
             cleaners_body = cleaners_body.child(
                 rtl_row(is_rtl)
@@ -1295,7 +1309,11 @@ fn render_quick_clean_simple(
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.open_cleaners_plan_preview(Some(cat_id.clone()), cx);
+                                        this.open_dry_run_preview(
+                                            cat_safe_paths.clone(),
+                                            &cat_preview_label,
+                                            cx,
+                                        );
                                     },
                                 )),
                             ),
@@ -1337,10 +1355,15 @@ fn render_quick_clean_simple(
                             })),
                     )
                     .when(has_safe_junk, |el| {
+                        let safe_paths = safe_candidate_paths.clone();
                         el.child(
                             primary_button("qc-preview-all-safe", t(lang, "quickClean.step2"), p)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_cleaners_plan_preview(None, cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_dry_run_preview(
+                                        safe_paths.clone(),
+                                        "Quick Clean (Safe)",
+                                        cx,
+                                    );
                                 })),
                         )
                     })

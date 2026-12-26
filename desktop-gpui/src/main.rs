@@ -60,7 +60,10 @@ fn main() {
     let config = LaunchConfig::from_args(&args);
 
     let seed = config.data_dir.to_string_lossy().to_ascii_lowercase();
-    let single_guard = match single_instance::SingleInstanceGuard::acquire(&seed) {
+    let single_guard = match single_instance::SingleInstanceGuard::acquire_with_activation(
+        &seed,
+        config.focus_path.as_deref(),
+    ) {
         single_instance::AcquireOutcome::Primary(g) => g,
         single_instance::AcquireOutcome::AlreadyRunning => {
             return;
@@ -125,9 +128,13 @@ fn main() {
                     .timer(std::time::Duration::from_millis(120))
                     .await;
                 let mut should_focus = false;
+                let mut forwarded_path: Option<String> = None;
                 if let Some(rx) = focus_rx.as_ref() {
-                    while rx.try_recv().is_ok() {
+                    while let Ok(maybe_path) = rx.try_recv() {
                         should_focus = true;
+                        if let Some(p) = maybe_path {
+                            forwarded_path = Some(p);
+                        }
                     }
                 }
                 let mut should_scan = false;
@@ -146,11 +153,14 @@ fn main() {
                     let _ = cx.update(|cx| cx.quit());
                     break;
                 }
-                if should_focus || should_scan {
+                if should_focus || should_scan || forwarded_path.is_some() {
                     let _ = wh.update(cx, |app, window, cx| {
                         if should_focus {
                             window.activate_window();
                             cx.activate(true);
+                        }
+                        if let Some(path) = forwarded_path.take() {
+                            app.open_focus_path(path, cx);
                         }
                         if should_scan {
                             app.trigger_storage_scan(cx);

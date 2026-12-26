@@ -60,67 +60,103 @@ fn ensure_planner_materialized(app: &mut AtlasDesktopApp) {
     }
 }
 
+/// Typed execution route for a Cleanup Planner recommendation (A07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlannerActionRoute {
+    CleanerCategories(&'static [&'static str]),
+    Duplicates,
+    ManualOnly,
+}
+
+fn classify_planner_action_route(action: &CleanupPlanActionItem) -> PlannerActionRoute {
+    let cat = action.category.trim().to_ascii_lowercase();
+    let title = action.title.trim().to_ascii_lowercase();
+
+    // Explicit manual-only recommendations that have no automatic safe cleaner route
+    if title.contains("recycle bin")
+        || matches!(
+            cat.as_str(),
+            "recycle bin" | "old installers" | "installers" | "old archives" | "archives"
+                | "git worktrees" | "worktrees" | "large files" | "forgotten files"
+                | "security" | "startup"
+        )
+        || title.contains("old installer")
+        || title.contains("old archive")
+        || title.contains("worktree")
+    {
+        return PlannerActionRoute::ManualOnly;
+    }
+
+    match cat.as_str() {
+        "duplicates" | "duplicate files" | "exact duplicates" => PlannerActionRoute::Duplicates,
+        "temp & caches" | "temporary files" | "windows" | "system caches" | "crash dumps" => {
+            PlannerActionRoute::CleanerCategories(&["windows"])
+        }
+        "package caches" | "packages" | "dev environment" | "developer caches" => {
+            PlannerActionRoute::CleanerCategories(&["packages", "ide_sdk"])
+        }
+        "project caches" | "build caches" => {
+            PlannerActionRoute::CleanerCategories(&["game_engines", "python_venv"])
+        }
+        "ai models" | "ai model caches" | "ai hygiene" => {
+            PlannerActionRoute::CleanerCategories(&["ai_models"])
+        }
+        "pro apps" | "creative caches" | "adobe" => {
+            PlannerActionRoute::CleanerCategories(&["pro_apps", "creative_caches"])
+        }
+        "gaming" | "steam" | "gaming launchers" => {
+            PlannerActionRoute::CleanerCategories(&["steam", "gaming_launchers"])
+        }
+        "gpu shaders" | "shader caches" => {
+            PlannerActionRoute::CleanerCategories(&["gpu_shaders"])
+        }
+        "electron apps" | "electron" | "messaging caches" => {
+            PlannerActionRoute::CleanerCategories(&["electron"])
+        }
+        "browser caches" | "browsers" => {
+            PlannerActionRoute::CleanerCategories(&["browsers"])
+        }
+        _ => {
+            // Structured fallback for legacy localized/free-form category strings
+            if cat.contains("duplicate") || title.contains("duplicate") {
+                PlannerActionRoute::Duplicates
+            } else if cat.contains("temp") || title.contains("crash dump") {
+                PlannerActionRoute::CleanerCategories(&["windows"])
+            } else if cat.contains("package") {
+                PlannerActionRoute::CleanerCategories(&["packages"])
+            } else if cat.contains("browser") {
+                PlannerActionRoute::CleanerCategories(&["browsers"])
+            } else if cat.contains("ai model") {
+                PlannerActionRoute::CleanerCategories(&["ai_models"])
+            } else if cat.contains("shader") {
+                PlannerActionRoute::CleanerCategories(&["gpu_shaders"])
+            } else {
+                PlannerActionRoute::ManualOnly
+            }
+        }
+    }
+}
+
 /// Maps checked Cleanup Planner actions to specific cleaner categories and/or duplicate removal
-/// so "Preview & Clean Selected" strictly scopes to what the user checked.
+/// using typed routing so "Preview & Clean Selected" strictly scopes to what the user checked.
 fn map_planner_actions_to_targets(selected: &[&CleanupPlanActionItem]) -> (Vec<String>, bool) {
     let mut categories: Vec<String> = Vec::new();
     let mut seen: HashSet<&'static str> = HashSet::new();
     let mut include_duplicates = false;
 
-    let mut push_cat = |cat: &'static str| {
-        if seen.insert(cat) {
-            categories.push(cat.to_string());
-        }
-    };
-
     for action in selected {
-        let cat_lower = action.category.to_lowercase();
-        let title_lower = action.title.to_lowercase();
-        let combined = format!("{cat_lower} {title_lower}");
-
-        if combined.contains("duplicate") {
-            include_duplicates = true;
-        }
-        if !title_lower.contains("recycle bin")
-            && (combined.contains("temp")
-                || combined.contains("crash dump")
-                || combined.contains("windows"))
-        {
-            push_cat("windows");
-        }
-        if combined.contains("package") || combined.contains("dev environment") {
-            push_cat("packages");
-            push_cat("ide_sdk");
-        }
-        if combined.contains("project cache") || combined.contains("game engine") {
-            push_cat("game_engines");
-            push_cat("python_venv");
-        }
-        if combined.contains("ai model")
-            || combined.contains("huggingface")
-            || combined.contains("ollama")
-        {
-            push_cat("ai_models");
-        }
-        if combined.contains("pro app")
-            || combined.contains("creative")
-            || combined.contains("adobe")
-        {
-            push_cat("pro_apps");
-            push_cat("creative_caches");
-        }
-        if combined.contains("steam") || combined.contains("gaming") {
-            push_cat("steam");
-            push_cat("gaming_launchers");
-        }
-        if combined.contains("shader") || combined.contains("gpu") {
-            push_cat("gpu_shaders");
-        }
-        if combined.contains("electron")
-            || combined.contains("discord")
-            || combined.contains("slack")
-        {
-            push_cat("electron");
+        match classify_planner_action_route(action) {
+            PlannerActionRoute::Duplicates => {
+                include_duplicates = true;
+            }
+            PlannerActionRoute::CleanerCategories(cats) => {
+                for &cat in cats {
+                    if seen.insert(cat) {
+                        categories.push(cat.to_string());
+                    }
+                }
+            }
+            PlannerActionRoute::ManualOnly => {}
         }
     }
 

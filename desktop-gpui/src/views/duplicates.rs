@@ -188,46 +188,88 @@ fn compare_keeper_preference(
     normalize_path_lower(&a.path).cmp(&normalize_path_lower(&b.path))
 }
 
-fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
-    let ignored: HashSet<String> = app
-        .snapshot
-        .settings
-        .ignored_duplicate_groups
-        .iter()
-        .map(|h| h.to_ascii_lowercase())
-        .collect();
-    let mut groups: Vec<&DuplicateGroupItem> = app
-        .snapshot
-        .duplicate_groups
-        .iter()
-        .filter(|g| !ignored.contains(&g.hash.to_ascii_lowercase()))
-        .collect();
+const MAX_DUPLICATE_GROUPS_RENDERED: usize = 50;
 
-    groups.sort_by(|a, b| {
-        let ord = match app.dup_sort_by.as_str() {
-            "count" => a.copies.cmp(&b.copies),
-            "path" => {
-                let pa = a
-                    .files
-                    .first()
-                    .map(|f| f.path.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let pb = b
-                    .files
-                    .first()
-                    .map(|f| f.path.to_ascii_lowercase())
-                    .unwrap_or_default();
-                pa.cmp(&pb)
-            }
-            _ => a.recoverable_bytes.cmp(&b.recoverable_bytes),
-        };
-        if app.dup_sort_asc {
-            ord
-        } else {
-            ord.reverse()
+#[derive(Default)]
+struct DupSortCache {
+    generation: u64,
+    sort_by: String,
+    sort_asc: bool,
+    ignored_len: usize,
+    ignored_first: Option<String>,
+    indices: Vec<usize>,
+}
+
+thread_local! {
+    static DUP_SORT_CACHE: std::cell::RefCell<DupSortCache> =
+        std::cell::RefCell::new(DupSortCache::default());
+}
+
+fn sorted_visible_groups(app: &AtlasDesktopApp) -> Vec<&DuplicateGroupItem> {
+    let ignored_list = &app.snapshot.settings.ignored_duplicate_groups;
+    let ignored_len = ignored_list.len();
+    let ignored_first = ignored_list.first().cloned();
+
+    let indices = DUP_SORT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let hit = cache.generation == app.snapshot_generation
+            && cache.sort_by == app.dup_sort_by
+            && cache.sort_asc == app.dup_sort_asc
+            && cache.ignored_len == ignored_len
+            && cache.ignored_first == ignored_first;
+        if !hit {
+            let ignored: HashSet<String> = ignored_list
+                .iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect();
+            let mut idx_keys: Vec<(usize, String)> = app
+                .snapshot
+                .duplicate_groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| !ignored.contains(&g.hash.to_ascii_lowercase()))
+                .map(|(idx, g)| {
+                    let key = if app.dup_sort_by == "path" {
+                        g.files
+                            .first()
+                            .map(|f| f.path.to_ascii_lowercase())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (idx, key)
+                })
+                .collect();
+
+            idx_keys.sort_by(|(ia, ka), (ib, kb)| {
+                let a = &app.snapshot.duplicate_groups[*ia];
+                let b = &app.snapshot.duplicate_groups[*ib];
+                let ord = match app.dup_sort_by.as_str() {
+                    "count" => a.copies.cmp(&b.copies),
+                    "path" => ka.cmp(kb),
+                    _ => a.recoverable_bytes.cmp(&b.recoverable_bytes),
+                };
+                if app.dup_sort_asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+
+            cache.generation = app.snapshot_generation;
+            cache.sort_by = app.dup_sort_by.clone();
+            cache.sort_asc = app.dup_sort_asc;
+            cache.ignored_len = ignored_len;
+            cache.ignored_first = ignored_first;
+            cache.indices = idx_keys.into_iter().map(|(i, _)| i).collect();
         }
+        cache.indices.clone()
     });
-    groups
+
+    indices
+        .into_iter()
+        .filter_map(|idx| app.snapshot.duplicate_groups.get(idx))
+        .collect()
 }
 
 fn apply_smart_preset(
@@ -1564,7 +1606,12 @@ fn render_perceptual_tab(
             ),
         );
     } else {
-        for (g_idx, grp) in app.perceptual_groups.iter().enumerate() {
+        for (g_idx, grp) in app
+            .perceptual_groups
+            .iter()
+            .take(MAX_DUPLICATE_GROUPS_RENDERED)
+            .enumerate()
+        {
             let sel_set = app.selected_perceptual_paths.get(&grp.group_id);
             let total_items = grp.items.len();
             let algo_label = match grp.algorithm {
@@ -2148,16 +2195,15 @@ fn render_similar_audio_tab(
 ) -> Div {
     let lang = app.lang;
     let is_rtl = lang.is_rtl();
-    let (report, selected_map, loading, error) = {
-        let st = core_p5();
-        (
-            st.audio_dup_report.clone(),
-            st.selected_audio_paths.clone(),
-            st.audio_loading,
-            st.audio_error.clone(),
-        )
-    };
-    let sel_paths: Vec<String> = selected_map.values().flatten().cloned().collect();
+    let st = core_p5();
+    let loading = st.audio_loading;
+    let error = st.audio_error.as_deref();
+    let sel_paths: Vec<String> = st
+        .selected_audio_paths
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
     let sel_count = sel_paths.len();
 
     let controls = bento_card(p).child(card_header(
@@ -2217,12 +2263,12 @@ fn render_similar_audio_tab(
                 div()
                     .text_size(p.text_xs_px())
                     .text_color(p.danger_text)
-                    .child(err),
+                    .child(err.to_string()),
             ),
         );
     }
 
-    match report {
+    match st.audio_dup_report.as_ref() {
         None => {
             body = body.child(
                 bento_card(p).child(
@@ -2263,11 +2309,12 @@ fn render_similar_audio_tab(
                     )),
             );
 
-            for (g_idx, grp) in rep.groups.iter().enumerate() {
+            for (g_idx, grp) in rep.groups.iter().take(MAX_DUPLICATE_GROUPS_RENDERED).enumerate() {
                 let total_items = grp.items.len();
                 let mut rows = div().flex().flex_col().gap(px(8.0));
                 for (i_idx, it) in grp.items.iter().enumerate() {
-                    let is_sel = selected_map
+                    let is_sel = st
+                        .selected_audio_paths
                         .get(&grp.group_id)
                         .is_some_and(|s| s.contains(&it.path));
                     let gid = grp.group_id.clone();

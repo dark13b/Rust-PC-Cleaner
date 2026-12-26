@@ -159,6 +159,7 @@ export function CleanersPanel({
   const { lang, t } = useI18n();
   const [report, setReport] = useState<AllCleanersReport | null>(null);
   const [loading, setLoading] = useState(!(simpleMode && firstRun && onScan));
+  const needsFirstRunAutoScanRef = useRef(Boolean(simpleMode && firstRun && onScan));
   const [error, setError] = useState<string | null>(null);
   const [age, setAge] = useState('7');
   const [scannedAge, setScannedAge] = useState(7);
@@ -322,6 +323,13 @@ export function CleanersPanel({
       pendingPlan.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (needsFirstRunAutoScanRef.current && !firstRun && !scanning && !report && !loading) {
+      needsFirstRunAutoScanRef.current = false;
+      void scan();
+    }
+  }, [firstRun, scanning, report, loading]);
 
   useEffect(() => {
     if (!plan || executing) return;
@@ -1357,6 +1365,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
   const [previewData, setPreviewData] = useState<{
     plan_id: string;
     item_id: string;
+    algorithm: 'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX';
     preview: CompressPreview;
   } | null>(null);
   const [execResult, setExecResult] = useState<{ savedMb: number } | null>(null);
@@ -1398,7 +1407,10 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
       if (!res.ok || data.error) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      setPreviewData(data);
+      setPreviewData({
+        ...data,
+        algorithm: (data?.algorithm || data?.preview?.algorithm || algo) as 'XPRESS4K' | 'XPRESS8K' | 'XPRESS16K' | 'LZX',
+      });
       const inlineEnt = data?.entropy ?? data?.preview;
       if (inlineEnt && typeof inlineEnt.entropy_bits_per_byte === 'number') {
         setEntropyInfo({
@@ -1420,13 +1432,16 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
     if (!previewData || busy || execResult) return;
     setExecuting(true);
     setError(null);
+    const previewAlgo = previewData.algorithm || algo;
     try {
       const res = await apiFetch('/api/phase5/compress/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          plan_id: previewData.plan_id,
+          item_id: previewData.item_id,
           path: previewData.preview.canonical_path,
-          algorithm: algo,
+          algorithm: previewAlgo,
           is_game: false,
           undo: false,
           confirmed: true,
@@ -1442,6 +1457,14 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
       if (!res.ok || data.error || data.ok === false || (!phase5Ok && !legacyOk) ||
           !Number.isFinite(savedMb) || savedMb < 0) {
         throw new Error(data.error || legacyResult?.message || data.message || 'Compression failed');
+      }
+      const isNoOp = data.no_op === true || data.outcome === 'no_op' || data.unchanged === true ||
+        (Number(data.compressed_files ?? -1) === 0 && savedMb === 0);
+      if (isNoOp) {
+        const msg = data.message || 'No eligible files were compressed (0 bytes saved).';
+        setError(msg);
+        onToast?.(msg, 'warning');
+        return;
       }
       setExecResult({ savedMb });
       onToast?.(t('compress.toastCompressed'), 'success');
@@ -1464,7 +1487,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           path: targetPath,
-          algorithm: algo,
+          algorithm: previewData.algorithm || algo,
           is_game: false,
           undo: true,
           confirmed: true,
@@ -1739,11 +1762,30 @@ export function SmartFolderOrganizerPanel({ onToast }: { onToast?: (msg: string,
       });
       const execData = await execRes.json().catch(() => ({}));
       if (!execRes.ok || execData.error) throw new Error(execData.error || `HTTP ${execRes.status}`);
-      const movedCount = Number(execData.moved_count ?? eligibleIds.length);
-      const msg = t('p3.organizerDone', { count: movedCount });
+      const movedCount = Number(execData.moved_count ?? 0);
+      const failedItems: any[] = Array.isArray(execData.failed)
+        ? execData.failed
+        : Array.isArray(execData.errors)
+          ? execData.errors
+          : Array.isArray(execData.results)
+            ? execData.results.filter((r: any) => r?.ok === false || r?.status === 'failed' || r?.error)
+            : [];
+      const failedCount = Number(execData.failed_count ?? failedItems.length);
+      const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || (typeof failedItems[0] === 'string' ? failedItems[0] : null);
+      if (movedCount === 0 && (failedCount > 0 || execData.ok === false)) {
+        const errMsg = firstErr
+          ? `Organizer failed (${failedCount || eligibleIds.length} failed): ${firstErr}`
+          : `Organizer failed (${failedCount || eligibleIds.length} items could not be moved).`;
+        setError(errMsg);
+        onToast?.(errMsg, 'error');
+        return;
+      }
+      const msg = failedCount > 0
+        ? `${t('p3.organizerDone', { count: movedCount })} (${failedCount} failed${firstErr ? `: ${firstErr}` : ''})`
+        : t('p3.organizerDone', { count: movedCount });
       setExecMsg(msg);
-      setServerPlan(null);
-      onToast?.(msg, 'success');
+      if (failedCount === 0) setServerPlan(null);
+      onToast?.(msg, failedCount > 0 || movedCount === 0 ? 'warning' : 'success');
     } catch (e: any) {
       setError(e?.message || t('p3.unavailable'));
     } finally {

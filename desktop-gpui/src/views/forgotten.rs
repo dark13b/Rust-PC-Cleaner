@@ -224,11 +224,11 @@ pub(super) fn render_forgotten(
         ))
         .child(age_body);
 
-    // 2. Inactive Large Files table with strict Protected-file guard
+    // 2. Inactive Large Files table with strict Protected-file guard (full eligible scope + pagination, A38)
+    let fg_limit = app.forgotten_visible_limit.max(80);
     let eligible_paths: Vec<String> = fg
         .large_forgotten_files
         .iter()
-        .take(80)
         .filter(|f| !is_protected_forgotten(f))
         .map(|f| f.path.clone())
         .collect();
@@ -236,7 +236,6 @@ pub(super) fn render_forgotten(
     let protected_count = fg
         .large_forgotten_files
         .iter()
-        .take(80)
         .filter(|f| is_protected_forgotten(f))
         .count();
 
@@ -268,6 +267,17 @@ pub(super) fn render_forgotten(
                         for path in &to_select {
                             this.selected_forgotten_paths.insert(path.clone());
                         }
+                        cx.notify();
+                    },
+                )),
+            )
+        })
+        .when(fg.large_forgotten_files.len() > fg_limit, |el| {
+            el.child(
+                secondary_button("fg-show-more", "Show more (+80)", p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.forgotten_visible_limit =
+                            this.forgotten_visible_limit.saturating_add(80);
                         cx.notify();
                     },
                 )),
@@ -307,7 +317,7 @@ pub(super) fn render_forgotten(
                 ),
         );
     } else {
-        let shown_fg = fg.large_forgotten_files.len().min(80);
+        let shown_fg = fg.large_forgotten_files.len().min(fg_limit);
         rows = rows.child(
             div()
                 .text_size(p.text_xs_px())
@@ -321,7 +331,7 @@ pub(super) fn render_forgotten(
                     ],
                 )),
         );
-        for (idx, file) in fg.large_forgotten_files.iter().take(80).enumerate() {
+        for (idx, file) in fg.large_forgotten_files.iter().take(fg_limit).enumerate() {
             let is_protected = is_protected_forgotten(file);
             let is_selected = !is_protected && app.selected_forgotten_paths.contains(&file.path);
             let is_fav = app.is_favorite(&file.path);

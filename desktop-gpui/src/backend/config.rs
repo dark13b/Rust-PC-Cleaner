@@ -14,6 +14,7 @@ pub struct LaunchConfig {
     pub server_url: Option<String>,
     pub ipc_pipe: Option<String>,
     pub focus_path: Option<String>,
+    pub check_locks_path: Option<String>,
 }
 
 /// Validates a local Windows Named Pipe path for ATLAS zero-TCP IPC (`#96`).
@@ -49,7 +50,9 @@ impl LaunchConfig {
             .map(|w| PathBuf::from(&w[1]));
 
         let data_dir = explicit_dir.unwrap_or_else(|| resolve_data_dir_path(portable));
-        let _ = ensure_writable_data_dir(&data_dir);
+        if let Err(err) = ensure_writable_data_dir(&data_dir) {
+            eprintln!("atlas-desktop: warning: data_dir '{}' is not writable: {err}", data_dir.display());
+        }
 
         let server_url = args
             .windows(2)
@@ -62,16 +65,24 @@ impl LaunchConfig {
             .find(|w| w[0] == "--ipc-pipe")
             .and_then(|w| validate_ipc_pipe_path(&w[1]));
 
+        let check_locks_path = args
+            .windows(2)
+            .find(|w| w[0] == "--check-locks")
+            .map(|w| w[1].clone())
+            .filter(|p| !p.trim().is_empty());
+
         let focus_path = args
             .windows(2)
             .find(|w| w[0] == "--focus-path")
-            .map(|w| w[1].clone());
+            .map(|w| w[1].clone())
+            .or_else(|| check_locks_path.clone());
 
         Self {
             data_dir,
             server_url,
             ipc_pipe,
             focus_path,
+            check_locks_path,
         }
     }
 }
@@ -159,7 +170,8 @@ pub fn probe_loopback_health(server_url: Option<&str>) -> bool {
     is_200 && body.contains("ok")
 }
 
-/// Probes `/api/health` over a local Windows Named Pipe (`#96`, zero TCP sockets).
+/// Probes `/api/health` over a local Windows Named Pipe (`#96`, zero TCP sockets)
+/// with a hard 300ms response deadline so a stalled pipe cannot hang startup.
 pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
     let Some(raw) = ipc_pipe else {
         return false;
@@ -167,10 +179,21 @@ pub fn probe_ipc_pipe_health(ipc_pipe: Option<&str>) -> bool {
     let Some(pipe_path) = validate_ipc_pipe_path(raw) else {
         return false;
     };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("atlas-pipe-health".to_string())
+        .spawn(move || {
+            let ok = probe_ipc_pipe_health_blocking(&pipe_path);
+            let _ = tx.send(ok);
+        });
+    rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
+}
+
+fn probe_ipc_pipe_health_blocking(pipe_path: &str) -> bool {
     let Ok(mut pipe) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&pipe_path)
+        .open(pipe_path)
     else {
         return false;
     };
@@ -228,6 +251,18 @@ mod tests {
             cfg.ipc_pipe.as_deref(),
             Some(r"\\.\pipe\atlas-ipc-testuser")
         );
+    }
+
+    #[test]
+    fn launch_config_accepts_check_locks_and_forwards_focus_path() {
+        let args = vec![
+            "atlas-desktop".to_string(),
+            "--check-locks".to_string(),
+            r"C:\Temp\locked.db".to_string(),
+        ];
+        let cfg = LaunchConfig::from_args(&args);
+        assert_eq!(cfg.check_locks_path.as_deref(), Some(r"C:\Temp\locked.db"));
+        assert_eq!(cfg.focus_path.as_deref(), Some(r"C:\Temp\locked.db"));
     }
 
     #[test]

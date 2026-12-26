@@ -261,7 +261,7 @@ pub fn render_dry_run_modal(
                                     .bg(p.bg_surface_alt)
                                     .border_1()
                                     .border_color(p.border)
-                                    .children(outcome.logs.iter().map(|entry| {
+                                    .children(outcome.logs.iter().take(80).map(|entry| {
                                         div()
                                             .flex()
                                             .flex_row()
@@ -332,14 +332,14 @@ pub fn render_dry_run_modal(
                     ),
             )
     } else if let Some(preview) = &app.pending_preview {
+        const MAX_MODAL_PREVIEW_PATHS: usize = 60;
+        const MAX_MODAL_BLOCKED_REASONS: usize = 40;
         let is_executing = app.recycle_executing;
         let can_confirm = preview.allowed_count > 0 && !is_busy && !is_executing;
-        let remaining_allowed = preview
-            .allowed_count
-            .saturating_sub(preview.preview_paths.len());
-        let remaining_blocked = preview
-            .blocked_count
-            .saturating_sub(preview.blocked_reasons.len());
+        let shown_allowed = preview.preview_paths.len().min(MAX_MODAL_PREVIEW_PATHS);
+        let shown_blocked = preview.blocked_reasons.len().min(MAX_MODAL_BLOCKED_REASONS);
+        let remaining_allowed = preview.allowed_count.saturating_sub(shown_allowed);
+        let remaining_blocked = preview.blocked_count.saturating_sub(shown_blocked);
 
         div()
             .flex()
@@ -413,11 +413,17 @@ pub fn render_dry_run_modal(
                     .bg(p.bg_surface_alt)
                     .border_1()
                     .border_color(p.border)
-                    .children(preview.preview_paths.iter().map(|path| {
-                        mono_text(p)
-                            .text_color(p.text_primary)
-                            .child(format!("• {path}"))
-                    }))
+                    .children(
+                        preview
+                            .preview_paths
+                            .iter()
+                            .take(MAX_MODAL_PREVIEW_PATHS)
+                            .map(|path| {
+                                mono_text(p)
+                                    .text_color(p.text_primary)
+                                    .child(format!("• {path}"))
+                            }),
+                    )
                     .when(remaining_allowed > 0, |el| {
                         el.child(
                             div()
@@ -431,7 +437,12 @@ pub fn render_dry_run_modal(
                                 )),
                         )
                     })
-                    .children(preview.blocked_reasons.iter().map(|reason| {
+                    .children(
+                        preview
+                            .blocked_reasons
+                            .iter()
+                            .take(MAX_MODAL_BLOCKED_REASONS)
+                            .map(|reason| {
                         let base = div()
                             .px(px(8.0))
                             .py(px(4.0))

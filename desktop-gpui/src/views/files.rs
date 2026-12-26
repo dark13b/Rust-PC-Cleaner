@@ -396,8 +396,9 @@ pub(super) fn render_files(
             )),
         );
 
-    // Bulk selection toolbar for visible rows
-    let visible_paths: Vec<String> = filtered.iter().take(80).map(|f| f.path.clone()).collect();
+    // Bulk selection toolbar for visible rows (paginated instead of hardcoded 80-row cap, A38)
+    let limit = app.files_visible_limit.max(80);
+    let visible_paths: Vec<String> = filtered.iter().take(limit).map(|f| f.path.clone()).collect();
     let bulk_bar = rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
@@ -430,6 +431,16 @@ pub(super) fn render_files(
                         ),
                     )
                 })
+                .when(filtered.len() > limit, |el| {
+                    el.child(
+                        secondary_button("files-show-more", "Show more (+80)", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.files_visible_limit = this.files_visible_limit.saturating_add(80);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
                 .when(!app.selected_file_paths.is_empty(), |el| {
                     el.child(
                         secondary_button("files-clear-sel", t(lang, "common.clear"), p).on_click(
@@ -453,7 +464,7 @@ pub(super) fn render_files(
                 .child(t(lang, "common.noData")),
         );
     } else {
-        for (idx, f) in filtered.iter().take(80).enumerate() {
+        for (idx, f) in filtered.iter().take(limit).enumerate() {
             let is_sel = app.selected_file_paths.contains(&f.path);
             let is_fav = app.is_favorite(&f.path);
             let is_live_verified = app.files_live_status.get(&f.path) == Some(&true);

@@ -869,14 +869,16 @@ function AtlasShell() {
 
   const [dataVersion, setDataVersion] = useState(0);
   const bundleModeRef = useRef<'overview' | 'bundle'>('overview');
-  const loadedDatasetsRef = useRef<Set<DatasetName>>(new Set());
+  const refreshGenRef = useRef(0);
+  const [loadedDatasets, setLoadedDatasets] = useState<Set<DatasetName>>(() => new Set());
 
-  const loadInitialData = useCallback(async () => {
+  const loadInitialData = useCallback(async (gen: number) => {
     try {
       const overview = await fetchOverview();
+      if (gen !== refreshGenRef.current) return;
       if (overview) {
         bundleModeRef.current = 'overview';
-        loadedDatasetsRef.current.clear();
+        setLoadedDatasets(new Set());
         setBundle((prev) => mergeOverviewIntoBundle(overview, prev));
         if (overview.scan_state && typeof overview.scan_state === 'object') {
           setScanStatus(overview.scan_state);
@@ -885,23 +887,27 @@ function AtlasShell() {
         setDisconnected(false);
         setError(null);
         setLoading(false);
+        setDataVersion((v) => v + 1);
         return;
       }
 
       // Graceful fallback when /api/overview is unavailable (legacy server or tests)
       const res = await apiFetch('/api/bundle');
+      if (gen !== refreshGenRef.current) return;
       setDisconnected(false);
       if (res.status === 401) {
         throw new AtlasAuthError('HTTP 401');
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (gen !== refreshGenRef.current) return;
       bundleModeRef.current = 'bundle';
-      loadedDatasetsRef.current = new Set(ALL_DATASET_NAMES);
+      setLoadedDatasets(new Set(ALL_DATASET_NAMES));
       setBundle(data);
       setAuthRequired(false);
       setError(null);
     } catch (e: any) {
+      if (gen !== refreshGenRef.current) return;
       if (isAtlasAuthError(e)) {
         setAuthRequired(true);
         setError(null);
@@ -911,19 +917,22 @@ function AtlasShell() {
         setError(formatActionableError(e, t('app.loadError'), lang));
       }
     } finally {
-      setLoading(false);
+      if (gen === refreshGenRef.current) {
+        setLoading(false);
+      }
     }
   }, [t, lang]);
 
   const refreshAllData = useCallback(() => {
     invalidateDatasetCache();
-    loadedDatasetsRef.current.clear();
-    void loadInitialData();
-    setDataVersion((v) => v + 1);
+    const gen = ++refreshGenRef.current;
+    setLoadedDatasets(new Set());
+    void loadInitialData(gen);
   }, [loadInitialData]);
 
   useEffect(() => {
-    void loadInitialData();
+    const gen = ++refreshGenRef.current;
+    void loadInitialData(gen);
     void loadSettings();
   }, []);
 
@@ -933,7 +942,7 @@ function AtlasShell() {
     !authRequired &&
     bundleModeRef.current === 'overview' &&
     !incomplete &&
-    getRequiredDatasets(page, isAdvanced).some((d) => !loadedDatasetsRef.current.has(d));
+    getRequiredDatasets(page, isAdvanced).some((d) => !loadedDatasets.has(d));
 
   // Lazily fetch only the datasets needed for the active page when booted via /api/overview
   useEffect(() => {
@@ -942,12 +951,13 @@ function AtlasShell() {
       setLoadingPageKey(null);
       return;
     }
-    const needed = getRequiredDatasets(page, isAdvanced).filter((d) => !loadedDatasetsRef.current.has(d));
+    const needed = getRequiredDatasets(page, isAdvanced).filter((d) => !loadedDatasets.has(d));
     if (needed.length === 0) {
       setLoadingPageKey(null);
       return;
     }
 
+    const gen = refreshGenRef.current;
     const controller = new AbortController();
     let authFailed = false;
     let networkFailed = false;
@@ -967,7 +977,7 @@ function AtlasShell() {
         }
       })
     ).then((entries) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || gen !== refreshGenRef.current) return;
       setLoadingPageKey((cur) => (cur === pageKey ? null : cur));
       if (authFailed) {
         setAuthRequired(true);
@@ -980,11 +990,19 @@ function AtlasShell() {
       }
       setIncomplete(entries.some(([, data]) => data == null));
       const patch: Partial<AtlasBundle> = {};
+      const newlyLoaded: DatasetName[] = [];
       for (const [name, data] of entries) {
         if (data != null) {
           patch[name] = data;
-          loadedDatasetsRef.current.add(name);
+          newlyLoaded.push(name);
         }
+      }
+      if (newlyLoaded.length > 0) {
+        setLoadedDatasets((prev) => {
+          const next = new Set(prev);
+          for (const name of newlyLoaded) next.add(name);
+          return next;
+        });
       }
       if (Object.keys(patch).length > 0) {
         setBundle((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -995,7 +1013,7 @@ function AtlasShell() {
       controller.abort();
       setLoadingPageKey((cur) => (cur === pageKey ? null : cur));
     };
-  }, [page, isAdvanced, pageKey, dataVersion, loading, authRequired]);
+  }, [page, isAdvanced, pageKey, dataVersion, loading, authRequired, loadedDatasets]);
 
   useEffect(() => {
     if (!scanStatus.running || authRequired) return;

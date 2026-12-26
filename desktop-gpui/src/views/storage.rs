@@ -23,17 +23,17 @@ fn normalize_win_path(raw: &str) -> String {
     }
 }
 
-fn find_hierarchy_trail(
-    nodes: &[StorageTreeNode],
+fn find_hierarchy_trail<'a>(
+    nodes: &'a [StorageTreeNode],
     target_norm_lower: &str,
-) -> Vec<StorageTreeNode> {
+) -> Vec<&'a StorageTreeNode> {
     for node in nodes {
         let node_norm = normalize_win_path(&node.path).to_ascii_lowercase();
         if node_norm.is_empty() {
             continue;
         }
         if node_norm == target_norm_lower {
-            return vec![node.clone()];
+            return vec![node];
         }
         let prefix = if node_norm.ends_with('\\') {
             node_norm.clone()
@@ -47,7 +47,7 @@ fn find_hierarchy_trail(
                 Vec::new()
             };
             let mut trail = Vec::with_capacity(1 + sub.len());
-            trail.push(node.clone());
+            trail.push(node);
             trail.append(&mut sub);
             return trail;
         }
@@ -57,7 +57,7 @@ fn find_hierarchy_trail(
 
 /// Builds breadcrumb segments `(label, full_path)` from the matched hierarchy trail plus any
 /// deeper live-drilled path segments beyond depth 4.
-fn build_breadcrumbs(trail: &[StorageTreeNode], drill_path: Option<&str>) -> Vec<(String, String)> {
+fn build_breadcrumbs(trail: &[&StorageTreeNode], drill_path: Option<&str>) -> Vec<(String, String)> {
     let mut crumbs: Vec<(String, String)> = trail
         .iter()
         .map(|n| (n.name.clone(), normalize_win_path(&n.path)))
@@ -114,9 +114,9 @@ fn build_breadcrumbs(trail: &[StorageTreeNode], drill_path: Option<&str>) -> Vec
 /// 1. In-memory `snapshot.hierarchy` children when available.
 /// 2. Live children listing (`app.storage_live_children`) for deep folders beyond depth 4.
 /// 3. Fallback to `snapshot.largest_dirs` filtered to the current drive/path.
-pub(crate) fn resolve_current_entries(
-    app: &AtlasDesktopApp,
-) -> (Vec<StorageTreeNode>, Vec<TreemapEntry>) {
+pub(crate) fn resolve_current_entries<'a>(
+    app: &'a AtlasDesktopApp,
+) -> (Vec<&'a StorageTreeNode>, Vec<TreemapEntry>) {
     let hierarchy = &app.snapshot.hierarchy;
 
     let Some(raw_drill) = app.storage_drill_path.as_deref() else {
