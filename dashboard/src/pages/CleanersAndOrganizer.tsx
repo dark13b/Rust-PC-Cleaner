@@ -1476,6 +1476,7 @@ export function FolderCompressionPanel({ onToast }: { onToast?: (msg: string, va
         (Number(data.compressed_files ?? -1) === 0 && savedMb === 0);
       if (isNoOp) {
         const msg = data.message || 'No eligible files were compressed (0 bytes saved).';
+        setPreviewData(null);
         setError(msg);
         onToast?.(msg, 'warning');
         return;
