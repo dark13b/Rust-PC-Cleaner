@@ -533,12 +533,28 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
                     .and(tools_res)
                     .and_then(|_| {
                         // Phase 2: Run `storage` concurrently with `git` (`collect_git_and_dev`).
-                        let phase2_cancel = std::sync::Arc::new(
-                            std::sync::atomic::AtomicBool::new(false),
-                        );
+                        // RAII guard ensures sibling cancellation fires on both `Err` and panic (B01).
+                        struct CancelOnExit<'a> {
+                            flag: &'a std::sync::atomic::AtomicBool,
+                            armed: bool,
+                        }
+                        impl Drop for CancelOnExit<'_> {
+                            fn drop(&mut self) {
+                                if self.armed {
+                                    self.flag.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                        }
+
+                        let phase2_cancel =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let (st_res, git_res) = std::thread::scope(|s| {
                             let c_st = std::sync::Arc::clone(&phase2_cancel);
                             let h_st = s.spawn(move || {
+                                let mut guard = CancelOnExit {
+                                    flag: &c_st,
+                                    armed: true,
+                                };
                                 let r = run_timed("storage", &|| {
                                     run_storage_scan_with_cancel(
                                         data_dir,
@@ -546,18 +562,22 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
                                         &log_cb,
                                     )
                                 });
-                                if r.is_err() {
-                                    c_st.store(true, std::sync::atomic::Ordering::Release);
+                                if r.is_ok() {
+                                    guard.armed = false;
                                 }
                                 r
                             });
                             let c_git = std::sync::Arc::clone(&phase2_cancel);
                             let h_git = s.spawn(move || {
+                                let mut guard = CancelOnExit {
+                                    flag: &c_git,
+                                    armed: true,
+                                };
                                 let r = run_timed("git", &|| {
                                     collect_git_and_dev_cancelable(data_dir, Some(&c_git), &log_cb)
                                 });
-                                if r.is_err() {
-                                    c_git.store(true, std::sync::atomic::Ordering::Release);
+                                if r.is_ok() {
+                                    guard.armed = false;
                                 }
                                 r
                             });

@@ -221,7 +221,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
     let cloud_skipped = AtomicU64::new(0);
     let reparse_skipped = AtomicU64::new(0);
     let hardlinks_deduplicated = AtomicU64::new(0);
-    let seen_hardlinks: DashMap<(u32, u64), ()> =
+    let seen_hardlinks: DashMap<(u32, u128), ()> =
         DashMap::with_capacity_and_shard_amount(1_500_000, 256);
     let recycle_bin_bytes = AtomicU64::new(0);
     let recycle_bin_files = AtomicU64::new(0);
@@ -445,10 +445,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
     check_cancelled()?;
     let t_hc_load = Instant::now();
     let shared_hash_cache = RwLock::new(hash_cache::HashCache::load(data_dir));
-    let shared_quick_cache = RwLock::new(hash_cache::HashCache::load_named(
-        data_dir,
-        hash_cache::QUICK_CACHE_FILENAME,
-    ));
+    let shared_quick_cache = RwLock::new(hash_cache::HashCache::load_quick(data_dir));
     let hc_load_s = t_hc_load.elapsed().as_secs_f64();
 
     // Build deep interactive folder hierarchy (depth 4, top 25 children per node)
@@ -498,110 +495,116 @@ pub fn run_storage_scan_with_summary_and_cancel(
         }
     }
 
-    // Overlap `tree_post` (hierarchy + top-200 files + top-100 dirs + compact storage snapshot)
+    // Overlap `tree_post` (hierarchy + top-200 files + top-100 dirs + in-memory snapshot entries)
     // concurrently with `verify_exact_duplicates` while relaying progress logs via channel.
+    // B01: Never persist snapshots before cancellation/duplicate checks succeed, and propagate
+    // any worker panic as `Err` instead of silently writing empty duplicate datasets!
+    let cancel_ref = cancel.as_deref();
+    let hc_ref = &shared_hash_cache;
+    let qc_ref = &shared_quick_cache;
     let (dup_log_tx, dup_log_rx) = std::sync::mpsc::channel::<String>();
-    let ((verified_dups, total_dup_rec, total_dup_files, exact_s), (hierarchy, largest_files_json, top_dirs, snap_res, post1_s)) =
-        std::thread::scope(|s| {
-            let dup_handle = s.spawn(|| {
-                let t_exact = Instant::now();
-                let emit = |msg: String| {
-                    let _ = dup_log_tx.send(msg);
-                };
-                let (vd, dr, df) = verify_exact_duplicates_with_shared_caches(
-                    dup_candidates,
-                    cancel.as_deref(),
-                    Some(&shared_hash_cache),
-                    Some(&shared_quick_cache),
-                    &emit,
-                );
-                drop(dup_log_tx);
-                (vd, dr, df, t_exact.elapsed().as_secs_f64())
-            });
-
-            let tree_handle = s.spawn(|| {
-                let t_post1 = Instant::now();
-                let hierarchy: Vec<TreeNode> = drives
-                    .iter()
-                    .map(|(root, _, _, _)| {
-                        build_tree(root, 0, &folder_bytes, &folder_files, &folder_children)
-                    })
-                    .collect();
-
-                let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
-                lf_vec.retain(|f| path_exists_fast(Path::new(&f.path)));
-                lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
-                lf_vec.truncate(200);
-                let largest_files_json: Vec<serde_json::Value> = lf_vec
-                    .into_iter()
-                    .map(|f| {
-                        serde_json::json!({
-                            "path": f.path,
-                            "name": f.name,
-                            "bytes": f.size,
-                            "gb": fmt_gb(f.size),
-                            "mb": fmt_mb(f.size),
-                            "ext": f.ext,
-                            "category": f.cat,
-                            "mtime": iso_from_unix(f.mtime),
-                            "exists_verified": true,
-                        })
-                    })
-                    .collect();
-
-                let mut top_dirs: Vec<serde_json::Value> = folder_bytes
-                    .iter()
-                    .filter(|e| {
-                        *e.value() >= 200 * 1024 * 1024
-                            && e.key().len() > 3
-                            && path_exists_fast(Path::new(e.key()))
-                    })
-                    .map(|e| {
-                        let p = e.key().clone();
-                        let b = *e.value();
-                        let fc_n = folder_files.get(&p).map(|v| *v).unwrap_or(0);
-                        serde_json::json!({"path": p, "bytes": b, "gb": fmt_gb(b), "files": fc_n})
-                    })
-                    .collect();
-                top_dirs.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
-                top_dirs.truncate(100);
-
-                let snap_res = if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
-                    None
-                } else {
-                    let snapshot_entries = folder_bytes.iter().map(|e| {
-                        let p = e.key().clone();
-                        let b = *e.value();
-                        let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
-                        (p, b, f)
-                    });
-                    Some(crate::snapshots::save_snapshot_from_entries(
-                        data_dir,
-                        snapshot_entries,
-                        Utc::now(),
-                    ))
-                };
-
-                (
-                    hierarchy,
-                    largest_files_json,
-                    top_dirs,
-                    snap_res,
-                    t_post1.elapsed().as_secs_f64(),
-                )
-            });
-
-            while let Ok(line) = dup_log_rx.recv() {
-                on_log(line);
-            }
-            let d_out = dup_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), 0, 0, 0.0));
-            let t_out = tree_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), None, 0.0));
-            (d_out, t_out)
+    let (
+        (verified_dups, total_dup_rec, total_dup_files, exact_s),
+        (hierarchy, largest_files_json, top_dirs, snapshot_entries, post1_s),
+    ) = std::thread::scope(|s| -> Result<_, String> {
+        let dup_handle = s.spawn(move || {
+            let _tx_drop_guard = &dup_log_tx;
+            let t_exact = Instant::now();
+            let emit = |msg: String| {
+                let _ = dup_log_tx.send(msg);
+            };
+            let (vd, dr, df) = verify_exact_duplicates_with_shared_caches(
+                dup_candidates,
+                cancel_ref,
+                Some(hc_ref),
+                Some(qc_ref),
+                &emit,
+            );
+            (vd, dr, df, t_exact.elapsed().as_secs_f64())
         });
+
+        let tree_handle = s.spawn(|| {
+            let t_post1 = Instant::now();
+            let hierarchy: Vec<TreeNode> = drives
+                .iter()
+                .map(|(root, _, _, _)| {
+                    build_tree(root, 0, &folder_bytes, &folder_files, &folder_children)
+                })
+                .collect();
+
+            let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
+            lf_vec.retain(|f| path_exists_fast(Path::new(&f.path)));
+            lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
+            lf_vec.truncate(200);
+            let largest_files_json: Vec<serde_json::Value> = lf_vec
+                .into_iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "path": f.path,
+                        "name": f.name,
+                        "bytes": f.size,
+                        "gb": fmt_gb(f.size),
+                        "mb": fmt_mb(f.size),
+                        "ext": f.ext,
+                        "category": f.cat,
+                        "mtime": iso_from_unix(f.mtime),
+                        "exists_verified": true,
+                    })
+                })
+                .collect();
+
+            let mut top_dirs: Vec<serde_json::Value> = folder_bytes
+                .iter()
+                .filter(|e| {
+                    *e.value() >= 200 * 1024 * 1024
+                        && e.key().len() > 3
+                        && path_exists_fast(Path::new(e.key()))
+                })
+                .map(|e| {
+                    let p = e.key().clone();
+                    let b = *e.value();
+                    let fc_n = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+                    serde_json::json!({"path": p, "bytes": b, "gb": fmt_gb(b), "files": fc_n})
+                })
+                .collect();
+            top_dirs.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
+            top_dirs.truncate(100);
+
+            let snapshot_entries: Vec<(String, u64, u64)> =
+                if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    Vec::new()
+                } else {
+                    folder_bytes
+                        .iter()
+                        .map(|e| {
+                            let p = e.key().clone();
+                            let b = *e.value();
+                            let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+                            (p, b, f)
+                        })
+                        .collect()
+                };
+
+            (
+                hierarchy,
+                largest_files_json,
+                top_dirs,
+                snapshot_entries,
+                t_post1.elapsed().as_secs_f64(),
+            )
+        });
+
+        while let Ok(line) = dup_log_rx.recv() {
+            on_log(line);
+        }
+        let dup_join = dup_handle.join();
+        let tree_join = tree_handle.join();
+        let d_out =
+            dup_join.map_err(|_| "Duplicate verification worker thread panicked".to_string())?;
+        let t_out =
+            tree_join.map_err(|_| "Storage tree builder worker thread panicked".to_string())?;
+        Ok((d_out, t_out))
+    })?;
     check_cancelled()?;
 
     let mut by_cat: Vec<serde_json::Value> = cat_stats
@@ -663,10 +666,16 @@ pub fn run_storage_scan_with_summary_and_cancel(
 
     let t_hc_save = Instant::now();
     if let Ok(mut cache) = shared_hash_cache.into_inner() {
-        let _ = cache.save(data_dir);
+        if let Err(e) = cache.save(data_dir) {
+            on_log(format!("[RUST] Warning: failed to persist hash cache: {e}"));
+        }
     }
     if let Ok(mut qcache) = shared_quick_cache.into_inner() {
-        let _ = qcache.save_named(data_dir, hash_cache::QUICK_CACHE_FILENAME);
+        if let Err(e) = qcache.save_quick(data_dir) {
+            on_log(format!(
+                "[RUST] Warning: failed to persist quick hash cache: {e}"
+            ));
+        }
     }
     let hc_save_s = t_hc_save.elapsed().as_secs_f64();
     let t_post2 = Instant::now();
@@ -703,24 +712,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         "duplicate_folders": dup_folder_groups.into_iter().take(100).collect::<Vec<_>>(),
         "similar_folders": [],
     });
-
-    // WS10: Log compact folder-size snapshot saved concurrently during duplicate verification.
-    if let Some(res) = snap_res {
-        match res {
-            Ok((snap, pruned)) => {
-                on_log(format!(
-                    "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
-                    snap.id, snap.folder_count, pruned
-                ));
-            }
-            Err(e) => {
-                on_log(format!(
-                    "[RUST] Warning: failed to save storage snapshot: {}",
-                    e
-                ));
-            }
-        }
-    }
 
     // Forgotten files (verified existing)
     let mut fg_vec = forgotten_files
@@ -861,6 +852,23 @@ pub fn run_storage_scan_with_summary_and_cancel(
     });
 
     let post2_s = t_post2.elapsed().as_secs_f64();
+    check_cancelled()?;
+    // WS10 + B01: Persist & prune compact folder-size snapshot ONLY after all duplicate phases and
+    // final cancellation check succeed so aborted scans never pollute snapshot history.
+    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
+        Ok((snap, pruned)) => {
+            on_log(format!(
+                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
+                snap.id, snap.folder_count, pruned
+            ));
+        }
+        Err(e) => {
+            on_log(format!(
+                "[RUST] Warning: failed to save storage snapshot: {}",
+                e
+            ));
+        }
+    }
     let t_json = Instant::now();
     atomic_write_json(&data_dir.join("storage.json"), &storage_out)
         .map_err(|e| format!("Failed to write storage.json: {}", e))?;

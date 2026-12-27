@@ -1,7 +1,7 @@
 use super::duplicates::{full_blake3, full_blake3_bytes_verified};
 use super::fs_meta::{
     fmt_mb, precheck_non_reparse_dir, read_dir_fast, read_dir_fast_with_ids,
-    should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT,
+    should_skip_cloud_placeholder, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use super::hash_cache::HashCache;
 use dashmap::DashMap;
@@ -73,9 +73,9 @@ struct DirMerkleNode {
     total_files: usize,
     total_bytes: u64,
     file_hashes: HashMap<String, u64>, // BLAKE3 hex -> size
-    /// Unique `(volume_serial, file_index)` identities contained in this folder tree.
+    /// Unique `(volume_serial, file_id_128)` identities contained in this folder tree.
     /// Used to prevent hardlinked folder clones from being reported as reclaimable duplicates.
-    inodes: HashSet<(u32, u64)>,
+    inodes: HashSet<(u32, u128)>,
 }
 
 struct DirSkelNode {
@@ -114,7 +114,10 @@ fn compute_dir_skeleton(
             return None;
         }
         let attrs = entry.attributes;
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (attrs & FILE_ATTRIBUTE_DEVICE) != 0
+            || should_skip_cloud_placeholder(attrs)
+        {
             complete = false;
             continue;
         }
@@ -138,11 +141,6 @@ fn compute_dir_skeleton(
                 complete = false;
             }
         } else {
-            // Reject Win32 device pseudo-entries (`FILE_ATTRIBUTE_DEVICE = 0x40`) fail-closed.
-            if (attrs & 0x40) != 0 || should_skip_cloud_placeholder(attrs) {
-                complete = false;
-                continue;
-            }
             total_files += 1;
             total_bytes = total_bytes.saturating_add(entry.size);
             direct_files.push((name_lower, entry.size));
@@ -247,7 +245,7 @@ fn compute_dir_merkle_with_serial(
     let mut direct_files: Vec<(String, String, u64)> = Vec::new();
     let mut child_dirs: Vec<(String, DirMerkleNode)> = Vec::new();
     let mut file_hashes: HashMap<String, u64> = HashMap::new();
-    let mut inodes: HashSet<(u32, u64)> = HashSet::new();
+    let mut inodes: HashSet<(u32, u128)> = HashSet::new();
     let mut total_files: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut complete = partial_err.is_none();
@@ -257,7 +255,10 @@ fn compute_dir_merkle_with_serial(
             return None;
         }
         let attrs = entry.attributes;
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (attrs & FILE_ATTRIBUTE_DEVICE) != 0
+            || should_skip_cloud_placeholder(attrs)
+        {
             complete = false;
             continue;
         }
@@ -292,44 +293,23 @@ fn compute_dir_merkle_with_serial(
                 complete = false;
             }
         } else {
-            if (attrs & 0x40) != 0 || should_skip_cloud_placeholder(attrs) {
+            // B03/B04/B06: Always bind Stage-2 Merkle hashes & cache lookups to a live handle-verified
+            // 128-bit `LiveFileIdentity` (`full_blake3_bytes_verified`).
+            let Some((digest_bytes, live_id)) =
+                full_blake3_bytes_verified(&path, cancel, hash_cache)
+            else {
+                complete = false;
+                continue;
+            };
+            if live_id.file_id_128 == 0 {
                 complete = false;
                 continue;
             }
-            // Fast zero-open `HashCache` hit using live `(vol_serial, file_id, size, mtime_ns)`
-            // just returned by `read_dir_fast_with_ids` (`FileIdExtdDirectoryInfo`)!
-            let resolved = if let (Some(cache), Some(vs)) = (hash_cache, ntfs_serial) {
-                if entry.file_id != 0 {
-                    let key = super::hash_cache::HashCacheKey {
-                        vol_serial: vs,
-                        file_index: entry.file_id,
-                        size: entry.size,
-                        mtime_ns: entry.mtime_ns,
-                    };
-                    if let Some(digest) = cache.read().ok().and_then(|c| c.get(&key)) {
-                        Some((digest, (vs, entry.file_id), entry.size))
-                    } else {
-                        full_blake3_bytes_verified(
-                            &path,
-                            Some((vs, entry.file_id)),
-                            cancel,
-                            hash_cache,
-                        )
-                    }
-                } else {
-                    full_blake3_bytes_verified(&path, None, cancel, hash_cache)
-                }
-            } else {
-                full_blake3_bytes_verified(&path, None, cancel, hash_cache)
-            };
-            let Some((digest_bytes, (vs, fi), sz)) = resolved else {
-                complete = false;
-                continue;
-            };
+            let sz = live_id.logical_size;
             let hash = blake3::Hash::from_bytes(digest_bytes).to_hex().to_string();
             MERKLE_FILES_HASHED.fetch_add(1, Ordering::Relaxed);
             MERKLE_BYTES_VISITED.fetch_add(sz, Ordering::Relaxed);
-            inodes.insert((vs, fi));
+            inodes.insert((live_id.vol_serial, live_id.file_id_128));
             total_files += 1;
             total_bytes = total_bytes.saturating_add(sz);
             file_hashes.entry(hash.clone()).or_insert(sz);
@@ -519,8 +499,13 @@ pub fn find_duplicate_folders_from_stats_with_options(
         .into_iter()
         .filter(|(_, dirs)| dirs.len() >= 2)
         .collect();
-    candidate_buckets.sort_by_key(|((bytes, _), dirs)| {
-        std::cmp::Reverse(bytes.saturating_mul(dirs.len() as u64 - 1))
+    candidate_buckets.sort_by(|((bytes_a, files_a), dirs_a), ((bytes_b, files_b), dirs_b)| {
+        let rec_a = bytes_a.saturating_mul(dirs_a.len() as u64 - 1);
+        let rec_b = bytes_b.saturating_mul(dirs_b.len() as u64 - 1);
+        rec_b
+            .cmp(&rec_a)
+            .then_with(|| bytes_b.cmp(bytes_a))
+            .then_with(|| files_b.cmp(files_a))
     });
     candidate_buckets.truncate(max_candidate_buckets);
     MERKLE_CAND_BUCKETS.store(candidate_buckets.len() as u64, Ordering::Relaxed);

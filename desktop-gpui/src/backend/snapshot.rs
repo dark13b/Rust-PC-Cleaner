@@ -849,14 +849,35 @@ pub fn run_category_rescan(
                 "Phase 2/3: Scanning local storage, duplicates & Git/developer caches..."
                     .to_string(),
             );
+            struct AbortPeerOnStorageFailure<'a> {
+                flag: &'a AtomicBool,
+                armed: bool,
+            }
+            impl Drop for AbortPeerOnStorageFailure<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+
             let (tx2, rx2) = std::sync::mpsc::channel::<String>();
             let (st_res, git_res) = std::thread::scope(|s| {
                 let tx_st = tx2.clone();
                 let c_st = Arc::clone(cancel_flag);
+                let c_st_guard = cancel_flag.as_ref();
                 let h_st = s.spawn(move || {
-                    run_storage_scan_with_cancel(data_dir, Some(c_st), move |line| {
+                    let mut guard = AbortPeerOnStorageFailure {
+                        flag: c_st_guard,
+                        armed: true,
+                    };
+                    let r = run_storage_scan_with_cancel(data_dir, Some(c_st), move |line| {
                         let _ = tx_st.send(line);
-                    })
+                    });
+                    if r.is_ok() {
+                        guard.armed = false;
+                    }
+                    r
                 });
                 let tx_git = tx2;
                 let c_git = cancel_flag.as_ref();

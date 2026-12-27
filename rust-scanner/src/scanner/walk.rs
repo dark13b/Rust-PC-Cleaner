@@ -107,24 +107,17 @@ fn extract_ext_lower(name: &str) -> String {
 #[cfg(test)]
 #[inline]
 fn ntfs_vol_serial_for_root(path: &Path) -> Option<u32> {
-    let s = path.to_str().or_else(|| path.to_str())?;
-    let bytes = s.as_bytes();
-    let letter = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        bytes[0] as char
+    let lossy = path.to_string_lossy();
+    let lb = lossy.as_bytes();
+    if lb.len() >= 2 && lb[0].is_ascii_alphabetic() && lb[1] == b':' {
+        let drive = format!("{}:\\", lb[0] as char);
+        crate::mft::query_volume_info_local(&drive)
+            .ok()
+            .filter(|v| v.is_ntfs)
+            .map(|v| v.volume_serial)
     } else {
-        let lossy = path.to_string_lossy();
-        let lb = lossy.as_bytes();
-        if lb.len() >= 2 && lb[0].is_ascii_alphabetic() && lb[1] == b':' {
-            lb[0] as char
-        } else {
-            return None;
-        }
-    };
-    let drive = format!("{letter}:\\");
-    crate::mft::query_volume_info_local(&drive)
-        .ok()
-        .filter(|v| v.is_ntfs)
-        .map(|v| v.volume_serial)
+        None
+    }
 }
 
 #[derive(Default)]
@@ -323,7 +316,7 @@ pub(super) struct WalkCtx<'a> {
     pub(super) cloud_skipped: &'a AtomicU64,
     pub(super) reparse_skipped: &'a AtomicU64,
     pub(super) hardlinks_deduplicated: &'a AtomicU64,
-    pub(super) seen_hardlinks: &'a DashMap<(u32, u64), ()>,
+    pub(super) seen_hardlinks: &'a DashMap<(u32, u128), ()>,
     pub(super) recycle_bin_bytes: &'a AtomicU64,
     pub(super) recycle_bin_files: &'a AtomicU64,
     pub(super) inaccessible_count: &'a AtomicUsize,
@@ -500,6 +493,10 @@ fn walk_dir_inner(
             local.reparse_skipped += 1;
             continue;
         }
+        if (attrs & CLOUD_FLAGS) != 0 {
+            local.cloud_skipped += 1;
+            continue;
+        }
 
         if entry.is_dir() {
             local.d_dirs += 1;
@@ -540,11 +537,6 @@ fn walk_dir_inner(
             }
             subdirs.push((path, next_cache));
         } else {
-            if (attrs & CLOUD_FLAGS) != 0 {
-                local.cloud_skipped += 1;
-                continue;
-            }
-
             let logical_sz = entry.size;
             let need_alloc =
                 (attrs & 0x800) != 0 || (attrs & 0x200) != 0 || logical_sz >= 5 * 1024 * 1024;
@@ -552,10 +544,10 @@ fn walk_dir_inner(
 
             let mut path_cache: Option<PathBuf> = None;
             let mut resolved_vol_serial = ntfs_serial.unwrap_or(0);
-            let mut resolved_file_id = entry.file_id;
+            let mut resolved_file_id_128 = entry.file_id_128;
 
             let alloc_sz = if check_hardlink {
-                if let (Some(vs), fid) = (ntfs_serial, entry.file_id) {
+                if let (Some(vs), fid) = (ntfs_serial, entry.file_id_128) {
                     if fid != 0 {
                         if ctx.seen_hardlinks.insert((vs, fid), ()).is_some() {
                             local.hardlinks_dedup += 1;
@@ -583,13 +575,14 @@ fn walk_dir_inner(
                             WALK_HARDLINK_NS
                                 .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
-                        if let Some((vol_serial, file_index, n_links, alloc)) = hl_res {
+                        if let Some((vol_serial, file_id_128, n_links, alloc)) = hl_res {
                             resolved_vol_serial = vol_serial;
-                            resolved_file_id = file_index;
+                            resolved_file_id_128 = file_id_128;
                             if n_links > 1
+                                && file_id_128 != 0
                                 && ctx
                                     .seen_hardlinks
-                                    .insert((vol_serial, file_index), ())
+                                    .insert((vol_serial, file_id_128), ())
                                     .is_some()
                             {
                                 local.hardlinks_dedup += 1;
@@ -611,13 +604,14 @@ fn walk_dir_inner(
                         WALK_HARDLINK_NS
                             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
-                    if let Some((vol_serial, file_index, n_links, alloc)) = hl_res {
+                    if let Some((vol_serial, file_id_128, n_links, alloc)) = hl_res {
                         resolved_vol_serial = vol_serial;
-                        resolved_file_id = file_index;
+                        resolved_file_id_128 = file_id_128;
                         if n_links > 1
+                            && file_id_128 != 0
                             && ctx
                                 .seen_hardlinks
-                                .insert((vol_serial, file_index), ())
+                                .insert((vol_serial, file_id_128), ())
                                 .is_some()
                         {
                             local.hardlinks_dedup += 1;
@@ -792,7 +786,7 @@ fn walk_dir_inner(
                             mtime,
                             ctime,
                             vol_serial: resolved_vol_serial,
-                            file_id: resolved_file_id,
+                            file_id_128: resolved_file_id_128,
                             mtime_ns: entry.mtime_ns,
                         });
                     }
@@ -984,7 +978,7 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
             // Hardlink deduplication: NTFS FRN uniquely identifies the underlying file record.
             if ctx
                 .seen_hardlinks
-                .insert((vol_idx.volume_serial, entry.frn), ())
+                .insert((vol_idx.volume_serial, u128::from(entry.frn)), ())
                 .is_some()
             {
                 local.hardlinks_dedup += 1;
@@ -1119,7 +1113,7 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                             mtime,
                             ctime,
                             vol_serial: vol_idx.volume_serial,
-                            file_id: entry.frn,
+                            file_id_128: u128::from(entry.frn),
                             mtime_ns: 0,
                         });
                     }

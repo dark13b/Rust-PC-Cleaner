@@ -9,16 +9,19 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileCompressionInfo, FileIdExtdDirectoryInfo, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetCompressedFileSizeW,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesExW, GetFileAttributesW,
-    GetFileExInfoStandard, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetLogicalDrives, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_COMPRESSION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
-    INVALID_FILE_SIZE, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    CreateFileW, FileCompressionInfo, FileIdExtdDirectoryInfo, FileIdInfo, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesExW,
+    GetFileAttributesW, GetFileExInfoStandard, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_COMPRESSION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+    WIN32_FIND_DATAW,
 };
+pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x40;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
@@ -107,10 +110,19 @@ pub(crate) fn win32_long_path(path: &Path) -> PathBuf {
 
 /// Queries `(volume_serial, file_index, n_number_of_links)` via `GetFileInformationByHandle`.
 /// Uses a metadata-only handle (`dwDesiredAccess = 0`) with `FILE_FLAG_OPEN_REPARSE_POINT`
-/// so it never triggers data reads and never follows symlinks/junctions (returns `None` on reparse points).
+/// and `FILE_FLAG_OPEN_NO_RECALL` so it never triggers data reads, never recalls offline storage,
+/// and never follows symlinks/junctions (returns `None` on reparse points or cloud placeholders).
 pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
     let long_p = win32_long_path(path);
     let wide = to_wide(long_p.as_os_str());
+    let pre_attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if pre_attrs == INVALID_FILE_ATTRIBUTES
+        || (pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (pre_attrs & FILE_ATTRIBUTE_DEVICE) != 0
+        || should_skip_cloud_placeholder(pre_attrs)
+    {
+        return None;
+    }
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -118,7 +130,10 @@ pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ATTRIBUTE_NORMAL
+                | FILE_FLAG_BACKUP_SEMANTICS
+                | FILE_FLAG_OPEN_REPARSE_POINT
+                | FILE_FLAG_OPEN_NO_RECALL,
             std::ptr::null_mut(),
         )
     };
@@ -130,7 +145,11 @@ pub fn query_hardlink_identity(path: &Path) -> Option<(u32, u64, u32)> {
     unsafe {
         CloseHandle(handle);
     }
-    if ok == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    if ok == 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0
+        || should_skip_cloud_placeholder(info.dwFileAttributes)
+    {
         return None;
     }
     let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
@@ -146,10 +165,11 @@ pub(crate) fn path_exists_fast(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES
 }
 
-/// Pre-open path attribute check via `GetFileAttributesExW`.
-/// Does NOT open a handle (safe for `FILE_ATTRIBUTE_RECALL_ON_OPEN` cloud placeholders!) and
-/// does NOT traverse reparse points. Returns `(logical_size, mtime_ns, attributes)` iff the target
-/// is a regular, local, non-directory, non-reparse, non-cloud-placeholder file.
+/// Pre-open path attribute check via `GetFileAttributesExW` (note: primary `FILE_ATTRIBUTE_RECALL_ON_OPEN`
+/// filtering occurs during directory enumeration in `walk_dir` / `read_dir_fast*`; this pre-open
+/// guard provides a non-opening defense-in-depth check before `CreateFileW(..., FILE_FLAG_OPEN_NO_RECALL)`).
+/// Returns `(logical_size, mtime_ns, attributes)` iff the target is a regular, local, non-directory,
+/// non-device, non-reparse, non-cloud-placeholder file.
 pub(crate) fn precheck_regular_local_file(path: &Path) -> Option<(u64, u128, u32)> {
     let long_p = win32_long_path(path);
     let wide = to_wide(long_p.as_os_str());
@@ -167,6 +187,7 @@ pub(crate) fn precheck_regular_local_file(path: &Path) -> Option<(u64, u128, u32
     let attrs = data.dwFileAttributes;
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
         || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (attrs & FILE_ATTRIBUTE_DEVICE) != 0
         || should_skip_cloud_placeholder(attrs)
     {
         return None;
@@ -176,7 +197,7 @@ pub(crate) fn precheck_regular_local_file(path: &Path) -> Option<(u64, u128, u32
     Some((size, mtime_ns, attrs))
 }
 
-/// Pre-open directory check via `GetFileAttributesExW` verifying `path` is a non-reparse directory.
+/// Pre-open directory check verifying `path` is a local, non-reparse, non-cloud-placeholder directory.
 #[inline]
 pub(crate) fn precheck_non_reparse_dir(path: &Path) -> bool {
     let long_p = win32_long_path(path);
@@ -185,13 +206,25 @@ pub(crate) fn precheck_non_reparse_dir(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES
         && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
         && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && (attrs & FILE_ATTRIBUTE_DEVICE) == 0
+        && !should_skip_cloud_placeholder(attrs)
 }
 
-/// Queries `(vol_serial, file_index, n_links, logical_size, mtime_ns)` from an already-open file
-/// handle, returning `None` if the handle refers to a directory, reparse point, or cloud placeholder.
-pub(crate) fn query_identity_and_meta_from_raw_handle(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveFileIdentity {
+    pub(crate) vol_serial: u32,
+    pub(crate) file_id_128: u128,
+    pub(crate) n_links: u32,
+    pub(crate) logical_size: u64,
+    pub(crate) mtime_ns: u128,
+    pub(crate) has_extd_id: bool,
+}
+
+/// Queries 128-bit `FileIdInfo` + `BY_HANDLE_FILE_INFORMATION` from an already-open file handle,
+/// returning `None` if the handle refers to a directory, device, reparse point, or cloud placeholder.
+pub(crate) fn query_identity_128_from_raw_handle(
     handle: *mut core::ffi::c_void,
-) -> Option<(u32, u64, u32, u64, u128)> {
+) -> Option<LiveFileIdentity> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return None;
     }
@@ -200,20 +233,65 @@ pub(crate) fn query_identity_and_meta_from_raw_handle(
     if ok == 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0
         || should_skip_cloud_placeholder(info.dwFileAttributes)
     {
         return None;
     }
-    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    let file_index_64 = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     let logical_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
     let mtime_ns = filetime_to_unix_ns(info.ftLastWriteTime);
-    Some((
-        info.dwVolumeSerialNumber,
-        file_index,
-        info.nNumberOfLinks,
+
+    let mut id_info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let id_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let (file_id_128, has_extd_id) = if id_ok != 0 {
+        (u128::from_le_bytes(id_info.FileId.Identifier), true)
+    } else {
+        (u128::from(file_index_64), false)
+    };
+
+    Some(LiveFileIdentity {
+        vol_serial: info.dwVolumeSerialNumber,
+        file_id_128,
+        n_links: info.nNumberOfLinks,
         logical_size,
         mtime_ns,
-    ))
+        has_extd_id,
+    })
+}
+
+/// Opens a zero-data metadata handle (`dwDesiredAccess = 0`, `FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT`)
+/// after `precheck_regular_local_file` to verify live 128-bit `FileId`, link count, size, and 100-ns mtime.
+pub(crate) fn query_live_file_identity_128(path: &Path) -> Option<LiveFileIdentity> {
+    let _ = precheck_regular_local_file(path)?;
+    let long_p = win32_long_path(path);
+    let wide = to_wide(long_p.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL
+                | FILE_FLAG_BACKUP_SEMANTICS
+                | FILE_FLAG_OPEN_REPARSE_POINT
+                | FILE_FLAG_OPEN_NO_RECALL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let guard = RawHandleGuard(handle);
+    query_identity_128_from_raw_handle(guard.0)
 }
 
 /// Opens a single metadata handle to retrieve both hardlink identity and (optionally)
@@ -222,12 +300,13 @@ pub(super) fn query_hardlink_and_allocated(
     path: &Path,
     need_alloc: bool,
     logical_size: u64,
-) -> Option<(u32, u64, u32, u64)> {
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+) -> Option<(u32, u128, u32, u64)> {
     let long_p = win32_long_path(path);
     let wide = to_wide(long_p.as_os_str());
-    let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let flags = FILE_ATTRIBUTE_NORMAL
+        | FILE_FLAG_BACKUP_SEMANTICS
+        | FILE_FLAG_OPEN_REPARSE_POINT
+        | FILE_FLAG_OPEN_NO_RECALL;
     let access = if need_alloc { FILE_READ_ATTRIBUTES } else { 0 };
     let mut handle = unsafe {
         CreateFileW(
@@ -282,17 +361,15 @@ pub(super) fn query_hardlink_and_allocated(
             };
         }
     }
+    let id_opt = query_identity_128_from_raw_handle(handle);
     unsafe {
         CloseHandle(handle);
     }
-    if ok == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return None;
-    }
-    let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    let id = id_opt?;
     Some((
-        info.dwVolumeSerialNumber,
-        file_index,
-        info.nNumberOfLinks,
+        id.vol_serial,
+        id.file_id_128,
+        id.n_links,
         alloc_sz,
     ))
 }
@@ -329,7 +406,7 @@ pub(crate) struct FastDirEntry {
     pub(crate) mtime_unix: u64,
     pub(crate) ctime_unix: u64,
     pub(crate) mtime_ns: u128,
-    pub(crate) file_id: u64,
+    pub(crate) file_id_128: u128,
 }
 
 impl FastDirEntry {
@@ -408,7 +485,7 @@ pub(crate) fn read_dir_fast(
                 mtime_unix: filetime_to_unix_secs(data.ftLastWriteTime),
                 ctime_unix: filetime_to_unix_secs(data.ftCreationTime),
                 mtime_ns: filetime_to_unix_ns(data.ftLastWriteTime),
-                file_id: 0,
+                file_id_128: 0,
             });
         }
 
@@ -447,9 +524,126 @@ impl Drop for RawHandleGuard {
     }
 }
 
-/// Bulk NTFS directory enumerator using `GetFileInformationByHandleEx(..., FileIdExtdDirectoryInfo)`
+/// Exact 88-byte fixed prefix of `FILE_ID_EXTD_DIR_INFO` (excluding `FileName: [u16; 1]` and
+/// trailing struct alignment padding), preventing any out-of-bounds read when the last entry in
+/// a 64 KiB buffer has a 2- or 4-byte filename ending right at `buf.len()` (B05).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileIdExtdDirInfoHeader {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    reparse_point_tag: u32,
+    file_id: [u8; 16],
+}
+
+const EXTD_DIR_HEADER_LEN: usize = 88;
+const _: () = assert!(std::mem::size_of::<FileIdExtdDirInfoHeader>() == EXTD_DIR_HEADER_LEN);
+const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == EXTD_DIR_HEADER_LEN);
+
+/// Bounds- and alignment-checked parser for a `FileIdExtdDirectoryInfo` buffer batch.
+/// Returns `Err` on any truncated, unaligned, or overlapping record so callers surface `partial_error`.
+pub(super) fn parse_file_id_extd_dir_info_buffer(
+    buf: &[u8],
+    entries: &mut Vec<FastDirEntry>,
+) -> std::io::Result<()> {
+    let invalid = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    let mut off = 0usize;
+    loop {
+        if off % 8 != 0 {
+            return Err(invalid("unaligned FILE_ID_EXTD_DIR_INFO entry offset"));
+        }
+        let header_end = off
+            .checked_add(EXTD_DIR_HEADER_LEN)
+            .ok_or_else(|| invalid("FILE_ID_EXTD_DIR_INFO header offset overflow"))?;
+        if header_end > buf.len() {
+            return Err(invalid("truncated FILE_ID_EXTD_DIR_INFO header"));
+        }
+
+        let hdr: FileIdExtdDirInfoHeader = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(off) as *const FileIdExtdDirInfoHeader)
+        };
+        let next_off = hdr.next_entry_offset as usize;
+        if next_off != 0 && next_off % 8 != 0 {
+            return Err(invalid("unaligned FILE_ID_EXTD_DIR_INFO NextEntryOffset"));
+        }
+        let record_end = if next_off == 0 {
+            buf.len()
+        } else {
+            off.checked_add(next_off)
+                .ok_or_else(|| invalid("FILE_ID_EXTD_DIR_INFO NextEntryOffset overflow"))?
+        };
+        if record_end > buf.len() || record_end <= off {
+            return Err(invalid("FILE_ID_EXTD_DIR_INFO NextEntryOffset out of bounds"));
+        }
+
+        let name_bytes = hdr.file_name_length as usize;
+        if name_bytes < 2 || name_bytes % 2 != 0 {
+            return Err(invalid("invalid FILE_ID_EXTD_DIR_INFO FileNameLength"));
+        }
+        let name_end = header_end
+            .checked_add(name_bytes)
+            .ok_or_else(|| invalid("FILE_ID_EXTD_DIR_INFO FileNameLength overflow"))?;
+        if name_end > record_end {
+            return Err(invalid("FILE_ID_EXTD_DIR_INFO FileName exceeds record bounds"));
+        }
+
+        let raw_name = &buf[header_end..name_end];
+        let name_u16_len = name_bytes / 2;
+        let is_dot = (name_u16_len == 1 && raw_name == [b'.', 0])
+            || (name_u16_len == 2 && raw_name == [b'.', 0, b'.', 0]);
+        if !is_dot {
+            let file_name = if name_u16_len <= 260 {
+                let mut stack_u16 = [0u16; 260];
+                for (dst, chunk) in stack_u16[..name_u16_len]
+                    .iter_mut()
+                    .zip(raw_name.chunks_exact(2))
+                {
+                    *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+                }
+                OsString::from_wide(&stack_u16[..name_u16_len])
+            } else {
+                let wide_vec: Vec<u16> = raw_name
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                OsString::from_wide(&wide_vec)
+            };
+
+            let size = hdr.end_of_file.max(0) as u64;
+            let mtime_ticks = hdr.last_write_time.max(0) as u64;
+            let ctime_ticks = hdr.creation_time.max(0) as u64;
+            let file_id_128 = u128::from_le_bytes(hdr.file_id);
+            entries.push(FastDirEntry {
+                file_name,
+                attributes: hdr.file_attributes,
+                size,
+                mtime_unix: filetime_ticks_to_unix_secs(mtime_ticks),
+                ctime_unix: filetime_ticks_to_unix_secs(ctime_ticks),
+                mtime_ns: filetime_ticks_to_unix_ns(mtime_ticks),
+                file_id_128,
+            });
+        }
+
+        if next_off == 0 {
+            break;
+        }
+        off = record_end;
+    }
+    Ok(())
+}
+
+/// Bulk directory enumerator using `GetFileInformationByHandleEx(..., FileIdExtdDirectoryInfo)`
 /// with a 64 KiB thread-local buffer. Unlike `FileIdBothDirectoryInfo`, `FileIdExtdDirectoryInfo`
-/// omits 8.3 `ShortName` lookups (matching `FindExInfoBasic` speed) while returning 64-bit NTFS
+/// omits 8.3 `ShortName` lookups (matching `FindExInfoBasic` speed) while returning full 128-bit
 /// `FileId`, logical `EndOfFile`, attributes, and 100-ns timestamps in bulk with zero per-file opens.
 pub(crate) fn read_dir_fast_with_ids(
     dir: &Path,
@@ -496,7 +690,6 @@ pub(crate) fn read_dir_fast_with_ids(
         let mut entries = Vec::with_capacity(32);
         let mut partial_error = None;
         let mut first_batch = true;
-        let name_offset = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
 
         loop {
             let ok = unsafe {
@@ -524,64 +717,9 @@ pub(crate) fn read_dir_fast_with_ids(
             }
             first_batch = false;
 
-            let mut off = 0usize;
-            loop {
-                if off + name_offset > buf.len() {
-                    break;
-                }
-                let info: FILE_ID_EXTD_DIR_INFO = unsafe {
-                    std::ptr::read_unaligned(
-                        buf.as_ptr().add(off) as *const FILE_ID_EXTD_DIR_INFO
-                    )
-                };
-                let name_bytes = info.FileNameLength as usize;
-                let end_name = off.saturating_add(name_offset).saturating_add(name_bytes);
-                if end_name <= buf.len() && name_bytes >= 2 {
-                    let name_u16_len = name_bytes / 2;
-                    let name_ptr = unsafe { buf.as_ptr().add(off + name_offset) as *const u16 };
-                    let name_slice = unsafe { std::slice::from_raw_parts(name_ptr, name_u16_len) };
-                    let is_dot = (name_u16_len == 1 && name_slice[0] == b'.' as u16)
-                        || (name_u16_len == 2
-                            && name_slice[0] == b'.' as u16
-                            && name_slice[1] == b'.' as u16);
-                    if !is_dot {
-                        let size = info.EndOfFile.max(0) as u64;
-                        let mtime_ticks = info.LastWriteTime.max(0) as u64;
-                        let ctime_ticks = info.CreationTime.max(0) as u64;
-                        let id_bytes = info.FileId.Identifier;
-                        let file_id = if id_bytes[8..16] == [0u8; 8] {
-                            u64::from_le_bytes([
-                                id_bytes[0],
-                                id_bytes[1],
-                                id_bytes[2],
-                                id_bytes[3],
-                                id_bytes[4],
-                                id_bytes[5],
-                                id_bytes[6],
-                                id_bytes[7],
-                            ])
-                        } else {
-                            0
-                        };
-                        entries.push(FastDirEntry {
-                            file_name: OsString::from_wide(name_slice),
-                            attributes: info.FileAttributes,
-                            size,
-                            mtime_unix: filetime_ticks_to_unix_secs(mtime_ticks),
-                            ctime_unix: filetime_ticks_to_unix_secs(ctime_ticks),
-                            mtime_ns: filetime_ticks_to_unix_ns(mtime_ticks),
-                            file_id,
-                        });
-                    }
-                }
-                if info.NextEntryOffset == 0 {
-                    break;
-                }
-                let next_off = off.saturating_add(info.NextEntryOffset as usize);
-                if next_off <= off || next_off >= buf.len() {
-                    break;
-                }
-                off = next_off;
+            if let Err(parse_err) = parse_file_id_extd_dir_info_buffer(buf, &mut entries) {
+                partial_error = Some(parse_err);
+                break;
             }
         }
         DirIdOutcome::Ok(entries, partial_error)

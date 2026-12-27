@@ -1,8 +1,8 @@
 use super::classify::file_category;
 use super::fs_meta::{
     fmt_mb, iso_from_unix, precheck_regular_local_file, query_hardlink_identity,
-    query_identity_and_meta_from_raw_handle, win32_long_path, CLOUD_FLAGS,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    query_identity_128_from_raw_handle, query_live_file_identity_128, win32_long_path,
+    LiveFileIdentity, CLOUD_FLAGS, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use super::hash_cache::{HashCache, HashCacheKey};
 use dashmap::DashMap;
@@ -18,13 +18,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
+const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const QUICK_SAMPLE_BYTES: usize = 16_384;
 const QUICK_THREE_SAMPLE_THRESHOLD: u64 = (QUICK_SAMPLE_BYTES as u64) * 3;
 /// L3-cache-resident 1 MiB sequential read buffer (`20 threads * 1 MiB = 20 MiB`, fits inside L3).
 const STREAM_BUF_LEN: usize = 1024 * 1024;
-/// 4 MiB chunk buffer used ONLY when a small batch of giant files (`>= 256 MiB`) leaves idle cores.
+/// 4 MiB task-local chunk buffer used ONLY when a small batch of giant files (`>= 256 MiB`)
+/// leaves idle cores (allocated task-locally, never via TLS `RefCell`, preventing reentrancy panics, B09).
 const RAYON_GIANT_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 const RAYON_BUF_LEN: usize = 4 * 1024 * 1024;
 
@@ -32,7 +34,6 @@ thread_local! {
     static QUICK_HASH_BUF: RefCell<Vec<u8>> =
         RefCell::new(vec![0u8; QUICK_THREE_SAMPLE_THRESHOLD as usize]);
     static FULL_HASH_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; STREAM_BUF_LEN]);
-    static LARGE_RAYON_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; RAYON_BUF_LEN]);
 }
 
 static DUP_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -44,8 +45,11 @@ pub(super) struct DupCandidateEntry {
     pub(super) path: String,
     pub(super) mtime: u64,
     pub(super) ctime: u64,
+    #[allow(dead_code)]
     pub(super) vol_serial: u32,
-    pub(super) file_id: u64,
+    #[allow(dead_code)]
+    pub(super) file_id_128: u128,
+    #[allow(dead_code)]
     pub(super) mtime_ns: u128,
 }
 
@@ -57,7 +61,7 @@ impl DupCandidateEntry {
             mtime,
             ctime,
             vol_serial: 0,
-            file_id: 0,
+            file_id_128: 0,
             mtime_ns: 0,
         }
     }
@@ -65,24 +69,40 @@ impl DupCandidateEntry {
 
 pub(super) type DupCandidatesMap = DashMap<u64, Mutex<Vec<DupCandidateEntry>>>;
 
-/// Opens a regular, local, non-reparse, non-cloud-placeholder file in a single Win32 handle open
-/// AFTER performing a non-opening `GetFileAttributesExW` check (strictly honoring Microsoft's
-/// `FILE_ATTRIBUTE_RECALL_ON_OPEN` visibility contract so cloud stubs are NEVER opened).
-/// Returns `(File, vol_serial, file_index, n_links, logical_size, mtime_ns)`.
+/// Opens a regular, local, non-device, non-reparse, non-cloud-placeholder file in a single Win32
+/// handle open with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL` after running
+/// `precheck_regular_local_file`. Returns `(File, LiveFileIdentity)`.
 pub(super) fn open_verified_local_file(
     path: &Path,
     extra_flags: u32,
-) -> Option<(File, u32, u64, u32, u64, u128)> {
+) -> Option<(File, LiveFileIdentity)> {
     let _ = precheck_regular_local_file(path)?;
     let long_p = win32_long_path(path);
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | extra_flags)
         .open(&long_p)
         .ok()?;
-    let (vs, fi, n_links, logical_size, mtime_ns) =
-        query_identity_and_meta_from_raw_handle(f.as_raw_handle())?;
-    Some((f, vs, fi, n_links, logical_size, mtime_ns))
+    let id = query_identity_128_from_raw_handle(f.as_raw_handle())?;
+    Some((f, id))
+}
+
+#[inline]
+fn cache_key_for_live_identity(id: &LiveFileIdentity) -> Option<HashCacheKey> {
+    if !id.has_extd_id {
+        return None;
+    }
+    HashCacheKey::from_id128(id.vol_serial, id.file_id_128, id.logical_size, id.mtime_ns)
+}
+
+#[inline]
+fn is_stable_after_read(f: &File, expected: &LiveFileIdentity) -> bool {
+    query_identity_128_from_raw_handle(f.as_raw_handle()).is_some_and(|post| {
+        post.vol_serial == expected.vol_serial
+            && post.file_id_128 == expected.file_id_128
+            && post.logical_size == expected.logical_size
+            && post.mtime_ns == expected.mtime_ns
+    })
 }
 
 #[inline]
@@ -117,33 +137,39 @@ fn read_exact_or_eof(f: &mut File, buf: &mut [u8]) -> Option<usize> {
     Some(total)
 }
 
+/// Streams full-file BLAKE3 while strictly enforcing `total_bytes_read == expected.logical_size`
+/// AND post-read handle identity/size/mtime stability (`B04`), and using a task-local buffer for
+/// `update_rayon` (`B09`) so truncated/concurrently modified files can NEVER poison digests/caches.
 pub(super) fn stream_blake3_from_open_file(
     f: &mut File,
-    logical_size: u64,
+    expected: &LiveFileIdentity,
     use_inner_rayon: bool,
     cancel: Option<&AtomicBool>,
 ) -> Option<[u8; 32]> {
+    let expected_size = expected.logical_size;
     let mut hasher = blake3::Hasher::new();
-    let ok = if use_inner_rayon && logical_size >= RAYON_GIANT_THRESHOLD_BYTES {
-        LARGE_RAYON_BUF.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return false;
-                }
-                let Some(filled) = read_exact_or_eof(f, &mut buf) else {
-                    return false;
-                };
-                if filled == 0 {
-                    return true;
-                }
-                if filled >= 256 * 1024 {
-                    hasher.update_rayon(&buf[..filled]);
-                } else {
-                    hasher.update(&buf[..filled]);
-                }
+    let mut total_read: u64 = 0;
+
+    let ok = if use_inner_rayon && expected_size >= RAYON_GIANT_THRESHOLD_BYTES {
+        let mut buf = vec![0u8; RAYON_BUF_LEN];
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return None;
             }
-        })
+            let filled = read_exact_or_eof(f, &mut buf)?;
+            if filled == 0 {
+                break total_read == expected_size;
+            }
+            total_read = total_read.saturating_add(filled as u64);
+            if total_read > expected_size {
+                break false;
+            }
+            if filled >= 256 * 1024 {
+                hasher.update_rayon(&buf[..filled]);
+            } else {
+                hasher.update(&buf[..filled]);
+            }
+        }
     } else {
         FULL_HASH_BUF.with(|cell| {
             let mut buf = cell.borrow_mut();
@@ -155,17 +181,82 @@ pub(super) fn stream_blake3_from_open_file(
                     return false;
                 };
                 if n == 0 {
-                    return true;
+                    return total_read == expected_size;
+                }
+                total_read = total_read.saturating_add(n as u64);
+                if total_read > expected_size {
+                    return false;
                 }
                 hasher.update(&buf[..n]);
             }
         })
     };
-    if ok {
-        Some(*hasher.finalize().as_bytes())
-    } else {
-        None
+
+    if !ok || !is_stable_after_read(f, expected) {
+        return None;
     }
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// Computes `(quick_digest, optional_small_full_digest)` from an open file while rejecting short
+/// sample reads, concurrent truncation/append, and mid-read metadata mutation (`B04`).
+fn probe_quick_from_open_file(
+    f: &mut File,
+    expected: &LiveFileIdentity,
+) -> Option<([u8; 32], Option<[u8; 32]>)> {
+    let live_sz = expected.logical_size;
+    let out = if live_sz <= QUICK_THREE_SAMPLE_THRESHOLD {
+        QUICK_HASH_BUF.with(|cell| -> Option<([u8; 32], Option<[u8; 32]>)> {
+            let mut buf = cell.borrow_mut();
+            let target_len = live_sz as usize;
+            let n = read_exact_or_eof(f, &mut buf[..target_len])?;
+            if n != target_len {
+                return None;
+            }
+            let mut extra = [0u8; 1];
+            if f.read(&mut extra).ok()? != 0 {
+                return None;
+            }
+            let data = &buf[..n];
+            let fd = *blake3::hash(data).as_bytes();
+            let qd = compute_quick_digest_from_samples(live_sz, data, None, None);
+            Some((qd, Some(fd)))
+        })?
+    } else {
+        let qd = QUICK_HASH_BUF.with(|cell| -> Option<[u8; 32]> {
+            let mut buf = cell.borrow_mut();
+            let (head_slice, rest) = buf.split_at_mut(QUICK_SAMPLE_BYTES);
+            let (mid_slice, tail_slice) = rest.split_at_mut(QUICK_SAMPLE_BYTES);
+            let n1 = read_exact_or_eof(f, head_slice)?;
+            if n1 != QUICK_SAMPLE_BYTES {
+                return None;
+            }
+            let mid_off = ((live_sz / 2).saturating_sub((QUICK_SAMPLE_BYTES / 2) as u64)) & !4095;
+            f.seek(SeekFrom::Start(mid_off)).ok()?;
+            let n_mid = read_exact_or_eof(f, mid_slice)?;
+            if n_mid != QUICK_SAMPLE_BYTES {
+                return None;
+            }
+            f.seek(SeekFrom::Start(live_sz - QUICK_SAMPLE_BYTES as u64))
+                .ok()?;
+            let n2 = read_exact_or_eof(f, tail_slice)?;
+            if n2 != QUICK_SAMPLE_BYTES {
+                return None;
+            }
+            Some(compute_quick_digest_from_samples(
+                live_sz,
+                head_slice,
+                Some(mid_slice),
+                Some(tail_slice),
+            ))
+        })?;
+        (qd, None)
+    };
+
+    if !is_stable_after_read(f, expected) {
+        return None;
+    }
+    Some(out)
 }
 
 pub(super) fn full_blake3(path: &str) -> Option<String> {
@@ -176,59 +267,44 @@ pub(super) fn full_blake3_cancelable(path: &str, cancel: Option<&AtomicBool>) ->
     full_blake3_cancelable_cached(path, cancel, None)
 }
 
-/// Verified single-open full BLAKE3 helper returning `(digest_32, (vol_serial, file_id), logical_size)`.
-/// If `identity_hint` (`(vol_serial, file_id)`) is supplied with non-zero values and `hash_cache`
-/// hits on the live `(size, mtime_ns)` returned by `GetFileAttributesExW`, avoids opening the file
-/// completely while still verifying live existence and non-cloud/non-reparse attributes.
+/// Verified full BLAKE3 helper returning `(digest_32, (vol_serial, file_id_128), logical_size, has_extd_id, n_links)`.
+/// Always binds warm `HashCache` hits to a live zero-data metadata handle (`query_live_file_identity_128`, B03/B06).
 pub(super) fn full_blake3_bytes_verified(
     path: &Path,
-    identity_hint: Option<(u32, u64)>,
     cancel: Option<&AtomicBool>,
     hash_cache: Option<&RwLock<HashCache>>,
-) -> Option<([u8; 32], (u32, u64), u64)> {
+) -> Option<([u8; 32], LiveFileIdentity)> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
     }
-    let (pre_size, pre_mtime_ns, _attrs) = precheck_regular_local_file(path)?;
-    if let (Some(cache), Some((vs, fi))) = (hash_cache, identity_hint) {
-        if vs != 0 && fi != 0 {
-            let key = HashCacheKey {
-                vol_serial: vs,
-                file_index: fi,
-                size: pre_size,
-                mtime_ns: pre_mtime_ns,
-            };
+    if let Some(cache) = hash_cache {
+        let live = query_live_file_identity_128(path)?;
+        if let Some(key) = cache_key_for_live_identity(&live) {
             if let Some(digest) = cache.read().ok().and_then(|c| c.get(&key)) {
                 DUP_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                return Some((digest, (vs, fi), pre_size));
+                return Some((digest, live));
             }
         }
     }
 
-    let (mut f, vs, fi, _n_links, logical_size, mtime_ns) =
-        open_verified_local_file(path, FILE_FLAG_SEQUENTIAL_SCAN)?;
-    let key = HashCacheKey {
-        vol_serial: vs,
-        file_index: fi,
-        size: logical_size,
-        mtime_ns,
-    };
-    if let Some(cache) = hash_cache {
+    let (mut f, open_id) = open_verified_local_file(path, FILE_FLAG_SEQUENTIAL_SCAN)?;
+    let key_opt = cache_key_for_live_identity(&open_id);
+    if let (Some(cache), Some(key)) = (hash_cache, key_opt) {
         if let Some(digest) = cache.read().ok().and_then(|c| c.get(&key)) {
             DUP_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            return Some((digest, (vs, fi), logical_size));
+            return Some((digest, open_id));
         }
     }
 
     DUP_DISK_READS.fetch_add(1, Ordering::Relaxed);
-    DUP_DISK_BYTES.fetch_add(logical_size, Ordering::Relaxed);
-    let digest = stream_blake3_from_open_file(&mut f, logical_size, false, cancel)?;
-    if let Some(cache) = hash_cache {
+    DUP_DISK_BYTES.fetch_add(open_id.logical_size, Ordering::Relaxed);
+    let digest = stream_blake3_from_open_file(&mut f, &open_id, false, cancel)?;
+    if let (Some(cache), Some(key)) = (hash_cache, key_opt) {
         if let Ok(mut c) = cache.write() {
             c.insert(key, digest);
         }
     }
-    Some((digest, (vs, fi), logical_size))
+    Some((digest, open_id))
 }
 
 pub(super) fn full_blake3_cancelable_cached(
@@ -236,7 +312,7 @@ pub(super) fn full_blake3_cancelable_cached(
     cancel: Option<&AtomicBool>,
     hash_cache: Option<&RwLock<HashCache>>,
 ) -> Option<String> {
-    let (digest, _, _) = full_blake3_bytes_verified(Path::new(path), None, cancel, hash_cache)?;
+    let (digest, _) = full_blake3_bytes_verified(Path::new(path), cancel, hash_cache)?;
     Some(blake3::Hash::from_bytes(digest).to_hex().to_string())
 }
 
@@ -257,8 +333,7 @@ pub(super) fn verify_exact_duplicates_with_cache(
     on_log: &impl Fn(String),
 ) -> (Vec<serde_json::Value>, u64, u64) {
     let hash_cache = data_dir.map(|d| RwLock::new(HashCache::load(d)));
-    let quick_cache = data_dir
-        .map(|d| RwLock::new(HashCache::load_named(d, super::hash_cache::QUICK_CACHE_FILENAME)));
+    let quick_cache = data_dir.map(|d| RwLock::new(HashCache::load_quick(d)));
     let res = verify_exact_duplicates_with_shared_caches(
         dup_candidates,
         cancel,
@@ -276,7 +351,7 @@ pub(super) fn verify_exact_duplicates_with_cache(
             }
             if let Some(qcache) = quick_cache {
                 if let Ok(mut qc) = qcache.into_inner() {
-                    let _ = qc.save_named(d, super::hash_cache::QUICK_CACHE_FILENAME);
+                    let _ = qc.save_quick(d);
                 }
             }
         }
@@ -329,39 +404,37 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
     if is_cancelled() {
         return (Vec::new(), 0, 0);
     }
-    size_groups.sort_by_key(|a| {
-        std::cmp::Reverse(a.0.saturating_mul((a.1.len() as u64).saturating_sub(1)))
+    // Deterministic bucket ordering with secondary tie-breaker on logical size.
+    size_groups.sort_by(|a, b| {
+        let rec_a = a.0.saturating_mul((a.1.len() as u64).saturating_sub(1));
+        let rec_b = b.0.saturating_mul((b.1.len() as u64).saturating_sub(1));
+        rec_b.cmp(&rec_a).then_with(|| b.0.cmp(&a.0))
     });
     size_groups.truncate(3000);
 
-    // Strictly preserve `.take(40)` ordering per bucket before parallel precheck & hardlink dedup.
+    // Strictly preserve `.take(40)` ordering per bucket before parallel live-identity check.
     struct RawSlot {
         gid: usize,
-        hint_size: u64,
         entry: DupCandidateEntry,
     }
     let mut raw_slots: Vec<RawSlot> = Vec::with_capacity(size_groups.len() * 8);
-    for (gid, (sz, files)) in size_groups.into_iter().enumerate() {
+    for (gid, (_sz, files)) in size_groups.into_iter().enumerate() {
         for entry in files.into_iter().take(40) {
-            raw_slots.push(RawSlot {
-                gid,
-                hint_size: sz,
-                entry,
-            });
+            raw_slots.push(RawSlot { gid, entry });
         }
     }
     let total_groups_capped = raw_slots.last().map(|s| s.gid + 1).unwrap_or(0);
 
-    // Step 1: Parallel live precheck (`GetFileAttributesExW`). Resolves `(vs, fi)` via handle ONLY
-    // when walk_dir didn't supply a bulk NTFS FileId or the file mutated since walk_dir.
+    // Step 1: Parallel live zero-data metadata-handle verification (`query_live_file_identity_128`, B03/B06/B07).
+    // Binds every candidate (including warm cache hits) to a live handle-verified 128-bit FileId + size + mtime.
     #[derive(Clone)]
     struct ValidCandidate {
         gid: usize,
         path: String,
         mtime: u64,
         ctime: u64,
-        live_size: u64,
-        cache_key: HashCacheKey,
+        live_id: LiveFileIdentity,
+        cache_key: Option<HashCacheKey>,
         full_digest: Option<[u8; 32]>,
         quick_digest: Option<[u8; 32]>,
     }
@@ -373,34 +446,14 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
                 return None;
             }
             let p = Path::new(&slot.entry.path);
-            let (pre_sz, pre_mtime_ns, _attrs) = precheck_regular_local_file(p)?;
-            let (vs, fi, live_sz, live_mtime_ns) = if slot.entry.vol_serial != 0
-                && slot.entry.file_id != 0
-                && pre_sz == slot.hint_size
-                && pre_mtime_ns == slot.entry.mtime_ns
-            {
-                (
-                    slot.entry.vol_serial,
-                    slot.entry.file_id,
-                    pre_sz,
-                    pre_mtime_ns,
-                )
-            } else {
-                let (_f, vs, fi, _n_links, lsz, mns) = open_verified_local_file(p, 0)?;
-                (vs, fi, lsz, mns)
-            };
-            let cache_key = HashCacheKey {
-                vol_serial: vs,
-                file_index: fi,
-                size: live_sz,
-                mtime_ns: live_mtime_ns,
-            };
+            let live_id = query_live_file_identity_128(p)?;
+            let cache_key = cache_key_for_live_identity(&live_id);
             Some(ValidCandidate {
                 gid: slot.gid,
                 path: slot.entry.path,
                 mtime: slot.entry.mtime,
                 ctime: slot.entry.ctime,
-                live_size: live_sz,
+                live_id,
                 cache_key,
                 full_digest: None,
                 quick_digest: None,
@@ -412,14 +465,14 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
         return (Vec::new(), 0, 0);
     }
 
-    // Step 2: Deterministic per-bucket hardlink collapse in `.take(40)` order + cache lookups.
+    // Step 2: Deterministic per-bucket 128-bit hardlink collapse in `.take(40)` order + cache lookups.
     let mut per_group: Vec<Vec<ValidCandidate>> = vec![Vec::new(); total_groups_capped];
     for cand in prechecked.into_iter().flatten() {
         per_group[cand.gid].push(cand);
     }
 
     let mut survivors: Vec<ValidCandidate> = Vec::new();
-    let mut size_subbuckets: Vec<Vec<usize>> = Vec::new(); // indices into `survivors`
+    let mut size_subbuckets: Vec<Vec<usize>> = Vec::new();
 
     {
         let hc_guard = hash_cache.and_then(|c| c.read().ok());
@@ -429,24 +482,35 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
             if group_cands.len() < 2 {
                 continue;
             }
-            let mut seen_inodes: HashSet<(u32, u64)> = HashSet::with_capacity(group_cands.len());
+            let mut seen_inodes: HashSet<(u32, u128)> = HashSet::with_capacity(group_cands.len());
             let mut by_live_sz: HashMap<u64, Vec<ValidCandidate>> = HashMap::new();
             for mut cand in group_cands {
-                if !seen_inodes.insert((cand.cache_key.vol_serial, cand.cache_key.file_index)) {
+                let can_dedup_inode = cand.live_id.file_id_128 != 0
+                    && (cand.live_id.has_extd_id || cand.live_id.n_links > 1);
+                if can_dedup_inode
+                    && !seen_inodes.insert((cand.live_id.vol_serial, cand.live_id.file_id_128))
+                {
                     continue;
                 }
-                if let Some(ref hc) = hc_guard {
-                    if let Some(fd) = hc.get(&cand.cache_key) {
+                if let (Some(ref hc), Some(key)) = (&hc_guard, cand.cache_key) {
+                    if let Some(fd) = hc.get(&key) {
                         cand.full_digest = Some(fd);
                         DUP_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if let Some(ref qc) = qc_guard {
-                    if let Some(qd) = qc.get(&cand.cache_key) {
-                        cand.quick_digest = Some(qd);
+                // B08: Only populate `quick_digest` from `ATHQ` when `full_digest` is absent so
+                // mixed-cache buckets compute fresh live quick digests on `full_digest` members.
+                if cand.full_digest.is_none() {
+                    if let (Some(ref qc), Some(key)) = (&qc_guard, cand.cache_key) {
+                        if let Some(qd) = qc.get(&key) {
+                            cand.quick_digest = Some(qd);
+                        }
                     }
                 }
-                by_live_sz.entry(cand.live_size).or_default().push(cand);
+                by_live_sz
+                    .entry(cand.live_id.logical_size)
+                    .or_default()
+                    .push(cand);
             }
             for (_lsz, sub) in by_live_sz {
                 if sub.len() < 2 {
@@ -464,8 +528,8 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
         return (Vec::new(), 0, 0);
     }
 
-    // Step 3: Flattened parallel 4 KiB head + 4 KiB tail quick pre-hash ONLY for subbuckets where
-    // at least one file lacks `full_digest` and the file itself lacks `quick_digest`.
+    // Step 3: Flattened parallel 3x16 KiB quick pre-hash for subbuckets where at least one member
+    // lacks `full_digest` and the member itself lacks `quick_digest`.
     let mut need_quick_indices: Vec<usize> = Vec::new();
     for indices in &size_subbuckets {
         let all_have_full = indices.iter().all(|&i| survivors[i].full_digest.is_some());
@@ -483,77 +547,36 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
     let quick_files_disk = need_quick_indices.len();
     struct QuickResult {
         idx: usize,
-        live_size: u64,
-        cache_key: HashCacheKey,
+        live_id: LiveFileIdentity,
+        cache_key: Option<HashCacheKey>,
         quick_digest: [u8; 32],
         small_full_digest: Option<[u8; 32]>,
     }
 
-    let quick_results: Vec<Option<QuickResult>> = need_quick_indices
+    let quick_results: Vec<(usize, Option<QuickResult>)> = need_quick_indices
         .into_par_iter()
         .map(|idx| {
             if is_cancelled() {
-                return None;
+                return (idx, None);
             }
             let cand = &survivors[idx];
-            let (mut f, vs, fi, _n_links, live_sz, mtime_ns) =
-                open_verified_local_file(Path::new(&cand.path), 0)?;
-            let updated_key = HashCacheKey {
-                vol_serial: vs,
-                file_index: fi,
-                size: live_sz,
-                mtime_ns,
+            let Some((mut f, open_id)) = open_verified_local_file(Path::new(&cand.path), 0) else {
+                return (idx, None);
             };
-            if live_sz <= QUICK_THREE_SAMPLE_THRESHOLD {
-                // One single sequential read into thread-local buffer (0 stack bloat on 1 MiB
-                // Windows Rayon worker stacks!) computes BOTH full and quick BLAKE3 digests.
-                let (full_d, quick_d) = QUICK_HASH_BUF.with(|cell| -> Option<([u8; 32], [u8; 32])> {
-                    let mut buf = cell.borrow_mut();
-                    let target_len = live_sz as usize;
-                    let n = read_exact_or_eof(&mut f, &mut buf[..target_len])?;
-                    if n != target_len {
-                        return None;
-                    }
-                    let data = &buf[..n];
-                    let fd = *blake3::hash(data).as_bytes();
-                    let qd = compute_quick_digest_from_samples(live_sz, data, None, None);
-                    Some((fd, qd))
-                })?;
+            let Some((quick_d, small_full)) = probe_quick_from_open_file(&mut f, &open_id) else {
+                return (idx, None);
+            };
+            let updated_key = cache_key_for_live_identity(&open_id);
+            (
+                idx,
                 Some(QuickResult {
                     idx,
-                    live_size: live_sz,
+                    live_id: open_id,
                     cache_key: updated_key,
                     quick_digest: quick_d,
-                    small_full_digest: Some(full_d),
-                })
-            } else {
-                let quick_d = QUICK_HASH_BUF.with(|cell| -> Option<[u8; 32]> {
-                    let mut buf = cell.borrow_mut();
-                    let (head_slice, rest) = buf.split_at_mut(QUICK_SAMPLE_BYTES);
-                    let (mid_slice, tail_slice) = rest.split_at_mut(QUICK_SAMPLE_BYTES);
-                    let n1 = read_exact_or_eof(&mut f, head_slice)?;
-                    let mid_off =
-                        ((live_sz / 2).saturating_sub((QUICK_SAMPLE_BYTES / 2) as u64)) & !4095;
-                    f.seek(SeekFrom::Start(mid_off)).ok()?;
-                    let n_mid = read_exact_or_eof(&mut f, mid_slice)?;
-                    f.seek(SeekFrom::Start(live_sz - QUICK_SAMPLE_BYTES as u64))
-                        .ok()?;
-                    let n2 = read_exact_or_eof(&mut f, tail_slice)?;
-                    Some(compute_quick_digest_from_samples(
-                        live_sz,
-                        &head_slice[..n1],
-                        Some(&mid_slice[..n_mid]),
-                        Some(&tail_slice[..n2]),
-                    ))
-                })?;
-                Some(QuickResult {
-                    idx,
-                    live_size: live_sz,
-                    cache_key: updated_key,
-                    quick_digest: quick_d,
-                    small_full_digest: None,
-                })
-            }
+                    small_full_digest: small_full,
+                }),
+            )
         })
         .collect();
     let quick_wall_s = t_quick0.elapsed().as_secs_f64();
@@ -565,29 +588,37 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
     let mut new_quick_cache_entries: Vec<(HashCacheKey, [u8; 32])> =
         Vec::with_capacity(quick_results.len());
     let mut new_full_cache_entries: Vec<(HashCacheKey, [u8; 32])> = Vec::new();
-    let mut invalidated_quick: HashSet<usize> = HashSet::new();
+    let mut invalidated_indices: HashSet<usize> = HashSet::new();
 
-    for res_opt in quick_results {
+    for (req_idx, res_opt) in quick_results {
         match res_opt {
             Some(qr) => {
-                survivors[qr.idx].live_size = qr.live_size;
+                // B02: If the file's live identity/size/mtime changed between Step 1 and Step 3,
+                // invalidate any previously attached cached `full_digest` immediately!
+                if survivors[qr.idx].live_id != qr.live_id
+                    || survivors[qr.idx].cache_key != qr.cache_key
+                {
+                    survivors[qr.idx].full_digest = None;
+                }
+                survivors[qr.idx].live_id = qr.live_id;
                 survivors[qr.idx].cache_key = qr.cache_key;
                 survivors[qr.idx].quick_digest = Some(qr.quick_digest);
-                new_quick_cache_entries.push((qr.cache_key, qr.quick_digest));
+                if let Some(key) = qr.cache_key {
+                    new_quick_cache_entries.push((key, qr.quick_digest));
+                }
                 if let Some(fd) = qr.small_full_digest {
-                    if survivors[qr.idx].full_digest.is_none() {
-                        survivors[qr.idx].full_digest = Some(fd);
-                        new_full_cache_entries.push((qr.cache_key, fd));
+                    survivors[qr.idx].full_digest = Some(fd);
+                    if let Some(key) = qr.cache_key {
+                        new_full_cache_entries.push((key, fd));
                     }
                 }
             }
-            None => {}
-        }
-    }
-    // Mark any indices that were requested for quick-hash but vanished/failed open.
-    for (i, c) in survivors.iter().enumerate() {
-        if c.quick_digest.is_none() && c.full_digest.is_none() {
-            invalidated_quick.insert(i);
+            None => {
+                // B02/B08: Failed/unreadable/unstable Step-3 read invalidates any stale `full_digest`.
+                survivors[req_idx].full_digest = None;
+                survivors[req_idx].quick_digest = None;
+                invalidated_indices.insert(req_idx);
+            }
         }
     }
 
@@ -599,25 +630,30 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
         }
     }
 
-    // Step 4: Form candidate duplicate clusters (either directly by `full_digest` when all in
-    // subbucket hit `HashCache`, or by `(quick_digest, live_size)` -> LPT `full_blake3`).
+    // Step 4: Form candidate duplicate clusters.
+    // Note (B08): Even in a mixed-cache bucket `[A(cached), B(cached), C(uncached)]`, if `A` and `B`
+    // remained readable/unchanged in Step 3, they share identical `quick_digest` and stay paired in
+    // `qcluster`; if `A` and `B` were exclusively read-locked (failing Step 3) they were invalidated
+    // fail-closed above so unreadable files are never reported as verified live duplicates.
     let mut full_ready_clusters: Vec<Vec<usize>> = Vec::new();
     let mut need_full_indices: Vec<usize> = Vec::new();
     let mut pending_quick_clusters: Vec<Vec<usize>> = Vec::new();
 
     for indices in size_subbuckets {
-        let all_have_full = indices.iter().all(|&i| survivors[i].full_digest.is_some());
+        let all_have_full = indices
+            .iter()
+            .all(|&i| !invalidated_indices.contains(&i) && survivors[i].full_digest.is_some());
         if all_have_full {
             full_ready_clusters.push(indices);
             continue;
         }
         let mut qmap: HashMap<([u8; 32], u64), Vec<usize>> = HashMap::new();
         for i in indices {
-            if invalidated_quick.contains(&i) {
+            if invalidated_indices.contains(&i) {
                 continue;
             }
             if let Some(qd) = survivors[i].quick_digest {
-                qmap.entry((qd, survivors[i].live_size))
+                qmap.entry((qd, survivors[i].live_id.logical_size))
                     .or_default()
                     .push(i);
             }
@@ -636,33 +672,36 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
     }
 
     // Step 5: Global LPT (Largest-Processing-Time first) full-file BLAKE3 across all cores!
-    // Enable inner `update_rayon` ONLY when total files in batch is small (`< num_threads`),
-    // preventing 20-way nested Rayon contention and L3 cache thrashing on large batches.
-    need_full_indices.sort_unstable_by_key(|&i| std::cmp::Reverse(survivors[i].live_size));
+    need_full_indices
+        .sort_unstable_by_key(|&i| std::cmp::Reverse(survivors[i].live_id.logical_size));
     let t_full0 = Instant::now();
     let full_files_disk = need_full_indices.len();
     let allow_inner_rayon = full_files_disk < rayon::current_num_threads();
 
-    let full_results: Vec<Option<(usize, u64, HashCacheKey, [u8; 32])>> = need_full_indices
+    let full_results: Vec<(
+        usize,
+        Option<(LiveFileIdentity, Option<HashCacheKey>, [u8; 32])>,
+    )> = need_full_indices
         .into_par_iter()
         .map(|idx| {
             if is_cancelled() {
-                return None;
+                return (idx, None);
             }
             let cand = &survivors[idx];
-            let (mut f, vs, fi, _n_links, live_sz, mtime_ns) =
-                open_verified_local_file(Path::new(&cand.path), FILE_FLAG_SEQUENTIAL_SCAN)?;
-            DUP_DISK_READS.fetch_add(1, Ordering::Relaxed);
-            DUP_DISK_BYTES.fetch_add(live_sz, Ordering::Relaxed);
-            let digest =
-                stream_blake3_from_open_file(&mut f, live_sz, allow_inner_rayon, cancel)?;
-            let key = HashCacheKey {
-                vol_serial: vs,
-                file_index: fi,
-                size: live_sz,
-                mtime_ns,
+            let Some((mut f, open_id)) =
+                open_verified_local_file(Path::new(&cand.path), FILE_FLAG_SEQUENTIAL_SCAN)
+            else {
+                return (idx, None);
             };
-            Some((idx, live_sz, key, digest))
+            DUP_DISK_READS.fetch_add(1, Ordering::Relaxed);
+            DUP_DISK_BYTES.fetch_add(open_id.logical_size, Ordering::Relaxed);
+            let Some(digest) =
+                stream_blake3_from_open_file(&mut f, &open_id, allow_inner_rayon, cancel)
+            else {
+                return (idx, None);
+            };
+            let key_opt = cache_key_for_live_identity(&open_id);
+            (idx, Some((open_id, key_opt, digest)))
         })
         .collect();
     let full_wall_s = t_full0.elapsed().as_secs_f64();
@@ -671,11 +710,21 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
         return (Vec::new(), 0, 0);
     }
 
-    for (idx, live_sz, key, digest) in full_results.into_iter().flatten() {
-        survivors[idx].live_size = live_sz;
-        survivors[idx].cache_key = key;
-        survivors[idx].full_digest = Some(digest);
-        new_full_cache_entries.push((key, digest));
+    for (idx, res_opt) in full_results {
+        match res_opt {
+            Some((open_id, key_opt, digest)) => {
+                survivors[idx].live_id = open_id;
+                survivors[idx].cache_key = key_opt;
+                survivors[idx].full_digest = Some(digest);
+                if let Some(key) = key_opt {
+                    new_full_cache_entries.push((key, digest));
+                }
+            }
+            None => {
+                survivors[idx].full_digest = None;
+                invalidated_indices.insert(idx);
+            }
+        }
     }
 
     if let Some(hcache) = hash_cache {
@@ -688,21 +737,27 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
 
     full_ready_clusters.extend(pending_quick_clusters);
 
-    // Step 6: Group each cluster by verified 32-byte BLAKE3 digest & format JSON output.
+    // Step 6: Group each cluster by verified 32-byte BLAKE3 digest, perform final post-open
+    // 128-bit inode deduplication (B02), and format JSON output.
     let mut verified_dups: Vec<serde_json::Value> = Vec::new();
     for cluster in full_ready_clusters {
         let mut fmap: HashMap<([u8; 32], u64), Vec<&ValidCandidate>> = HashMap::new();
         for idx in cluster {
-            let c = &survivors[idx];
-            if let Some(fd) = c.full_digest {
-                fmap.entry((fd, c.live_size)).or_default().push(c);
-            }
-        }
-        for ((fd_bytes, logical_sz), mut fitems) in fmap {
-            if fitems.len() < 2 {
+            if invalidated_indices.contains(&idx) {
                 continue;
             }
-            fitems.sort_by(|a, b| {
+            let c = &survivors[idx];
+            if let Some(fd) = c.full_digest {
+                fmap.entry((fd, c.live_id.logical_size))
+                    .or_default()
+                    .push(c);
+            }
+        }
+        for ((fd_bytes, logical_sz), mut raw_fitems) in fmap {
+            if raw_fitems.len() < 2 {
+                continue;
+            }
+            raw_fitems.sort_by(|a, b| {
                 let score = |p: &str| {
                     let pl = p.to_lowercase();
                     let mut pen = 0usize;
@@ -717,7 +772,25 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
                 score(&a.path)
                     .cmp(&score(&b.path))
                     .then(b.mtime.cmp(&a.mtime))
+                    .then_with(|| a.path.cmp(&b.path))
             });
+
+            // Final 128-bit inode deduplication in case a path was hardlink-swapped mid-scan (B02).
+            let mut final_inodes: HashSet<(u32, u128)> = HashSet::with_capacity(raw_fitems.len());
+            let mut fitems: Vec<&ValidCandidate> = Vec::with_capacity(raw_fitems.len());
+            for it in raw_fitems {
+                let can_dedup = it.live_id.file_id_128 != 0
+                    && (it.live_id.has_extd_id || it.live_id.n_links > 1);
+                if can_dedup && !final_inodes.insert((it.live_id.vol_serial, it.live_id.file_id_128))
+                {
+                    continue;
+                }
+                fitems.push(it);
+            }
+            if fitems.len() < 2 {
+                continue;
+            }
+
             let fh = blake3::Hash::from_bytes(fd_bytes).to_hex().to_string();
             let keep_path = fitems[0].path.clone();
             let ext = Path::new(&keep_path)
@@ -761,6 +834,12 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
             .as_u64()
             .unwrap_or(0)
             .cmp(&a["recoverable_bytes"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                a["recommended_keep"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["recommended_keep"].as_str().unwrap_or(""))
+            })
     });
     let total_dup_rec: u64 = verified_dups
         .iter()
@@ -827,6 +906,9 @@ pub(super) fn scan_with_identity(
             }
             let path = dir.join(entry.file_name());
             if meta.is_dir() {
+                if (attrs & CLOUD_FLAGS) != 0 {
+                    continue;
+                }
                 stack.push(path);
             } else if meta.is_file() {
                 if (attrs & CLOUD_FLAGS) != 0 {

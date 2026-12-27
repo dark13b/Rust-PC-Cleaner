@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"ATHC";
+const QUICK_MAGIC: &[u8; 4] = b"ATHQ";
 const VERSION: u32 = 1;
 const HEADER_LEN: usize = 12;
 const FOOTER_LEN: usize = 32;
@@ -23,10 +24,48 @@ pub struct HashCacheKey {
     pub mtime_ns: u128,
 }
 
-#[derive(Default)]
+impl HashCacheKey {
+    /// Constructs a 64-bit `HashCacheKey` only when `vol_serial != 0`, `file_id_128 != 0`,
+    /// and the upper 64 bits of `file_id_128` are zero (64-bit NTFS FRN). Returns `None`
+    /// for 128-bit ReFS IDs with non-zero upper bits so two distinct 128-bit IDs can never
+    /// alias in the 64-bit persistent cache.
+    #[inline]
+    pub fn from_id128(
+        vol_serial: u32,
+        file_id_128: u128,
+        size: u64,
+        mtime_ns: u128,
+    ) -> Option<Self> {
+        if vol_serial == 0 || (file_id_128 >> 64) != 0 {
+            return None;
+        }
+        let low = file_id_128 as u64;
+        if low == 0 {
+            return None;
+        }
+        Some(Self {
+            vol_serial,
+            file_index: low,
+            size,
+            mtime_ns,
+        })
+    }
+}
+
 pub struct HashCache {
     entries: HashMap<HashCacheKey, [u8; 32]>,
     dirty: bool,
+    magic: [u8; 4],
+}
+
+impl Default for HashCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            dirty: false,
+            magic: *MAGIC,
+        }
+    }
 }
 
 impl HashCache {
@@ -35,32 +74,52 @@ impl HashCache {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        Self::load_named(data_dir, CACHE_FILENAME)
+        Self::load_from_file_with_magic(&Self::cache_path(data_dir), MAGIC)
+            .unwrap_or_else(|| Self::with_magic(*MAGIC))
     }
 
-    pub fn load_named(data_dir: &Path, filename: &str) -> Self {
-        Self::load_from_file(&data_dir.join(filename)).unwrap_or_default()
+    pub fn load_quick(data_dir: &Path) -> Self {
+        Self::load_from_file_with_magic(&data_dir.join(QUICK_CACHE_FILENAME), QUICK_MAGIC)
+            .unwrap_or_else(|| Self::with_magic(*QUICK_MAGIC))
+    }
+
+    fn with_magic(magic: [u8; 4]) -> Self {
+        Self {
+            entries: HashMap::new(),
+            dirty: false,
+            magic,
+        }
     }
 
     pub fn load_from_file(path: &Path) -> Option<Self> {
+        Self::load_from_file_with_magic(path, MAGIC)
+    }
+
+    pub fn load_from_file_with_magic(path: &Path, expected_magic: &[u8; 4]) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         if meta.len() > MAX_CACHE_BYTES as u64 {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        Self::decode(&bytes).ok()
+        Self::decode_with_magic(&bytes, expected_magic).ok()
     }
 
     pub fn save(&mut self, data_dir: &Path) -> io::Result<()> {
+        self.magic = *MAGIC;
         self.save_named(data_dir, CACHE_FILENAME)
     }
 
-    pub fn save_named(&mut self, data_dir: &Path, filename: &str) -> io::Result<()> {
+    pub fn save_quick(&mut self, data_dir: &Path) -> io::Result<()> {
+        self.magic = *QUICK_MAGIC;
+        self.save_named(data_dir, QUICK_CACHE_FILENAME)
+    }
+
+    fn save_named(&mut self, data_dir: &Path, filename: &str) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
         }
         fs::create_dir_all(data_dir)?;
-        let encoded = self.encode()?;
+        let encoded = self.encode_with_magic(&self.magic)?;
         let target = data_dir.join(filename);
         let tmp = data_dir.join(format!("{filename}.{}.tmp", std::process::id()));
         fs::write(&tmp, encoded)?;
@@ -103,6 +162,10 @@ impl HashCache {
     }
 
     pub fn encode(&self) -> io::Result<Vec<u8>> {
+        self.encode_with_magic(&self.magic)
+    }
+
+    pub fn encode_with_magic(&self, magic: &[u8; 4]) -> io::Result<Vec<u8>> {
         let count = u32::try_from(self.entries.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cache too large"))?;
         let mut raw = Vec::with_capacity(4 + self.entries.len() * ENTRY_LEN);
@@ -118,7 +181,7 @@ impl HashCache {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "raw cache too large"))?;
         let compressed = lz4_flex::compress_prepend_size(&raw);
         let mut out = Vec::with_capacity(HEADER_LEN + compressed.len() + FOOTER_LEN);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(magic);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&compressed);
@@ -128,11 +191,15 @@ impl HashCache {
     }
 
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        Self::decode_with_magic(bytes, MAGIC)
+    }
+
+    pub fn decode_with_magic(bytes: &[u8], expected_magic: &[u8; 4]) -> io::Result<Self> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
         if bytes.len() < HEADER_LEN + FOOTER_LEN {
             return Err(invalid("hash cache truncated"));
         }
-        if &bytes[..4] != MAGIC {
+        if &bytes[..4] != expected_magic {
             return Err(invalid("bad hash cache magic"));
         }
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -188,6 +255,7 @@ impl HashCache {
         Ok(Self {
             entries,
             dirty: false,
+            magic: *expected_magic,
         })
     }
 }
