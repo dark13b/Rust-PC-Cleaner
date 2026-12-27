@@ -89,7 +89,7 @@ pub(super) fn open_verified_local_file(
 
 #[inline]
 fn cache_key_for_live_identity(id: &LiveFileIdentity) -> Option<HashCacheKey> {
-    if !id.has_extd_id {
+    if !id.has_extd_id || !id.has_basic_info {
         return None;
     }
     HashCacheKey::from_id128(id.vol_serial, id.file_id_128, id.logical_size, id.mtime_ns)

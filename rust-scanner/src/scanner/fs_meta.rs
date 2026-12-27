@@ -9,12 +9,12 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileCompressionInfo, FileIdExtdDirectoryInfo, FileIdInfo, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    CreateFileW, FileBasicInfo, FileCompressionInfo, FileIdExtdDirectoryInfo, FileIdInfo,
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesExW,
     GetFileAttributesW, GetFileExInfoStandard, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_COMPRESSION_INFO,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_COMPRESSION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
@@ -218,10 +218,15 @@ pub(crate) struct LiveFileIdentity {
     pub(crate) logical_size: u64,
     pub(crate) mtime_ns: u128,
     pub(crate) has_extd_id: bool,
+    pub(crate) has_basic_info: bool,
 }
 
-/// Queries 128-bit `FileIdInfo` + `BY_HANDLE_FILE_INFORMATION` from an already-open file handle,
-/// returning `None` if the handle refers to a directory, device, reparse point, or cloud placeholder.
+/// Queries 128-bit `FileIdInfo` + `FileBasicInfo` (`ChangeTime` / `CreationTime` / `LastWriteTime`)
+/// + `BY_HANDLE_FILE_INFORMATION` from an already-open file handle, returning `None` if the handle
+/// refers to a directory, device, reparse point, or cloud placeholder.
+/// Folding NTFS/ReFS `FILE_BASIC_INFO.ChangeTime` into the upper 64 bits of `mtime_ns` guarantees
+/// warm `HashCache` invalidation even when an in-place same-size modification restores `LastWriteTime`
+/// via Win32 `SetFileTime` (`B02`/`B03`/`B08`).
 pub(crate) fn query_identity_128_from_raw_handle(
     handle: *mut core::ffi::c_void,
 ) -> Option<LiveFileIdentity> {
@@ -240,7 +245,36 @@ pub(crate) fn query_identity_128_from_raw_handle(
     }
     let file_index_64 = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     let logical_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
-    let mtime_ns = filetime_to_unix_ns(info.ftLastWriteTime);
+    let base_mtime_ns = filetime_to_unix_ns(info.ftLastWriteTime);
+
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let basic_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    let (mtime_ns, has_basic_info) = if basic_ok != 0 {
+        if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (basic.FileAttributes & FILE_ATTRIBUTE_DEVICE) != 0
+            || should_skip_cloud_placeholder(basic.FileAttributes)
+        {
+            return None;
+        }
+        let mtime_ticks = basic.LastWriteTime.max(0) as u64;
+        let change_ticks = basic.ChangeTime.max(0) as u64;
+        let ctime_ticks = basic.CreationTime.max(0) as u64;
+        let meta_mix = change_ticks
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(ctime_ticks.rotate_left(17));
+        let mixed = filetime_ticks_to_unix_ns(mtime_ticks) ^ (u128::from(meta_mix) << 64);
+        (mixed, true)
+    } else {
+        (base_mtime_ns, false)
+    };
 
     let mut id_info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     let id_ok = unsafe {
@@ -264,29 +298,45 @@ pub(crate) fn query_identity_128_from_raw_handle(
         logical_size,
         mtime_ns,
         has_extd_id,
+        has_basic_info,
     })
 }
 
-/// Opens a zero-data metadata handle (`dwDesiredAccess = 0`, `FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT`)
-/// after `precheck_regular_local_file` to verify live 128-bit `FileId`, link count, size, and 100-ns mtime.
+/// Opens a zero-data metadata handle (`FILE_READ_ATTRIBUTES` with `0`-access fallback,
+/// `FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT`) after `precheck_regular_local_file`
+/// to verify live 128-bit `FileId`, link count, size, and `(LastWriteTime, ChangeTime, CreationTime)`.
 pub(crate) fn query_live_file_identity_128(path: &Path) -> Option<LiveFileIdentity> {
     let _ = precheck_regular_local_file(path)?;
     let long_p = win32_long_path(path);
     let wide = to_wide(long_p.as_os_str());
-    let handle = unsafe {
+    let flags = FILE_ATTRIBUTE_NORMAL
+        | FILE_FLAG_BACKUP_SEMANTICS
+        | FILE_FLAG_OPEN_REPARSE_POINT
+        | FILE_FLAG_OPEN_NO_RECALL;
+    let mut handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            0,
+            FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL
-                | FILE_FLAG_BACKUP_SEMANTICS
-                | FILE_FLAG_OPEN_REPARSE_POINT
-                | FILE_FLAG_OPEN_NO_RECALL,
+            flags,
             std::ptr::null_mut(),
         )
     };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+    }
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return None;
     }
@@ -652,9 +702,9 @@ pub(crate) fn read_dir_fast_with_ids(
     let long_dir = win32_long_path(dir);
     let wide = to_wide(long_dir.as_os_str());
     let flags = if is_root {
-        FILE_FLAG_BACKUP_SEMANTICS
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL
     } else {
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL
     };
     let handle = unsafe {
         CreateFileW(

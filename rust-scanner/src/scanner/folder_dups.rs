@@ -301,7 +301,7 @@ fn compute_dir_merkle_with_serial(
                 complete = false;
                 continue;
             };
-            if live_id.file_id_128 == 0 {
+            if !live_id.has_extd_id || live_id.file_id_128 == 0 {
                 complete = false;
                 continue;
             }

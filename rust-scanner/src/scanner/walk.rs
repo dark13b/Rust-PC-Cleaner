@@ -5,7 +5,7 @@ use super::duplicates::{DupCandidateEntry, DupCandidatesMap};
 use super::fs_meta::{
     allocated_file_size, fmt_mb, query_hardlink_and_allocated, read_dir_fast,
     read_dir_fast_with_ids, should_skip_cloud_placeholder, win32_long_path, CLOUD_FLAGS, DAY_SECS,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use crate::index::{FolderSizeDelta, VolumeIndex};
 use crate::index_delta::JournalPatch;
@@ -493,6 +493,9 @@ fn walk_dir_inner(
             local.reparse_skipped += 1;
             continue;
         }
+        if (attrs & FILE_ATTRIBUTE_DEVICE) != 0 {
+            continue;
+        }
         if (attrs & CLOUD_FLAGS) != 0 {
             local.cloud_skipped += 1;
             continue;
@@ -938,6 +941,13 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                 local.reparse_skipped += 1;
                 return local;
             }
+            if (entry.attributes & FILE_ATTRIBUTE_DEVICE) != 0 {
+                return local;
+            }
+            if should_skip_cloud_placeholder(entry.attributes) {
+                local.cloud_skipped += 1;
+                return local;
+            }
             let path = Path::new(&entry.path);
             let plower = entry.path.to_lowercase();
             let in_recycle = entry.in_recycle_bin || is_recycle_bin(&plower);
@@ -967,11 +977,6 @@ pub(super) fn ingest_volume_index(vol_idx: &VolumeIndex, ctx: &WalkCtx) {
                             .insert(entry.path.clone());
                     }
                 }
-                return local;
-            }
-
-            if should_skip_cloud_placeholder(entry.attributes) {
-                local.cloud_skipped += 1;
                 return local;
             }
 

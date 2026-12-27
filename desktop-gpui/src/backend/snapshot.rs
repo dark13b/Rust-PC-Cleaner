@@ -13,8 +13,8 @@ use atlas_scanner::cleaners::{
     scan_cleaners_with_data_dir, AllCleanersReport, CleanerItem, CleanerOptions,
 };
 use atlas_scanner::collectors::{
-    collect_classify_and_plan, collect_git_and_dev, collect_git_and_dev_cancelable,
-    collect_software_and_security, collect_system_bootstrap, collect_system_full,
+    collect_classify_and_plan, collect_git_and_dev_cancelable, collect_software_and_security,
+    collect_system_bootstrap, collect_system_full,
 };
 use atlas_scanner::journal::read_history;
 use atlas_scanner::paths::safe_read_json;
@@ -777,6 +777,90 @@ pub struct CategoryScanOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Runs Phase 2 (`storage || git`) while keeping `cancel_flag` strictly read-only (`B01`).
+/// Returns `Ok(git_res)` when storage succeeds, or `Err(storage_or_cancel_err)` when cancelled or
+/// storage fails/panics (aborting the `git` sibling immediately via a local `git_cancel` flag).
+fn run_phase2_storage_and_git<L, FSt, FGit>(
+    cancel_flag: &Arc<AtomicBool>,
+    on_log: &L,
+    storage_fn: FSt,
+    git_fn: FGit,
+) -> Result<Result<(), String>, String>
+where
+    L: Fn(String),
+    FSt: FnOnce(Arc<AtomicBool>, Box<dyn Fn(String) + Send>) -> Result<(), String> + Send,
+    FGit: FnOnce(&AtomicBool, &dyn Fn(String)) -> Result<(), String> + Send,
+{
+    struct AbortPeerOnStorageFailure<'a> {
+        flag: &'a AtomicBool,
+        armed: bool,
+    }
+    impl Drop for AbortPeerOnStorageFailure<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let git_cancel = AtomicBool::new(cancel_flag.load(Ordering::Acquire));
+    let git_cancel_ref = &git_cancel;
+    let user_cancel_ref = cancel_flag.as_ref();
+
+    let (tx2, rx2) = std::sync::mpsc::channel::<String>();
+    let (st_res, git_res) = std::thread::scope(|s| {
+        let tx_st = tx2.clone();
+        let c_st = Arc::clone(cancel_flag);
+        let h_st = s.spawn(move || {
+            let mut guard = AbortPeerOnStorageFailure {
+                flag: git_cancel_ref,
+                armed: true,
+            };
+            let r = storage_fn(
+                c_st,
+                Box::new(move |line| {
+                    let _ = tx_st.send(line);
+                }),
+            );
+            if r.is_ok() {
+                guard.armed = false;
+            }
+            r
+        });
+        let tx_git = tx2;
+        let h_git = s.spawn(move || {
+            git_fn(git_cancel_ref, &|line| {
+                if user_cancel_ref.load(Ordering::Acquire) {
+                    git_cancel_ref.store(true, Ordering::Release);
+                }
+                let _ = tx_git.send(line);
+            })
+        });
+        loop {
+            if user_cancel_ref.load(Ordering::Acquire) {
+                git_cancel_ref.store(true, Ordering::Release);
+            }
+            match rx2.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(line) => on_log(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        (
+            h_st.join()
+                .unwrap_or_else(|_| Err("storage thread panicked".to_string())),
+            h_git
+                .join()
+                .unwrap_or_else(|_| Err("git thread panicked".to_string())),
+        )
+    });
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("Audit cancelled during storage/git phase.".to_string());
+    }
+    st_res?;
+    Ok(git_res)
+}
+
 /// Runs a targeted category rescan (`"all"`, `"system"`, `"storage"`, `"git"`, `"software"`).
 /// Fails hard on required storage/classification errors and returns structured partial-success
 /// warnings for optional collectors (A15).
@@ -802,7 +886,9 @@ pub fn run_category_rescan(
         }
         "git" => {
             on_log("Auditing Git repositories & dev caches...".to_string());
-            collect_git_and_dev(data_dir, &|line| on_log(line))?;
+            collect_git_and_dev_cancelable(data_dir, Some(cancel_flag.as_ref()), &|line| {
+                on_log(line)
+            })?;
         }
         "software" => {
             on_log("Auditing installed apps, startup entries & security...".to_string());
@@ -849,60 +935,14 @@ pub fn run_category_rescan(
                 "Phase 2/3: Scanning local storage, duplicates & Git/developer caches..."
                     .to_string(),
             );
-            struct AbortPeerOnStorageFailure<'a> {
-                flag: &'a AtomicBool,
-                armed: bool,
-            }
-            impl Drop for AbortPeerOnStorageFailure<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.flag.store(true, Ordering::Release);
-                    }
-                }
-            }
-
-            let (tx2, rx2) = std::sync::mpsc::channel::<String>();
-            let (st_res, git_res) = std::thread::scope(|s| {
-                let tx_st = tx2.clone();
-                let c_st = Arc::clone(cancel_flag);
-                let c_st_guard = cancel_flag.as_ref();
-                let h_st = s.spawn(move || {
-                    let mut guard = AbortPeerOnStorageFailure {
-                        flag: c_st_guard,
-                        armed: true,
-                    };
-                    let r = run_storage_scan_with_cancel(data_dir, Some(c_st), move |line| {
-                        let _ = tx_st.send(line);
-                    });
-                    if r.is_ok() {
-                        guard.armed = false;
-                    }
-                    r
-                });
-                let tx_git = tx2;
-                let c_git = cancel_flag.as_ref();
-                let h_git = s.spawn(move || {
-                    collect_git_and_dev_cancelable(data_dir, Some(c_git), &|line| {
-                        let _ = tx_git.send(line);
-                    })
-                });
-                while let Ok(line) = rx2.recv() {
-                    on_log(line);
-                }
-                (
-                    h_st.join()
-                        .unwrap_or_else(|_| Err("storage thread panicked".to_string())),
-                    h_git
-                        .join()
-                        .unwrap_or_else(|_| Err("git thread panicked".to_string())),
-                )
-            });
-            st_res?;
+            let git_res = run_phase2_storage_and_git(
+                cancel_flag,
+                &on_log,
+                |c_st, log_fn| run_storage_scan_with_cancel(data_dir, Some(c_st), log_fn),
+                |c_git, log_fn| collect_git_and_dev_cancelable(data_dir, Some(c_git), &log_fn),
+            )?;
             if let Err(e) = git_res {
                 partial_errors.push(format!("git: {e}"));
-            }
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err("Audit cancelled during storage/git phase.".to_string());
             }
         }
     }
@@ -1324,5 +1364,38 @@ mod tests {
         assert_eq!(fresh.items.len(), 1);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn phase2_storage_failure_aborts_git_peer_without_mutating_caller_cancel_flag() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let git_saw_abort = Arc::new(AtomicBool::new(false));
+        let git_saw_abort_cl = Arc::clone(&git_saw_abort);
+
+        let res = run_phase2_storage_and_git(
+            &cancel_flag,
+            &|_| {},
+            |_c_st, _log| Err("synthetic storage I/O failure".to_string()),
+            |c_git, _log| {
+                for _ in 0..100 {
+                    if c_git.load(Ordering::Acquire) {
+                        git_saw_abort_cl.store(true, Ordering::Release);
+                        return Err("git aborted by peer".to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(res, Err("synthetic storage I/O failure".to_string()));
+        assert!(
+            git_saw_abort.load(Ordering::Acquire),
+            "git peer must receive local cancellation signal when storage fails"
+        );
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "caller cancel_flag must remain false on internal storage failure"
+        );
     }
 }

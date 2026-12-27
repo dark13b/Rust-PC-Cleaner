@@ -1318,3 +1318,134 @@ fn b04_stream_blake3_rejects_size_or_mtime_mismatch_and_b02_mixed_cache_soundnes
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn b02_b03_b08_ntfs_changetime_invalidates_warm_cache_even_after_setfiletime_restores_mtime() {
+    use super::duplicates::{verify_exact_duplicates_with_shared_caches, DupCandidateEntry};
+    use super::hash_cache::HashCache;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileTime, SetFileTime};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_changetime_setfiletime_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+
+    let payload: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+        .collect();
+    let fa = root.join("file_a.bin");
+    let fb = root.join("file_b.bin");
+    fs::write(&fa, &payload).unwrap();
+    fs::write(&fb, &payload).unwrap();
+
+    // Align file B's initial timestamps to file A's exact FILETIMEs before warming caches.
+    let (mut orig_ctime, mut orig_atime, mut orig_mtime): (FILETIME, FILETIME, FILETIME) =
+        unsafe { std::mem::zeroed() };
+    {
+        let ha = fs::File::open(&fa).unwrap();
+        let ok = unsafe {
+            GetFileTime(
+                ha.as_raw_handle(),
+                &mut orig_ctime,
+                &mut orig_atime,
+                &mut orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+    {
+        let hb = fs::OpenOptions::new().write(true).open(&fb).unwrap();
+        let ok = unsafe {
+            SetFileTime(
+                hb.as_raw_handle(),
+                &orig_ctime,
+                &orig_atime,
+                &orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+
+    let make_map = || {
+        let m: DupCandidatesMap = DashMap::new();
+        m.insert(
+            payload.len() as u64,
+            Mutex::new(vec![
+                DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 100, 100),
+                DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 100, 100),
+            ]),
+        );
+        m
+    };
+
+    let hcache = std::sync::RwLock::new(HashCache::default());
+    let qcache = std::sync::RwLock::new(HashCache::default());
+
+    // 1. Populate warm `HashCache` + `quick_hash_cache` on identical 512 KiB files A & B.
+    let (g_warm, rec_warm, cnt_warm) = verify_exact_duplicates_with_shared_caches(
+        make_map(),
+        None,
+        Some(&hcache),
+        Some(&qcache),
+        &|_| {},
+    );
+    assert_eq!(g_warm.len(), 1);
+    assert_eq!(cnt_warm, 1);
+    assert_eq!(rec_warm, payload.len() as u64);
+
+    let mtime_before = fs::metadata(&fb).unwrap().modified().unwrap();
+
+    // 2. Sleep briefly so system FILETIME clock advances, overwrite 1 middle byte in file B
+    // (keeping size == 512 KiB), and call Win32 `SetFileTime` to restore file A's exact timestamps!
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    {
+        let mut hb = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fb)
+            .unwrap();
+        hb.seek(SeekFrom::Start(256 * 1024)).unwrap();
+        let flipped = [payload[256 * 1024] ^ 0xFF];
+        hb.write_all(&flipped).unwrap();
+        hb.flush().unwrap();
+        let ok = unsafe {
+            SetFileTime(
+                hb.as_raw_handle(),
+                &orig_ctime,
+                &orig_atime,
+                &orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0, "SetFileTime must succeed");
+    }
+
+    let mtime_after = fs::metadata(&fb).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "LastWriteTime was restored to the exact 100-ns tick via SetFileTime"
+    );
+    assert_eq!(fs::metadata(&fb).unwrap().len(), payload.len() as u64);
+
+    // 3. Re-run with warm caches (`all_have_full` path would fire if ChangeTime were ignored!):
+    // NTFS `FILE_BASIC_INFO.ChangeTime` advanced and MUST invalidate the cached key -> 0 groups!
+    let (g_after, rec_after, cnt_after) = verify_exact_duplicates_with_shared_caches(
+        make_map(),
+        None,
+        Some(&hcache),
+        Some(&qcache),
+        &|_| {},
+    );
+    assert!(
+        g_after.is_empty(),
+        "in-place edit + SetFileTime mtime restoration must invalidate warm HashCache via ChangeTime"
+    );
+    assert_eq!(rec_after, 0);
+    assert_eq!(cnt_after, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
