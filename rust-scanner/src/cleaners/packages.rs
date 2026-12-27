@@ -305,47 +305,78 @@ struct MatchedCacheDir {
 }
 
 /// Scans the given `PackageCacheSpec` list with `min_age_days` filter.
+/// Scans each spec's candidate directories in parallel with Rayon while preserving deterministic
+/// output ordering and exact byte/age accounting.
 pub fn scan_package_caches_with_specs(
     specs: &[PackageCacheSpec],
     min_age_days: u64,
 ) -> CleanerScanReport {
+    use rayon::prelude::*;
+
     let now_secs = now_unix_secs();
+    let per_spec: Vec<(Vec<String>, Vec<MatchedCacheDir>)> = specs
+        .par_iter()
+        .map(|spec| {
+            let mut seen_dirs: HashSet<String> = HashSet::new();
+            let mut unique_dirs: Vec<&PathBuf> = Vec::new();
+            for dir in &spec.candidate_dirs {
+                let norm_dir = normalize_path_lower(&dir.to_string_lossy());
+                if seen_dirs.insert(norm_dir) {
+                    unique_dirs.push(dir);
+                }
+            }
+            let dir_results: Vec<(Option<String>, Option<MatchedCacheDir>)> = unique_dirs
+                .par_iter()
+                .map(|dir| {
+                    let Ok(meta) = fs::symlink_metadata(dir) else {
+                        return (None, None);
+                    };
+                    if !meta.is_dir()
+                        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                    {
+                        return (None, None);
+                    }
+                    let root_str = dir.to_string_lossy().to_string();
+                    let (sz, newest_mt, file_count) = dir_stats_bounded(dir, MAX_PKG_WALK_ENTRIES);
+                    if file_count == 0 && sz == 0 {
+                        return (Some(root_str), None);
+                    }
+                    let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                    if age_days.unwrap_or(0) < min_age_days {
+                        return (Some(root_str), None);
+                    }
+                    (
+                        Some(root_str),
+                        Some(MatchedCacheDir {
+                            dir: (*dir).clone(),
+                            size_bytes: sz,
+                            newest_mtime: newest_mt,
+                            file_count,
+                            age_days,
+                        }),
+                    )
+                })
+                .collect();
+            let mut roots = Vec::new();
+            let mut matched = Vec::new();
+            for (r, m) in dir_results {
+                if let Some(r) = r {
+                    roots.push(r);
+                }
+                if let Some(m) = m {
+                    matched.push(m);
+                }
+            }
+            (roots, matched)
+        })
+        .collect();
+
     let mut scanned_roots = Vec::new();
     let mut items = Vec::new();
     let mut next_id = 1usize;
 
-    for spec in specs {
-        let mut seen_dirs: HashSet<String> = HashSet::new();
-        let mut matching_dirs: Vec<MatchedCacheDir> = Vec::new();
-
-        for dir in &spec.candidate_dirs {
-            let norm_dir = normalize_path_lower(&dir.to_string_lossy());
-            if !seen_dirs.insert(norm_dir) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(dir) else {
-                continue;
-            };
-            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-                continue;
-            }
-            scanned_roots.push(dir.to_string_lossy().to_string());
-            let (sz, newest_mt, file_count) = dir_stats_bounded(dir, MAX_PKG_WALK_ENTRIES);
-            if file_count == 0 && sz == 0 {
-                continue;
-            }
-            let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
-            if age_days.unwrap_or(0) < min_age_days {
-                continue;
-            }
-            matching_dirs.push(MatchedCacheDir {
-                dir: dir.clone(),
-                size_bytes: sz,
-                newest_mtime: newest_mt,
-                file_count,
-                age_days,
-            });
-        }
+    for (spec, (roots, matching_dirs)) in specs.iter().zip(per_spec.into_iter()) {
+        scanned_roots.extend(roots);
 
         if matching_dirs.is_empty() {
             continue;

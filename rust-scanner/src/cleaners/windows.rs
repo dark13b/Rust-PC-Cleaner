@@ -207,109 +207,119 @@ fn scan_dir_files_for_windows(
     next_id: &mut usize,
     locked_skipped: &mut usize,
 ) {
-    let Ok(rd) = fs::read_dir(dir) else {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Ok((entries, _partial_err)) = crate::scanner::fs_meta::read_dir_fast(dir) else {
         return;
     };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy().to_string();
-        // System paths under C:\Windows or C:\ProgramData are recursively protected by safety.rs
-        // (SYS-13), so admin system dumps/WER are reported as info-only with cleanmgr guidance.
-        let system_blocked_info = requires_admin;
-        if meta.is_dir() {
-            let (sz, newest_mt, file_count) = dir_stats_bounded(&p, MAX_WIN_WALK_ENTRIES);
-            if file_count == 0 && sz == 0 {
-                continue;
+    let locked_counter = AtomicUsize::new(0);
+    let system_blocked_info = requires_admin;
+
+    let scanned: Vec<Option<CleanerItem>> = entries
+        .par_iter()
+        .map(|entry| {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return None;
             }
-            let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
-            if age_days.unwrap_or(0) < min_age_days {
-                continue;
+            let p = dir.join(&entry.file_name);
+            let fname = entry.file_name.to_string_lossy().to_string();
+            if entry.is_dir() {
+                let (sz, newest_mt, file_count) = dir_stats_bounded(&p, MAX_WIN_WALK_ENTRIES);
+                if file_count == 0 && sz == 0 {
+                    return None;
+                }
+                let age_days = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                if age_days.unwrap_or(0) < min_age_days {
+                    return None;
+                }
+                Some(CleanerItem {
+                    id: String::new(),
+                    cleaner: "windows".to_string(),
+                    subcategory: subcategory.to_string(),
+                    label: fname,
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
+                    age_days,
+                    last_used: newest_mt.and_then(unix_secs_to_rfc3339),
+                    risk: risk.to_string(),
+                    preselected: risk == "safe" && !requires_admin,
+                    action_kind: if system_blocked_info {
+                        "info".to_string()
+                    } else {
+                        "recycle_dir".to_string()
+                    },
+                    command_preview: if system_blocked_info {
+                        Some("cleanmgr.exe /sagerun:1".to_string())
+                    } else {
+                        None
+                    },
+                    requires_admin,
+                    info_only: system_blocked_info,
+                    reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
+                    blocked_reason: if system_blocked_info {
+                        Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
+                    } else {
+                        None
+                    },
+                    model_name: None,
+                    is_dir: true,
+                })
+            } else {
+                let mtime = (entry.mtime_unix > 0).then_some(entry.mtime_unix);
+                let age_days = mtime.map(|m| age_days_from_unix_secs(m, now_secs));
+                if age_days.unwrap_or(0) < min_age_days {
+                    return None;
+                }
+                if !system_blocked_info && is_windows_file_locked(&p) {
+                    locked_counter.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                let last_used = mtime.and_then(unix_secs_to_rfc3339);
+                let sz = entry.size;
+                Some(CleanerItem {
+                    id: String::new(),
+                    cleaner: "windows".to_string(),
+                    subcategory: subcategory.to_string(),
+                    label: fname,
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    size_mb: bytes_to_mb(sz),
+                    age_days,
+                    last_used,
+                    risk: risk.to_string(),
+                    preselected: risk == "safe" && !requires_admin,
+                    action_kind: if system_blocked_info {
+                        "info".to_string()
+                    } else {
+                        "recycle_file".to_string()
+                    },
+                    command_preview: if system_blocked_info {
+                        Some("cleanmgr.exe /sagerun:1".to_string())
+                    } else {
+                        None
+                    },
+                    requires_admin,
+                    info_only: system_blocked_info,
+                    reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
+                    blocked_reason: if system_blocked_info {
+                        Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
+                    } else {
+                        None
+                    },
+                    model_name: None,
+                    is_dir: false,
+                })
             }
-            items.push(CleanerItem {
-                id: format!("{}-{}", id_prefix, *next_id),
-                cleaner: "windows".to_string(),
-                subcategory: subcategory.to_string(),
-                label: fname,
-                path: p.to_string_lossy().to_string(),
-                size_bytes: sz,
-                size_mb: bytes_to_mb(sz),
-                age_days,
-                last_used: newest_mt.and_then(unix_secs_to_rfc3339),
-                risk: risk.to_string(),
-                preselected: risk == "safe" && !requires_admin,
-                action_kind: if system_blocked_info {
-                    "info".to_string()
-                } else {
-                    "recycle_dir".to_string()
-                },
-                command_preview: if system_blocked_info {
-                    Some("cleanmgr.exe /sagerun:1".to_string())
-                } else {
-                    None
-                },
-                requires_admin,
-                info_only: system_blocked_info,
-                reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
-                blocked_reason: if system_blocked_info {
-                    Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
-                } else {
-                    None
-                },
-                model_name: None,
-                is_dir: true,
-            });
-            *next_id += 1;
-        } else {
-            let (_mtime, age_days, last_used) = metadata_age_and_last_used(&meta, now_secs);
-            if age_days.unwrap_or(0) < min_age_days {
-                continue;
-            }
-            if !system_blocked_info && is_windows_file_locked(&p) {
-                *locked_skipped += 1;
-                continue;
-            }
-            let sz = meta.len();
-            items.push(CleanerItem {
-                id: format!("{}-{}", id_prefix, *next_id),
-                cleaner: "windows".to_string(),
-                subcategory: subcategory.to_string(),
-                label: fname,
-                path: p.to_string_lossy().to_string(),
-                size_bytes: sz,
-                size_mb: bytes_to_mb(sz),
-                age_days,
-                last_used,
-                risk: risk.to_string(),
-                preselected: risk == "safe" && !requires_admin,
-                action_kind: if system_blocked_info {
-                    "info".to_string()
-                } else {
-                    "recycle_file".to_string()
-                },
-                command_preview: if system_blocked_info {
-                    Some("cleanmgr.exe /sagerun:1".to_string())
-                } else {
-                    None
-                },
-                requires_admin,
-                info_only: system_blocked_info,
-                reason: format!("{} (older than {} days)", reason_prefix, min_age_days),
-                blocked_reason: if system_blocked_info {
-                    Some("System-protected OS directory: clean via Windows Disk Cleanup / Storage Sense".to_string())
-                } else {
-                    None
-                },
-                model_name: None,
-                is_dir: false,
-            });
-            *next_id += 1;
-        }
+        })
+        .collect();
+
+    *locked_skipped += locked_counter.load(Ordering::Relaxed);
+    for mut item in scanned.into_iter().flatten() {
+        item.id = format!("{}-{}", id_prefix, *next_id);
+        *next_id += 1;
+        items.push(item);
     }
 }
 

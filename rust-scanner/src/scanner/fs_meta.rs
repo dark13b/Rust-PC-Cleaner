@@ -241,17 +241,17 @@ pub(super) fn filetime_to_unix_secs(ft: FILETIME) -> u64 {
 }
 
 #[derive(Debug)]
-pub(super) struct FastDirEntry {
-    pub(super) file_name: OsString,
-    pub(super) attributes: u32,
-    pub(super) size: u64,
-    pub(super) mtime_unix: u64,
-    pub(super) ctime_unix: u64,
+pub(crate) struct FastDirEntry {
+    pub(crate) file_name: OsString,
+    pub(crate) attributes: u32,
+    pub(crate) size: u64,
+    pub(crate) mtime_unix: u64,
+    pub(crate) ctime_unix: u64,
 }
 
 impl FastDirEntry {
     #[inline]
-    pub(super) fn is_dir(&self) -> bool {
+    pub(crate) fn is_dir(&self) -> bool {
         (self.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
     }
 }
@@ -273,7 +273,7 @@ impl Drop for FindHandleGuard {
 /// (64 KiB kernel enumeration buffers). Returns metadata directly from `WIN32_FIND_DATAW`
 /// without per-entry `stat` calls, plus an optional partial-enumeration error if `FindNextFileW`
 /// terminated abnormally mid-directory (A41).
-pub(super) fn read_dir_fast(
+pub(crate) fn read_dir_fast(
     dir: &Path,
 ) -> std::io::Result<(Vec<FastDirEntry>, Option<std::io::Error>)> {
     let long_dir = win32_long_path(dir);

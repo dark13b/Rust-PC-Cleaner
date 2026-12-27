@@ -22,7 +22,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -280,6 +279,8 @@ pub(crate) fn metadata_age_and_last_used(
 /// Safely computes total logical bytes and newest file mtime inside a directory without
 /// following reparse points, capped at `max_entries`. Falls back to the directory's own
 /// mtime only when the directory contains no files.
+/// Uses Win32 `FindFirstFileExW` (`read_dir_fast`) with `FIND_FIRST_EX_LARGE_FETCH` to avoid
+/// per-file `symlink_metadata` syscalls on Windows NTFS.
 pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize) {
     let mut stack = vec![dir.to_path_buf()];
     let mut total_bytes: u64 = 0;
@@ -288,30 +289,26 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     let mut seen: usize = 0;
 
     while let Some(cur) = stack.pop() {
-        let cur_win = crate::safety::to_win32_path(&cur);
-        let Ok(rd) = fs::read_dir(&cur_win) else {
+        let Ok((entries, _partial_err)) = crate::scanner::fs_meta::read_dir_fast(&cur) else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in entries {
             seen += 1;
             if seen > max_entries {
                 break;
             }
-            let p = cur.join(entry.file_name());
-            let Ok(meta) = fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
-                continue;
-            };
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                 continue;
             }
-            if meta.is_dir() {
-                stack.push(p);
+            if entry.is_dir() {
+                stack.push(cur.join(&entry.file_name));
             } else {
-                if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
-                    newest_file_mtime = Some(newest_file_mtime.map_or(mt, |prev| prev.max(mt)));
+                if entry.mtime_unix > 0 {
+                    newest_file_mtime =
+                        Some(newest_file_mtime.map_or(entry.mtime_unix, |prev| prev.max(entry.mtime_unix)));
                 }
                 file_count += 1;
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes = total_bytes.saturating_add(entry.size);
             }
         }
         if seen > max_entries {
@@ -573,51 +570,71 @@ pub fn scan_cleaners_with_data_dir(
             reports.extend(scan_community(opts));
         }
         "all" => {
-            reports.push(pro_apps::scan_pro_app_junk(opts));
-            reports.push(pro_apps::phase4_pro::scan_browser_caches(opts));
-            reports.push(pro_apps::phase4_pro::scan_messaging_caches(opts));
-            reports.push(ai_models::scan_ai_models(opts));
-            // Defer full-file AI weight duplicate hashing on ordinary "all" scans (B06).
-            reports.push(ai_models::scan_ai_model_hygiene_report_with_options(
-                opts, data_dir, false,
-            ));
-            reports.push(packages::scan_package_caches(opts));
-            reports.push(windows::scan_windows_cleaners(opts));
-            reports.push(compress::scan_cold_folders(opts));
-            reports.push(dev_env::scan_wsl_docker_vhdx(opts));
-            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
-                rules_engine::BUILTIN_IDE_SDK_PACK,
-                opts,
-                data_dir,
-            ));
-            reports.push(dev_env::scan_game_engine_caches(opts));
-            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
-                rules_engine::BUILTIN_CREATIVE_3D_PACK,
-                opts,
-                data_dir,
-            ));
-            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
-                rules_engine::BUILTIN_ELECTRON_PACK,
-                opts,
-                data_dir,
-            ));
-            reports.push(dev_env::scan_python_cuda_and_comfyui(opts));
-            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
-                rules_engine::BUILTIN_GPU_SHADERS_PACK,
-                opts,
-                data_dir,
-            ));
-            reports.push(steam::scan_steam_cleaners(opts));
-            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
-                rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
-                opts,
-                data_dir,
-            ));
-            reports.extend(scan_community(opts));
+            use rayon::prelude::*;
+            let mut tasks: Vec<Box<dyn FnOnce() -> Vec<CleanerScanReport> + Send + Sync>> = vec![
+                Box::new(|| vec![pro_apps::scan_pro_app_junk(opts)]),
+                Box::new(|| vec![pro_apps::phase4_pro::scan_browser_caches(opts)]),
+                Box::new(|| vec![pro_apps::phase4_pro::scan_messaging_caches(opts)]),
+                Box::new(|| vec![ai_models::scan_ai_models(opts)]),
+                // Defer full-file AI weight duplicate hashing on ordinary "all" scans (B06).
+                Box::new(|| {
+                    vec![ai_models::scan_ai_model_hygiene_report_with_options(
+                        opts, data_dir, false,
+                    )]
+                }),
+                Box::new(|| vec![packages::scan_package_caches(opts)]),
+                Box::new(|| vec![windows::scan_windows_cleaners(opts)]),
+                Box::new(|| vec![compress::scan_cold_folders(opts)]),
+                Box::new(|| vec![dev_env::scan_wsl_docker_vhdx(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_IDE_SDK_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![dev_env::scan_game_engine_caches(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_CREATIVE_3D_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_ELECTRON_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![dev_env::scan_python_cuda_and_comfyui(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_GPU_SHADERS_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![steam::scan_steam_cleaners(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| scan_community(opts)),
+            ];
             if !opts.scan_roots.is_empty() {
-                reports.push(hygiene::scan_hygiene(opts));
-                reports.push(hygiene::scan_zero_byte_files(opts));
-                reports.push(perceptual::scan_perceptual_similar(opts));
+                tasks.push(Box::new(|| vec![hygiene::scan_hygiene(opts)]));
+                tasks.push(Box::new(|| vec![hygiene::scan_zero_byte_files(opts)]));
+                tasks.push(Box::new(|| vec![perceptual::scan_perceptual_similar(opts)]));
+            }
+            let nested: Vec<Vec<CleanerScanReport>> =
+                tasks.into_par_iter().map(|f| f()).collect();
+            for batch in nested {
+                reports.extend(batch);
             }
         }
         _ => return Err(format!("Unknown cleaner category '{cat}'")),
