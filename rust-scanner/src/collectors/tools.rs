@@ -1,6 +1,7 @@
 use super::run_cmd_quiet;
 use crate::paths::atomic_write_json;
 use chrono::Utc;
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::env;
 use std::path::Path;
@@ -109,25 +110,29 @@ pub fn collect_tools_registry(data_dir: &Path, on_log: &impl Fn(String)) -> Resu
         ),
     ];
 
-    for (name, bin, args, source, reason, tasks) in optional_clis {
-        let ver = run_cmd_quiet(bin, args).and_then(|s| {
-            s.lines()
-                .next()
-                .map(|l| l.chars().take(120).collect::<String>())
-        });
-        let installed = ver.is_some();
-        registry.push(json!({
-            "name": name,
-            "category": "Optional System CLI",
-            "version": ver.unwrap_or_else(|| "not installed".to_string()),
-            "source": source,
-            "location": if installed { "PATH" } else { "N/A" },
-            "reason": reason,
-            "status": if installed { "Pre-installed (Verified)" } else { "Not Available" },
-            "security_verification": if installed { "Local System Binary" } else { "Not Installed" },
-            "audit_tasks": tasks,
-        }));
-    }
+    let optional_entries: Vec<Value> = optional_clis
+        .par_iter()
+        .map(|(name, bin, args, source, reason, tasks)| {
+            let ver = run_cmd_quiet(bin, args).and_then(|s| {
+                s.lines()
+                    .next()
+                    .map(|l| l.chars().take(120).collect::<String>())
+            });
+            let installed = ver.is_some();
+            json!({
+                "name": name,
+                "category": "Optional System CLI",
+                "version": ver.unwrap_or_else(|| "not installed".to_string()),
+                "source": source,
+                "location": if installed { "PATH" } else { "N/A" },
+                "reason": reason,
+                "status": if installed { "Pre-installed (Verified)" } else { "Not Available" },
+                "security_verification": if installed { "Local System Binary" } else { "Not Installed" },
+                "audit_tasks": tasks,
+            })
+        })
+        .collect();
+    registry.extend(optional_entries);
 
     let installed_count = registry
         .iter()

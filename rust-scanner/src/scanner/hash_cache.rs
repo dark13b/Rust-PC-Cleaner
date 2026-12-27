@@ -13,6 +13,7 @@ const FOOTER_LEN: usize = 32;
 const ENTRY_LEN: usize = 4 + 8 + 8 + 16 + 32;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 pub const CACHE_FILENAME: &str = "hash_cache.bin";
+pub const QUICK_CACHE_FILENAME: &str = "quick_hash_cache.bin";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HashCacheKey {
@@ -34,7 +35,11 @@ impl HashCache {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        Self::load_from_file(&Self::cache_path(data_dir)).unwrap_or_default()
+        Self::load_named(data_dir, CACHE_FILENAME)
+    }
+
+    pub fn load_named(data_dir: &Path, filename: &str) -> Self {
+        Self::load_from_file(&data_dir.join(filename)).unwrap_or_default()
     }
 
     pub fn load_from_file(path: &Path) -> Option<Self> {
@@ -47,20 +52,36 @@ impl HashCache {
     }
 
     pub fn save(&mut self, data_dir: &Path) -> io::Result<()> {
+        self.save_named(data_dir, CACHE_FILENAME)
+    }
+
+    pub fn save_named(&mut self, data_dir: &Path, filename: &str) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
         }
         fs::create_dir_all(data_dir)?;
         let encoded = self.encode()?;
-        let target = Self::cache_path(data_dir);
-        let tmp = data_dir.join(format!("{CACHE_FILENAME}.tmp"));
+        let target = data_dir.join(filename);
+        let tmp = data_dir.join(format!("{filename}.{}.tmp", std::process::id()));
         fs::write(&tmp, encoded)?;
-        if target.exists() {
-            let _ = fs::remove_file(&target);
+        let replace_res = crate::paths::atomic_replace_file(&tmp, &target).or_else(|_| {
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            fs::rename(&tmp, &target)
+        });
+        if let Err(e) = replace_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &target)?;
         self.dirty = false;
         Ok(())
+    }
+
+    pub fn insert_batch(&mut self, items: impl IntoIterator<Item = (HashCacheKey, [u8; 32])>) {
+        for (key, digest) in items {
+            self.insert(key, digest);
+        }
     }
 
     pub fn get(&self, key: &HashCacheKey) -> Option<[u8; 32]> {

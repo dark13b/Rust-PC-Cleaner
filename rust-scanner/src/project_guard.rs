@@ -324,7 +324,7 @@ pub(crate) fn run_git_output(repo_dir: &Path, args: &[&str]) -> Option<std::proc
     // being interpreted as glob character classes in `git status`. `git check-ignore` explicitly
     // rejects `--literal-pathspecs` (exit 128) and already matches paths literally.
     if args.first().copied() == Some("status") {
-        cmd.arg("--literal-pathspecs");
+        cmd.arg("--no-optional-locks").arg("--literal-pathspecs");
     }
     // Disable fsmonitor/ssh hooks on untrusted repos.
     cmd.arg("-c")

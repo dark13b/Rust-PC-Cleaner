@@ -30,7 +30,7 @@ dashboard-tests = []
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["rayon"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 dashmap = "6.1"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

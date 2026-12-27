@@ -13,8 +13,8 @@ use crate::action::{
 };
 use crate::cleaners::{build_cleaner_plan, scan_cleaners, CleanerOptions};
 use crate::collectors::{
-    collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
-    collect_system_full, collect_tools_registry,
+    collect_classify_and_plan, collect_git_and_dev, collect_git_and_dev_cancelable,
+    collect_software_and_security, collect_system_full, collect_tools_registry,
 };
 use crate::journal;
 use crate::mft;
@@ -22,7 +22,7 @@ use crate::paths::{
     ensure_writable_data_dir, is_portable_mode, resolve_data_dir_path, safe_read_json,
     set_portable_mode,
 };
-use crate::scanner::run_storage_scan;
+use crate::scanner::{run_storage_scan, run_storage_scan_with_cancel};
 use crate::sync::sync_after_recycle;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -489,12 +489,99 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
             "git" => collect_git_and_dev(data_dir, &log_cb),
             "software" => collect_software_and_security(data_dir, &log_cb),
             "classify" => collect_classify_and_plan(data_dir, &log_cb),
-            "all" => collect_system_full(data_dir, &log_cb)
-                .and_then(|_| run_storage_scan(data_dir, log_cb))
-                .and_then(|_| collect_git_and_dev(data_dir, &log_cb))
-                .and_then(|_| collect_software_and_security(data_dir, &log_cb))
-                .and_then(|_| collect_classify_and_plan(data_dir, &log_cb))
-                .and_then(|_| collect_tools_registry(data_dir, &log_cb)),
+            "all" => {
+                let perf_trace = crate::scanner::perf_trace_enabled();
+                let run_timed =
+                    |name: &str, f: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
+                        let tp = Instant::now();
+                        let r = f();
+                        if perf_trace {
+                            log_cb(format!(
+                                "[PERF] collector_phase={} wall={:.3}s",
+                                name,
+                                tp.elapsed().as_secs_f64()
+                            ));
+                        }
+                        r
+                    };
+
+                // Phase 1: Run `system` concurrently with lightweight `software` + `tools` so
+                // ambient CPU% sampling is unpolluted by the 20-thread storage walker and seed
+                // `storage.json` initialization cannot race with `run_storage_scan`.
+                let (sys_res, sw_res, tools_res) = std::thread::scope(|s| {
+                    let h_sys =
+                        s.spawn(|| run_timed("system", &|| collect_system_full(data_dir, &log_cb)));
+                    let h_sw = s.spawn(|| {
+                        run_timed("software", &|| collect_software_and_security(data_dir, &log_cb))
+                    });
+                    let h_tools = s.spawn(|| {
+                        run_timed("tools", &|| collect_tools_registry(data_dir, &log_cb))
+                    });
+                    (
+                        h_sys
+                            .join()
+                            .unwrap_or_else(|_| Err("system thread panicked".to_string())),
+                        h_sw.join()
+                            .unwrap_or_else(|_| Err("software thread panicked".to_string())),
+                        h_tools
+                            .join()
+                            .unwrap_or_else(|_| Err("tools thread panicked".to_string())),
+                    )
+                });
+                sys_res
+                    .and(sw_res)
+                    .and(tools_res)
+                    .and_then(|_| {
+                        // Phase 2: Run `storage` concurrently with `git` (`collect_git_and_dev`).
+                        let phase2_cancel = std::sync::Arc::new(
+                            std::sync::atomic::AtomicBool::new(false),
+                        );
+                        let (st_res, git_res) = std::thread::scope(|s| {
+                            let c_st = std::sync::Arc::clone(&phase2_cancel);
+                            let h_st = s.spawn(move || {
+                                let r = run_timed("storage", &|| {
+                                    run_storage_scan_with_cancel(
+                                        data_dir,
+                                        Some(std::sync::Arc::clone(&c_st)),
+                                        &log_cb,
+                                    )
+                                });
+                                if r.is_err() {
+                                    c_st.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                r
+                            });
+                            let c_git = std::sync::Arc::clone(&phase2_cancel);
+                            let h_git = s.spawn(move || {
+                                let r = run_timed("git", &|| {
+                                    collect_git_and_dev_cancelable(data_dir, Some(&c_git), &log_cb)
+                                });
+                                if r.is_err() {
+                                    c_git.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                r
+                            });
+                            (
+                                h_st.join().unwrap_or_else(|_| {
+                                    Err("storage thread panicked".to_string())
+                                }),
+                                h_git
+                                    .join()
+                                    .unwrap_or_else(|_| Err("git thread panicked".to_string())),
+                            )
+                        });
+                        match (st_res, git_res) {
+                            (Ok(()), Ok(())) => Ok(()),
+                            (Err(st_e), Err(git_e)) if st_e.contains("cancelled") => Err(git_e),
+                            (Err(st_e), _) => Err(st_e),
+                            (Ok(()), Err(git_e)) => Err(git_e),
+                        }
+                    })
+                    .and_then(|_| {
+                        // Phase 3: Final classification & cleanup plan from completed JSON datasets.
+                        run_timed("classify", &|| collect_classify_and_plan(data_dir, &log_cb))
+                    })
+            }
             other => Err(format!("Unknown category '{}'", other)),
         }
     };

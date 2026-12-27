@@ -961,27 +961,52 @@ pub(super) async fn api_rescan_trigger(
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
             "all" => {
                 if run_full_all {
-                    collect_tools_registry(&data_dir, &push_log)
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| collect_system_full(&data_dir, &push_log))
+                    let (tools_res, sys_res, sw_res) = std::thread::scope(|s| {
+                        let h_tools = s.spawn(|| collect_tools_registry(&data_dir, &push_log));
+                        let h_sys = s.spawn(|| collect_system_full(&data_dir, &push_log));
+                        let h_sw = s.spawn(|| collect_software_and_security(&data_dir, &push_log));
+                        (
+                            h_tools
+                                .join()
+                                .unwrap_or_else(|_| Err("tools thread panicked".to_string())),
+                            h_sys
+                                .join()
+                                .unwrap_or_else(|_| Err("system thread panicked".to_string())),
+                            h_sw.join()
+                                .unwrap_or_else(|_| Err("software thread panicked".to_string())),
+                        )
+                    });
+                    tools_res
+                        .and(sys_res)
+                        .and(sw_res)
                         .and_then(|_| check_cancel())
                         .and_then(|_| {
-                            run_storage_scan_with_cancel(
-                                &data_dir,
-                                Some(Arc::clone(&bg_state.scan_cancel)),
-                                push_log,
-                            )
+                            let cancel_ref = &bg_state.scan_cancel;
+                            let data_dir_ref = &data_dir;
+                            let push_log_ref = &push_log;
+                            let (st_res, git_res) = std::thread::scope(|s| {
+                                let c_st = Arc::clone(cancel_ref);
+                                let h_st = s.spawn(move || {
+                                    run_storage_scan_with_cancel(data_dir_ref, Some(c_st), push_log_ref)
+                                });
+                                let h_git = s.spawn(move || {
+                                    collect_git_and_dev_cancelable(
+                                        data_dir_ref,
+                                        Some(cancel_ref),
+                                        push_log_ref,
+                                    )
+                                });
+                                (
+                                    h_st.join().unwrap_or_else(|_| {
+                                        Err("storage thread panicked".to_string())
+                                    }),
+                                    h_git
+                                        .join()
+                                        .unwrap_or_else(|_| Err("git thread panicked".to_string())),
+                                )
+                            });
+                            st_res.and(git_res)
                         })
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| {
-                            collect_git_and_dev_cancelable(
-                                &data_dir,
-                                Some(&bg_state.scan_cancel),
-                                &push_log,
-                            )
-                        })
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| collect_software_and_security(&data_dir, &push_log))
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 } else {

@@ -1,6 +1,7 @@
-use super::duplicates::{full_blake3, full_blake3_cancelable_cached};
+use super::duplicates::{full_blake3, full_blake3_bytes_verified};
 use super::fs_meta::{
-    fmt_mb, query_hardlink_identity, should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT,
+    fmt_mb, precheck_non_reparse_dir, read_dir_fast, read_dir_fast_with_ids,
+    should_skip_cloud_placeholder, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use super::hash_cache::HashCache;
 use dashmap::DashMap;
@@ -10,8 +11,29 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
+
+static MERKLE_DIRS_VISITED: AtomicU64 = AtomicU64::new(0);
+static MERKLE_SKEL_DIRS_VISITED: AtomicU64 = AtomicU64::new(0);
+static MERKLE_FILES_HASHED: AtomicU64 = AtomicU64::new(0);
+static MERKLE_BYTES_VISITED: AtomicU64 = AtomicU64::new(0);
+static MERKLE_CAND_BUCKETS: AtomicU64 = AtomicU64::new(0);
+static MERKLE_TOP_ROOTS: AtomicU64 = AtomicU64::new(0);
+static MERKLE_SURVIVING_ROOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn format_merkle_perf_counters() -> String {
+    format!(
+        "cand_buckets={} top_roots={} skel_dirs={} surviving_roots={} merkle_dirs={} files_hashed={} bytes_gb={:.2}",
+        MERKLE_CAND_BUCKETS.load(Ordering::Relaxed),
+        MERKLE_TOP_ROOTS.load(Ordering::Relaxed),
+        MERKLE_SKEL_DIRS_VISITED.load(Ordering::Relaxed),
+        MERKLE_SURVIVING_ROOTS.load(Ordering::Relaxed),
+        MERKLE_DIRS_VISITED.load(Ordering::Relaxed),
+        MERKLE_FILES_HASHED.load(Ordering::Relaxed),
+        MERKLE_BYTES_VISITED.load(Ordering::Relaxed) as f64 / 1_073_741_824.0,
+    )
+}
 // ============================================================================
 // WS12 #4 â€” Duplicate & Similar Folders (Merkle Tree from child BLAKE3 hashes)
 // ============================================================================
@@ -56,6 +78,129 @@ struct DirMerkleNode {
     inodes: HashSet<(u32, u64)>,
 }
 
+struct DirSkelNode {
+    path: String,
+    skel_hash: [u8; 32],
+    total_files: usize,
+    total_bytes: u64,
+}
+
+/// Stage 1 metadata-only fail-closed structural skeleton via `read_dir_fast` (ZERO file opens!).
+/// Preserves every fail-closed rule of `compute_dir_merkle` AND emits complete child subtrees
+/// even when an ancestor directory is incomplete, guaranteeing 100% mathematical superset parity.
+fn compute_dir_skeleton(
+    dir: &Path,
+    depth: usize,
+    is_top_call: bool,
+    out_nodes: &mut Vec<DirSkelNode>,
+    cancel: Option<&AtomicBool>,
+) -> Option<DirSkelNode> {
+    if depth >= MAX_MERKLE_DEPTH || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
+    if is_top_call && !precheck_non_reparse_dir(dir) {
+        return None;
+    }
+    let (entries, partial_err) = read_dir_fast(dir).ok()?;
+    MERKLE_SKEL_DIRS_VISITED.fetch_add(1, Ordering::Relaxed);
+    let mut direct_files: Vec<(String, u64)> = Vec::new();
+    let mut child_dirs: Vec<(String, DirSkelNode)> = Vec::new();
+    let mut total_files: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut complete = partial_err.is_none();
+
+    for entry in entries {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return None;
+        }
+        let attrs = entry.attributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            complete = false;
+            continue;
+        }
+        let name_lower = entry.file_name.to_string_lossy().to_lowercase();
+        if entry.is_dir() {
+            if matches!(
+                name_lower.as_str(),
+                ".git" | ".hg" | ".svn" | "node_modules" | "$recycle.bin"
+            ) {
+                complete = false;
+                continue;
+            }
+            let child_path = dir.join(&entry.file_name);
+            if let Some(child) =
+                compute_dir_skeleton(&child_path, depth + 1, false, out_nodes, cancel)
+            {
+                total_files += child.total_files;
+                total_bytes = total_bytes.saturating_add(child.total_bytes);
+                child_dirs.push((name_lower, child));
+            } else {
+                complete = false;
+            }
+        } else {
+            // Reject Win32 device pseudo-entries (`FILE_ATTRIBUTE_DEVICE = 0x40`) fail-closed.
+            if (attrs & 0x40) != 0 || should_skip_cloud_placeholder(attrs) {
+                complete = false;
+                continue;
+            }
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(entry.size);
+            direct_files.push((name_lower, entry.size));
+        }
+    }
+
+    if !complete {
+        for (_, child) in child_dirs {
+            out_nodes.push(child);
+        }
+        return None;
+    }
+
+    direct_files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    child_dirs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.skel_hash.cmp(&b.1.skel_hash)));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ATLAS_DIR_SKEL_V1");
+    for (fname, fsz) in &direct_files {
+        hasher.update(b"F:");
+        hasher.update(&(fname.len() as u32).to_le_bytes());
+        hasher.update(fname.as_bytes());
+        hasher.update(&fsz.to_le_bytes());
+    }
+    for (dname, child) in &child_dirs {
+        hasher.update(b"D:");
+        hasher.update(&(dname.len() as u32).to_le_bytes());
+        hasher.update(dname.as_bytes());
+        hasher.update(&child.skel_hash);
+    }
+    let skel_hash = *hasher.finalize().as_bytes();
+    let node = DirSkelNode {
+        path: dir.to_string_lossy().to_string(),
+        skel_hash,
+        total_files,
+        total_bytes,
+    };
+    for (_, child) in child_dirs {
+        out_nodes.push(child);
+    }
+    Some(node)
+}
+
+#[inline]
+fn ntfs_vol_serial_for_dir(dir: &Path) -> Option<u32> {
+    let lossy = dir.to_string_lossy();
+    let b = lossy.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let drive = format!("{}:\\", b[0] as char);
+        crate::mft::query_volume_info_local(&drive)
+            .ok()
+            .filter(|v| v.is_ntfs)
+            .map(|v| v.volume_serial)
+    } else {
+        None
+    }
+}
+
 /// Computes a fail-closed BLAKE3 Merkle tree for `dir`.
 /// Returns `None` if ANY entry is unreadable, locked, a reparse point, a cloud placeholder,
 /// VCS/package metadata (`.git`, `node_modules`, `$recycle.bin`), or exceeds `MAX_MERKLE_DEPTH`,
@@ -67,43 +212,59 @@ fn compute_dir_merkle(
     cancel: Option<&AtomicBool>,
     hash_cache: Option<&RwLock<HashCache>>,
 ) -> Option<DirMerkleNode> {
+    compute_dir_merkle_with_serial(
+        dir,
+        depth,
+        true,
+        ntfs_vol_serial_for_dir(dir),
+        out_nodes,
+        cancel,
+        hash_cache,
+    )
+}
+
+fn compute_dir_merkle_with_serial(
+    dir: &Path,
+    depth: usize,
+    is_top_call: bool,
+    ntfs_serial: Option<u32>,
+    out_nodes: &mut Vec<DirMerkleNode>,
+    cancel: Option<&AtomicBool>,
+    hash_cache: Option<&RwLock<HashCache>>,
+) -> Option<DirMerkleNode> {
     if depth >= MAX_MERKLE_DEPTH || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return None;
     }
-    let dir_meta = fs::symlink_metadata(dir).ok()?;
-    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    if is_top_call && !precheck_non_reparse_dir(dir) {
         return None;
     }
-    let rd = fs::read_dir(dir).ok()?;
+    let (entries, partial_err) = if ntfs_serial.is_some() {
+        read_dir_fast_with_ids(dir, false).ok()?
+    } else {
+        read_dir_fast(dir).ok()?
+    };
+    MERKLE_DIRS_VISITED.fetch_add(1, Ordering::Relaxed);
     let mut direct_files: Vec<(String, String, u64)> = Vec::new();
     let mut child_dirs: Vec<(String, DirMerkleNode)> = Vec::new();
     let mut file_hashes: HashMap<String, u64> = HashMap::new();
     let mut inodes: HashSet<(u32, u64)> = HashSet::new();
     let mut total_files: usize = 0;
     let mut total_bytes: u64 = 0;
-    let mut complete = true;
+    let mut complete = partial_err.is_none();
 
-    for entry_res in rd {
+    for entry in entries {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return None;
         }
-        let Ok(entry) = entry_res else {
-            complete = false;
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else {
-            complete = false;
-            continue;
-        };
-        let attrs = meta.file_attributes();
+        let attrs = entry.attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             complete = false;
             continue;
         }
-        let path = entry.path();
-        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+        let path = dir.join(&entry.file_name);
+        let name_lower = entry.file_name.to_string_lossy().to_lowercase();
 
-        if meta.is_dir() {
+        if entry.is_dir() {
             if matches!(
                 name_lower.as_str(),
                 ".git" | ".hg" | ".svn" | "node_modules" | "$recycle.bin"
@@ -111,8 +272,15 @@ fn compute_dir_merkle(
                 complete = false;
                 continue;
             }
-            if let Some(child) = compute_dir_merkle(&path, depth + 1, out_nodes, cancel, hash_cache)
-            {
+            if let Some(child) = compute_dir_merkle_with_serial(
+                &path,
+                depth + 1,
+                false,
+                ntfs_serial,
+                out_nodes,
+                cancel,
+                hash_cache,
+            ) {
                 total_files += child.total_files;
                 total_bytes = total_bytes.saturating_add(child.total_bytes);
                 for (h, sz) in &child.file_hashes {
@@ -123,29 +291,49 @@ fn compute_dir_merkle(
             } else {
                 complete = false;
             }
-        } else if meta.is_file() {
-            if should_skip_cloud_placeholder(attrs) {
+        } else {
+            if (attrs & 0x40) != 0 || should_skip_cloud_placeholder(attrs) {
                 complete = false;
                 continue;
             }
-            let Some((vs, fi, _)) = query_hardlink_identity(&path) else {
+            // Fast zero-open `HashCache` hit using live `(vol_serial, file_id, size, mtime_ns)`
+            // just returned by `read_dir_fast_with_ids` (`FileIdExtdDirectoryInfo`)!
+            let resolved = if let (Some(cache), Some(vs)) = (hash_cache, ntfs_serial) {
+                if entry.file_id != 0 {
+                    let key = super::hash_cache::HashCacheKey {
+                        vol_serial: vs,
+                        file_index: entry.file_id,
+                        size: entry.size,
+                        mtime_ns: entry.mtime_ns,
+                    };
+                    if let Some(digest) = cache.read().ok().and_then(|c| c.get(&key)) {
+                        Some((digest, (vs, entry.file_id), entry.size))
+                    } else {
+                        full_blake3_bytes_verified(
+                            &path,
+                            Some((vs, entry.file_id)),
+                            cancel,
+                            hash_cache,
+                        )
+                    }
+                } else {
+                    full_blake3_bytes_verified(&path, None, cancel, hash_cache)
+                }
+            } else {
+                full_blake3_bytes_verified(&path, None, cancel, hash_cache)
+            };
+            let Some((digest_bytes, (vs, fi), sz)) = resolved else {
                 complete = false;
                 continue;
             };
-            let Some(hash) =
-                full_blake3_cancelable_cached(&path.to_string_lossy(), cancel, hash_cache)
-            else {
-                complete = false;
-                continue;
-            };
-            let sz = meta.len();
+            let hash = blake3::Hash::from_bytes(digest_bytes).to_hex().to_string();
+            MERKLE_FILES_HASHED.fetch_add(1, Ordering::Relaxed);
+            MERKLE_BYTES_VISITED.fetch_add(sz, Ordering::Relaxed);
             inodes.insert((vs, fi));
             total_files += 1;
             total_bytes = total_bytes.saturating_add(sz);
             file_hashes.entry(hash.clone()).or_insert(sz);
             direct_files.push((name_lower, hash, sz));
-        } else {
-            complete = false;
         }
     }
 
@@ -298,6 +486,11 @@ pub fn find_duplicate_folders_from_stats_with_options(
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Vec::new();
     }
+    MERKLE_DIRS_VISITED.store(0, Ordering::Relaxed);
+    MERKLE_SKEL_DIRS_VISITED.store(0, Ordering::Relaxed);
+    MERKLE_FILES_HASHED.store(0, Ordering::Relaxed);
+    MERKLE_BYTES_VISITED.store(0, Ordering::Relaxed);
+    MERKLE_SURVIVING_ROOTS.store(0, Ordering::Relaxed);
     let mut by_sig: HashMap<(u64, u64), Vec<String>> = HashMap::new();
     for entry in folder_bytes.iter() {
         let path = entry.key();
@@ -330,6 +523,7 @@ pub fn find_duplicate_folders_from_stats_with_options(
         std::cmp::Reverse(bytes.saturating_mul(dirs.len() as u64 - 1))
     });
     candidate_buckets.truncate(max_candidate_buckets);
+    MERKLE_CAND_BUCKETS.store(candidate_buckets.len() as u64, Ordering::Relaxed);
 
     let candidate_dirs_raw: Vec<String> = candidate_buckets
         .into_iter()
@@ -340,21 +534,20 @@ pub fn find_duplicate_folders_from_stats_with_options(
         .map(|d| d.to_lowercase().trim_end_matches('\\').to_string())
         .collect();
     let top_roots = prune_overlapping_roots(candidate_dirs_raw);
+    MERKLE_TOP_ROOTS.store(top_roots.len() as u64, Ordering::Relaxed);
 
-    let nodes: Vec<DirMerkleNode> = top_roots
+    // Stage 1: Fast metadata-only structural skeleton (`read_dir_fast`, 0 file opens!).
+    // Prunes any candidate tree whose exact fail-closed `(total_files, total_bytes, skel_hash)`
+    // is unique across all candidate nodes — unique trees cannot have a Merkle content duplicate.
+    let skel_nodes: Vec<DirSkelNode> = top_roots
         .into_par_iter()
         .flat_map(|dir_str| {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Vec::new();
             }
             let p = Path::new(&dir_str);
-            if !p.is_dir() {
-                return Vec::new();
-            }
             let mut local_nodes = Vec::new();
-            if let Some(root_node) =
-                compute_dir_merkle(p, 0, &mut local_nodes, cancel, hash_cache)
-            {
+            if let Some(root_node) = compute_dir_skeleton(p, 0, true, &mut local_nodes, cancel) {
                 local_nodes.push(root_node);
             }
             local_nodes
@@ -363,6 +556,59 @@ pub fn find_duplicate_folders_from_stats_with_options(
                     (n.total_files as u64) >= min_files
                         && n.total_bytes >= min_bytes
                         && candidate_set
+                            .contains(&n.path.to_lowercase().trim_end_matches('\\').to_string())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Vec::new();
+    }
+
+    let mut by_skel: HashMap<(usize, u64, [u8; 32]), Vec<String>> = HashMap::new();
+    for sn in skel_nodes {
+        by_skel
+            .entry((sn.total_files, sn.total_bytes, sn.skel_hash))
+            .or_default()
+            .push(sn.path);
+    }
+
+    let surviving_dirs: Vec<String> = by_skel
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .flat_map(|(_, paths)| paths)
+        .collect();
+    if surviving_dirs.len() < 2 {
+        return Vec::new();
+    }
+    let surviving_set: HashSet<String> = surviving_dirs
+        .iter()
+        .map(|d| d.to_lowercase().trim_end_matches('\\').to_string())
+        .collect();
+    let stage2_roots = prune_overlapping_roots(surviving_dirs);
+    MERKLE_SURVIVING_ROOTS.store(stage2_roots.len() as u64, Ordering::Relaxed);
+
+    // Stage 2: Full BLAKE3 `ATLAS_DIR_MERKLE_V2` content hash + hardlink inode verification ONLY
+    // on structurally identical candidate trees, reusing `hash_cache` from exact duplicate pass.
+    let nodes: Vec<DirMerkleNode> = stage2_roots
+        .into_par_iter()
+        .flat_map(|dir_str| {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Vec::new();
+            }
+            let p = Path::new(&dir_str);
+            let mut local_nodes = Vec::new();
+            if let Some(root_node) = compute_dir_merkle(p, 0, &mut local_nodes, cancel, hash_cache)
+            {
+                local_nodes.push(root_node);
+            }
+            local_nodes
+                .into_iter()
+                .filter(|n| {
+                    (n.total_files as u64) >= min_files
+                        && n.total_bytes >= min_bytes
+                        && surviving_set
                             .contains(&n.path.to_lowercase().trim_end_matches('\\').to_string())
                 })
                 .collect::<Vec<_>>()

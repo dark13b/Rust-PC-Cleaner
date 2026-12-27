@@ -1,7 +1,8 @@
 use super::{round_dp, run_cmd_quiet};
 use crate::paths::{atomic_write_json, ensure_data_dirs};
 use crate::platform::registry::{RegKey, HKEY_CURRENT_USER};
-use crate::scanner::{fmt_gb, fmt_mb, get_fixed_drives};
+use crate::scanner::fs_meta::read_dir_fast;
+use crate::scanner::{fmt_gb, fmt_mb, get_fixed_drives, FILE_ATTRIBUTE_REPARSE_POINT};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -154,26 +155,21 @@ fn dir_size_bytes_capped(path: &Path, max_files: usize) -> u64 {
         if count >= max_files {
             break;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok((entries, _partial)) = read_dir_fast(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in entries {
             if count >= max_files {
                 break;
             }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
-            if ft.is_dir() {
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                if let Ok(m) = entry.metadata() {
-                    total += m.len();
-                    count += 1;
-                }
+            if entry.is_dir() {
+                stack.push(dir.join(&entry.file_name));
+            } else {
+                total = total.saturating_add(entry.size);
+                count += 1;
             }
         }
     }
@@ -243,32 +239,31 @@ fn discover_git_repos_bounded(
             }
             continue;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok((entries, _partial)) = read_dir_fast(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in entries {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire))
                 || std::time::Instant::now() >= deadline
             {
                 truncated = true;
                 break;
             }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let lower = name.to_lowercase();
-            if lower == ".git" {
-                if ft.is_dir() {
+            let name = entry.file_name.to_string_lossy();
+            if name.eq_ignore_ascii_case(".git") {
+                if entry.is_dir() {
                     found.push(dir.clone());
                 }
                 continue;
             }
-            if ft.is_dir() && !skip_dirs.contains(lower.as_str()) && !lower.starts_with('.') {
-                stack.push((entry.path(), depth + 1));
+            if entry.is_dir() && !name.starts_with('.') {
+                let lower = name.to_lowercase();
+                if !skip_dirs.contains(lower.as_str()) {
+                    stack.push((dir.join(&entry.file_name), depth + 1));
+                }
             }
         }
     }
@@ -334,6 +329,34 @@ pub fn collect_git_and_dev_cancelable(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     on_log: &impl Fn(String),
 ) -> Result<(), String> {
+    // Run on a dedicated 4-thread I/O pool so concurrent 20-thread `walk_dir` storage scans
+    // never starve Git repo discovery/status subprocesses behind 750k directory tasks.
+    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let emit = |msg: String| {
+                    let _ = tx.send(msg);
+                };
+                pool.install(|| collect_git_and_dev_inner(data_dir, cancel, &emit))
+            });
+            while let Ok(line) = rx.recv() {
+                on_log(line);
+            }
+            worker
+                .join()
+                .unwrap_or_else(|_| Err("Git collector worker panicked".to_string()))
+        })
+    } else {
+        collect_git_and_dev_inner(data_dir, cancel, on_log)
+    }
+}
+
+fn collect_git_and_dev_inner(
+    data_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_log: &impl Fn(String),
+) -> Result<(), String> {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -363,7 +386,10 @@ pub fn collect_git_and_dev_cancelable(
 
     if git_available {
         on_log("[RUST] Discovering Git repositories & worktrees...".to_string());
+        let t_disc = Instant::now();
         let (repo_paths, disc_trunc) = discover_git_repos_bounded(cancel, audit_deadline);
+        let disc_s = t_disc.elapsed().as_secs_f64();
+        let repo_cnt = repo_paths.len();
         discovery_truncated = disc_trunc;
 
         struct RepoAuditOut {
@@ -417,21 +443,22 @@ pub fn collect_git_and_dev_cancelable(
                 });
 
                 // A32: Require a successful `git status --porcelain` before declaring clean.
+                // `run_git_output` automatically prepends `--no-optional-locks --literal-pathspecs`.
                 let mut uncommitted = 0u64;
                 let mut untracked = 0u64;
                 let status_verified = match run_git_in(&rpath, &["status", "--porcelain"]) {
-                    Some(st_out) => {
-                        for ln in st_out.lines() {
-                            if ln.starts_with("??") {
-                                untracked += 1;
-                            } else if !ln.trim().is_empty() {
-                                uncommitted += 1;
+                        Some(st_out) => {
+                            for ln in st_out.lines() {
+                                if ln.starts_with("??") {
+                                    untracked += 1;
+                                } else if !ln.trim().is_empty() {
+                                    uncommitted += 1;
+                                }
                             }
+                            true
                         }
-                        true
-                    }
-                    None => false,
-                };
+                        None => false,
+                    };
 
                 // Combine timestamp + subject into a single `git log -1` call (B07).
                 let (last_commit_iso, days_since_commit, last_commit_msg) =
@@ -662,6 +689,14 @@ pub fn collect_git_and_dev_cancelable(
         if is_cancelled() {
             return Err("Git collector cancelled by user".to_string());
         }
+        if crate::scanner::perf_trace_enabled() {
+            on_log(format!(
+                "[PERF] git_dev_repos: discover={:.3}s (repos={}) total_git_phase={:.3}s",
+                disc_s,
+                repo_cnt,
+                audit_started.elapsed().as_secs_f64()
+            ));
+        }
 
         for item in audited {
             if let Some(m) = item.maintenance {
@@ -851,64 +886,95 @@ pub fn collect_git_and_dev_cancelable(
             "Antigravity AppData",
         ),
     ];
-    let mut workspaces: Vec<Value> = Vec::new();
+    let existing_ai_targets: Vec<(&str, PathBuf, &str)> = ai_targets
+        .into_iter()
+        .filter(|(_, path, _)| path.exists())
+        .collect();
+    let ai_measured: Vec<(Value, u64)> = existing_ai_targets
+        .into_par_iter()
+        .filter_map(|(label, path, kind)| {
+            if is_cancelled() {
+                return None;
+            }
+            let sz = dir_size_bytes_capped(&path, 20000);
+            let items_count = read_dir_fast(&path)
+                .map(|(entries, _)| entries.len())
+                .unwrap_or(0);
+            let counted = if kind != "Gemini / Antigravity Root" {
+                sz
+            } else {
+                0
+            };
+            Some((
+                json!({
+                    "name": label,
+                    "kind": kind,
+                    "path": path.to_string_lossy().to_string(),
+                    "size_bytes": sz,
+                    "size_mb": fmt_mb(sz),
+                    "size_gb": fmt_gb(sz),
+                    "items_count": items_count,
+                }),
+                counted,
+            ))
+        })
+        .collect();
+    if is_cancelled() {
+        return Err("Git collector cancelled by user".to_string());
+    }
+    let mut workspaces: Vec<Value> = Vec::with_capacity(ai_measured.len());
     let mut total_ai_bytes = 0u64;
-    for (label, path, kind) in ai_targets {
-        if !path.exists() {
-            continue;
-        }
-        let sz = dir_size_bytes_capped(&path, 20000);
-        let items_count = fs::read_dir(&path).map(|rd| rd.count()).unwrap_or(0);
-        if kind != "Gemini / Antigravity Root" {
-            total_ai_bytes += sz;
-        }
-        workspaces.push(json!({
-            "name": label,
-            "kind": kind,
-            "path": path.to_string_lossy().to_string(),
-            "size_bytes": sz,
-            "size_mb": fmt_mb(sz),
-            "size_gb": fmt_gb(sz),
-            "items_count": items_count,
-        }));
+    for (val, counted) in ai_measured {
+        total_ai_bytes += counted;
+        workspaces.push(val);
     }
 
-    let mut scratch_projects: Vec<Value> = Vec::new();
     let scratch_root = home.join(".gemini").join("antigravity").join("scratch");
-    if let Ok(rd) = fs::read_dir(&scratch_root) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let sz = dir_size_bytes_capped(&p, 10000);
-                let mt = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(now_ts);
-                let age_d = now_ts.saturating_sub(mt) / 86400;
-                let iso = DateTime::<Utc>::from_timestamp(mt as i64, 0)
-                    .map(|d| d.to_rfc3339())
-                    .unwrap_or_default();
-                let st = if age_d <= 14 {
-                    "Active"
-                } else if age_d <= 60 {
-                    "Review Required"
-                } else {
-                    "Abandoned Candidate"
-                };
-                scratch_projects.push(json!({
-                    "name": entry.file_name().to_string_lossy().to_string(),
-                    "path": p.to_string_lossy().to_string(),
-                    "size_mb": fmt_mb(sz),
-                    "age_days": age_d,
-                    "last_modified": iso,
-                    "is_git_repo": p.join(".git").exists(),
-                    "status": st,
-                }));
+    let scratch_dirs: Vec<(String, PathBuf, u64)> = read_dir_fast(&scratch_root)
+        .map(|(entries, _)| {
+            entries
+                .into_iter()
+                .filter(|e| e.is_dir() && (e.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+                .map(|e| {
+                    let nm = e.file_name.to_string_lossy().to_string();
+                    let p = scratch_root.join(&e.file_name);
+                    (nm, p, e.mtime_unix)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut scratch_projects: Vec<Value> = scratch_dirs
+        .into_par_iter()
+        .filter_map(|(nm, p, mt_raw)| {
+            if is_cancelled() {
+                return None;
             }
-        }
+            let sz = dir_size_bytes_capped(&p, 10000);
+            let mt = if mt_raw > 0 { mt_raw } else { now_ts };
+            let age_d = now_ts.saturating_sub(mt) / 86400;
+            let iso = DateTime::<Utc>::from_timestamp(mt as i64, 0)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+            let st = if age_d <= 14 {
+                "Active"
+            } else if age_d <= 60 {
+                "Review Required"
+            } else {
+                "Abandoned Candidate"
+            };
+            Some(json!({
+                "name": nm,
+                "path": p.to_string_lossy().to_string(),
+                "size_mb": fmt_mb(sz),
+                "age_days": age_d,
+                "last_modified": iso,
+                "is_git_repo": p.join(".git").exists(),
+                "status": st,
+            }))
+        })
+        .collect();
+    if is_cancelled() {
+        return Err("Git collector cancelled by user".to_string());
     }
     scratch_projects.sort_by(|a, b| {
         b["size_mb"]
@@ -1001,21 +1067,55 @@ pub fn collect_git_and_dev_cancelable(
             "Reproducible",
         ),
     ];
-    let mut caches: Vec<Value> = Vec::new();
+    let existing_caches: Vec<(&str, PathBuf, &str)> = cache_specs
+        .into_iter()
+        .filter(|(_, path, _)| path.exists())
+        .collect();
+    let ((cache_measured, docker_cli_present), wsl_cli_present) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    existing_caches
+                        .into_par_iter()
+                        .filter_map(|(name, path, repro)| {
+                            if is_cancelled() {
+                                return None;
+                            }
+                            let sz = dir_size_bytes_capped(&path, 25000);
+                            Some((
+                                json!({
+                                    "name": name,
+                                    "path": path.to_string_lossy().to_string(),
+                                    "size_bytes": sz,
+                                    "size_mb": fmt_mb(sz),
+                                    "size_gb": fmt_gb(sz),
+                                    "reproducibility": repro,
+                                }),
+                                sz,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                },
+                || !is_cancelled() && run_cmd_quiet("docker", &["--version"]).is_some(),
+            )
+        },
+        || {
+            if is_cancelled() {
+                false
+            } else {
+                let wsl_exe = crate::platform::resolve_system32_exe("wsl.exe");
+                run_cmd_quiet(&wsl_exe, &["--version"]).is_some()
+            }
+        },
+    );
+    if is_cancelled() {
+        return Err("Git collector cancelled by user".to_string());
+    }
+    let mut caches: Vec<Value> = Vec::with_capacity(cache_measured.len());
     let mut total_cache_bytes = 0u64;
-    for (name, path, repro) in cache_specs {
-        if path.exists() {
-            let sz = dir_size_bytes_capped(&path, 25000);
-            total_cache_bytes += sz;
-            caches.push(json!({
-                "name": name,
-                "path": path.to_string_lossy().to_string(),
-                "size_bytes": sz,
-                "size_mb": fmt_mb(sz),
-                "size_gb": fmt_gb(sz),
-                "reproducibility": repro,
-            }));
-        }
+    for (val, sz) in cache_measured {
+        total_cache_bytes += sz;
+        caches.push(val);
     }
     caches.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
 
@@ -1035,10 +1135,6 @@ pub fn collect_git_and_dev_cancelable(
     all_vhdx.extend(docker_vhdx.iter().cloned());
     all_vhdx.extend(wsl_vhdx.iter().cloned());
     all_vhdx.sort_by(|a, b| b["size_bytes"].as_u64().cmp(&a["size_bytes"].as_u64()));
-
-    let docker_cli_present = run_cmd_quiet("docker", &["--version"]).is_some();
-    let wsl_exe = crate::platform::resolve_system32_exe("wsl.exe");
-    let wsl_cli_present = run_cmd_quiet(&wsl_exe, &["--version"]).is_some();
 
     let dev_out = json!({
         "generated_at": now,

@@ -13,8 +13,8 @@ use atlas_scanner::cleaners::{
     scan_cleaners_with_data_dir, AllCleanersReport, CleanerItem, CleanerOptions,
 };
 use atlas_scanner::collectors::{
-    collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
-    collect_system_bootstrap, collect_system_full,
+    collect_classify_and_plan, collect_git_and_dev, collect_git_and_dev_cancelable,
+    collect_software_and_security, collect_system_bootstrap, collect_system_full,
 };
 use atlas_scanner::journal::read_history;
 use atlas_scanner::paths::safe_read_json;
@@ -809,28 +809,79 @@ pub fn run_category_rescan(
             collect_software_and_security(data_dir, &|line| on_log(line))?;
         }
         _ => {
-            on_log("Step 1/4: Collecting system telemetry...".to_string());
-            if let Err(e) = collect_system_full(data_dir, &|line| on_log(line)) {
+            on_log("Phase 1/3: Collecting system telemetry & installed software...".to_string());
+            let (tx1, rx1) = std::sync::mpsc::channel::<String>();
+            let (sys_res, sw_res) = std::thread::scope(|s| {
+                let tx_sys = tx1.clone();
+                let h_sys = s.spawn(move || {
+                    collect_system_full(data_dir, &|line| {
+                        let _ = tx_sys.send(line);
+                    })
+                });
+                let tx_sw = tx1;
+                let h_sw = s.spawn(move || {
+                    collect_software_and_security(data_dir, &|line| {
+                        let _ = tx_sw.send(line);
+                    })
+                });
+                while let Ok(line) = rx1.recv() {
+                    on_log(line);
+                }
+                (
+                    h_sys
+                        .join()
+                        .unwrap_or_else(|_| Err("system thread panicked".to_string())),
+                    h_sw.join()
+                        .unwrap_or_else(|_| Err("software thread panicked".to_string())),
+                )
+            });
+            if let Err(e) = sys_res {
                 partial_errors.push(format!("system: {e}"));
             }
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err("Audit cancelled during system phase.".to_string());
-            }
-            on_log("Step 2/4: Scanning local storage & duplicates...".to_string());
-            run_storage_scan_with_cancel(data_dir, Some(Arc::clone(cancel_flag)), &on_log)?;
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err("Audit cancelled during storage phase.".to_string());
-            }
-            on_log("Step 3/4: Auditing installed software & startup...".to_string());
-            if let Err(e) = collect_software_and_security(data_dir, &|line| on_log(line)) {
+            if let Err(e) = sw_res {
                 partial_errors.push(format!("software: {e}"));
             }
             if cancel_flag.load(Ordering::Acquire) {
-                return Err("Audit cancelled during software phase.".to_string());
+                return Err("Audit cancelled during system/software phase.".to_string());
             }
-            on_log("Step 4/4: Auditing Git & developer caches...".to_string());
-            if let Err(e) = collect_git_and_dev(data_dir, &|line| on_log(line)) {
+
+            on_log(
+                "Phase 2/3: Scanning local storage, duplicates & Git/developer caches..."
+                    .to_string(),
+            );
+            let (tx2, rx2) = std::sync::mpsc::channel::<String>();
+            let (st_res, git_res) = std::thread::scope(|s| {
+                let tx_st = tx2.clone();
+                let c_st = Arc::clone(cancel_flag);
+                let h_st = s.spawn(move || {
+                    run_storage_scan_with_cancel(data_dir, Some(c_st), move |line| {
+                        let _ = tx_st.send(line);
+                    })
+                });
+                let tx_git = tx2;
+                let c_git = cancel_flag.as_ref();
+                let h_git = s.spawn(move || {
+                    collect_git_and_dev_cancelable(data_dir, Some(c_git), &|line| {
+                        let _ = tx_git.send(line);
+                    })
+                });
+                while let Ok(line) = rx2.recv() {
+                    on_log(line);
+                }
+                (
+                    h_st.join()
+                        .unwrap_or_else(|_| Err("storage thread panicked".to_string())),
+                    h_git
+                        .join()
+                        .unwrap_or_else(|_| Err("git thread panicked".to_string())),
+                )
+            });
+            st_res?;
+            if let Err(e) = git_res {
                 partial_errors.push(format!("git: {e}"));
+            }
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("Audit cancelled during storage/git phase.".to_string());
             }
         }
     }

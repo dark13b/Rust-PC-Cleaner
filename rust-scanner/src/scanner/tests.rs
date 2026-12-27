@@ -712,8 +712,16 @@ fn storage_scan_cancellation_aborts_promptly_without_overwriting_storage_json() 
     dup_candidates.insert(
         4096,
         Mutex::new(vec![
-            (sample_dir.join("a.bin").to_string_lossy().to_string(), 1, 1),
-            (sample_dir.join("b.bin").to_string_lossy().to_string(), 1, 1),
+            duplicates::DupCandidateEntry::from_path_times(
+                sample_dir.join("a.bin").to_string_lossy().to_string(),
+                1,
+                1,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                sample_dir.join("b.bin").to_string_lossy().to_string(),
+                1,
+                1,
+            ),
         ]),
     );
     let (dups, rec_bytes, dup_files) =
@@ -765,9 +773,21 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     dup_candidates.insert(
         payload.len() as u64,
         Mutex::new(vec![
-            (f1.to_string_lossy().to_string(), 100, 100),
-            (f2.to_string_lossy().to_string(), 100, 100),
-            (f3.to_string_lossy().to_string(), 100, 100),
+            duplicates::DupCandidateEntry::from_path_times(
+                f1.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                f2.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                f3.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
         ]),
     );
     let (groups, rec_bytes, dup_files) = verify_exact_duplicates(dup_candidates, None, &|_| {});
@@ -829,5 +849,233 @@ fn folder_dups_reuses_hash_cache_prunes_overlapping_roots_and_honors_cancel() {
         Some(&cache),
     );
     assert!(cancelled_groups.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bulk_dir_ids_match_handle_identity_and_mtime_ns() {
+    use super::fs_meta::read_dir_fast_with_ids;
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_bulk_id_test_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let orig = root.join("orig.bin");
+    let link = root.join("hardlink.bin");
+    let other = root.join("other.bin");
+    fs::write(&orig, vec![0x33u8; 16_384]).unwrap();
+    fs::hard_link(&orig, &link).unwrap();
+    fs::write(&other, vec![0x44u8; 4_096]).unwrap();
+
+    let (entries, partial) = read_dir_fast_with_ids(&root, false).expect("bulk dir info");
+    assert!(partial.is_none());
+    assert_eq!(entries.len(), 3);
+
+    for e in &entries {
+        let p = root.join(&e.file_name);
+        let (_, handle_fid, _) = query_hardlink_identity(&p).expect("handle identity");
+        assert_ne!(e.file_id, 0, "NTFS bulk enumeration must return non-zero FileId");
+        assert_eq!(e.file_id, handle_fid, "Bulk FileId must match BY_HANDLE_FILE_INFORMATION");
+        let meta = fs::symlink_metadata(&p).unwrap();
+        assert_eq!(e.size, meta.len(), "EndOfFile logical size must match metadata len");
+        let std_ns = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        assert_eq!(e.mtime_ns, std_ns, "100-ns FILETIME conversion must match std Metadata");
+    }
+
+    let orig_id = entries
+        .iter()
+        .find(|e| e.file_name == "orig.bin")
+        .unwrap()
+        .file_id;
+    let link_id = entries
+        .iter()
+        .find(|e| e.file_name == "hardlink.bin")
+        .unwrap()
+        .file_id;
+    let other_id = entries
+        .iter()
+        .find(|e| e.file_name == "other.bin")
+        .unwrap()
+        .file_id;
+    assert_eq!(orig_id, link_id);
+    assert_ne!(orig_id, other_id);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn four_kb_head_tail_collision_is_rejected_and_warm_cache_invalidates_on_middle_byte_edit() {
+    use super::duplicates::{verify_exact_duplicates_with_cache, DupCandidateEntry};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_4k_collision_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let cache_dir = root.join("cache");
+    let files_dir = root.join("files");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&files_dir).unwrap();
+
+    // 512 KiB files sharing identical 4 KiB head and 4 KiB tail, differing by 1 byte at offset 200 KiB.
+    let mut buf_a = vec![0xA5u8; 512 * 1024];
+    for (i, b) in buf_a.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xFF) as u8;
+    }
+    let mut buf_b = buf_a.clone();
+    buf_b[200 * 1024] ^= 0x01;
+
+    let fa = files_dir.join("a.bin");
+    let fb = files_dir.join("b_mid_diff.bin");
+    let fc = files_dir.join("c_exact_copy_of_a.bin");
+    fs::write(&fa, &buf_a).unwrap();
+    fs::write(&fb, &buf_b).unwrap();
+    fs::write(&fc, &buf_a).unwrap();
+
+    let make_map = || {
+        let m: DupCandidatesMap = DashMap::new();
+        m.insert(
+            buf_a.len() as u64,
+            Mutex::new(vec![
+                DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 10, 10),
+                DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 10, 10),
+                DupCandidateEntry::from_path_times(fc.to_string_lossy().to_string(), 10, 10),
+            ]),
+        );
+        m
+    };
+
+    // Cold run: `fa` and `fc` match, `fb` (4KB head+tail collision!) MUST be rejected by full BLAKE3!
+    let (cold_groups, cold_rec, cold_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert_eq!(cold_groups.len(), 1);
+    assert_eq!(cold_groups[0]["copies"], 2);
+    assert_eq!(cold_files, 1);
+    assert_eq!(cold_rec, buf_a.len() as u64);
+
+    // Warm run: must produce the exact same verified result from persistent caches.
+    let (warm_groups, warm_rec, warm_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert_eq!(warm_groups.len(), 1);
+    assert_eq!(warm_groups[0]["copies"], 2);
+    assert_eq!(warm_files, 1);
+    assert_eq!(warm_rec, buf_a.len() as u64);
+
+    // Mutate 1 middle byte of `fc` (same size!) -> warm cache MUST invalidate and report 0 duplicates.
+    let mut buf_c_mut = buf_a.clone();
+    buf_c_mut[250 * 1024] ^= 0x80;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&fc, &buf_c_mut).unwrap();
+
+    let (mut_groups, mut_rec, mut_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert!(mut_groups.is_empty(), "mutated file must invalidate warm cache");
+    assert_eq!(mut_rec, 0);
+    assert_eq!(mut_files, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_stage_merkle_with_incomplete_parent_still_emits_duplicate_child_subtrees() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_2stage_merkle_child_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let parent_a = root.join("parent_a");
+    let parent_b = root.join("parent_b");
+    let child_a = parent_a.join("shared_child");
+    let child_b = parent_b.join("shared_child");
+    fs::create_dir_all(parent_a.join(".git")).unwrap();
+    fs::create_dir_all(&child_a).unwrap();
+    fs::create_dir_all(&child_b).unwrap();
+
+    fs::write(parent_a.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(parent_b.join("extra.txt"), vec![0x99u8; 2048]).unwrap();
+    for name in ["f1.bin", "f2.bin"] {
+        let data = format!("identical-child-payload-{name}").into_bytes();
+        fs::write(child_a.join(name), &data).unwrap();
+        fs::write(child_b.join(name), &data).unwrap();
+    }
+
+    let child_sz: u64 = ["f1.bin", "f2.bin"]
+        .iter()
+        .map(|n| fs::metadata(child_a.join(n)).unwrap().len())
+        .sum();
+
+    let fb = DashMap::new();
+    let ff = DashMap::new();
+    // Both parents and both children enter candidate buckets (`prune_overlapping_roots` keeps only
+    // `parent_a` and `parent_b` as top roots, where `parent_a` is incomplete due to `.git`!).
+    fb.insert(parent_a.to_string_lossy().to_string(), child_sz + 2048);
+    ff.insert(parent_a.to_string_lossy().to_string(), 3);
+    fb.insert(parent_b.to_string_lossy().to_string(), child_sz + 2048);
+    ff.insert(parent_b.to_string_lossy().to_string(), 3);
+    fb.insert(child_a.to_string_lossy().to_string(), child_sz);
+    ff.insert(child_a.to_string_lossy().to_string(), 2);
+    fb.insert(child_b.to_string_lossy().to_string(), child_sz);
+    ff.insert(child_b.to_string_lossy().to_string(), 2);
+
+    let cache = std::sync::RwLock::new(super::hash_cache::HashCache::default());
+    let groups =
+        find_duplicate_folders_from_stats_with_options(&fb, &ff, 16, 2, 50, None, Some(&cache));
+    assert_eq!(groups.len(), 1, "child subtrees must still be emitted and matched");
+    assert_eq!(groups[0].folders.len(), 2);
+    assert_eq!(groups[0].total_bytes, child_sz);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicate_verifier_rejects_offline_cloud_placeholder_candidates_without_recall() {
+    use super::duplicates::{verify_exact_duplicates, DupCandidateEntry};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_dup_cloud_safe_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let local_file = root.join("local.bin");
+    let cloud_stub = root.join("cloud_stub.bin");
+    let payload = vec![0x5Cu8; 32_768];
+    fs::write(&local_file, &payload).unwrap();
+    fs::write(&cloud_stub, &payload).unwrap();
+
+    let wide = to_wide(cloud_stub.as_os_str());
+    let set_ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+            wide.as_ptr(),
+            FILE_ATTRIBUTE_OFFLINE,
+        )
+    };
+    assert_ne!(set_ok, 0);
+
+    let m: DupCandidatesMap = DashMap::new();
+    m.insert(
+        payload.len() as u64,
+        Mutex::new(vec![
+            DupCandidateEntry::from_path_times(local_file.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(cloud_stub.to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (groups, rec, cnt) = verify_exact_duplicates(m, None, &|_| {});
+    assert!(
+        groups.is_empty(),
+        "offline cloud placeholder must be rejected pre-open and never matched"
+    );
+    assert_eq!(rec, 0);
+    assert_eq!(cnt, 0);
+
+    let _ =
+        unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 0x20) };
     let _ = fs::remove_dir_all(&root);
 }
