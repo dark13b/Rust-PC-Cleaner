@@ -227,6 +227,12 @@ pub struct CompressPreview {
     pub undo_command_preview: String,
     pub eligible_by_age: bool,
     #[serde(default)]
+    pub algorithm: String,
+    #[serde(default)]
+    pub inventory_truncated: bool,
+    #[serde(default)]
+    pub unreadable_entries: usize,
+    #[serde(default)]
     pub skipped_cloud_placeholders: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entropy: Option<EntropyEstimate>,
@@ -235,6 +241,8 @@ pub struct CompressPreview {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompressExecutionResult {
     pub ok: bool,
+    #[serde(default)]
+    pub unchanged: bool,
     pub session_id: String,
     pub path: String,
     pub command: String,
@@ -429,7 +437,21 @@ struct FolderCompressionStats {
     skipped_cloud_placeholders: usize,
     skipped_virtual_disks: usize,
     skipped_reparse_points: usize,
+    skipped_protected_files: usize,
+    inventory_truncated: bool,
+    unreadable_entries: usize,
     compressible_files: Vec<PathBuf>,
+}
+
+impl FolderCompressionStats {
+    fn requires_file_batching(&self) -> bool {
+        self.skipped_cloud_placeholders > 0
+            || self.skipped_virtual_disks > 0
+            || self.skipped_reparse_points > 0
+            || self.skipped_protected_files > 0
+            || self.inventory_truncated
+            || self.unreadable_entries > 0
+    }
 }
 
 fn is_virtual_disk_file(path: &Path) -> bool {
@@ -440,25 +462,37 @@ fn is_virtual_disk_file(path: &Path) -> bool {
 
 /// Walks a directory (without crossing reparse points, compressing virtual disks, or hydrating
 /// cloud placeholders) to measure compression stats and optionally collect eligible files.
-fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCompressionStats {
+fn measure_folder_compression_stats(
+    dir: &Path,
+    collect_files: bool,
+    data_dir: Option<&Path>,
+) -> FolderCompressionStats {
     let mut stack = vec![dir.to_path_buf()];
     let mut stats = FolderCompressionStats::default();
     let mut seen = 0usize;
 
     while let Some(cur) = stack.pop() {
         if seen > MAX_COMPRESS_WALK_ENTRIES {
+            stats.inventory_truncated = true;
             break;
         }
         let Ok(rd) = fs::read_dir(&cur) else {
+            stats.unreadable_entries += 1;
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in rd {
+            let Ok(entry) = entry else {
+                stats.unreadable_entries += 1;
+                continue;
+            };
             seen += 1;
             if seen > MAX_COMPRESS_WALK_ENTRIES {
+                stats.inventory_truncated = true;
                 break;
             }
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else {
+                stats.unreadable_entries += 1;
                 continue;
             };
             let attrs = meta.file_attributes();
@@ -476,6 +510,16 @@ fn measure_folder_compression_stats(dir: &Path, collect_files: bool) -> FolderCo
             }
             if is_virtual_disk_file(&p) {
                 stats.skipped_virtual_disks += 1;
+                continue;
+            }
+            // Individual per-file safety validation so fallback file-batching never passes
+            // protected or user-excluded files to compact.exe (A23).
+            let p_str = p.to_string_lossy();
+            let file_blocked = check_path_syntactic(&p_str).is_some()
+                || data_dir
+                    .is_some_and(|dd| crate::settings::check_user_exclusions(&p, dd).is_err());
+            if file_blocked {
+                stats.skipped_protected_files += 1;
                 continue;
             }
             if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
@@ -554,7 +598,7 @@ pub fn preview_compress_with_algo(
     algo: CompressionAlgo,
 ) -> Result<CompressPreview, BlockReason> {
     let (canonical, volume_root, filesystem) = validate_compress_target(path, data_dir)?;
-    let stats = measure_folder_compression_stats(&canonical, false);
+    let stats = measure_folder_compression_stats(&canonical, false, data_dir);
     let entropy = estimate_folder_entropy(&canonical);
     let now_secs = now_unix_secs();
     let age_days = stats
@@ -578,6 +622,9 @@ pub fn preview_compress_with_algo(
         command_preview: format_compress_command_with_algo(&canonical, algo),
         undo_command_preview: format_decompress_command(&canonical),
         eligible_by_age,
+        algorithm: algo.as_cli_flag().to_string(),
+        inventory_truncated: stats.inventory_truncated,
+        unreadable_entries: stats.unreadable_entries,
         skipped_cloud_placeholders: stats.skipped_cloud_placeholders,
         entropy: Some(entropy),
     })
@@ -620,9 +667,7 @@ fn run_compact_mode(
 ) -> Result<CompactRunOutcome, std::io::Error> {
     let compact_exe = resolve_system32_exe("compact.exe");
     let exe_flag = format!("/EXE:{}", algo.as_cli_flag());
-    let requires_file_batching = stats.skipped_cloud_placeholders > 0
-        || stats.skipped_virtual_disks > 0
-        || stats.skipped_reparse_points > 0;
+    let requires_file_batching = stats.requires_file_batching();
 
     if !requires_file_batching {
         let s_arg = format!("/S:{}", canonical.to_string_lossy());
@@ -696,7 +741,7 @@ pub fn execute_compress_with_algo(
     let session_id = journal::new_session_id();
     let cmd_preview = format_compress_command_with_algo(&canonical, algo);
 
-    let before_stats = measure_folder_compression_stats(&canonical, true);
+    let before_stats = measure_folder_compression_stats(&canonical, true, data_dir);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
@@ -705,7 +750,8 @@ pub fn execute_compress_with_algo(
 
     match out {
         Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
-            ok: true,
+            ok: false,
+            unchanged: true,
             session_id,
             path: canonical.to_string_lossy().to_string(),
             command: cmd_preview,
@@ -721,7 +767,7 @@ pub fn execute_compress_with_algo(
             ),
         }),
         Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
-            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let after_stats = measure_folder_compression_stats(&canonical, false, data_dir);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
             let measured_saved_bytes = allocated_before.saturating_sub(allocated_after);
@@ -755,6 +801,7 @@ pub fn execute_compress_with_algo(
 
             Ok(CompressExecutionResult {
                 ok: true,
+                unchanged: false,
                 session_id,
                 path: canonical.to_string_lossy().to_string(),
                 command: cmd_preview,
@@ -765,7 +812,8 @@ pub fn execute_compress_with_algo(
                 volume_free_delta_bytes,
                 skipped_cloud_placeholders: skipped_cloud,
                 message: format!(
-                    "Compressed with NTFS LZX (saved {:.2} MB on disk, zero files deleted{})",
+                    "Compressed with NTFS {} (saved {:.2} MB on disk, zero files deleted{})",
+                    algo.as_cli_flag(),
                     bytes_to_mb(measured_saved_bytes),
                     cloud_note
                 ),
@@ -804,6 +852,7 @@ pub fn execute_compress_with_algo(
             }
             Ok(CompressExecutionResult {
                 ok: false,
+                unchanged: true,
                 session_id,
                 path: canonical.to_string_lossy().to_string(),
                 command: cmd_preview,
@@ -832,7 +881,7 @@ pub fn undo_compress(
     let session_id = journal::new_session_id();
     let cmd_preview = format_decompress_command(&canonical);
 
-    let before_stats = measure_folder_compression_stats(&canonical, true);
+    let before_stats = measure_folder_compression_stats(&canonical, true, data_dir);
     let allocated_before = before_stats.allocated_bytes;
     let skipped_cloud = before_stats.skipped_cloud_placeholders;
     let vol_free_before = query_volume_free_bytes(&volume_root).unwrap_or(0);
@@ -842,7 +891,8 @@ pub fn undo_compress(
 
     match out {
         Ok(CompactRunOutcome::NoOp) => Ok(CompressExecutionResult {
-            ok: true,
+            ok: false,
+            unchanged: true,
             session_id,
             path: canonical.to_string_lossy().to_string(),
             command: cmd_preview,
@@ -858,7 +908,7 @@ pub fn undo_compress(
             ),
         }),
         Ok(CompactRunOutcome::Output(o)) if o.status.success() => {
-            let after_stats = measure_folder_compression_stats(&canonical, false);
+            let after_stats = measure_folder_compression_stats(&canonical, false, data_dir);
             let allocated_after = after_stats.allocated_bytes;
             let vol_free_after = query_volume_free_bytes(&volume_root).unwrap_or(vol_free_before);
 
@@ -884,6 +934,7 @@ pub fn undo_compress(
 
             Ok(CompressExecutionResult {
                 ok: true,
+                unchanged: false,
                 session_id,
                 path: canonical.to_string_lossy().to_string(),
                 command: cmd_preview,
@@ -926,6 +977,7 @@ pub fn undo_compress(
             }
             Ok(CompressExecutionResult {
                 ok: false,
+                unchanged: true,
                 session_id,
                 path: canonical.to_string_lossy().to_string(),
                 command: cmd_preview,
@@ -1135,5 +1187,18 @@ mod tests {
         assert!(cmd.contains("/EXE:XPRESS8K"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_or_unreadable_inventory_forces_file_batching_instead_of_recursive_s() {
+        let mut stats = FolderCompressionStats::default();
+        assert!(!stats.requires_file_batching());
+
+        stats.inventory_truncated = true;
+        assert!(stats.requires_file_batching());
+
+        stats.inventory_truncated = false;
+        stats.unreadable_entries = 1;
+        assert!(stats.requires_file_batching());
     }
 }

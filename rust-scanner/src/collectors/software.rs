@@ -86,7 +86,9 @@ pub fn collect_software_and_security(
                 .get_value("DisplayVersion")
                 .unwrap_or_else(|_| "unknown".to_string());
             let ver = version.trim().to_string();
-            let dedup_key = (name.to_lowercase(), ver.to_lowercase());
+            // A33: Preserve distinct registry (hive, subkey) installations rather than collapsing
+            // different installations that share a display name and version.
+            let dedup_key = (hive_label.to_string(), sub_name.to_lowercase());
             if !seen.insert(dedup_key) {
                 continue;
             }
@@ -107,6 +109,7 @@ pub fn collect_software_and_security(
             };
 
             apps.push(json!({
+                "install_id": format!("{}:{}", hive_label, sub_name),
                 "name": name,
                 "version": if ver.is_empty() { "unknown" } else { &ver },
                 "publisher": publisher.trim(),
@@ -206,7 +209,8 @@ pub fn collect_software_and_security(
             "total_installed_apps": apps.len(),
             "startup_entries_count": startup_run.len(),
             "overlapping_categories_count": overlaps.len(),
-            "updates_available_count": 0,
+            "updates_available_count": Value::Null,
+            "updates_checked": false,
         },
         "applications": apps,
         "startup_run_keys": startup_run,
@@ -253,15 +257,17 @@ pub fn collect_software_and_security(
 
     let os_out = json!({
         "generated_at": now,
+        "coverage_status": "partial",
         "summary": {
-            "system_errors_30d": 0,
-            "application_errors_30d": 0,
-            "unexpected_shutdowns_30d": 0,
-            "disk_events_30d": 0,
+            "system_errors_30d": Value::Null,
+            "application_errors_30d": Value::Null,
+            "unexpected_shutdowns_30d": Value::Null,
+            "disk_events_30d": Value::Null,
             "bsod_minidumps_count": minidumps.len(),
-            "non_ms_scheduled_tasks_count": 0,
-            "stopped_auto_services_count": 0,
+            "non_ms_scheduled_tasks_count": Value::Null,
+            "stopped_auto_services_count": Value::Null,
             "confirmed_issues_count": os_issues.len(),
+            "event_log_collected": false,
         },
         "system_errors_grouped": [],
         "app_errors_grouped": [],
@@ -336,22 +342,50 @@ pub fn collect_software_and_security(
     ];
     let mut fw_profiles: Vec<Value> = Vec::new();
     for (pname, sub) in fw_profiles_spec {
-        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(sub) {
-            let en: u32 = k.get_value("EnableFirewall").unwrap_or(1);
-            let is_en = en != 0;
-            fw_profiles.push(json!({
-                "Name": pname,
-                "Enabled": is_en,
-                "DefaultInboundAction": "Block",
-                "DefaultOutboundAction": "Allow",
-            }));
-            if !is_en {
-                sec_issues.push(json!({
-                    "title": format!("Windows Firewall profile '{}' is DISABLED", pname),
-                    "severity": "High",
-                    "evidence": format!("Registry {} EnableFirewall = 0", pname),
-                    "recommendation": "Enable the Windows Defender Firewall for all network profiles.",
+        match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(sub) {
+            Ok(k) => match k.get_value::<u32>("EnableFirewall") {
+                Ok(en) => {
+                    let is_en = en != 0;
+                    fw_profiles.push(json!({
+                        "Name": pname,
+                        "Enabled": is_en,
+                        "DefaultInboundAction": "Block",
+                        "DefaultOutboundAction": "Allow",
+                    }));
+                    if !is_en {
+                        sec_issues.push(json!({
+                            "title": format!("Windows Firewall profile '{}' is DISABLED", pname),
+                            "severity": "High",
+                            "evidence": format!("Registry {} EnableFirewall = 0", pname),
+                            "recommendation": "Enable the Windows Defender Firewall for all network profiles.",
+                        }));
+                    }
+                }
+                Err(_) => {
+                    // A31: Do not fabricate Enabled=true when the registry value is unreadable/absent.
+                    fw_profiles.push(json!({
+                        "Name": pname,
+                        "Enabled": Value::Null,
+                        "DefaultInboundAction": Value::Null,
+                        "DefaultOutboundAction": Value::Null,
+                    }));
+                    sec_limitations.push(format!(
+                        "Windows Firewall '{}' profile EnableFirewall value unreadable; state unknown",
+                        pname
+                    ));
+                }
+            },
+            Err(_) => {
+                fw_profiles.push(json!({
+                    "Name": pname,
+                    "Enabled": Value::Null,
+                    "DefaultInboundAction": Value::Null,
+                    "DefaultOutboundAction": Value::Null,
                 }));
+                sec_limitations.push(format!(
+                    "Windows Firewall '{}' profile registry key unreadable; state unknown",
+                    pname
+                ));
             }
         }
     }

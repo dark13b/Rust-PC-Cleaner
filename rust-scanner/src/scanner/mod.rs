@@ -18,9 +18,9 @@ pub use bench::{benchmark_drive, BenchmarkBackendStats, BenchmarkReport};
 pub use duplicates::scan_dir_hardlinks_and_duplicates;
 pub use folder_dups::{
     diff_directories, find_duplicate_and_similar_folders, find_duplicate_folders_from_stats,
-    verify_backup_trees, BackupHashMismatch, BackupSizeMismatch, BackupVerifyReport,
-    DiffModifiedEntry, DirectoryDiffReport, DuplicateFolderGroup, FolderDuplicateReport,
-    SimilarFolderPair,
+    find_duplicate_folders_from_stats_with_options, verify_backup_trees, BackupHashMismatch,
+    BackupSizeMismatch, BackupVerifyReport, DiffModifiedEntry, DirectoryDiffReport,
+    DuplicateFolderGroup, FolderDuplicateReport, SimilarFolderPair,
 };
 pub use fs_meta::{
     fmt_gb, fmt_mb, format_inaccessible_notice, get_fixed_drives, inspect_file_for_scan,
@@ -28,16 +28,25 @@ pub use fs_meta::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT,
 };
-pub use walk::try_scan_drive_mft_or_usn;
+pub use walk::{try_scan_drive_mft_or_usn, try_scan_drive_mft_or_usn_cancelable};
 
 use classify::pro_tool_name;
 #[cfg(test)]
 use duplicates::verify_exact_duplicates;
-use duplicates::{verify_exact_duplicates_with_cache, DupCandidatesMap};
-use fs_meta::{iso_from_unix, win32_long_path};
+use duplicates::{verify_exact_duplicates_with_shared_caches, DupCandidatesMap};
+use fs_meta::{iso_from_unix, path_exists_fast};
 use walk::{
-    ingest_volume_index, walk_dir, FileEntryRec, ForgottenFileEntry, ProAssetsMap, WalkCtx,
+    format_walk_perf_counters, ingest_volume_index, reset_walk_perf_counters,
+    walk_dir_with_ntfs_serial, FileEntryRec, ForgottenFileEntry, ProAssetsMap, WalkCtx,
 };
+
+#[cfg(test)]
+use walk::walk_dir;
+
+pub(crate) fn perf_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ATLAS_PERF_TRACE").is_some())
+}
 
 use crate::paths::atomic_write_json;
 use chrono::Utc;
@@ -48,7 +57,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Serialize)]
 struct TreeNode {
@@ -192,6 +201,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
     check_cancelled()?;
 
     let t0 = Instant::now();
+    reset_walk_perf_counters();
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
 
     let now_unix = SystemTime::now()
@@ -211,22 +221,24 @@ pub fn run_storage_scan_with_summary_and_cancel(
     let cloud_skipped = AtomicU64::new(0);
     let reparse_skipped = AtomicU64::new(0);
     let hardlinks_deduplicated = AtomicU64::new(0);
-    let seen_hardlinks: DashMap<(u32, u64), ()> = DashMap::new();
+    let seen_hardlinks: DashMap<(u32, u128), ()> =
+        DashMap::with_capacity_and_shard_amount(1_500_000, 256);
     let recycle_bin_bytes = AtomicU64::new(0);
     let recycle_bin_files = AtomicU64::new(0);
     let inaccessible_count = AtomicUsize::new(0);
 
     let inaccessible_sample: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let cat_stats: DashMap<&'static str, (u64, u64)> = DashMap::new();
-    let ext_stats: DashMap<String, (u64, u64)> = DashMap::new();
-    let special_stats: DashMap<&'static str, (u64, u64)> = DashMap::new();
-    let folder_bytes: DashMap<String, u64> = DashMap::new();
-    let folder_files: DashMap<String, u64> = DashMap::new();
-    let folder_children: DashMap<String, Mutex<HashSet<String>>> = DashMap::new();
+    let cat_stats: DashMap<&'static str, (u64, u64)> = DashMap::with_capacity(32);
+    let ext_stats: DashMap<String, (u64, u64)> = DashMap::with_capacity_and_shard_amount(4096, 64);
+    let special_stats: DashMap<&'static str, (u64, u64)> = DashMap::with_capacity(32);
+    let folder_bytes: DashMap<String, u64> = DashMap::with_capacity_and_shard_amount(65_536, 128);
+    let folder_files: DashMap<String, u64> = DashMap::with_capacity_and_shard_amount(65_536, 128);
+    let folder_children: DashMap<String, Mutex<HashSet<String>>> =
+        DashMap::with_capacity_and_shard_amount(16_384, 64);
 
     // Active (non-deleted, non-system) collections
     let large_files: Mutex<Vec<FileEntryRec>> = Mutex::new(Vec::new());
-    let dup_candidates: DupCandidatesMap = DashMap::new();
+    let dup_candidates: DupCandidatesMap = DashMap::with_capacity_and_shard_amount(96_000, 128);
     let age_buckets: DashMap<&'static str, (u64, u64)> = DashMap::new();
     let forgotten_files: Mutex<Vec<ForgottenFileEntry>> = Mutex::new(Vec::new());
     let pro_assets: ProAssetsMap = DashMap::new();
@@ -294,24 +306,40 @@ pub fn run_storage_scan_with_summary_and_cancel(
             cancel: cancel.as_deref(),
         };
 
+        let vol_info_opt = crate::mft::query_volume_info_local(root).ok();
+        let ntfs_serial = vol_info_opt
+            .as_ref()
+            .filter(|v| v.is_ntfs)
+            .map(|v| v.volume_serial);
+        let fstype = vol_info_opt
+            .map(|v| v.fs_name)
+            .unwrap_or_else(|| "Unknown".to_string());
+
         let log_bridge = |msg: String| emit_log(msg);
-        let used_backend: &'static str =
-            match try_scan_drive_mft_or_usn(root, data_dir, &log_bridge) {
-                Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
-                    cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
-                    reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
-                    ingest_volume_index(&vol_idx, &ctx);
-                    backend_label
+        let used_backend: &'static str = match try_scan_drive_mft_or_usn_cancelable(
+            root,
+            data_dir,
+            cancel.as_deref(),
+            &log_bridge,
+        ) {
+            Ok((vol_idx, backend_label, mft_cloud, mft_reparse, _deltas)) => {
+                cloud_skipped.fetch_add(mft_cloud, Ordering::Relaxed);
+                reparse_skipped.fetch_add(mft_reparse, Ordering::Relaxed);
+                ingest_volume_index(&vol_idx, &ctx);
+                backend_label
+            }
+            Err(reason) => {
+                if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("Scan cancelled by user".to_string());
                 }
-                Err(reason) => {
-                    emit_log(format!(
-                        "[RUST] {} using rayon walker fallback ({})",
-                        root, reason
-                    ));
-                    walk_dir(PathBuf::from(root), 0, None, &ctx);
-                    "rayon_walk"
-                }
-            };
+                emit_log(format!(
+                    "[RUST] {} using rayon walker fallback ({})",
+                    root, reason
+                ));
+                walk_dir_with_ntfs_serial(PathBuf::from(root), ntfs_serial, &ctx);
+                "rayon_walk"
+            }
+        };
         if cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err("Scan cancelled by user".to_string());
         }
@@ -325,8 +353,9 @@ pub fn run_storage_scan_with_summary_and_cancel(
             0.0
         };
         emit_log(format!(
-            "[RUST] Scanned {} [{}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
+            "[RUST] Scanned {} [{} / {}]: {} files, {:.2} GB allocated ({} inaccessible dirs)",
             root,
+            fstype,
             used_backend,
             df,
             fmt_gb(db),
@@ -336,7 +365,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
         Ok(serde_json::json!({
             "drive": root.trim_end_matches('\\'),
             "mountpoint": root,
-            "fstype": "NTFS",
+            "fstype": fstype,
             "backend": used_backend,
             "total_bytes": d_total,
             "used_bytes": d_used,
@@ -362,28 +391,35 @@ pub fn run_storage_scan_with_summary_and_cancel(
         }
         summaries
     } else {
-        // Scan multiple fixed drives concurrently while preserving deterministic drive order.
-        let results: Vec<Result<(serde_json::Value, Vec<String>), String>> = drives
-            .par_iter()
-            .map(|(root, d_total, d_used, d_free)| {
-                let logs = Mutex::new(Vec::new());
-                let emit = |msg: String| {
-                    if let Ok(mut g) = logs.lock() {
-                        g.push(msg);
-                    }
-                };
-                let summary = scan_one_drive(root, d_total, d_used, d_free, &emit)?;
-                let collected = logs.into_inner().unwrap_or_else(|e| e.into_inner());
-                Ok((summary, collected))
-            })
-            .collect();
-        let mut summaries = Vec::with_capacity(drives.len());
-        for res in results {
-            let (summary, logs) = res?;
-            for line in logs {
+        // Scan multiple fixed drives concurrently while streaming progress logs live (B16)
+        // and preserving deterministic drive order.
+        let (log_tx, log_rx) = std::sync::mpsc::channel::<String>();
+        let drives_ref = &drives;
+        let scan_one_ref = &scan_one_drive;
+        let results: Vec<Result<serde_json::Value, String>> = std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let tx = log_tx;
+                drives_ref
+                    .par_iter()
+                    .map(|(root, d_total, d_used, d_free)| {
+                        let tx_drive = tx.clone();
+                        let emit = |msg: String| {
+                            let _ = tx_drive.send(msg);
+                        };
+                        scan_one_ref(root, d_total, d_used, d_free, &emit)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            while let Ok(line) = log_rx.recv() {
                 on_log(line);
             }
-            summaries.push(summary);
+            worker
+                .join()
+                .unwrap_or_else(|_| vec![Err("Parallel drive scan thread panicked".to_string())])
+        });
+        let mut summaries = Vec::with_capacity(drives.len());
+        for res in results {
+            summaries.push(res?);
         }
         summaries
     };
@@ -394,15 +430,23 @@ pub fn run_storage_scan_with_summary_and_cancel(
     if rb_b > 0 {
         special_stats.insert("Recycle Bin", (rb_f, rb_b));
     }
+    let perf_trace = perf_trace_enabled();
+    let walk_elapsed = t0.elapsed().as_secs_f64();
+    if perf_trace {
+        on_log(format!(
+            "[PERF] drive_walk: wall={:.3}s folder_bytes_keys={} dup_size_buckets={} {}",
+            walk_elapsed,
+            folder_bytes.len(),
+            dup_candidates.len(),
+            format_walk_perf_counters()
+        ));
+    }
 
     check_cancelled()?;
-    let (verified_dups, total_dup_rec, total_dup_files) = verify_exact_duplicates_with_cache(
-        dup_candidates,
-        cancel.as_deref(),
-        Some(data_dir),
-        &on_log,
-    );
-    check_cancelled()?;
+    let t_hc_load = Instant::now();
+    let shared_hash_cache = RwLock::new(hash_cache::HashCache::load(data_dir));
+    let shared_quick_cache = RwLock::new(hash_cache::HashCache::load_quick(data_dir));
+    let hc_load_s = t_hc_load.elapsed().as_secs_f64();
 
     // Build deep interactive folder hierarchy (depth 4, top 25 children per node)
     fn build_tree(
@@ -435,7 +479,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
                 });
                 for k in kids.into_iter().take(25) {
                     let kb = fb.get(&k).map(|v| *v).unwrap_or(0);
-                    if kb >= 25 * 1024 * 1024 && win32_long_path(Path::new(&k)).exists() {
+                    if kb >= 25 * 1024 * 1024 && path_exists_fast(Path::new(&k)) {
                         children.push(build_tree(&k, depth + 1, fb, ff, fc));
                     }
                 }
@@ -451,50 +495,117 @@ pub fn run_storage_scan_with_summary_and_cancel(
         }
     }
 
-    let hierarchy: Vec<TreeNode> = drives
-        .iter()
-        .map(|(root, _, _, _)| build_tree(root, 0, &folder_bytes, &folder_files, &folder_children))
-        .collect();
+    // Overlap `tree_post` (hierarchy + top-200 files + top-100 dirs + in-memory snapshot entries)
+    // concurrently with `verify_exact_duplicates` while relaying progress logs via channel.
+    // B01: Never persist snapshots before cancellation/duplicate checks succeed, and propagate
+    // any worker panic as `Err` instead of silently writing empty duplicate datasets!
+    let cancel_ref = cancel.as_deref();
+    let hc_ref = &shared_hash_cache;
+    let qc_ref = &shared_quick_cache;
+    let (dup_log_tx, dup_log_rx) = std::sync::mpsc::channel::<String>();
+    let (
+        (verified_dups, total_dup_rec, total_dup_files, exact_s),
+        (hierarchy, largest_files_json, top_dirs, snapshot_entries, post1_s),
+    ) = std::thread::scope(|s| -> Result<_, String> {
+        let dup_handle = s.spawn(move || {
+            let _tx_drop_guard = &dup_log_tx;
+            let t_exact = Instant::now();
+            let emit = |msg: String| {
+                let _ = dup_log_tx.send(msg);
+            };
+            let (vd, dr, df) = verify_exact_duplicates_with_shared_caches(
+                dup_candidates,
+                cancel_ref,
+                Some(hc_ref),
+                Some(qc_ref),
+                &emit,
+            );
+            (vd, dr, df, t_exact.elapsed().as_secs_f64())
+        });
 
-    // Top 200 largest ACTIVE files (verified to exist on disk!)
-    let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
-    lf_vec.retain(|f| win32_long_path(Path::new(&f.path)).exists());
-    lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
-    lf_vec.truncate(200);
-    let largest_files_json: Vec<serde_json::Value> = lf_vec
-        .into_iter()
-        .map(|f| {
-            serde_json::json!({
-                "path": f.path,
-                "name": f.name,
-                "bytes": f.size,
-                "gb": fmt_gb(f.size),
-                "mb": fmt_mb(f.size),
-                "ext": f.ext,
-                "category": f.cat,
-                "mtime": iso_from_unix(f.mtime),
-                "exists_verified": true,
-            })
-        })
-        .collect();
+        let tree_handle = s.spawn(|| {
+            let t_post1 = Instant::now();
+            let hierarchy: Vec<TreeNode> = drives
+                .iter()
+                .map(|(root, _, _, _)| {
+                    build_tree(root, 0, &folder_bytes, &folder_files, &folder_children)
+                })
+                .collect();
 
-    // Top 100 largest dirs
-    let mut top_dirs: Vec<serde_json::Value> = folder_bytes
-        .iter()
-        .filter(|e| {
-            *e.value() >= 200 * 1024 * 1024
-                && e.key().len() > 3
-                && win32_long_path(Path::new(e.key())).exists()
-        })
-        .map(|e| {
-            let p = e.key().clone();
-            let b = *e.value();
-            let fc_n = folder_files.get(&p).map(|v| *v).unwrap_or(0);
-            serde_json::json!({"path": p, "bytes": b, "gb": fmt_gb(b), "files": fc_n})
-        })
-        .collect();
-    top_dirs.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
-    top_dirs.truncate(100);
+            let mut lf_vec = large_files.into_inner().unwrap_or_else(|e| e.into_inner());
+            lf_vec.retain(|f| path_exists_fast(Path::new(&f.path)));
+            lf_vec.sort_by_key(|a| std::cmp::Reverse(a.size));
+            lf_vec.truncate(200);
+            let largest_files_json: Vec<serde_json::Value> = lf_vec
+                .into_iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "path": f.path,
+                        "name": f.name,
+                        "bytes": f.size,
+                        "gb": fmt_gb(f.size),
+                        "mb": fmt_mb(f.size),
+                        "ext": f.ext,
+                        "category": f.cat,
+                        "mtime": iso_from_unix(f.mtime),
+                        "exists_verified": true,
+                    })
+                })
+                .collect();
+
+            let mut top_dirs: Vec<serde_json::Value> = folder_bytes
+                .iter()
+                .filter(|e| {
+                    *e.value() >= 200 * 1024 * 1024
+                        && e.key().len() > 3
+                        && path_exists_fast(Path::new(e.key()))
+                })
+                .map(|e| {
+                    let p = e.key().clone();
+                    let b = *e.value();
+                    let fc_n = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+                    serde_json::json!({"path": p, "bytes": b, "gb": fmt_gb(b), "files": fc_n})
+                })
+                .collect();
+            top_dirs.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
+            top_dirs.truncate(100);
+
+            let snapshot_entries: Vec<(String, u64, u64)> =
+                if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    Vec::new()
+                } else {
+                    folder_bytes
+                        .iter()
+                        .map(|e| {
+                            let p = e.key().clone();
+                            let b = *e.value();
+                            let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
+                            (p, b, f)
+                        })
+                        .collect()
+                };
+
+            (
+                hierarchy,
+                largest_files_json,
+                top_dirs,
+                snapshot_entries,
+                t_post1.elapsed().as_secs_f64(),
+            )
+        });
+
+        while let Ok(line) = dup_log_rx.recv() {
+            on_log(line);
+        }
+        let dup_join = dup_handle.join();
+        let tree_join = tree_handle.join();
+        let d_out =
+            dup_join.map_err(|_| "Duplicate verification worker thread panicked".to_string())?;
+        let t_out =
+            tree_join.map_err(|_| "Storage tree builder worker thread panicked".to_string())?;
+        Ok((d_out, t_out))
+    })?;
+    check_cancelled()?;
 
     let mut by_cat: Vec<serde_json::Value> = cat_stats
         .into_iter()
@@ -516,7 +627,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
     specials.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
 
     let now_iso = Utc::now().to_rfc3339();
-    let elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let inventory_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
     let total_cap: u64 = drives.iter().map(|d| d.1).sum();
     let total_used: u64 = drives.iter().map(|d| d.2).sum();
@@ -528,75 +639,65 @@ pub fn run_storage_scan_with_summary_and_cancel(
         on_log(format!("[RUST] Visibility notice: {}", notice));
     }
 
-    let storage_out = serde_json::json!({
-        "generated_at": now_iso,
-        "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
-        "scan_duration_seconds": elapsed,
-        "summary": {
-            "drives_scanned": drives.len(),
-            "total_capacity_gb": fmt_gb(total_cap),
-            "total_used_gb": fmt_gb(total_used),
-            "total_free_gb": fmt_gb(total_free),
-            "total_scanned_gb": fmt_gb(total_alloc_bytes.load(Ordering::Relaxed)),
-            "total_files_inspected": total_files.load(Ordering::Relaxed),
-            "total_dirs_inspected": total_dirs.load(Ordering::Relaxed),
-            "cloud_only_files_skipped": cloud_skipped.load(Ordering::Relaxed),
-            "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
-            "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
-            "recycle_bin_excluded_files": rb_f,
-            "inaccessible_dirs_count": inacc_total,
-            "inaccessible_folders": inacc_total,
-            "inaccessible_notice": inacc_notice,
-        },
-        "drives": drive_summaries,
-        "by_category": by_cat,
-        "top_extensions": top_exts,
-        "special_buckets": specials,
-        "largest_files": largest_files_json,
-        "largest_dirs": top_dirs,
-        "hierarchy": hierarchy,
-        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
-    });
     check_cancelled()?;
-    atomic_write_json(&data_dir.join("storage.json"), &storage_out)
-        .map_err(|e| format!("Failed to write storage.json: {}", e))?;
+    // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count)
+    // buckets using the shared hash cache and cancellation token (B02, B17).
+    on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
+    let t_fdups = Instant::now();
+    let dup_folder_groups = find_duplicate_folders_from_stats_with_options(
+        &folder_bytes,
+        &folder_files,
+        1_048_576,
+        2,
+        200,
+        cancel.as_deref(),
+        Some(&shared_hash_cache),
+    );
+    let fdups_s = t_fdups.elapsed().as_secs_f64();
+    if perf_trace {
+        on_log(format!(
+            "[PERF] find_duplicate_folders: wall={:.3}s groups={} {}",
+            fdups_s,
+            dup_folder_groups.len(),
+            folder_dups::format_merkle_perf_counters()
+        ));
+    }
+    check_cancelled()?;
 
-    // WS10: Save compact folder-size snapshot (top 3 levels + >500 MB) atomically, keeping last 12.
-    let snapshot_entries = folder_bytes.iter().map(|e| {
-        let p = e.key().clone();
-        let b = *e.value();
-        let f = folder_files.get(&p).map(|v| *v).unwrap_or(0);
-        (p, b, f)
-    });
-    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
-        Ok((snap, pruned)) => {
-            on_log(format!(
-                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
-                snap.id, snap.folder_count, pruned
-            ));
+    let t_hc_save = Instant::now();
+    if let Ok(mut cache) = shared_hash_cache.into_inner() {
+        if let Err(e) = cache.save(data_dir) {
+            on_log(format!("[RUST] Warning: failed to persist hash cache: {e}"));
         }
-        Err(e) => {
+    }
+    if let Ok(mut qcache) = shared_quick_cache.into_inner() {
+        if let Err(e) = qcache.save_quick(data_dir) {
             on_log(format!(
-                "[RUST] Warning: failed to save storage snapshot: {}",
-                e
+                "[RUST] Warning: failed to persist quick hash cache: {e}"
             ));
         }
     }
+    let hc_save_s = t_hc_save.elapsed().as_secs_f64();
+    let t_post2 = Instant::now();
 
-    check_cancelled()?;
-    // WS12 #4 / #25: Populate Merkle BLAKE3 duplicate_folders from candidate (bytes, file_count) buckets
-    on_log("[RUST] Verifying duplicate folders via Merkle BLAKE3...".to_string());
-    let dup_folder_groups =
-        find_duplicate_folders_from_stats(&folder_bytes, &folder_files, 1_048_576, 2, 200);
     let dup_folder_groups_count = dup_folder_groups.len();
     let dup_folder_rec_bytes: u64 = dup_folder_groups.iter().map(|g| g.recoverable_bytes).sum();
 
+    const MAX_RETAINED_DUP_GROUPS: usize = 2000;
     let verified_dup_groups_count = verified_dups.len();
+    let groups_truncated = verified_dup_groups_count > MAX_RETAINED_DUP_GROUPS;
+    let retained_dup_groups: Vec<_> = verified_dups
+        .into_iter()
+        .take(MAX_RETAINED_DUP_GROUPS)
+        .collect();
+    let retained_groups_count = retained_dup_groups.len();
     let dups_out = serde_json::json!({
         "generated_at": now_iso,
         "scanner_engine": "Rust BLAKE3 Parallel Verifier",
         "summary": {
             "verified_groups_count": verified_dup_groups_count,
+            "retained_groups_count": retained_groups_count,
+            "groups_truncated": groups_truncated,
             "verified_redundant_files": total_dup_files,
             "total_recoverable_bytes": total_dup_rec,
             "total_recoverable_gb": fmt_gb(total_dup_rec),
@@ -606,19 +707,17 @@ pub fn run_storage_scan_with_summary_and_cancel(
             "duplicate_folders_recoverable_gb": fmt_gb(dup_folder_rec_bytes),
             "similar_folder_pairs_count": 0,
         },
-        "verified_groups": verified_dups.into_iter().take(250).collect::<Vec<_>>(),
+        "verified_groups": retained_dup_groups,
         "near_duplicates": [],
         "duplicate_folders": dup_folder_groups.into_iter().take(100).collect::<Vec<_>>(),
         "similar_folders": [],
     });
-    atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
-        .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
 
     // Forgotten files (verified existing)
     let mut fg_vec = forgotten_files
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
-    fg_vec.retain(|f| win32_long_path(Path::new(&f.2)).exists());
+    fg_vec.retain(|f| path_exists_fast(Path::new(&f.2)));
     fg_vec.sort_by_key(|a| std::cmp::Reverse(a.0));
     fg_vec.truncate(150);
     let mut ab_map = serde_json::Map::new();
@@ -654,8 +753,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
             })
         }).collect::<Vec<_>>(),
     });
-    atomic_write_json(&data_dir.join("forgotten_files.json"), &forgotten_out)
-        .map_err(|e| format!("Failed to write forgotten_files.json: {}", e))?;
 
     // Professional assets
     let mut assets_list = Vec::new();
@@ -683,7 +780,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
 
     let mut pc_list: Vec<serde_json::Value> = pro_caches
         .into_iter()
-        .filter(|(p, (_, b))| *b >= 5 * 1024 * 1024 && win32_long_path(Path::new(p)).exists())
+        .filter(|(p, (_, b))| *b >= 5 * 1024 * 1024 && path_exists_fast(Path::new(p)))
         .map(|(p, (k, b))| serde_json::json!({"path": p, "kind": k, "bytes": b, "size_mb": fmt_mb(b)}))
         .collect();
     pc_list.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
@@ -704,8 +801,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         "assets_by_type": assets_list,
         "project_caches": pc_list.into_iter().take(80).collect::<Vec<_>>(),
     });
-    atomic_write_json(&data_dir.join("projects.json"), &projects_out)
-        .map_err(|e| format!("Failed to write projects.json: {}", e))?;
 
     let unnec_out = serde_json::json!({
         "generated_at": now_iso,
@@ -720,8 +815,78 @@ pub fn run_storage_scan_with_summary_and_cancel(
         },
         "dev_dirs": [],
     });
+
+    check_cancelled()?;
+    // Measure end-to-end duration after all postprocessing completes (B18) so storage.json,
+    // ScanSummary, and the completion log all report the exact same duration.
+    let final_elapsed = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let storage_out = serde_json::json!({
+        "generated_at": now_iso,
+        "scanner_engine": "ATLAS Rust Scanner v1.3 (Raw $MFT+USN + Fast Win32 FindEx + BLAKE3)",
+        "scan_duration_seconds": final_elapsed,
+        "inventory_duration_seconds": inventory_elapsed,
+        "summary": {
+            "drives_scanned": drives.len(),
+            "total_capacity_gb": fmt_gb(total_cap),
+            "total_used_gb": fmt_gb(total_used),
+            "total_free_gb": fmt_gb(total_free),
+            "total_scanned_gb": fmt_gb(total_alloc_bytes.load(Ordering::Relaxed)),
+            "total_files_inspected": total_files.load(Ordering::Relaxed),
+            "total_dirs_inspected": total_dirs.load(Ordering::Relaxed),
+            "cloud_only_files_skipped": cloud_skipped.load(Ordering::Relaxed),
+            "reparse_points_skipped": reparse_skipped.load(Ordering::Relaxed),
+            "hardlinks_deduplicated": hardlinks_deduplicated.load(Ordering::Relaxed),
+            "recycle_bin_excluded_files": rb_f,
+            "inaccessible_dirs_count": inacc_total,
+            "inaccessible_folders": inacc_total,
+            "inaccessible_notice": inacc_notice,
+        },
+        "drives": drive_summaries,
+        "by_category": by_cat,
+        "top_extensions": top_exts,
+        "special_buckets": specials,
+        "largest_files": largest_files_json,
+        "largest_dirs": top_dirs,
+        "hierarchy": hierarchy,
+        "inaccessible_dirs_sample": inaccessible_sample.into_inner().unwrap_or_else(|e| e.into_inner()),
+    });
+
+    let post2_s = t_post2.elapsed().as_secs_f64();
+    check_cancelled()?;
+    // WS10 + B01: Persist & prune compact folder-size snapshot ONLY after all duplicate phases and
+    // final cancellation check succeed so aborted scans never pollute snapshot history.
+    match crate::snapshots::save_snapshot_from_entries(data_dir, snapshot_entries, Utc::now()) {
+        Ok((snap, pruned)) => {
+            on_log(format!(
+                "[RUST] Saved compact storage snapshot {} ({} folders, {} old pruned).",
+                snap.id, snap.folder_count, pruned
+            ));
+        }
+        Err(e) => {
+            on_log(format!(
+                "[RUST] Warning: failed to save storage snapshot: {}",
+                e
+            ));
+        }
+    }
+    let t_json = Instant::now();
+    atomic_write_json(&data_dir.join("storage.json"), &storage_out)
+        .map_err(|e| format!("Failed to write storage.json: {}", e))?;
+    atomic_write_json(&data_dir.join("duplicates.json"), &dups_out)
+        .map_err(|e| format!("Failed to write duplicates.json: {}", e))?;
+    atomic_write_json(&data_dir.join("forgotten_files.json"), &forgotten_out)
+        .map_err(|e| format!("Failed to write forgotten_files.json: {}", e))?;
+    atomic_write_json(&data_dir.join("projects.json"), &projects_out)
+        .map_err(|e| format!("Failed to write projects.json: {}", e))?;
     atomic_write_json(&data_dir.join("unnecessary_files.json"), &unnec_out)
         .map_err(|e| format!("Failed to write unnecessary_files.json: {}", e))?;
+    let json_s = t_json.elapsed().as_secs_f64();
+    if perf_trace {
+        on_log(format!(
+            "[PERF] storage_subphases: walk={:.3}s hc_load={:.3}s exact_dups={:.3}s tree_post_overlapped={:.3}s folder_dups={:.3}s hc_save={:.3}s post2={:.3}s json_write={:.3}s",
+            walk_elapsed, hc_load_s, exact_s, post1_s, fdups_s, hc_save_s, post2_s, json_s
+        ));
+    }
 
     let total_files_count = total_files.load(Ordering::Relaxed);
     let total_dirs_count = total_dirs.load(Ordering::Relaxed);
@@ -729,7 +894,7 @@ pub fn run_storage_scan_with_summary_and_cancel(
 
     on_log(format!(
         "[RUST] DONE in {:.1}s! {} files scanned, {:.2} GB allocated, {} verified BLAKE3 dup files ({:.2} GB recoverable), {} Recycle Bin deleted files excluded!",
-        elapsed,
+        final_elapsed,
         total_files_count,
         fmt_gb(total_alloc_sz),
         total_dup_files,
@@ -756,6 +921,6 @@ pub fn run_storage_scan_with_summary_and_cancel(
         recycle_bin_excluded_files: rb_f,
         inaccessible_folders: inacc_total,
         inaccessible_notice: inacc_notice,
-        elapsed_seconds: elapsed,
+        elapsed_seconds: final_elapsed,
     })
 }

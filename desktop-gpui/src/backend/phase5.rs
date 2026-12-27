@@ -292,6 +292,7 @@ pub fn p5_execute_compress_algo(
         compress_or_undo_game_with_algo(&clean_path, undo, true, Some(data_dir), algo)
             .map(|res| CompressExecutionResult {
                 ok: res.ok,
+                unchanged: res.ok && res.measured_saved_bytes == 0,
                 session_id: res.session_id,
                 path: res.install_dir,
                 command: res.command_preview,
@@ -603,7 +604,21 @@ pub fn p5_locks_context_menu_toggle(
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Cannot resolve ATLAS executable path: {e}"))?;
-        register_locks_context_menu(&exe)
+        // Prefer sibling CLI `atlas.exe` (which natively executes `--check-locks`),
+        // falling back to current executable (which also handles `--check-locks`).
+        let target_exe = exe
+            .parent()
+            .and_then(|dir| {
+                for name in ["atlas.exe", "atlas-windows-x64.exe"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            })
+            .unwrap_or(exe);
+        register_locks_context_menu(&target_exe)
     } else {
         unregister_locks_context_menu()
     }

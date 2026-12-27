@@ -22,7 +22,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -280,6 +279,8 @@ pub(crate) fn metadata_age_and_last_used(
 /// Safely computes total logical bytes and newest file mtime inside a directory without
 /// following reparse points, capped at `max_entries`. Falls back to the directory's own
 /// mtime only when the directory contains no files.
+/// Uses Win32 `FindFirstFileExW` (`read_dir_fast`) with `FIND_FIRST_EX_LARGE_FETCH` to avoid
+/// per-file `symlink_metadata` syscalls on Windows NTFS.
 pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<u64>, usize) {
     let mut stack = vec![dir.to_path_buf()];
     let mut total_bytes: u64 = 0;
@@ -288,30 +289,26 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
     let mut seen: usize = 0;
 
     while let Some(cur) = stack.pop() {
-        let cur_win = crate::safety::to_win32_path(&cur);
-        let Ok(rd) = fs::read_dir(&cur_win) else {
+        let Ok((entries, _partial_err)) = crate::scanner::fs_meta::read_dir_fast(&cur) else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in entries {
             seen += 1;
             if seen > max_entries {
                 break;
             }
-            let p = cur.join(entry.file_name());
-            let Ok(meta) = fs::symlink_metadata(crate::safety::to_win32_path(&p)) else {
-                continue;
-            };
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                 continue;
             }
-            if meta.is_dir() {
-                stack.push(p);
+            if entry.is_dir() {
+                stack.push(cur.join(&entry.file_name));
             } else {
-                if let Some(mt) = meta.modified().ok().and_then(system_time_to_unix_secs) {
-                    newest_file_mtime = Some(newest_file_mtime.map_or(mt, |prev| prev.max(mt)));
+                if entry.mtime_unix > 0 {
+                    newest_file_mtime =
+                        Some(newest_file_mtime.map_or(entry.mtime_unix, |prev| prev.max(entry.mtime_unix)));
                 }
                 file_count += 1;
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes = total_bytes.saturating_add(entry.size);
             }
         }
         if seen > max_entries {
@@ -337,12 +334,137 @@ pub fn scan_cleaners(
     scan_cleaners_with_data_dir(category, opts, None)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CleanerCacheKey {
+    category: String,
+    min_age_days: Option<u64>,
+    scan_roots: Vec<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+const CLEANER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const CLEANER_CACHE_MAX_ENTRIES: usize = 8;
+
+static CLEANER_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static CLEANER_SCAN_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<CleanerCacheKey, (std::time::Instant, AllCleanersReport)>>,
+> = std::sync::OnceLock::new();
+
+/// Clears cached cleaner scan reports and advances the generation counter under the cache mutex
+/// so any in-flight scan started before invalidation cannot race and repopulate stale results (B03).
+pub fn invalidate_cleaner_scan_cache() {
+    let cache = CLEANER_SCAN_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = cache.lock() {
+        CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        g.clear();
+    } else {
+        CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn cleaner_cache_key(
+    category: &str,
+    opts: &CleanerOptions,
+    data_dir: Option<&Path>,
+) -> CleanerCacheKey {
+    CleanerCacheKey {
+        category: category.to_string(),
+        min_age_days: opts.min_age_days,
+        scan_roots: opts.scan_roots.clone(),
+        data_dir: data_dir.map(Path::to_path_buf),
+    }
+}
+
+fn canonical_norm_key(path: &str) -> String {
+    let p = Path::new(path);
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    crate::safety::normalize_path_lower(&resolved.to_string_lossy())
+        .trim_end_matches('\\')
+        .to_string()
+}
+
+/// Deduplicates overlapping actionable cleaner items across reports by canonical path and
+/// ancestor/descendant containment so the same bytes are never counted twice and a batch
+/// never tries to recycle a child after its parent directory (A11).
+/// Only unblocked actionable items participate in overlap suppression, and report totals are
+/// always recomputed after deduplication.
+fn deduplicate_cleaner_reports(reports: &mut [CleanerScanReport]) {
+    let mut seen_exact: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept_dir_prefixes: Vec<String> = Vec::new();
+
+    // First pass: collect all unblocked actionable targets in report priority order
+    // (dedicated cleaners appear before generic rule packs), removing exact duplicates and
+    // descendants of already-selected unblocked directory targets.
+    for report in reports.iter_mut() {
+        let mut filtered = Vec::with_capacity(report.items.len());
+        for item in report.items.drain(..) {
+            let is_actionable_fs = !item.info_only
+                && item.blocked_reason.is_none()
+                && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
+            if !is_actionable_fs {
+                filtered.push(item);
+                continue;
+            }
+            let key = canonical_norm_key(&item.path);
+            if key.is_empty() {
+                filtered.push(item);
+                continue;
+            }
+            if !seen_exact.insert(key.clone()) {
+                continue;
+            }
+            if kept_dir_prefixes
+                .iter()
+                .any(|parent| key.starts_with(parent.as_str()))
+            {
+                continue;
+            }
+            if item.is_dir || item.action_kind == "recycle_dir" {
+                kept_dir_prefixes.push(format!("{key}\\"));
+            }
+            filtered.push(item);
+        }
+        report.items = filtered;
+    }
+
+    // Second pass: if a later report added an unblocked parent directory whose child was added
+    // earlier, drop the child so parent+child are never both in the same batch; always recompute
+    // report counts and totals (including for file-only deduplication).
+    for report in reports.iter_mut() {
+        if !kept_dir_prefixes.is_empty() {
+            report.items.retain(|item| {
+                let is_actionable_fs = !item.info_only
+                    && item.blocked_reason.is_none()
+                    && matches!(item.action_kind.as_str(), "recycle_file" | "recycle_dir");
+                if !is_actionable_fs {
+                    return true;
+                }
+                let key = canonical_norm_key(&item.path);
+                !kept_dir_prefixes
+                    .iter()
+                    .any(|parent| key.starts_with(parent.as_str()))
+            });
+        }
+        report.item_count = report.items.len();
+        report.total_cleanable_bytes = report
+            .items
+            .iter()
+            .filter(|i| !i.info_only && i.blocked_reason.is_none())
+            .map(|i| i.size_bytes)
+            .sum();
+        report.total_cleanable_mb = bytes_to_mb(report.total_cleanable_bytes);
+    }
+}
+
 /// Runs one or all cleaners using `data_dir` for community rule-pack discovery and trust lookup.
 pub fn scan_cleaners_with_data_dir(
     category: Option<&str>,
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
 ) -> Result<AllCleanersReport, String> {
+    let start_gen = CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     let cat = category.unwrap_or("all").trim().to_lowercase();
     let mut reports = Vec::new();
     let scan_community = |opts: &CleanerOptions| match data_dir {
@@ -353,9 +475,10 @@ pub fn scan_cleaners_with_data_dir(
     match cat.as_str() {
         "pro_apps" | "pro-apps" => {
             reports.push(pro_apps::scan_pro_app_junk(opts));
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_CREATIVE_3D_PACK,
                 opts,
+                data_dir,
             ));
         }
         "browsers" => {
@@ -366,10 +489,14 @@ pub fn scan_cleaners_with_data_dir(
         }
         "ai_models" | "ai-models" => {
             reports.push(ai_models::scan_ai_models(opts));
-            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
+            reports.push(ai_models::scan_ai_model_hygiene_report_with_options(
+                opts, data_dir, true,
+            ));
         }
         "ai_hygiene" | "ai-hygiene" => {
-            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
+            reports.push(ai_models::scan_ai_model_hygiene_report_with_options(
+                opts, data_dir, true,
+            ));
         }
         "packages" => {
             reports.push(packages::scan_package_caches(opts));
@@ -387,42 +514,47 @@ pub fn scan_cleaners_with_data_dir(
             reports.push(dev_env::scan_wsl_docker_vhdx(opts));
         }
         "ide_sdk" | "ide-sdk" => {
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_IDE_SDK_PACK,
                 opts,
+                data_dir,
             ));
         }
         "game_engines" | "game-engines" => {
             reports.push(dev_env::scan_game_engine_caches(opts));
         }
         "creative_caches" | "creative-caches" => {
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_CREATIVE_3D_PACK,
                 opts,
+                data_dir,
             ));
         }
         "electron" => {
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_ELECTRON_PACK,
                 opts,
+                data_dir,
             ));
         }
         "python_venv" | "python-venv" => {
             reports.push(dev_env::scan_python_cuda_and_comfyui(opts));
         }
         "gpu_shaders" | "gpu-shaders" => {
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_GPU_SHADERS_PACK,
                 opts,
+                data_dir,
             ));
         }
         "steam" => {
             reports.push(steam::scan_steam_cleaners(opts));
         }
         "gaming_launchers" | "gaming-launchers" => {
-            reports.push(rules_engine::scan_builtin_pack(
+            reports.push(rules_engine::scan_builtin_pack_with_data_dir(
                 rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
                 opts,
+                data_dir,
             ));
         }
         "hygiene" => {
@@ -438,47 +570,77 @@ pub fn scan_cleaners_with_data_dir(
             reports.extend(scan_community(opts));
         }
         "all" => {
-            reports.push(pro_apps::scan_pro_app_junk(opts));
-            reports.push(pro_apps::phase4_pro::scan_browser_caches(opts));
-            reports.push(pro_apps::phase4_pro::scan_messaging_caches(opts));
-            reports.push(ai_models::scan_ai_models(opts));
-            reports.push(ai_models::scan_ai_model_hygiene_report(opts));
-            reports.push(packages::scan_package_caches(opts));
-            reports.push(windows::scan_windows_cleaners(opts));
-            reports.push(compress::scan_cold_folders(opts));
-            reports.push(dev_env::scan_wsl_docker_vhdx(opts));
-            reports.push(rules_engine::scan_builtin_pack(
-                rules_engine::BUILTIN_IDE_SDK_PACK,
-                opts,
-            ));
-            reports.push(dev_env::scan_game_engine_caches(opts));
-            reports.push(rules_engine::scan_builtin_pack(
-                rules_engine::BUILTIN_CREATIVE_3D_PACK,
-                opts,
-            ));
-            reports.push(rules_engine::scan_builtin_pack(
-                rules_engine::BUILTIN_ELECTRON_PACK,
-                opts,
-            ));
-            reports.push(dev_env::scan_python_cuda_and_comfyui(opts));
-            reports.push(rules_engine::scan_builtin_pack(
-                rules_engine::BUILTIN_GPU_SHADERS_PACK,
-                opts,
-            ));
-            reports.push(steam::scan_steam_cleaners(opts));
-            reports.push(rules_engine::scan_builtin_pack(
-                rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
-                opts,
-            ));
-            reports.extend(scan_community(opts));
+            use rayon::prelude::*;
+            let mut tasks: Vec<Box<dyn FnOnce() -> Vec<CleanerScanReport> + Send + Sync>> = vec![
+                Box::new(|| vec![pro_apps::scan_pro_app_junk(opts)]),
+                Box::new(|| vec![pro_apps::phase4_pro::scan_browser_caches(opts)]),
+                Box::new(|| vec![pro_apps::phase4_pro::scan_messaging_caches(opts)]),
+                Box::new(|| vec![ai_models::scan_ai_models(opts)]),
+                // Defer full-file AI weight duplicate hashing on ordinary "all" scans (B06).
+                Box::new(|| {
+                    vec![ai_models::scan_ai_model_hygiene_report_with_options(
+                        opts, data_dir, false,
+                    )]
+                }),
+                Box::new(|| vec![packages::scan_package_caches(opts)]),
+                Box::new(|| vec![windows::scan_windows_cleaners(opts)]),
+                Box::new(|| vec![compress::scan_cold_folders(opts)]),
+                Box::new(|| vec![dev_env::scan_wsl_docker_vhdx(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_IDE_SDK_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![dev_env::scan_game_engine_caches(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_CREATIVE_3D_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_ELECTRON_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![dev_env::scan_python_cuda_and_comfyui(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_GPU_SHADERS_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| vec![steam::scan_steam_cleaners(opts)]),
+                Box::new(|| {
+                    vec![rules_engine::scan_builtin_pack_with_data_dir(
+                        rules_engine::BUILTIN_GAMING_LAUNCHERS_PACK,
+                        opts,
+                        data_dir,
+                    )]
+                }),
+                Box::new(|| scan_community(opts)),
+            ];
             if !opts.scan_roots.is_empty() {
-                reports.push(hygiene::scan_hygiene(opts));
-                reports.push(hygiene::scan_zero_byte_files(opts));
-                reports.push(perceptual::scan_perceptual_similar(opts));
+                tasks.push(Box::new(|| vec![hygiene::scan_hygiene(opts)]));
+                tasks.push(Box::new(|| vec![hygiene::scan_zero_byte_files(opts)]));
+                tasks.push(Box::new(|| vec![perceptual::scan_perceptual_similar(opts)]));
+            }
+            let nested: Vec<Vec<CleanerScanReport>> =
+                tasks.into_par_iter().map(|f| f()).collect();
+            for batch in nested {
+                reports.extend(batch);
             }
         }
         _ => return Err(format!("Unknown cleaner category '{cat}'")),
     }
+
+    deduplicate_cleaner_reports(&mut reports);
 
     for report in &mut reports {
         for item in &mut report.items {
@@ -495,25 +657,77 @@ pub fn scan_cleaners_with_data_dir(
     let total_cleanable_bytes: u64 = reports.iter().map(|r| r.total_cleanable_bytes).sum();
     let total_items: usize = reports.iter().map(|r| r.item_count).sum();
 
-    Ok(AllCleanersReport {
+    let result = AllCleanersReport {
         generated_at: Utc::now().to_rfc3339(),
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
         total_items,
         reports,
-    })
+    };
+
+    let cache = CLEANER_SCAN_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == start_gen {
+            guard.retain(|_, (ts, _)| ts.elapsed() < CLEANER_CACHE_TTL);
+            if guard.len() >= CLEANER_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                cleaner_cache_key(&cat, opts, data_dir),
+                (std::time::Instant::now(), result.clone()),
+            );
+        }
+    }
+
+    Ok(result)
 }
 
 /// Converts cleaner scan results into a server-side `StoredPlan` so every destructive
 /// or mutating cleaner action goes through the WS2 two-step confirmation flow.
+/// Reuses a fresh cached cleaner inventory when available (B03) while still running live
+/// safety verification on every planned target.
 pub fn build_cleaner_plan(
     category: Option<&str>,
     opts: &CleanerOptions,
     data_dir: Option<&Path>,
 ) -> Result<(StoredPlan, Value), String> {
-    let report = scan_cleaners_with_data_dir(category, opts, data_dir)?;
+    let cat = category.unwrap_or("all").trim().to_lowercase();
+    let cached_report = if opts.scan_roots.is_empty() {
+        CLEANER_SCAN_CACHE.get().and_then(|cache| {
+            cache.lock().ok().and_then(|guard| {
+                guard.get(&cleaner_cache_key(&cat, opts, data_dir)).and_then(|(ts, rep)| {
+                    (ts.elapsed() < CLEANER_CACHE_TTL).then(|| rep.clone())
+                })
+            })
+        })
+    } else {
+        None
+    };
+    let report = match cached_report {
+        Some(rep) => rep,
+        None => scan_cleaners_with_data_dir(category, opts, data_dir)?,
+    };
+    build_cleaner_plan_from_report(category, opts, data_dir, report)
+}
+
+/// Builds a `StoredPlan` directly from an already-scanned `AllCleanersReport` without rescanning (B03).
+pub fn build_cleaner_plan_from_report(
+    category: Option<&str>,
+    opts: &CleanerOptions,
+    data_dir: Option<&Path>,
+    report: AllCleanersReport,
+) -> Result<(StoredPlan, Value), String> {
     let plan_id = generate_plan_id();
     let safety_ctx = SafetyContext::for_data_dir(data_dir);
+    let now_secs = now_unix_secs();
+    let req_min_age = opts.min_age_days.unwrap_or(0);
 
     let mut planned_items: Vec<PlannedItem> = Vec::new();
     let mut excluded_by_rules_count = 0usize;
@@ -532,30 +746,53 @@ pub fn build_cleaner_plan(
                             .as_ref()
                             .and_then(|m| m.modified().ok())
                             .and_then(system_time_to_unix_secs);
-                        match check_deletable_with_context(p, &safety_ctx) {
-                            Ok(_) => (
+                        // B03: Revalidate live age when planning from cached results so freshly
+                        // modified (or unreadable-mtime) targets cannot bypass `min_age_days`.
+                        let too_fresh = req_min_age > 0
+                            && mtime.map_or(true, |mt| {
+                                age_days_from_unix_secs(mt, now_secs) < req_min_age
+                            });
+                        if too_fresh {
+                            (
                                 sz,
                                 mtime,
-                                (item.blocked_reason.clone(), None, None, None),
-                                false,
-                            ),
-                            Err(reason) => {
-                                let is_ex = reason.code == "user_excluded";
-                                if is_ex {
-                                    excluded_by_rules_count += 1;
-                                }
-                                let hint = reason.resolved_remediation_hint();
                                 (
+                                    Some(format!(
+                                        "Target was modified within the last {} day(s)",
+                                        req_min_age
+                                    )),
+                                    Some("target_too_recent".to_string()),
+                                    None,
+                                    None,
+                                ),
+                                false,
+                            )
+                        } else {
+                            match check_deletable_with_context(p, &safety_ctx) {
+                                Ok(_) => (
                                     sz,
                                     mtime,
+                                    (item.blocked_reason.clone(), None, None, None),
+                                    false,
+                                ),
+                                Err(reason) => {
+                                    let is_ex = reason.code == "user_excluded";
+                                    if is_ex {
+                                        excluded_by_rules_count += 1;
+                                    }
+                                    let hint = reason.resolved_remediation_hint();
                                     (
-                                        Some(reason.message),
-                                        Some(reason.code.to_string()),
-                                        reason.offending_path,
-                                        Some(hint),
-                                    ),
-                                    is_ex,
-                                )
+                                        sz,
+                                        mtime,
+                                        (
+                                            Some(reason.message),
+                                            Some(reason.code.to_string()),
+                                            reason.offending_path,
+                                            Some(hint),
+                                        ),
+                                        is_ex,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2273,5 +2510,139 @@ Driver Version:      01/15/2025 31.0.15.5123
                 Some("Veröffentlichter")
             );
         }
+    }
+
+    #[test]
+    fn deduplicate_cleaner_reports_resolves_exact_and_ancestor_overlaps_a11() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_a11_dedup_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let parent_dir = root.join("DiscordCache");
+        let child_file = parent_dir.join("data_0");
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::write(&child_file, vec![1u8; 4096]).unwrap();
+
+        let make_item = |cleaner: &str, path: &Path, is_dir: bool, sz: u64| CleanerItem {
+            id: "tmp".to_string(),
+            cleaner: cleaner.to_string(),
+            subcategory: "cache".to_string(),
+            label: "cache".to_string(),
+            path: path.to_string_lossy().to_string(),
+            size_bytes: sz,
+            size_mb: bytes_to_mb(sz),
+            age_days: Some(10),
+            last_used: None,
+            risk: "safe".to_string(),
+            preselected: true,
+            action_kind: if is_dir {
+                "recycle_dir".to_string()
+            } else {
+                "recycle_file".to_string()
+            },
+            command_preview: None,
+            requires_admin: false,
+            info_only: false,
+            reason: "test".to_string(),
+            blocked_reason: None,
+            model_name: None,
+            is_dir,
+        };
+
+        let mut reports = vec![
+            CleanerScanReport {
+                cleaner: "messaging".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("messaging", &parent_dir, true, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+            CleanerScanReport {
+                cleaner: "electron".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 8192,
+                total_cleanable_mb: bytes_to_mb(8192),
+                item_count: 2,
+                items: vec![
+                    make_item("electron", &parent_dir, true, 4096),
+                    make_item("electron", &child_file, false, 4096),
+                ],
+                info_items: vec![],
+                notes: vec![],
+            },
+        ];
+
+        deduplicate_cleaner_reports(&mut reports);
+        assert_eq!(reports[0].item_count, 1);
+        assert_eq!(reports[0].total_cleanable_bytes, 4096);
+        assert_eq!(reports[1].item_count, 0);
+        assert_eq!(reports[1].total_cleanable_bytes, 0);
+
+        // File-only deduplication must still recompute totals (no directory prefixes present).
+        let mut file_only = vec![
+            CleanerScanReport {
+                cleaner: "a".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("a", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+            CleanerScanReport {
+                cleaner: "b".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("b", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+        ];
+        deduplicate_cleaner_reports(&mut file_only);
+        assert_eq!(file_only[0].item_count, 1);
+        assert_eq!(file_only[1].item_count, 0);
+        assert_eq!(file_only[1].total_cleanable_bytes, 0);
+
+        // A blocked parent directory must NOT suppress an executable unblocked child.
+        let mut blocked_parent = make_item("a", &parent_dir, true, 4096);
+        blocked_parent.blocked_reason = Some("blocked".to_string());
+        let mut blocked_reports = vec![
+            CleanerScanReport {
+                cleaner: "a".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![blocked_parent],
+                info_items: vec![],
+                notes: vec![],
+            },
+            CleanerScanReport {
+                cleaner: "b".to_string(),
+                min_age_days: 0,
+                scanned_roots: vec![],
+                total_cleanable_bytes: 4096,
+                total_cleanable_mb: bytes_to_mb(4096),
+                item_count: 1,
+                items: vec![make_item("b", &child_file, false, 4096)],
+                info_items: vec![],
+                notes: vec![],
+            },
+        ];
+        deduplicate_cleaner_reports(&mut blocked_reports);
+        assert_eq!(blocked_reports[1].item_count, 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }

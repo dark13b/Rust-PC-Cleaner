@@ -335,6 +335,7 @@ describe('Dashboard Feature Suite (#23, #24, #25, #26, #52, #53, #62, #65)', () 
     const preview = (plan_id: string) => new Response(JSON.stringify({
       plan_id,
       item_id: 'CMP-1',
+      algorithm: 'XPRESS8K',
       preview: {
         path: 'D:\\Archives',
         canonical_path: 'D:\\Archives',

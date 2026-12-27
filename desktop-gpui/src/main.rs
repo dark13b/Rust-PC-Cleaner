@@ -60,7 +60,18 @@ fn main() {
     let config = LaunchConfig::from_args(&args);
 
     let seed = config.data_dir.to_string_lossy().to_ascii_lowercase();
-    let single_guard = match single_instance::SingleInstanceGuard::acquire(&seed) {
+    let activation_req = if let Some(ref p) = config.check_locks_path {
+        Some(single_instance::ActivationRequest::CheckLocks(p.clone()))
+    } else {
+        config
+            .focus_path
+            .as_ref()
+            .map(|p| single_instance::ActivationRequest::FocusPath(p.clone()))
+    };
+    let single_guard = match single_instance::SingleInstanceGuard::acquire_with_activation(
+        &seed,
+        activation_req.as_ref(),
+    ) {
         single_instance::AcquireOutcome::Primary(g) => g,
         single_instance::AcquireOutcome::AlreadyRunning => {
             return;
@@ -125,9 +136,13 @@ fn main() {
                     .timer(std::time::Duration::from_millis(120))
                     .await;
                 let mut should_focus = false;
+                let mut activations: Vec<single_instance::ActivationRequest> = Vec::new();
                 if let Some(rx) = focus_rx.as_ref() {
-                    while rx.try_recv().is_ok() {
+                    while let Ok(req) = rx.try_recv() {
                         should_focus = true;
+                        if req != single_instance::ActivationRequest::FocusOnly {
+                            activations.push(req);
+                        }
                     }
                 }
                 let mut should_scan = false;
@@ -146,11 +161,14 @@ fn main() {
                     let _ = cx.update(|cx| cx.quit());
                     break;
                 }
-                if should_focus || should_scan {
+                if should_focus || should_scan || !activations.is_empty() {
                     let _ = wh.update(cx, |app, window, cx| {
                         if should_focus {
                             window.activate_window();
                             cx.activate(true);
+                        }
+                        for req in activations.drain(..) {
+                            app.handle_activation_request(req, cx);
                         }
                         if should_scan {
                             app.trigger_storage_scan(cx);

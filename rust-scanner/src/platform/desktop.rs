@@ -98,14 +98,23 @@ pub const GPUI_DESKTOP_BIN_NAME: &str = "atlas-desktop.exe";
 #[cfg(not(target_os = "windows"))]
 pub const GPUI_DESKTOP_BIN_NAME: &str = "atlas-desktop";
 
+/// Candidate filenames checked when discovering the native GPUI binary, including
+/// release-packaged architecture-qualified names (A29).
+#[cfg(target_os = "windows")]
+const GPUI_DESKTOP_BIN_CANDIDATES: &[&str] =
+    &[GPUI_DESKTOP_BIN_NAME, "atlas-desktop-windows-x64.exe"];
+#[cfg(not(target_os = "windows"))]
+const GPUI_DESKTOP_BIN_CANDIDATES: &[&str] = &[GPUI_DESKTOP_BIN_NAME];
+
 /// Looks for the native GPUI `atlas-desktop` binary inside `dir`.
 pub fn find_gpui_desktop_binary_in_dir(dir: &Path) -> Option<PathBuf> {
-    let candidate = dir.join(GPUI_DESKTOP_BIN_NAME);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    for name in GPUI_DESKTOP_BIN_CANDIDATES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 /// Looks for the native GPUI `atlas-desktop` binary next to the running `atlas` executable.
@@ -498,6 +507,18 @@ mod tests {
         let fake_bin = tmp.join(GPUI_DESKTOP_BIN_NAME);
         std::fs::write(&fake_bin, b"stub").unwrap();
         assert_eq!(find_gpui_desktop_binary_in_dir(&tmp), Some(fake_bin));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn find_gpui_desktop_binary_in_dir_detects_release_x64_name_a29() {
+        let tmp = std::env::temp_dir().join("atlas_gpui_detect_x64_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let x64_bin = tmp.join("atlas-desktop-windows-x64.exe");
+        std::fs::write(&x64_bin, b"stub").unwrap();
+        assert_eq!(find_gpui_desktop_binary_in_dir(&tmp), Some(x64_bin));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

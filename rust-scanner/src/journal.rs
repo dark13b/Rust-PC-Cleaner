@@ -1177,7 +1177,117 @@ fn enumerate_recycle_bin_entries() -> Result<Vec<RecycleBinEntry>, String> {
     }
 }
 
+/// Finds the best matching Recycle Bin entry using a pre-indexed path map (B15),
+/// preserving exact original path, deletion time, size, and ambiguity checks.
+fn find_matching_entry_index_indexed(
+    entries: &[RecycleBinEntry],
+    by_path: &std::collections::HashMap<String, Vec<usize>>,
+    claimed: &HashSet<usize>,
+    record: &JournalRecord,
+) -> Option<usize> {
+    let target_lower = normalize_path_lower(&record.original_path);
+    let candidates = by_path.get(&target_lower)?;
+    let record_unix = parse_rfc3339_unix_secs(&record.timestamp);
+    let is_dir_action = record.action_kind == "recycle_dir";
+
+    let mut best: Option<usize> = None;
+
+    for &idx in candidates {
+        if claimed.contains(&idx) {
+            continue;
+        }
+        let entry = &entries[idx];
+        match (record_unix, entry.deleted_unix_secs) {
+            (Some(rec_t), Some(del_t)) => {
+                if rec_t.abs_diff(del_t) > DELETION_TIME_TOLERANCE_SECS {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if !is_dir_action {
+            match entry.size_bytes {
+                Some(sz) if sz == record.size => {}
+                _ => continue,
+            }
+        } else if !entry.is_dir {
+            continue;
+        }
+
+        if best.is_some() {
+            return None;
+        }
+        best = Some(idx);
+    }
+
+    best
+}
+
+/// Incrementally refreshes `seen_restored_ids` by reading only newly appended bytes of
+/// `journal.jsonl` since `*cursor`, advancing `*cursor` (O(1) amortized across a batch — B15).
+/// Resets cursor to 0 if the file was truncated/rotated (`len < *cursor`) and propagates I/O errors.
+fn refresh_restored_ids_incremental(
+    data_dir: &Path,
+    cursor: &mut u64,
+    seen_restored_ids: &mut HashSet<String>,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let path = journal_path(data_dir);
+    let mut file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *cursor = 0;
+            return Ok(());
+        }
+        Err(e) => return Err(format!("Failed to open journal for restore check: {e}")),
+    };
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat journal for restore check: {e}"))?
+        .len();
+    if len < *cursor {
+        // File was truncated or rotated; re-scan from start.
+        *cursor = 0;
+    }
+    if len == *cursor {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(*cursor))
+        .map_err(|e| format!("Failed to seek journal for restore check: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut consumed = *cursor;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed to read journal for restore check: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        // Only advance cursor past complete newline-terminated lines so a concurrent
+        // partial append is re-read once completed (B15).
+        if !line.ends_with('\n') {
+            break;
+        }
+        consumed = consumed.saturating_add(n as u64);
+        if !line.contains("\"restore\"") {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<JournalRecord>(&line) {
+            if rec.action_kind == "restore" && rec.result == "ok" {
+                if let Some(rid) = rec.restored_item_id {
+                    seen_restored_ids.insert(rid);
+                }
+            }
+        }
+    }
+    *cursor = consumed;
+    Ok(())
+}
+
 /// Finds the best matching Recycle Bin entry by original path, deletion time, and size.
+#[allow(dead_code)]
 fn find_matching_entry_index(
     entries: &[RecycleBinEntry],
     claimed: &HashSet<usize>,
@@ -1451,6 +1561,9 @@ pub fn restore_items(
     session_id: Option<&str>,
     item_ids: Option<&[String]>,
 ) -> Result<RestoreSummary, String> {
+    let initial_journal_len = fs::metadata(journal_path(data_dir))
+        .map(|m| m.len())
+        .unwrap_or(0);
     let all_records = read_all_records(data_dir);
     let restored_ids: HashSet<String> = all_records
         .iter()
@@ -1498,7 +1611,17 @@ pub fn restore_items(
     } else {
         Vec::new()
     };
+    let mut entries_by_path: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for (idx, e) in entries.iter().enumerate() {
+        entries_by_path
+            .entry(e.original_path_lower.clone())
+            .or_default()
+            .push(idx);
+    }
     let mut claimed: HashSet<usize> = HashSet::new();
+    let mut seen_restored_ids: HashSet<String> = restored_ids;
+    let mut journal_cursor: u64 = initial_journal_len;
 
     let restore_session_id = new_session_id();
     let mut results = Vec::with_capacity(targets.len());
@@ -1548,7 +1671,7 @@ pub fn restore_items(
             };
             match outcome {
                 Ok(()) => {
-                    let _ = append_record(
+                    if let Err(je) = append_record(
                         data_dir,
                         &JournalRecord {
                             item_id: new_item_id(),
@@ -1564,7 +1687,21 @@ pub fn restore_items(
                             restored_path: Some(dest_str.clone()),
                             restored_item_id: Some(rec.item_id.clone()),
                         },
-                    );
+                    ) {
+                        failed_count += 1;
+                        results.push(RestoreItemResult {
+                            item_id: rec.item_id.clone(),
+                            original_path: rec.original_path.clone(),
+                            restored_path: Some(dest_str),
+                            renamed_on_conflict: renamed,
+                            ok: false,
+                            error: Some(format!(
+                                "File moved back, but restore journal record could not be persisted: {je}"
+                            )),
+                        });
+                        continue;
+                    }
+                    seen_restored_ids.insert(rec.item_id.clone());
                     restored_count += 1;
                     results.push(RestoreItemResult {
                         item_id: rec.item_id.clone(),
@@ -1607,7 +1744,9 @@ pub fn restore_items(
             continue;
         }
 
-        let Some(entry_idx) = find_matching_entry_index(&entries, &claimed, rec) else {
+        let Some(entry_idx) =
+            find_matching_entry_index_indexed(&entries, &entries_by_path, &claimed, rec)
+        else {
             failed_count += 1;
             let err_msg =
                 "Item not found in Recycle Bin (may have been emptied or already restored)"
@@ -1658,14 +1797,12 @@ pub fn restore_items(
             };
 
         let dest_str = dest_path.to_string_lossy().to_string();
-        let receipt_run = || -> Result<(), crate::action::receipts::EffectError> {
+        let mut receipt_run = || -> Result<(), crate::action::receipts::EffectError> {
             use crate::action::receipts::EffectError;
-            // Another restore may have completed after this request read history.
-            if read_all_records(data_dir).iter().any(|r| {
-                r.action_kind == "restore"
-                    && r.result == "ok"
-                    && r.restored_item_id.as_deref() == Some(rec.item_id.as_str())
-            }) {
+            // Incrementally advance journal cursor to detect concurrent restores without O(N^2) reparsing (B15).
+            refresh_restored_ids_incremental(data_dir, &mut journal_cursor, &mut seen_restored_ids)
+                .map_err(EffectError::CleanAbort)?;
+            if seen_restored_ids.contains(&rec.item_id) {
                 return Err(EffectError::CleanAbort(
                     "Item was already restored".to_string(),
                 ));
@@ -2299,6 +2436,93 @@ mod chain_and_sqlite_tests {
             "expected fast indexed read_history on 50k entries, got {:?}",
             elapsed
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_restore_cursor_advances_and_recovers_from_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas_journal_cursor_{}_{}",
+            std::process::id(),
+            new_item_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cursor = 0u64;
+        let mut seen = HashSet::new();
+
+        append_record(
+            &dir,
+            &JournalRecord {
+                item_id: "r1".to_string(),
+                session_id: "s1".to_string(),
+                timestamp: now_rfc3339(),
+                action_kind: "restore".to_string(),
+                original_path: r"C:\Temp\a.txt".to_string(),
+                size: 10,
+                mtime: None,
+                plan_id: None,
+                result: "ok".to_string(),
+                error: None,
+                restored_path: Some(r"C:\Temp\a.txt".to_string()),
+                restored_item_id: Some("orig_1".to_string()),
+            },
+        )
+        .unwrap();
+
+        refresh_restored_ids_incremental(&dir, &mut cursor, &mut seen).unwrap();
+        assert!(seen.contains("orig_1"));
+        assert!(cursor > 0);
+        let first_cursor = cursor;
+
+        // Appending a second restore advances the cursor without rescanning old bytes.
+        append_record(
+            &dir,
+            &JournalRecord {
+                item_id: "r2".to_string(),
+                session_id: "s1".to_string(),
+                timestamp: now_rfc3339(),
+                action_kind: "restore".to_string(),
+                original_path: r"C:\Temp\b.txt".to_string(),
+                size: 20,
+                mtime: None,
+                plan_id: None,
+                result: "ok".to_string(),
+                error: None,
+                restored_path: Some(r"C:\Temp\b.txt".to_string()),
+                restored_item_id: Some("orig_2".to_string()),
+            },
+        )
+        .unwrap();
+
+        refresh_restored_ids_incremental(&dir, &mut cursor, &mut seen).unwrap();
+        assert!(seen.contains("orig_2"));
+        assert!(cursor > first_cursor);
+
+        // Truncation/rotation (file shorter than cursor) resets cursor and reads new content.
+        let rec3 = JournalRecord {
+            item_id: "r3".to_string(),
+            session_id: "s2".to_string(),
+            timestamp: now_rfc3339(),
+            action_kind: "restore".to_string(),
+            original_path: r"C:\Temp\c.txt".to_string(),
+            size: 5,
+            mtime: None,
+            plan_id: None,
+            result: "ok".to_string(),
+            error: None,
+            restored_path: Some(r"C:\Temp\c.txt".to_string()),
+            restored_item_id: Some("orig_3".to_string()),
+        };
+        let short_line = format!("{}\n", serde_json::to_string(&rec3).unwrap());
+        assert!((short_line.len() as u64) < cursor);
+        fs::write(journal_path(&dir), short_line.as_bytes()).unwrap();
+
+        refresh_restored_ids_incremental(&dir, &mut cursor, &mut seen).unwrap();
+        assert!(seen.contains("orig_3"));
+        assert_eq!(cursor, short_line.len() as u64);
 
         let _ = fs::remove_dir_all(&dir);
     }

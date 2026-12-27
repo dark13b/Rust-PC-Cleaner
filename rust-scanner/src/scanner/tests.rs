@@ -642,7 +642,7 @@ fn storage_scan_cancellation_aborts_promptly_without_overwriting_storage_json() 
     let cloud_skipped = AtomicU64::new(0);
     let reparse_skipped = AtomicU64::new(0);
     let hardlinks_deduplicated = AtomicU64::new(0);
-    let seen_hardlinks: DashMap<(u32, u64), ()> = DashMap::new();
+    let seen_hardlinks: DashMap<(u32, u128), ()> = DashMap::new();
     let recycle_bin_bytes = AtomicU64::new(0);
     let recycle_bin_files = AtomicU64::new(0);
     let inaccessible_count = AtomicUsize::new(0);
@@ -712,8 +712,16 @@ fn storage_scan_cancellation_aborts_promptly_without_overwriting_storage_json() 
     dup_candidates.insert(
         4096,
         Mutex::new(vec![
-            (sample_dir.join("a.bin").to_string_lossy().to_string(), 1, 1),
-            (sample_dir.join("b.bin").to_string_lossy().to_string(), 1, 1),
+            duplicates::DupCandidateEntry::from_path_times(
+                sample_dir.join("a.bin").to_string_lossy().to_string(),
+                1,
+                1,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                sample_dir.join("b.bin").to_string_lossy().to_string(),
+                1,
+                1,
+            ),
         ]),
     );
     let (dups, rec_bytes, dup_files) =
@@ -745,9 +753,11 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     fs::hard_link(&f1, &f2).unwrap();
     fs::write(&f3, &payload).unwrap();
 
-    let entries = read_dir_fast(&root).expect("read_dir_fast root");
+    let (entries, partial_root) = read_dir_fast(&root).expect("read_dir_fast root");
+    assert!(partial_root.is_none());
     assert_eq!(entries.len(), 4);
-    let sub_entries = read_dir_fast(&sub).expect("read_dir_fast empty_sub");
+    let (sub_entries, partial_sub) = read_dir_fast(&sub).expect("read_dir_fast empty_sub");
+    assert!(partial_sub.is_none());
     assert!(sub_entries.is_empty());
 
     let (vs1, fi1, n1, alloc1) =
@@ -763,9 +773,21 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     dup_candidates.insert(
         payload.len() as u64,
         Mutex::new(vec![
-            (f1.to_string_lossy().to_string(), 100, 100),
-            (f2.to_string_lossy().to_string(), 100, 100),
-            (f3.to_string_lossy().to_string(), 100, 100),
+            duplicates::DupCandidateEntry::from_path_times(
+                f1.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                f2.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
+            duplicates::DupCandidateEntry::from_path_times(
+                f3.to_string_lossy().to_string(),
+                100,
+                100,
+            ),
         ]),
     );
     let (groups, rec_bytes, dup_files) = verify_exact_duplicates(dup_candidates, None, &|_| {});
@@ -773,6 +795,657 @@ fn fast_dir_enumerator_and_single_handle_hardlink_alloc_match_expected_semantics
     assert_eq!(groups[0]["copies"], 2);
     assert_eq!(dup_files, 1);
     assert_eq!(rec_bytes, payload.len() as u64);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn folder_dups_reuses_hash_cache_prunes_overlapping_roots_and_honors_cancel() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_b02_merkle_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let a = root.join("copy_a");
+    let b = root.join("copy_b");
+    fs::create_dir_all(a.join("sub")).unwrap();
+    fs::create_dir_all(b.join("sub")).unwrap();
+    fs::write(a.join("sub").join("one.bin"), vec![0x11u8; 4096]).unwrap();
+    fs::write(a.join("sub").join("two.bin"), vec![0x22u8; 4096]).unwrap();
+    fs::write(b.join("sub").join("one.bin"), vec![0x11u8; 4096]).unwrap();
+    fs::write(b.join("sub").join("two.bin"), vec![0x22u8; 4096]).unwrap();
+
+    let fb = DashMap::new();
+    let ff = DashMap::new();
+    for p in [&a, &b, &a.join("sub"), &b.join("sub")] {
+        fb.insert(p.to_string_lossy().to_string(), 8192);
+        ff.insert(p.to_string_lossy().to_string(), 2);
+    }
+
+    let cache = std::sync::RwLock::new(super::hash_cache::HashCache::default());
+    let cancel = AtomicBool::new(false);
+    let groups = find_duplicate_folders_from_stats_with_options(
+        &fb,
+        &ff,
+        1024,
+        2,
+        50,
+        Some(&cancel),
+        Some(&cache),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].folders.len(), 2);
+    assert!(!cache.read().unwrap().is_empty());
+
+    // Cancellation stops folder duplicate verification immediately.
+    cancel.store(true, Ordering::Release);
+    let cancelled_groups = find_duplicate_folders_from_stats_with_options(
+        &fb,
+        &ff,
+        1024,
+        2,
+        50,
+        Some(&cancel),
+        Some(&cache),
+    );
+    assert!(cancelled_groups.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bulk_dir_ids_match_handle_identity_and_mtime_ns() {
+    use super::fs_meta::read_dir_fast_with_ids;
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_bulk_id_test_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let orig = root.join("orig.bin");
+    let link = root.join("hardlink.bin");
+    let other = root.join("other.bin");
+    fs::write(&orig, vec![0x33u8; 16_384]).unwrap();
+    fs::hard_link(&orig, &link).unwrap();
+    fs::write(&other, vec![0x44u8; 4_096]).unwrap();
+
+    let (entries, partial) = read_dir_fast_with_ids(&root, false).expect("bulk dir info");
+    assert!(partial.is_none());
+    assert_eq!(entries.len(), 3);
+
+    for e in &entries {
+        let p = root.join(&e.file_name);
+        let (_, handle_fid, _) = query_hardlink_identity(&p).expect("handle identity");
+        assert_ne!(
+            e.file_id_128, 0,
+            "NTFS bulk enumeration must return non-zero 128-bit FileId"
+        );
+        assert_eq!(
+            e.file_id_128,
+            u128::from(handle_fid),
+            "Bulk FileId must match BY_HANDLE_FILE_INFORMATION"
+        );
+        let meta = fs::symlink_metadata(&p).unwrap();
+        assert_eq!(e.size, meta.len(), "EndOfFile logical size must match metadata len");
+        let std_ns = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        assert_eq!(e.mtime_ns, std_ns, "100-ns FILETIME conversion must match std Metadata");
+    }
+
+    let orig_id = entries
+        .iter()
+        .find(|e| e.file_name == "orig.bin")
+        .unwrap()
+        .file_id_128;
+    let link_id = entries
+        .iter()
+        .find(|e| e.file_name == "hardlink.bin")
+        .unwrap()
+        .file_id_128;
+    let other_id = entries
+        .iter()
+        .find(|e| e.file_name == "other.bin")
+        .unwrap()
+        .file_id_128;
+    assert_eq!(orig_id, link_id);
+    assert_ne!(orig_id, other_id);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn four_kb_head_tail_collision_is_rejected_and_warm_cache_invalidates_on_middle_byte_edit() {
+    use super::duplicates::{verify_exact_duplicates_with_cache, DupCandidateEntry};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_4k_collision_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let cache_dir = root.join("cache");
+    let files_dir = root.join("files");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&files_dir).unwrap();
+
+    // 512 KiB files sharing identical 4 KiB head and 4 KiB tail, differing by 1 byte at offset 200 KiB.
+    let mut buf_a = vec![0xA5u8; 512 * 1024];
+    for (i, b) in buf_a.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xFF) as u8;
+    }
+    let mut buf_b = buf_a.clone();
+    buf_b[200 * 1024] ^= 0x01;
+
+    let fa = files_dir.join("a.bin");
+    let fb = files_dir.join("b_mid_diff.bin");
+    let fc = files_dir.join("c_exact_copy_of_a.bin");
+    fs::write(&fa, &buf_a).unwrap();
+    fs::write(&fb, &buf_b).unwrap();
+    fs::write(&fc, &buf_a).unwrap();
+
+    let make_map = || {
+        let m: DupCandidatesMap = DashMap::new();
+        m.insert(
+            buf_a.len() as u64,
+            Mutex::new(vec![
+                DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 10, 10),
+                DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 10, 10),
+                DupCandidateEntry::from_path_times(fc.to_string_lossy().to_string(), 10, 10),
+            ]),
+        );
+        m
+    };
+
+    // Cold run: `fa` and `fc` match, `fb` (4KB head+tail collision!) MUST be rejected by full BLAKE3!
+    let (cold_groups, cold_rec, cold_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert_eq!(cold_groups.len(), 1);
+    assert_eq!(cold_groups[0]["copies"], 2);
+    assert_eq!(cold_files, 1);
+    assert_eq!(cold_rec, buf_a.len() as u64);
+
+    // Warm run: must produce the exact same verified result from persistent caches.
+    let (warm_groups, warm_rec, warm_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert_eq!(warm_groups.len(), 1);
+    assert_eq!(warm_groups[0]["copies"], 2);
+    assert_eq!(warm_files, 1);
+    assert_eq!(warm_rec, buf_a.len() as u64);
+
+    // Mutate 1 middle byte of `fc` (same size!) -> warm cache MUST invalidate and report 0 duplicates.
+    let mut buf_c_mut = buf_a.clone();
+    buf_c_mut[250 * 1024] ^= 0x80;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&fc, &buf_c_mut).unwrap();
+
+    let (mut_groups, mut_rec, mut_files) =
+        verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
+    assert!(mut_groups.is_empty(), "mutated file must invalidate warm cache");
+    assert_eq!(mut_rec, 0);
+    assert_eq!(mut_files, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_stage_merkle_with_incomplete_parent_still_emits_duplicate_child_subtrees() {
+    let root = std::env::temp_dir().join(format!(
+        "atlas_2stage_merkle_child_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    let parent_a = root.join("parent_a");
+    let parent_b = root.join("parent_b");
+    let child_a = parent_a.join("shared_child");
+    let child_b = parent_b.join("shared_child");
+    fs::create_dir_all(parent_a.join(".git")).unwrap();
+    fs::create_dir_all(&child_a).unwrap();
+    fs::create_dir_all(&child_b).unwrap();
+
+    fs::write(parent_a.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(parent_b.join("extra.txt"), vec![0x99u8; 2048]).unwrap();
+    for name in ["f1.bin", "f2.bin"] {
+        let data = format!("identical-child-payload-{name}").into_bytes();
+        fs::write(child_a.join(name), &data).unwrap();
+        fs::write(child_b.join(name), &data).unwrap();
+    }
+
+    let child_sz: u64 = ["f1.bin", "f2.bin"]
+        .iter()
+        .map(|n| fs::metadata(child_a.join(n)).unwrap().len())
+        .sum();
+
+    let fb = DashMap::new();
+    let ff = DashMap::new();
+    // Both parents and both children enter candidate buckets (`prune_overlapping_roots` keeps only
+    // `parent_a` and `parent_b` as top roots, where `parent_a` is incomplete due to `.git`!).
+    fb.insert(parent_a.to_string_lossy().to_string(), child_sz + 2048);
+    ff.insert(parent_a.to_string_lossy().to_string(), 3);
+    fb.insert(parent_b.to_string_lossy().to_string(), child_sz + 2048);
+    ff.insert(parent_b.to_string_lossy().to_string(), 3);
+    fb.insert(child_a.to_string_lossy().to_string(), child_sz);
+    ff.insert(child_a.to_string_lossy().to_string(), 2);
+    fb.insert(child_b.to_string_lossy().to_string(), child_sz);
+    ff.insert(child_b.to_string_lossy().to_string(), 2);
+
+    let cache = std::sync::RwLock::new(super::hash_cache::HashCache::default());
+    let groups =
+        find_duplicate_folders_from_stats_with_options(&fb, &ff, 16, 2, 50, None, Some(&cache));
+    assert_eq!(groups.len(), 1, "child subtrees must still be emitted and matched");
+    assert_eq!(groups[0].folders.len(), 2);
+    assert_eq!(groups[0].total_bytes, child_sz);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicate_verifier_rejects_offline_cloud_placeholder_candidates_without_recall() {
+    use super::duplicates::{verify_exact_duplicates, DupCandidateEntry};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_dup_cloud_safe_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let local_file = root.join("local.bin");
+    let cloud_stub = root.join("cloud_stub.bin");
+    let payload = vec![0x5Cu8; 32_768];
+    fs::write(&local_file, &payload).unwrap();
+    fs::write(&cloud_stub, &payload).unwrap();
+
+    let wide = to_wide(cloud_stub.as_os_str());
+    let set_ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+            wide.as_ptr(),
+            FILE_ATTRIBUTE_OFFLINE,
+        )
+    };
+    assert_ne!(set_ok, 0);
+
+    let m: DupCandidatesMap = DashMap::new();
+    m.insert(
+        payload.len() as u64,
+        Mutex::new(vec![
+            DupCandidateEntry::from_path_times(local_file.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(cloud_stub.to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (groups, rec, cnt) = verify_exact_duplicates(m, None, &|_| {});
+    assert!(
+        groups.is_empty(),
+        "offline cloud placeholder must be rejected pre-open and never matched"
+    );
+    assert_eq!(rec, 0);
+    assert_eq!(cnt, 0);
+
+    let _ =
+        unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 0x20) };
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn b05_parse_extd_dir_info_handles_exact_65536_boundary_and_rejects_malformed_records() {
+    use super::fs_meta::parse_file_id_extd_dir_info_buffer;
+
+    // 1. Place an 88-byte header + 4-byte UTF-16 filename ("ab") right at offset 65444..65536!
+    // Old 96-byte `read_unaligned::<FILE_ID_EXTD_DIR_INFO>` would overread 4 bytes past 65536 (UB).
+    let mut buf = vec![0u8; 65536];
+    let last_off: usize = 65536 - 92; // 65444 (Wait: 65444 % 8 == 4! Use 65536 - 96 + 8 = 65448 -> 65448 + 88 = 65536, so 65440 + 88 + 8 = 65536 -> off = 65440, name = 8 bytes -> 65528, or buf len = 65532 with off = 65440, name = 4 bytes -> exact end 65532!)
+    let _ = last_off;
+
+    // Exact buffer end with 4-byte filename (`88 + 4 = 92` bytes remaining at `off = 65440` in a `65532`-byte slice)
+    buf.resize(65532, 0);
+    // Entry 0 at off=0 -> NextEntryOffset = 65440, name = "first" (10 bytes)
+    buf[0..4].copy_from_slice(&(65440u32).to_le_bytes());
+    buf[40..48].copy_from_slice(&(1234i64).to_le_bytes()); // EndOfFile
+    buf[56..60].copy_from_slice(&(0x20u32).to_le_bytes()); // ARCHIVE
+    buf[60..64].copy_from_slice(&(10u32).to_le_bytes()); // FileNameLength = 10
+    buf[72..88].copy_from_slice(&(0x0102_0304_0506_0708_u128).to_le_bytes());
+    for (i, ch) in "first".encode_utf16().enumerate() {
+        buf[88 + i * 2..88 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+
+    // Entry 1 at off=65440 -> NextEntryOffset = 0, name = "ab" (4 bytes) -> ends at EXACT byte 65532!
+    let off1 = 65440usize;
+    assert_eq!(off1 % 8, 0);
+    assert_eq!(off1 + 88 + 4, buf.len());
+    buf[off1..off1 + 4].copy_from_slice(&0u32.to_le_bytes());
+    buf[off1 + 40..off1 + 48].copy_from_slice(&(9999i64).to_le_bytes());
+    buf[off1 + 56..off1 + 60].copy_from_slice(&(0x20u32).to_le_bytes());
+    buf[off1 + 60..off1 + 64].copy_from_slice(&(4u32).to_le_bytes());
+    let hi_id: u128 = (0xDEAD_BEEF_u128 << 64) | 0x42;
+    buf[off1 + 72..off1 + 88].copy_from_slice(&hi_id.to_le_bytes());
+    buf[off1 + 88..off1 + 90].copy_from_slice(&(b'a' as u16).to_le_bytes());
+    buf[off1 + 90..off1 + 92].copy_from_slice(&(b'b' as u16).to_le_bytes());
+
+    let mut parsed = Vec::new();
+    parse_file_id_extd_dir_info_buffer(&buf, &mut parsed).expect("boundary record must succeed");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].file_name, "first");
+    assert_eq!(parsed[0].size, 1234);
+    assert_eq!(parsed[1].file_name, "ab");
+    assert_eq!(parsed[1].size, 9999);
+    assert_eq!(parsed[1].file_id_128, hi_id);
+
+    // 2. Malformed NextEntryOffset (unaligned = 7) MUST return Err (surfaces partial_error!).
+    let mut bad_align = vec![0u8; 128];
+    bad_align[0..4].copy_from_slice(&7u32.to_le_bytes());
+    bad_align[60..64].copy_from_slice(&2u32.to_le_bytes());
+    assert!(parse_file_id_extd_dir_info_buffer(&bad_align, &mut Vec::new()).is_err());
+
+    // 3. FileNameLength exceeding NextEntryOffset record boundary MUST return Err.
+    let mut bad_name_len = vec![0u8; 256];
+    bad_name_len[0..4].copy_from_slice(&96u32.to_le_bytes());
+    bad_name_len[60..64].copy_from_slice(&20u32.to_le_bytes()); // 88 + 20 = 108 > 96
+    assert!(parse_file_id_extd_dir_info_buffer(&bad_name_len, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn b08_athc_and_athq_cache_magics_reject_cross_loading_and_b06_128bit_key_guard() {
+    use super::hash_cache::{HashCache, HashCacheKey, CACHE_FILENAME, QUICK_CACHE_FILENAME};
+
+    // B06: Non-zero upper 64 bits (ReFS 128-bit IDs) never alias in 64-bit HashCacheKey!
+    let id_a: u128 = (1u128 << 64) | 77;
+    let id_b: u128 = (2u128 << 64) | 77;
+    assert_ne!(id_a, id_b);
+    assert_eq!(HashCacheKey::from_id128(10, id_a, 100, 999), None);
+    assert_eq!(HashCacheKey::from_id128(10, id_b, 100, 999), None);
+    assert_eq!(HashCacheKey::from_id128(10, 0, 100, 999), None);
+    assert_eq!(HashCacheKey::from_id128(0, 77, 100, 999), None);
+    assert_eq!(
+        HashCacheKey::from_id128(10, 77, 100, 999),
+        Some(HashCacheKey {
+            vol_serial: 10,
+            file_index: 77,
+            size: 100,
+            mtime_ns: 999,
+        })
+    );
+
+    // B08: ATHC vs ATHQ magic separation
+    let dir = std::env::temp_dir().join(format!(
+        "atlas_magic_sep_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let key = HashCacheKey {
+        vol_serial: 1,
+        file_index: 2,
+        size: 3,
+        mtime_ns: 4,
+    };
+
+    let mut full_c = HashCache::load(&dir);
+    full_c.insert(key, [0x11; 32]);
+    full_c.save(&dir).unwrap();
+
+    let mut quick_c = HashCache::load_quick(&dir);
+    quick_c.insert(key, [0x22; 32]);
+    quick_c.save_quick(&dir).unwrap();
+
+    let full_bytes = fs::read(dir.join(CACHE_FILENAME)).unwrap();
+    let quick_bytes = fs::read(dir.join(QUICK_CACHE_FILENAME)).unwrap();
+    assert_eq!(&full_bytes[..4], b"ATHC");
+    assert_eq!(&quick_bytes[..4], b"ATHQ");
+
+    // Swapping files must fail magic verification!
+    fs::write(dir.join(CACHE_FILENAME), &quick_bytes).unwrap();
+    fs::write(dir.join(QUICK_CACHE_FILENAME), &full_bytes).unwrap();
+    assert!(HashCache::load(&dir).is_empty(), "ATHQ bytes must be rejected by ATHC loader");
+    assert!(
+        HashCache::load_quick(&dir).is_empty(),
+        "ATHC bytes must be rejected by ATHQ loader"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b04_stream_blake3_rejects_size_or_mtime_mismatch_and_b02_mixed_cache_soundness() {
+    use super::duplicates::{
+        open_verified_local_file, stream_blake3_from_open_file,
+        verify_exact_duplicates_with_shared_caches, DupCandidateEntry,
+    };
+    use super::hash_cache::HashCache;
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_b02_b04_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. B04: Premature EOF (file shorter than expected logical_size) or post-read size mismatch
+    // MUST return `None` instead of returning a partial BLAKE3 digest!
+    let fpath = root.join("trunc.bin");
+    fs::write(&fpath, vec![0xAAu8; 65_536]).unwrap();
+    let (mut f, mut expected_id) = open_verified_local_file(&fpath, 0).unwrap();
+    expected_id.logical_size = 100_000; // simulate pre-truncation expected size > actual EOF
+    assert_eq!(
+        stream_blake3_from_open_file(&mut f, &expected_id, false, None),
+        None,
+        "short read / premature EOF must be rejected"
+    );
+    drop(f);
+
+    // 2. B02 + B08: Mixed-cache bucket `[A(cached), B(cached), C(uncached_diff)]` retains `[A, B]`,
+    // and mutating `B` in-place clears any stale `full_digest`!
+    let payload_ab = vec![0x55u8; 300_000];
+    let payload_c = vec![0x77u8; 300_000];
+    let fa = root.join("a_cached.bin");
+    let fb = root.join("b_cached.bin");
+    let fc = root.join("c_uncached_other.bin");
+    fs::write(&fa, &payload_ab).unwrap();
+    fs::write(&fb, &payload_ab).unwrap();
+
+    let hcache = std::sync::RwLock::new(HashCache::default());
+    let qcache = std::sync::RwLock::new(HashCache::load_quick(&root));
+
+    // Seed `hcache` with `[A, B]` only.
+    let seed_map: DupCandidatesMap = DashMap::new();
+    seed_map.insert(
+        payload_ab.len() as u64,
+        Mutex::new(vec![
+            DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (g1, _, cnt1) = verify_exact_duplicates_with_shared_caches(
+        seed_map,
+        None,
+        Some(&hcache),
+        Some(&qcache),
+        &|_| {},
+    );
+    assert_eq!(g1.len(), 1);
+    assert_eq!(cnt1, 1);
+
+    // Now add uncached `C` (same size, different content) using a fresh empty `qcache`:
+    // `[A, B]` have `full_digest` in `hcache` while `C` has neither -> mixed-cache bucket!
+    fs::write(&fc, &payload_c).unwrap();
+    let fresh_qcache = std::sync::RwLock::new(HashCache::load_quick(&root));
+    let mixed_map: DupCandidatesMap = DashMap::new();
+    mixed_map.insert(
+        payload_ab.len() as u64,
+        Mutex::new(vec![
+            DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(fc.to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (g2, _, cnt2) = verify_exact_duplicates_with_shared_caches(
+        mixed_map,
+        None,
+        Some(&hcache),
+        Some(&fresh_qcache),
+        &|_| {},
+    );
+    assert_eq!(
+        g2.len(),
+        1,
+        "mixed-cache bucket must still preserve valid cached pair [A, B]"
+    );
+    assert_eq!(cnt2, 1);
+
+    // Mutate `B` in-place to match neither `A` nor `C` (same size): stale `full_digest` must not survive!
+    let mut mutated_b = payload_ab.clone();
+    mutated_b[150_000] ^= 0xFF;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&fb, &mutated_b).unwrap();
+    let mutated_map: DupCandidatesMap = DashMap::new();
+    mutated_map.insert(
+        payload_ab.len() as u64,
+        Mutex::new(vec![
+            DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 1, 1),
+            DupCandidateEntry::from_path_times(fc.to_string_lossy().to_string(), 1, 1),
+        ]),
+    );
+    let (g3, _, cnt3) = verify_exact_duplicates_with_shared_caches(
+        mutated_map,
+        None,
+        Some(&hcache),
+        Some(&fresh_qcache),
+        &|_| {},
+    );
+    assert!(g3.is_empty(), "mutated B must clear cached full_digest");
+    assert_eq!(cnt3, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn b02_b03_b08_ntfs_changetime_invalidates_warm_cache_even_after_setfiletime_restores_mtime() {
+    use super::duplicates::{verify_exact_duplicates_with_shared_caches, DupCandidateEntry};
+    use super::hash_cache::HashCache;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileTime, SetFileTime};
+
+    let root = std::env::temp_dir().join(format!(
+        "atlas_changetime_setfiletime_{}_{}",
+        std::process::id(),
+        crate::journal::new_item_id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+
+    let payload: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+        .collect();
+    let fa = root.join("file_a.bin");
+    let fb = root.join("file_b.bin");
+    fs::write(&fa, &payload).unwrap();
+    fs::write(&fb, &payload).unwrap();
+
+    // Align file B's initial timestamps to file A's exact FILETIMEs before warming caches.
+    let (mut orig_ctime, mut orig_atime, mut orig_mtime): (FILETIME, FILETIME, FILETIME) =
+        unsafe { std::mem::zeroed() };
+    {
+        let ha = fs::File::open(&fa).unwrap();
+        let ok = unsafe {
+            GetFileTime(
+                ha.as_raw_handle(),
+                &mut orig_ctime,
+                &mut orig_atime,
+                &mut orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+    {
+        let hb = fs::OpenOptions::new().write(true).open(&fb).unwrap();
+        let ok = unsafe {
+            SetFileTime(
+                hb.as_raw_handle(),
+                &orig_ctime,
+                &orig_atime,
+                &orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+
+    let make_map = || {
+        let m: DupCandidatesMap = DashMap::new();
+        m.insert(
+            payload.len() as u64,
+            Mutex::new(vec![
+                DupCandidateEntry::from_path_times(fa.to_string_lossy().to_string(), 100, 100),
+                DupCandidateEntry::from_path_times(fb.to_string_lossy().to_string(), 100, 100),
+            ]),
+        );
+        m
+    };
+
+    let hcache = std::sync::RwLock::new(HashCache::default());
+    let qcache = std::sync::RwLock::new(HashCache::default());
+
+    // 1. Populate warm `HashCache` + `quick_hash_cache` on identical 512 KiB files A & B.
+    let (g_warm, rec_warm, cnt_warm) = verify_exact_duplicates_with_shared_caches(
+        make_map(),
+        None,
+        Some(&hcache),
+        Some(&qcache),
+        &|_| {},
+    );
+    assert_eq!(g_warm.len(), 1);
+    assert_eq!(cnt_warm, 1);
+    assert_eq!(rec_warm, payload.len() as u64);
+
+    let mtime_before = fs::metadata(&fb).unwrap().modified().unwrap();
+
+    // 2. Sleep briefly so system FILETIME clock advances, overwrite 1 middle byte in file B
+    // (keeping size == 512 KiB), and call Win32 `SetFileTime` to restore file A's exact timestamps!
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    {
+        let mut hb = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fb)
+            .unwrap();
+        hb.seek(SeekFrom::Start(256 * 1024)).unwrap();
+        let flipped = [payload[256 * 1024] ^ 0xFF];
+        hb.write_all(&flipped).unwrap();
+        hb.flush().unwrap();
+        let ok = unsafe {
+            SetFileTime(
+                hb.as_raw_handle(),
+                &orig_ctime,
+                &orig_atime,
+                &orig_mtime,
+            )
+        };
+        assert_ne!(ok, 0, "SetFileTime must succeed");
+    }
+
+    let mtime_after = fs::metadata(&fb).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "LastWriteTime was restored to the exact 100-ns tick via SetFileTime"
+    );
+    assert_eq!(fs::metadata(&fb).unwrap().len(), payload.len() as u64);
+
+    // 3. Re-run with warm caches (`all_have_full` path would fire if ChangeTime were ignored!):
+    // NTFS `FILE_BASIC_INFO.ChangeTime` advanced and MUST invalidate the cached key -> 0 groups!
+    let (g_after, rec_after, cnt_after) = verify_exact_duplicates_with_shared_caches(
+        make_map(),
+        None,
+        Some(&hcache),
+        Some(&qcache),
+        &|_| {},
+    );
+    assert!(
+        g_after.is_empty(),
+        "in-place edit + SetFileTime mtime restoration must invalidate warm HashCache via ChangeTime"
+    );
+    assert_eq!(rec_after, 0);
+    assert_eq!(cnt_after, 0);
 
     let _ = fs::remove_dir_all(&root);
 }

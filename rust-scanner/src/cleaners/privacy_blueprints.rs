@@ -107,6 +107,9 @@ pub struct PrivacyBlueprintView {
     pub recommended_value: u32,
     pub is_applied: bool,
     pub has_backup: bool,
+    pub can_revert: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
     pub code_preview: String,
@@ -194,19 +197,33 @@ fn verify_audit_writable(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RegReadState {
+    Present(u32),
+    Absent,
+    Error(String),
+}
+
 #[cfg(target_os = "windows")]
-fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+fn read_hkcu_dword_state(subkey: &str, value_name: &str) -> RegReadState {
     use crate::platform::registry::{RegKey, HKEY_CURRENT_USER, KEY_READ};
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(subkey, KEY_READ)
-        .ok()?
-        .get_value::<u32>(value_name)
-        .ok()
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(subkey, KEY_READ) {
+        Ok(k) => k,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RegReadState::Absent,
+        Err(e) => return RegReadState::Error(format!("Failed to open HKCU\\{subkey}: {e}")),
+    };
+    match key.get_value::<u32>(value_name) {
+        Ok(v) => RegReadState::Present(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RegReadState::Absent,
+        Err(e) => RegReadState::Error(format!(
+            "Failed to read HKCU\\{subkey}\\{value_name}: {e}"
+        )),
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_hkcu_dword(_subkey: &str, _value_name: &str) -> Option<u32> {
-    None
+fn read_hkcu_dword_state(_subkey: &str, _value_name: &str) -> RegReadState {
+    RegReadState::Absent
 }
 
 #[cfg(target_os = "windows")]
@@ -271,12 +288,22 @@ pub fn list_privacy_blueprints(data_dir: &Path) -> Vec<PrivacyBlueprintView> {
     PRIVACY_BLUEPRINTS
         .iter()
         .map(|def| {
-            let current = read_hkcu_dword(def.subkey, def.value_name);
+            let (current, read_error) = match read_hkcu_dword_state(def.subkey, def.value_name) {
+                RegReadState::Present(v) => (Some(v), None),
+                RegReadState::Absent => (None, None),
+                RegReadState::Error(e) => (None, Some(e)),
+            };
             let state: Option<BlueprintBackupState> =
                 safe_read_json(&backup_state_path(data_dir, def.id))
                     .and_then(|v| serde_json::from_value(v).ok());
-            let prev_for_preview = state.as_ref().and_then(|s| s.previous_value).or(current);
+            // When a backup exists, preserve its exact recorded previous_value (including None = absent).
+            // Never fall back to `current` via `.or(current)`, which would mask an absent original value (A25).
+            let prev_for_preview = match &state {
+                Some(s) => s.previous_value,
+                None => current,
+            };
             let (code_preview, revert_preview) = format_blueprint_previews(def, prev_for_preview);
+            let has_backup = state.is_some();
             PrivacyBlueprintView {
                 id: def.id.to_string(),
                 title: def.title.to_string(),
@@ -289,7 +316,9 @@ pub fn list_privacy_blueprints(data_dir: &Path) -> Vec<PrivacyBlueprintView> {
                 current_value: current,
                 recommended_value: def.recommended_value,
                 is_applied: current == Some(def.recommended_value),
-                has_backup: state.is_some(),
+                has_backup,
+                can_revert: has_backup,
+                read_error,
                 backup_path: state.map(|s| s.reg_backup_path),
                 code_preview,
                 revert_preview,
@@ -334,7 +363,17 @@ pub fn apply_privacy_blueprint(
     }
     #[cfg(target_os = "windows")]
     {
-        let prev = read_hkcu_dword(def.subkey, def.value_name);
+        // Fail closed on registry read errors instead of misidentifying them as absent (A25).
+        let prev = match read_hkcu_dword_state(def.subkey, def.value_name) {
+            RegReadState::Present(v) => Some(v),
+            RegReadState::Absent => None,
+            RegReadState::Error(e) => {
+                return Err(format!(
+                    "Cannot safely back up original registry state for '{}': {e}",
+                    def.id
+                ));
+            }
+        };
         let reg_backup_path = write_mandatory_reg_backup(data_dir, def, prev)?;
         let state = BlueprintBackupState {
             id: def.id.to_string(),
@@ -479,6 +518,44 @@ mod tests {
         assert_eq!(
             list_privacy_blueprints(&root).len(),
             PRIVACY_BLUEPRINTS.len()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_with_absent_previous_value_preserves_delete_revert_preview() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas_privacy_prev_none_{}_{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let def = find_blueprint("advertising_id").unwrap();
+        fs::create_dir_all(backup_dir(&root)).unwrap();
+        let state = BlueprintBackupState {
+            id: def.id.to_string(),
+            full_key_path: full_key_path(def),
+            value_name: def.value_name.to_string(),
+            previous_value: None,
+            reg_backup_path: backup_dir(&root)
+                .join("advertising_id.reg")
+                .to_string_lossy()
+                .to_string(),
+            applied_at: now_rfc3339(),
+        };
+        atomic_write_json(
+            &backup_state_path(&root, def.id),
+            &serde_json::to_value(&state).unwrap(),
+        )
+        .unwrap();
+
+        let views = list_privacy_blueprints(&root);
+        let adv = views.iter().find(|v| v.id == "advertising_id").unwrap();
+        assert!(adv.has_backup && adv.can_revert);
+        assert!(
+            adv.revert_preview.contains("\"Enabled\"=-"),
+            "revert_preview must delete value when backed-up previous_value was None, got: {}",
+            adv.revert_preview
         );
 
         let _ = fs::remove_dir_all(&root);

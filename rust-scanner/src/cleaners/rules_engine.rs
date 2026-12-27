@@ -1008,36 +1008,62 @@ fn is_file_locked(path: &Path) -> bool {
     err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION
 }
 
-/// Recursively checks whether a directory contains any protected file, forbidden auth segment,
-/// or reparse point (fail-closed if entry budget exceeded — SYS-03).
-fn dir_contains_protected_file(dir: &Path, rule: &CleanerRule, max_entries: usize) -> bool {
+/// Single-pass bounded inspection of a candidate directory for `rules_engine` (B05):
+/// simultaneously checks for protected files, forbidden auth segments, and reparse points
+/// (fail-closed if unreadable or entry budget exceeded — SYS-03) while aggregating
+/// `(total_bytes, newest_mtime, file_count)`.
+fn inspect_dir_for_rule(
+    dir: &Path,
+    rule: &CleanerRule,
+    max_entries: usize,
+) -> Option<(u64, Option<u64>, u64)> {
     let mut stack = vec![dir.to_path_buf()];
     let mut seen = 0usize;
+    let mut total_bytes = 0u64;
+    let mut newest_mtime: Option<u64> = None;
+    let mut file_count = 0u64;
+
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            return true;
-        };
-        for entry in rd.flatten() {
+        let rd = fs::read_dir(&cur).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
             seen += 1;
             if seen > max_entries {
-                return true;
+                return None;
             }
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                return true;
-            };
+            let meta = fs::symlink_metadata(&p).ok()?;
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-                return true;
+                return None;
             }
             if is_protected_file(&p, rule) {
-                return true;
+                return None;
             }
             if meta.is_dir() {
                 stack.push(p);
+            } else {
+                if let Some(mt) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                {
+                    newest_mtime = Some(newest_mtime.map_or(mt, |prev| prev.max(mt)));
+                }
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
             }
         }
     }
-    false
+
+    let newest_mtime = newest_mtime.or_else(|| {
+        fs::symlink_metadata(dir)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    });
+    Some((total_bytes, newest_mtime, file_count))
 }
 
 fn is_protected_file(path: &Path, rule: &CleanerRule) -> bool {
@@ -1076,7 +1102,7 @@ pub fn scan_rule_pack(
     opts: &CleanerOptions,
     env_overrides: Option<&HashMap<String, String>>,
 ) -> CleanerScanReport {
-    scan_rule_pack_inner(pack, opts, env_overrides, false)
+    scan_rule_pack_inner(pack, opts, env_overrides, false, None)
 }
 
 fn scan_rule_pack_inner(
@@ -1084,9 +1110,10 @@ fn scan_rule_pack_inner(
     opts: &CleanerOptions,
     env_overrides: Option<&HashMap<String, String>>,
     is_community: bool,
+    data_dir: Option<&Path>,
 ) -> CleanerScanReport {
     let now_secs = now_unix_secs();
-    let safety_ctx = SafetyContext::for_data_dir(None);
+    let safety_ctx = SafetyContext::for_data_dir(data_dir);
     let mut scanned_roots = Vec::new();
     let mut items = Vec::new();
     let mut info_items = Vec::new();
@@ -1167,6 +1194,13 @@ fn scan_rule_pack_inner(
                     continue;
                 };
                 for entry in rd.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    // Apply cheap filename glob filter FIRST before any stat/walk/safety calls (B05).
+                    if !rule.globs.is_empty() && !rule.globs.iter().any(|g| glob_matches(g, &fname))
+                    {
+                        continue;
+                    }
+
                     let p = entry.path();
                     let Ok(emeta) = fs::symlink_metadata(&p) else {
                         continue;
@@ -1177,44 +1211,40 @@ fn scan_rule_pack_inner(
                     if is_protected_file(&p, rule) {
                         continue;
                     }
-                    if emeta.is_dir()
-                        && dir_contains_protected_file(&p, rule, MAX_RULE_WALK_ENTRIES)
-                    {
-                        continue;
-                    }
 
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    if !rule.globs.is_empty() && !rule.globs.iter().any(|g| glob_matches(g, &fname))
-                    {
-                        continue;
-                    }
-
-                    // Skip locked files gracefully without failing the batch (#44, #47)
-                    if !emeta.is_dir() && is_file_locked(&p) {
-                        locked_skipped += 1;
-                        continue;
-                    }
+                    // Compute size & age (combining protected-file + size/mtime walk for dirs)
+                    // and apply cheap min_age filter BEFORE expensive check_deletable_with_context (B05).
+                    let (sz, age_days, last_used, is_dir) = if emeta.is_dir() {
+                        let Some((s, newest_mt, fc)) =
+                            inspect_dir_for_rule(&p, rule, MAX_RULE_WALK_ENTRIES)
+                        else {
+                            continue;
+                        };
+                        if s == 0 && fc == 0 {
+                            continue;
+                        }
+                        let age = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
+                        if age.unwrap_or(0) < min_age {
+                            continue;
+                        }
+                        (s, age, newest_mt.and_then(unix_secs_to_rfc3339), true)
+                    } else {
+                        let (_mt, age, lu) = metadata_age_and_last_used(&emeta, now_secs);
+                        if age.unwrap_or(0) < min_age {
+                            continue;
+                        }
+                        // Skip locked files gracefully without failing the batch (#44, #47)
+                        if is_file_locked(&p) {
+                            locked_skipped += 1;
+                            continue;
+                        }
+                        (emeta.len(), age, lu, false)
+                    };
 
                     // Mandatory safety::check_deletable gate (#55 AC3)
                     let blocked = check_deletable_with_context(&p, &safety_ctx)
                         .err()
                         .map(|r| r.message);
-
-                    let (sz, age_days, last_used, is_dir) = if emeta.is_dir() {
-                        let (s, newest_mt, fc) = dir_stats_bounded(&p, MAX_RULE_WALK_ENTRIES);
-                        if s == 0 && fc == 0 {
-                            continue;
-                        }
-                        let age = newest_mt.map(|m| age_days_from_unix_secs(m, now_secs));
-                        (s, age, newest_mt.and_then(unix_secs_to_rfc3339), true)
-                    } else {
-                        let (_mt, age, lu) = metadata_age_and_last_used(&emeta, now_secs);
-                        (emeta.len(), age, lu, false)
-                    };
-
-                    if age_days.unwrap_or(0) < min_age {
-                        continue;
-                    }
 
                     items.push(CleanerItem {
                         id: format!("{}-{}", rule.id, next_id),
@@ -1898,8 +1928,17 @@ pub fn builtin_rule_packs() -> Vec<RulePack> {
 }
 
 pub fn scan_builtin_pack(pack_src: &str, opts: &CleanerOptions) -> CleanerScanReport {
+    scan_builtin_pack_with_data_dir(pack_src, opts, None)
+}
+
+/// Data-dir-aware variant of [`scan_builtin_pack`] so `SafetyContext` uses the active `data_dir` (A34).
+pub fn scan_builtin_pack_with_data_dir(
+    pack_src: &str,
+    opts: &CleanerOptions,
+    data_dir: Option<&Path>,
+) -> CleanerScanReport {
     match parse_rule_pack(pack_src) {
-        Ok(pack) => scan_rule_pack(&pack, opts, None),
+        Ok(pack) => scan_rule_pack_inner(&pack, opts, None, false, data_dir),
         Err(_) => CleanerScanReport {
             cleaner: "rules".to_string(),
             min_age_days: opts.min_age_days.unwrap_or(0),
@@ -2021,7 +2060,7 @@ pub fn scan_community_rules_with_data_dir(
         }
         let ver =
             crate::cleaners::rule_signing::verify_pack_file_signature(&p, &raw_bytes, data_dir);
-        let mut rep = scan_rule_pack_inner(&pack, opts, None, true);
+        let mut rep = scan_rule_pack_inner(&pack, opts, None, true, Some(data_dir));
         if !ver.status.is_verified() {
             enforce_dry_run_only_report(&mut rep, ver.status.as_str());
         }

@@ -333,6 +333,17 @@ pub fn build_organizer_plan(
     ))
 }
 
+fn verify_audit_writable(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Audit data directory unavailable (fail-closed): {e}"))?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("journal.jsonl"))
+        .map_err(|e| format!("Audit journal is not writable (fail-closed): {e}"))?;
+    Ok(())
+}
+
 pub fn execute_organizer_plan(
     data_dir: &Path,
     plan_id: &str,
@@ -342,6 +353,7 @@ pub fn execute_organizer_plan(
     if !confirmed {
         return Err("Explicit confirmation (confirmed: true) is required".to_string());
     }
+    verify_audit_writable(data_dir)?;
     let entries = lookup_plan_moves(plan_id)
         .ok_or_else(|| "Organizer plan not found or expired".to_string())?;
     let session_id = journal::new_session_id();
@@ -364,7 +376,7 @@ pub fn execute_organizer_plan(
             continue;
         }
         let from_path = PathBuf::from(&entry.from);
-        // TOCTOU re-verification before moving.
+        // TOCTOU re-verification before moving (size, mtime, type, and safety — A42).
         let Ok(live_meta) = fs::symlink_metadata(to_win32_path(&from_path)) else {
             failed.push(
                 json!({"id": item_id, "from": entry.from, "error": "Source file no longer exists"}),
@@ -379,6 +391,19 @@ pub fn execute_organizer_plan(
             failed.push(
                 json!({"id": item_id, "from": entry.from, "error": "Cloud placeholder skipped"}),
             );
+            continue;
+        }
+        let live_mtime = live_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        if live_meta.len() != entry.size_bytes || live_mtime != entry.mtime {
+            failed.push(json!({
+                "id": item_id,
+                "from": entry.from,
+                "error": "Source file size or modification time changed since preview; build a new organizer plan"
+            }));
             continue;
         }
         if let Err(reason) = crate::safety::check_deletable_with_context(&from_path, &safety_ctx) {
@@ -398,7 +423,7 @@ pub fn execute_organizer_plan(
             Ok(()) => {
                 let actual_to_str = actual_to.to_string_lossy().to_string();
                 let j_item_id = journal::new_item_id();
-                let _ = journal::append_record(
+                if let Err(je) = journal::append_record(
                     data_dir,
                     &JournalRecord {
                         item_id: j_item_id.clone(),
@@ -414,7 +439,15 @@ pub fn execute_organizer_plan(
                         restored_path: Some(actual_to_str.clone()),
                         restored_item_id: None,
                     },
-                );
+                ) {
+                    failed.push(json!({
+                        "id": item_id,
+                        "from": entry.from,
+                        "to": actual_to_str,
+                        "error": format!("File moved to '{}', but audit journal append failed: {je}", actual_to_str),
+                    }));
+                    continue;
+                }
                 moved.push(json!({
                     "id": item_id,
                     "item_id": j_item_id,
@@ -430,8 +463,9 @@ pub fn execute_organizer_plan(
         }
     }
 
+    let ok = failed.is_empty() && (item_ids.is_empty() || !moved.is_empty());
     Ok(json!({
-        "ok": failed.is_empty(),
+        "ok": ok,
         "session_id": session_id,
         "plan_id": plan_id,
         "moved_count": moved.len(),
@@ -522,9 +556,32 @@ mod tests {
             true,
         )
         .unwrap();
+        assert_eq!(res2["ok"], false);
         assert_eq!(res2["moved_count"], 0);
         assert_eq!(res2["failed_count"], 1);
         assert!(secret.exists());
+
+        // Source modified after preview must be rejected (A42).
+        let mutable = inbox.join("notes.txt");
+        fs::write(&mutable, b"v1").unwrap();
+        let (_s3, plan3) = build_organizer_plan(&inbox, "category", &data_dir).unwrap();
+        let note_item = plan3
+            .moves
+            .iter()
+            .find(|m| m.from.ends_with("notes.txt"))
+            .unwrap();
+        fs::write(&mutable, b"v2 modified after preview!").unwrap();
+        let res3 = execute_organizer_plan(
+            &data_dir,
+            &plan3.plan_id,
+            std::slice::from_ref(&note_item.id),
+            true,
+        )
+        .unwrap();
+        assert_eq!(res3["ok"], false);
+        assert_eq!(res3["moved_count"], 0);
+        assert_eq!(res3["failed_count"], 1);
+        assert!(mutable.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

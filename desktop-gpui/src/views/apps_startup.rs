@@ -1244,7 +1244,8 @@ pub(super) fn render_apps_startup(
                 .child(div().w(px(160.0)).child(t(lang, "common.actions"))),
         );
 
-        for (idx, item) in filtered_apps.iter().take(80).enumerate() {
+        let apps_limit = app.apps_visible_limit.max(80);
+        for (idx, item) in filtered_apps.iter().take(apps_limit).enumerate() {
             let size_label = match item.estimated_size_mb {
                 Some(mb) if mb >= 1024.0 => format_gb(mb / 1024.0),
                 Some(mb) if mb > 0.0 => format!("{mb:.1} MB"),
@@ -1336,6 +1337,7 @@ pub(super) fn render_apps_startup(
         }
     }
 
+    let apps_limit = app.apps_visible_limit.max(80);
     let installed_apps_card = bento_card(p)
         .flex_1()
         .min_w(px(420.0))
@@ -1343,7 +1345,7 @@ pub(super) fn render_apps_startup(
             t(lang, "apps.installedTable"),
             Some(&format!(
                 "Showing {} of {} matching applications",
-                filtered_apps.len().min(80),
+                filtered_apps.len().min(apps_limit),
                 filtered_apps.len()
             )),
             Some(
@@ -1351,6 +1353,17 @@ pub(super) fn render_apps_startup(
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
+                    .when(filtered_apps.len() > apps_limit, |el| {
+                        el.child(
+                            secondary_button("apps-show-more", "Show more (+80)", p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apps_visible_limit =
+                                        this.apps_visible_limit.saturating_add(80);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
                     .child(
                         secondary_button("apps-scan-orphans", t(lang, "apps.scanOrphansBtn"), p)
                             .on_click(cx.listener(|this, _, _, cx| {

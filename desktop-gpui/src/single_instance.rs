@@ -43,6 +43,90 @@ pub enum AcquireOutcome {
     AlreadyRunning,
 }
 
+/// Structured activation request forwarded from a secondary instance to the primary instance (A28).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivationRequest {
+    FocusOnly,
+    FocusPath(String),
+    CheckLocks(String),
+}
+
+impl ActivationRequest {
+    pub fn serialize(&self) -> Option<String> {
+        match self {
+            Self::FocusOnly => None,
+            Self::FocusPath(p) => {
+                let clean = p.trim().replace(['\r', '\n'], "");
+                (!clean.is_empty()).then(|| format!("focus-path\t{clean}"))
+            }
+            Self::CheckLocks(p) => {
+                let clean = p.trim().replace(['\r', '\n'], "");
+                (!clean.is_empty()).then(|| format!("check-locks\t{clean}"))
+            }
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(p) = trimmed.strip_prefix("check-locks\t") {
+            let clean = p.trim();
+            if !clean.is_empty() {
+                return Self::CheckLocks(clean.to_string());
+            }
+        } else if let Some(p) = trimmed.strip_prefix("focus-path\t") {
+            let clean = p.trim();
+            if !clean.is_empty() {
+                return Self::FocusPath(clean.to_string());
+            }
+        } else if !trimmed.is_empty() {
+            return Self::FocusPath(trimmed.to_string());
+        }
+        Self::FocusOnly
+    }
+}
+
+pub(crate) fn enqueue_activation_in_dir(
+    queue_dir: &std::path::Path,
+    req: &ActivationRequest,
+) {
+    let Some(payload) = req.serialize() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(queue_dir);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = format!("{nanos:020}-{}-{seq}.act", std::process::id());
+    let tmp = queue_dir.join(format!("{fname}.tmp"));
+    let final_path = queue_dir.join(fname);
+    if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &final_path);
+    }
+}
+
+pub(crate) fn drain_activations_in_dir(queue_dir: &std::path::Path) -> Vec<ActivationRequest> {
+    let Ok(rd) = std::fs::read_dir(queue_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("act"))
+        .collect();
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            out.push(ActivationRequest::parse(&text));
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+    out
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -337,13 +421,27 @@ mod imp {
         mutex: isize,
         focus_event: isize,
         shutdown_event: isize,
+        activation_dir: std::path::PathBuf,
+    }
+
+    fn activation_dir_for_hash(hash: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("atlas-gpui-act-{hash}"))
     }
 
     impl SingleInstanceGuard {
+        #[allow(dead_code)]
         pub fn acquire(seed: &str) -> AcquireOutcome {
+            Self::acquire_with_activation(seed, None)
+        }
+
+        pub fn acquire_with_activation(
+            seed: &str,
+            activation: Option<&ActivationRequest>,
+        ) -> AcquireOutcome {
             let hash = instance_hash(seed);
             let m_name = to_wide_null(&mutex_name_for_hash(&hash));
             let e_name = to_wide_null(&focus_event_name_for_hash(&hash));
+            let activation_dir = activation_dir_for_hash(&hash);
             let mutex = unsafe { CreateMutexW(ptr::null(), 0, m_name.as_ptr()) };
             if mutex.is_null() {
                 // Fail open rather than blocking launch if Win32 rejects mutex creation.
@@ -351,9 +449,13 @@ mod imp {
                     mutex: 0,
                     focus_event: 0,
                     shutdown_event: 0,
+                    activation_dir,
                 });
             }
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                if let Some(req) = activation {
+                    enqueue_activation_in_dir(&activation_dir, req);
+                }
                 unsafe {
                     let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_name.as_ptr());
                     if !ev.is_null() {
@@ -364,21 +466,24 @@ mod imp {
                 }
                 return AcquireOutcome::AlreadyRunning;
             }
+            let _ = drain_activations_in_dir(&activation_dir);
             let focus_event = unsafe { CreateEventW(ptr::null(), 0, 0, e_name.as_ptr()) };
             let shutdown_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
             AcquireOutcome::Primary(Self {
                 mutex: mutex as isize,
                 focus_event: focus_event as isize,
                 shutdown_event: shutdown_event as isize,
+                activation_dir,
             })
         }
 
-        pub fn spawn_focus_listener(&self) -> Option<Receiver<()>> {
+        pub fn spawn_focus_listener(&self) -> Option<Receiver<ActivationRequest>> {
             if self.focus_event == 0 || self.shutdown_event == 0 {
                 return None;
             }
             let focus_h = self.focus_event;
             let shut_h = self.shutdown_event;
+            let activation_dir = self.activation_dir.clone();
             let (tx, rx) = mpsc::channel();
             thread::Builder::new()
                 .name("atlas-gpui-focus".to_string())
@@ -388,8 +493,17 @@ mod imp {
                         let wait =
                             unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                         if wait == WAIT_OBJECT_0 {
-                            if tx.send(()).is_err() {
-                                break;
+                            let queued = drain_activations_in_dir(&activation_dir);
+                            if queued.is_empty() {
+                                if tx.send(ActivationRequest::FocusOnly).is_err() {
+                                    break;
+                                }
+                            } else {
+                                for req in queued {
+                                    if tx.send(req).is_err() {
+                                        return;
+                                    }
+                                }
                             }
                         } else {
                             break;
@@ -510,10 +624,17 @@ mod imp {
     use super::*;
     pub struct SingleInstanceGuard;
     impl SingleInstanceGuard {
+        #[allow(dead_code)]
         pub fn acquire(_seed: &str) -> AcquireOutcome {
             AcquireOutcome::Primary(Self)
         }
-        pub fn spawn_focus_listener(&self) -> Option<Receiver<()>> {
+        pub fn acquire_with_activation(
+            _seed: &str,
+            _activation: Option<&ActivationRequest>,
+        ) -> AcquireOutcome {
+            AcquireOutcome::Primary(Self)
+        }
+        pub fn spawn_focus_listener(&self) -> Option<Receiver<ActivationRequest>> {
             None
         }
     }
@@ -535,6 +656,24 @@ pub use imp::{detect_windows_high_contrast, spawn_tray_thread, SingleInstanceGua
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn activation_queue_preserves_multiple_concurrent_requests_and_kinds() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-gpui-act-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r1 = ActivationRequest::FocusPath(r"C:\Users\demo\Downloads".to_string());
+        let r2 = ActivationRequest::CheckLocks(r"C:\Temp\locked.db".to_string());
+        enqueue_activation_in_dir(&dir, &r1);
+        enqueue_activation_in_dir(&dir, &r2);
+        let drained = drain_activations_in_dir(&dir);
+        assert_eq!(drained, vec![r1, r2]);
+        assert!(drain_activations_in_dir(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn instance_names_follow_contract() {

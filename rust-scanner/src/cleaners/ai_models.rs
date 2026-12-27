@@ -556,34 +556,89 @@ pub fn scan_ai_models_with_roots(roots: &AiModelRoots, min_age_days: u64) -> Cle
 /// Top-level Issue #45 scan report (cross-runtime duplicate GGUF/safetensors weights via BLAKE3,
 /// unreferenced Ollama blobs, and stale Hugging Face `.incomplete` partial downloads).
 pub fn scan_ai_model_hygiene_report(opts: &CleanerOptions) -> CleanerScanReport {
+    scan_ai_model_hygiene_report_with_options(opts, None, true)
+}
+
+/// Data-dir-aware variant that reuses `HashCache` and optionally defers expensive full-file
+/// duplicate weight hashing on ordinary `"all"` cleaner scans (A10, B06).
+pub fn scan_ai_model_hygiene_report_with_options(
+    opts: &CleanerOptions,
+    data_dir: Option<&Path>,
+    verify_duplicates: bool,
+) -> CleanerScanReport {
     let roots = AiModelRoots::from_env();
-    let mut items = scan_ai_model_hygiene(&roots);
+    let min_age_days = opts.min_age_days.unwrap_or(0);
+    let mut next_id = 1usize;
+    let mut items = scan_ai_model_hygiene_with_options(
+        &roots,
+        now_unix_secs(),
+        min_age_days,
+        data_dir,
+        verify_duplicates,
+        &mut next_id,
+    );
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let total_cleanable_bytes: u64 = items
         .iter()
         .filter(|i| !i.info_only)
         .map(|i| i.size_bytes)
         .sum();
+    let mut notes = vec![
+        "Cross-runtime duplicate GGUF/safetensors weights enforce keep-at-least-one (primary copy is never flagged)."
+            .to_string(),
+        "Ollama orphaned blobs are detected by cross-checking manifests/ against blobs/."
+            .to_string(),
+    ];
+    if !verify_duplicates {
+        notes.push(
+            "Deep full-file AI weight duplicate hashing is deferred during quick 'all' scans; run the 'ai_hygiene' cleaner explicitly for full BLAKE3 weight deduplication."
+                .to_string(),
+        );
+    }
     CleanerScanReport {
         cleaner: "ai_hygiene".to_string(),
-        min_age_days: opts.min_age_days.unwrap_or(0),
+        min_age_days,
         scanned_roots: Vec::new(),
         total_cleanable_bytes,
         total_cleanable_mb: bytes_to_mb(total_cleanable_bytes),
         item_count: items.len(),
         info_items: Vec::new(),
         items,
-        notes: vec![
-            "Cross-runtime duplicate GGUF/safetensors weights enforce keep-at-least-one (primary copy is never flagged)."
-                .to_string(),
-            "Ollama orphaned blobs are detected by cross-checking manifests/ against blobs/."
-                .to_string(),
-        ],
+        notes,
     }
+}
+
+/// Fast 64 KiB head + 64 KiB tail fingerprint to skip full-file hashing on distinct same-size weights (B06).
+fn quick_blake3_head_tail(path: &Path, size: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 65_536];
+    let n = file.read(&mut buf).ok()?;
+    hasher.update(&buf[..n]);
+    if size > 131_072 {
+        file.seek(SeekFrom::Start(size - 65_536)).ok()?;
+        let n2 = file.read(&mut buf).ok()?;
+        hasher.update(&buf[..n2]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 /// Streams a file in 256 KiB chunks to compute its BLAKE3 hex digest with O(1) RAM.
 pub fn hash_file_blake3(path: &Path) -> Option<String> {
+    hash_file_blake3_cached(path, None)
+}
+
+fn hash_file_blake3_cached(
+    path: &Path,
+    hash_cache: Option<&std::sync::RwLock<crate::scanner::hash_cache::HashCache>>,
+) -> Option<String> {
+    let cache_key = hash_cache.and_then(|_| crate::scanner::hash_cache::file_cache_key(path));
+    if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
+        if let Some(digest) = cache.read().ok().and_then(|c| c.get(&key)) {
+            return Some(blake3::Hash::from_bytes(digest).to_hex().to_string());
+        }
+    }
     let mut file = File::open(path).ok()?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; HASH_CHUNK_SIZE];
@@ -594,7 +649,13 @@ pub fn hash_file_blake3(path: &Path) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Some(hasher.finalize().to_hex().to_string())
+    let digest = hasher.finalize();
+    if let (Some(cache), Some(key)) = (hash_cache, cache_key) {
+        if let Ok(mut c) = cache.write() {
+            c.insert(key, *digest.as_bytes());
+        }
+    }
+    Some(digest.to_hex().to_string())
 }
 
 fn collect_digests_from_json(val: &serde_json::Value, out: &mut HashSet<String>) {
@@ -657,15 +718,21 @@ pub fn collect_ollama_referenced_blobs(manifests_dir: &Path) -> Option<HashSet<S
 /// unreferenced Ollama blobs, and stale Hugging Face `.incomplete` downloads (> 24h).
 pub fn scan_ai_model_hygiene(roots: &AiModelRoots) -> Vec<CleanerItem> {
     let mut next_id = 1usize;
-    scan_ai_model_hygiene_with_now(roots, now_unix_secs(), &mut next_id)
+    scan_ai_model_hygiene_with_options(roots, now_unix_secs(), 0, None, true, &mut next_id)
 }
 
-fn scan_ai_model_hygiene_with_now(
+fn scan_ai_model_hygiene_with_options(
     roots: &AiModelRoots,
     now_secs: u64,
+    min_age_days: u64,
+    data_dir: Option<&Path>,
+    verify_duplicates: bool,
     next_id: &mut usize,
 ) -> Vec<CleanerItem> {
     let mut items = Vec::new();
+    let min_age_secs = min_age_days.saturating_mul(86_400);
+    let ollama_min_secs = OLLAMA_ORPHAN_MIN_AGE_SECS.max(min_age_secs);
+    let hf_min_secs = HF_INCOMPLETE_MIN_AGE_SECS.max(min_age_secs);
 
     // 1. Ollama orphaned blobs (blobs/ entries not referenced by any file in manifests/)
     if let Some(ref ollama_root) = roots.ollama_models {
@@ -692,11 +759,10 @@ fn scan_ai_model_hygiene_with_now(
                         if !referenced.contains(&fname_lower) {
                             let (mt_opt, age_days, last_used) =
                                 metadata_age_and_last_used(&meta, now_secs);
-                            // Require >= 24h unmodified before flagging an Ollama blob as orphaned
-                            // so blobs currently being downloaded by `ollama pull` are never flagged (SYS-12).
+                            // Require >= max(24h, min_age_days) unmodified before flagging (SYS-12, A10).
                             let elapsed_secs =
                                 mt_opt.map(|m| now_secs.saturating_sub(m)).unwrap_or(0);
-                            if elapsed_secs < OLLAMA_ORPHAN_MIN_AGE_SECS {
+                            if elapsed_secs < ollama_min_secs {
                                 continue;
                             }
                             push_model_item(
@@ -720,7 +786,7 @@ fn scan_ai_model_hygiene_with_now(
         }
     }
 
-    // 2. Stale Hugging Face .incomplete partial downloads (> 24h unmodified)
+    // 2. Stale Hugging Face .incomplete partial downloads (> max(24h, min_age_days) unmodified)
     if let Some(ref hf_root) = roots.huggingface_hub {
         if hf_root.is_dir() {
             let mut stack = vec![hf_root.clone()];
@@ -750,7 +816,7 @@ fn scan_ai_model_hygiene_with_now(
                         let (mt_opt, age_days, last_used) =
                             metadata_age_and_last_used(&meta, now_secs);
                         let elapsed_secs = mt_opt.map(|m| now_secs.saturating_sub(m)).unwrap_or(0);
-                        if elapsed_secs >= HF_INCOMPLETE_MIN_AGE_SECS {
+                        if elapsed_secs >= hf_min_secs {
                             push_model_item(
                                 &mut items,
                                 "AI-HFINC",
@@ -770,6 +836,10 @@ fn scan_ai_model_hygiene_with_now(
                 }
             }
         }
+    }
+
+    if !verify_duplicates {
+        return items;
     }
 
     // 3. Cross-runtime duplicate GGUF / safetensors weights via BLAKE3 (keep-at-least-one)
@@ -846,16 +916,50 @@ fn scan_ai_model_hygiene_with_now(
         }
     }
 
-    let mut by_hash: HashMap<String, Vec<WeightCandidate<'_>>> = HashMap::new();
-    for (_sz, candidates) in by_size {
+    let hash_cache = data_dir
+        .map(|d| std::sync::RwLock::new(crate::scanner::hash_cache::HashCache::load(d)));
+
+    // Pre-filter by fast 64 KiB head+tail fingerprint, then full-hash matching pairs in parallel
+    // using the persistent HashCache (B06).
+    let mut quick_groups: Vec<Vec<WeightCandidate<'_>>> = Vec::new();
+    for (sz, candidates) in by_size {
         if candidates.len() < 2 {
             continue;
         }
+        let mut by_quick: HashMap<String, Vec<WeightCandidate<'_>>> = HashMap::new();
         for cand in candidates {
-            if let Some(digest) = hash_file_blake3(&cand.path) {
-                by_hash.entry(digest).or_default().push(cand);
+            if let Some(qh) = quick_blake3_head_tail(&cand.path, sz) {
+                by_quick.entry(qh).or_default().push(cand);
             }
         }
+        for (_, qg) in by_quick {
+            if qg.len() >= 2 {
+                quick_groups.push(qg);
+            }
+        }
+    }
+
+    use rayon::prelude::*;
+    let hashed_pairs: Vec<(String, WeightCandidate<'_>)> = quick_groups
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(|cand| {
+            let digest = hash_file_blake3_cached(&cand.path, hash_cache.as_ref())?;
+            Some((digest, cand))
+        })
+        .collect();
+
+    if let (Some(d), Some(cache)) = (data_dir, hash_cache) {
+        if let Ok(mut c) = cache.into_inner() {
+            let _ = c.save(d);
+        }
+    }
+
+    let mut by_hash: HashMap<String, Vec<WeightCandidate<'_>>> = HashMap::new();
+    for (digest, cand) in hashed_pairs {
+        by_hash.entry(digest).or_default().push(cand);
     }
 
     for (digest, mut group) in by_hash {
@@ -869,6 +973,9 @@ fn scan_ai_model_hygiene_with_now(
         let short_hash = &digest[..digest.len().min(12)];
 
         for cand in group.into_iter().skip(1) {
+            if min_age_days > 0 && cand.age_days.unwrap_or(0) < min_age_days {
+                continue;
+            }
             let fname = cand
                 .path
                 .file_name()
@@ -1445,6 +1552,63 @@ mod hub_tests {
         );
         assert_eq!(rep.models.len(), 2);
         assert_eq!(rep.duplicate_waste_bytes, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ai_hygiene_respects_min_age_and_defers_deep_hash_when_disabled() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas_a10_b06_ai_{}_{}",
+            std::process::id(),
+            crate::journal::new_item_id()
+        ));
+        let lms = base.join("lmstudio");
+        fs::create_dir_all(&lms).unwrap();
+        let payload = vec![0x5Au8; 200_000];
+        fs::write(lms.join("a.gguf"), &payload).unwrap();
+        fs::write(lms.join("b.gguf"), &payload).unwrap();
+
+        let roots = AiModelRoots {
+            lm_studio_models: vec![lms],
+            ..Default::default()
+        };
+
+        // B06: verify_duplicates=false skips expensive full-file weight hashing on ordinary scans.
+        let mut nid = 1;
+        let fast = scan_ai_model_hygiene_with_options(
+            &roots,
+            now_unix_secs(),
+            0,
+            Some(&base),
+            false,
+            &mut nid,
+        );
+        assert!(fast.is_empty());
+
+        // B06 + HashCache: verify_duplicates=true finds the duplicate and populates hash_cache.bin.
+        let mut nid2 = 1;
+        let full = scan_ai_model_hygiene_with_options(
+            &roots,
+            now_unix_secs(),
+            0,
+            Some(&base),
+            true,
+            &mut nid2,
+        );
+        assert_eq!(full.len(), 1);
+        assert!(crate::scanner::hash_cache::HashCache::cache_path(&base).is_file());
+
+        // A10: min_age_days=30 filters out brand-new duplicate weights.
+        let mut nid3 = 1;
+        let aged = scan_ai_model_hygiene_with_options(
+            &roots,
+            now_unix_secs(),
+            30,
+            Some(&base),
+            true,
+            &mut nid3,
+        );
+        assert!(aged.is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 }

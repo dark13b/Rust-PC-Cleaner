@@ -321,6 +321,7 @@ describe('Phase 5 UI Components (all 15 features + Arabic RTL a11y)', () => {
         return jsonRes({
           plan_id: 'P5-PLAN',
           item_id: 'CMP-1',
+          algorithm: body?.algorithm || 'LZX',
           preview: {
             canonical_path: 'D:\\OldDocs',
             volume_root: 'D:\\',

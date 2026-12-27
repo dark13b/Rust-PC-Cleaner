@@ -693,10 +693,27 @@ export function QuarantineVaultPanel({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      const staged = Number(json.staged_count || 0);
+      const failedItems: any[] = Array.isArray(json.failed)
+        ? json.failed
+        : Array.isArray(json.errors)
+          ? json.errors
+          : [];
+      const failedCount = Number(json.failed_count ?? failedItems.length);
+      const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || (typeof failedItems[0] === 'string' ? failedItems[0] : null);
+      if (staged === 0 && (failedCount > 0 || json.ok === false)) {
+        const errMsg = firstErr
+          ? `Quarantine stage failed: ${firstErr}`
+          : 'Quarantine stage failed (0 items staged).';
+        setError(errMsg);
+        onToast?.(errMsg, 'error');
+        return;
+      }
       setStagePath('');
-      const msg = t('p5.quarantineStagedToast', { count: Number(json.staged_count || 0) });
+      const base = t('p5.quarantineStagedToast', { count: staged });
+      const msg = failedCount > 0 ? `${base} (${failedCount} failed${firstErr ? `: ${firstErr}` : ''})` : base;
       setNotice(msg);
-      onToast?.(msg, 'success');
+      onToast?.(msg, failedCount > 0 || staged === 0 ? 'warning' : 'success');
       await load();
     } catch (e: any) {
       setError(formatActionableError(e, t('p5.unavailable'), lang));
@@ -717,10 +734,28 @@ export function QuarantineVaultPanel({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-      const msg = t('p5.quarantineRestoredToast', { count: Number(json.restored_count || 0) });
+      const restored = Number(json.restored_count || 0);
+      const failedItems: any[] = Array.isArray(json.failed)
+        ? json.failed
+        : Array.isArray(json.errors)
+          ? json.errors
+          : [];
+      const failedCount = Number(json.failed_count ?? failedItems.length);
+      const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || (typeof failedItems[0] === 'string' ? failedItems[0] : null);
+      if (restored === 0 && (failedCount > 0 || json.ok === false)) {
+        const errMsg = firstErr
+          ? `Quarantine restore failed: ${firstErr}`
+          : 'Quarantine restore failed (0 items restored).';
+        setError(errMsg);
+        onToast?.(errMsg, 'error');
+        await load();
+        return;
+      }
+      const base = t('p5.quarantineRestoredToast', { count: restored });
+      const msg = failedCount > 0 ? `${base} (${failedCount} failed${firstErr ? `: ${firstErr}` : ''})` : base;
       setNotice(msg);
-      onToast?.(msg, 'success');
-      if (itemIds.length === 1) {
+      onToast?.(msg, failedCount > 0 || restored === 0 ? 'warning' : 'success');
+      if (itemIds.length === 1 && restored > 0) {
         setRestoredId(itemIds[0]);
         if (restoreTimerRef.current !== null) window.clearTimeout(restoreTimerRef.current);
         restoreTimerRef.current = window.setTimeout(() => {
@@ -750,12 +785,30 @@ export function QuarantineVaultPanel({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-      const msg = t('p5.quarantinePurgedToast', {
-        count: Number(json.purged_count || 0),
+      const purged = Number(json.purged_count || 0);
+      const failedItems: any[] = Array.isArray(json.failed)
+        ? json.failed
+        : Array.isArray(json.errors)
+          ? json.errors
+          : [];
+      const failedCount = Number(json.failed_count ?? failedItems.length);
+      const firstErr = failedItems[0]?.error || failedItems[0]?.reason || failedItems[0]?.message || (typeof failedItems[0] === 'string' ? failedItems[0] : null);
+      if (purged === 0 && (failedCount > 0 || json.ok === false)) {
+        const errMsg = firstErr
+          ? `Quarantine purge failed: ${firstErr}`
+          : 'Quarantine purge failed (0 items purged).';
+        setError(errMsg);
+        onToast?.(errMsg, 'error');
+        await load();
+        return;
+      }
+      const base = t('p5.quarantinePurgedToast', {
+        count: purged,
         size: fmtBytes(Number(json.freed_bytes || 0)),
       });
+      const msg = failedCount > 0 ? `${base} (${failedCount} failed${firstErr ? `: ${firstErr}` : ''})` : base;
       setNotice(msg);
-      onToast?.(msg, 'success');
+      onToast?.(msg, failedCount > 0 ? 'warning' : 'success');
       await load();
     } catch (e: any) {
       setError(e?.message || t('p5.unavailable'));

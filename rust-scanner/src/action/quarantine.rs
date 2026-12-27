@@ -10,9 +10,16 @@ use crate::journal::{append_record, new_item_id, new_session_id, now_rfc3339, Jo
 use crate::paths::{atomic_write_json, safe_read_json};
 use crate::safety::{check_deletable_for_permanent_delete, to_win32_path, SafetyContext};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static QUARANTINE_LOCK: Mutex<()> = Mutex::new(());
+
+fn default_item_state() -> String {
+    "moved".to_string()
+}
 
 pub const QUARANTINE_DIR_NAME: &str = ".atlas-quarantine";
 pub const QUARANTINE_INDEX_FILENAME: &str = "quarantine_index.json";
@@ -38,6 +45,8 @@ pub struct QuarantineItem {
     pub restored_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    #[serde(default = "default_item_state")]
+    pub state: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,10 +130,76 @@ fn index_path(data_dir: &Path) -> PathBuf {
     data_dir.join(QUARANTINE_INDEX_FILENAME)
 }
 
+/// Cross-process lock guard for quarantine index mutations.
+struct QuarantineFileLock {
+    _file: File,
+}
+
+impl QuarantineFileLock {
+    fn acquire(data_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(data_dir)
+            .map_err(|e| format!("Quarantine data directory unavailable: {e}"))?;
+        let lock_path = data_dir.join("quarantine_index.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open quarantine lock file: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Failed to acquire quarantine lock: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 fn load_index(data_dir: &Path) -> QuarantineIndex {
     safe_read_json(&index_path(data_dir))
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+/// Strict index loader for mutating operations: returns empty ONLY if the index file
+/// does not exist; preserves corrupt/unreadable indexes untouched and fails closed.
+fn load_index_strict(data_dir: &Path) -> Result<QuarantineIndex, String> {
+    let path = index_path(data_dir);
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(QuarantineIndex::default()),
+        Err(e) => {
+            return Err(format!(
+                "Quarantine index '{}' could not be read (preserved untouched; refusing to overwrite): {e}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str(&content).map_err(|e| {
+        format!(
+            "Quarantine index '{}' is corrupt (preserved untouched; refusing to overwrite): {e}",
+            path.display()
+        )
+    })
 }
 
 fn save_index(data_dir: &Path, index: &QuarantineIndex) -> Result<(), String> {
@@ -263,6 +338,9 @@ pub fn quarantine_paths_with_options(
     // Fail closed before any filesystem move if audit journal is not writable.
     verify_audit_writable(data_dir)?;
 
+    let _mem_lock = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = QuarantineFileLock::acquire(data_dir)?;
+
     let session_id = new_session_id();
     let now = unix_now_secs();
     let expires_at = now.saturating_add(ttl.saturating_mul(SECONDS_PER_DAY));
@@ -272,7 +350,7 @@ pub fn quarantine_paths_with_options(
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
     let mut session_items_by_dir: Vec<(PathBuf, Vec<QuarantineItem>)> = Vec::new();
-    let mut index = load_index(data_dir);
+    let mut index = load_index_strict(data_dir)?;
 
     for raw_path in paths {
         if is_inside_quarantine_vault(raw_path) {
@@ -339,9 +417,50 @@ pub fn quarantine_paths_with_options(
         let orig_str = raw_path.to_string_lossy().to_string();
         let vault_str = vault_path.to_string_lossy().to_string();
 
+        // Transactional step 1: persist pending entry BEFORE moving the file so a crash
+        // mid-move can never orphan a payload outside quarantine_index.json.
+        let pending_item = QuarantineItem {
+            item_id: item_id.clone(),
+            session_id: session_id.clone(),
+            original_path: orig_str.clone(),
+            vault_path: vault_str.clone(),
+            volume_root: volume_root.to_string_lossy().to_string(),
+            is_dir,
+            size_bytes,
+            quarantined_at_unix: now,
+            expires_at_unix: expires_at,
+            ttl_days: ttl,
+            restored: false,
+            restored_to: None,
+            plan_id: plan_id.map(str::to_string),
+            state: "pending".to_string(),
+        };
+        index.items.push(pending_item.clone());
+        if let Err(e) = save_index(data_dir, &index) {
+            index.items.pop();
+            errors.push((
+                orig_str,
+                format!("Failed to persist pending quarantine index entry: {e}"),
+            ));
+            continue;
+        }
+
+        let mut moved_on_disk = false;
         let step = with_receipt_classified(Some(data_dir), "quarantine_move", &orig_str, || {
             verify_audit_writable(data_dir).map_err(EffectError::CleanAbort)?;
             atomic_move_same_volume(raw_path, &vault_path).map_err(EffectError::CleanAbort)?;
+            moved_on_disk = true;
+            // Transactional step 2: immediately mark entry as "moved" and persist index
+            // BEFORE journal append so a journal failure can never lose track of the moved file.
+            if let Some(entry) = index.items.iter_mut().rev().find(|i| i.item_id == item_id) {
+                entry.state = "moved".to_string();
+            }
+            if let Err(e) = save_index(data_dir, &index) {
+                return Err(EffectError::Uncertain(format!(
+                    "Moved to quarantine '{}' (tracked as pending), but updating index state failed: {e}",
+                    vault_str
+                )));
+            }
             append_record(
                 data_dir,
                 &JournalRecord {
@@ -361,7 +480,7 @@ pub fn quarantine_paths_with_options(
             )
             .map_err(|e| {
                 EffectError::Uncertain(format!(
-                    "Moved to quarantine '{}' but journal append failed: {e}",
+                    "Moved to quarantine '{}' (tracked in index), but journal append failed: {e}",
                     vault_str
                 ))
             })
@@ -369,21 +488,8 @@ pub fn quarantine_paths_with_options(
 
         match step {
             Ok(()) => {
-                let item = QuarantineItem {
-                    item_id,
-                    session_id: session_id.clone(),
-                    original_path: orig_str,
-                    vault_path: vault_str,
-                    volume_root: volume_root.to_string_lossy().to_string(),
-                    is_dir,
-                    size_bytes,
-                    quarantined_at_unix: now,
-                    expires_at_unix: expires_at,
-                    ttl_days: ttl,
-                    restored: false,
-                    restored_to: None,
-                    plan_id: plan_id.map(str::to_string),
-                };
+                let mut item = pending_item;
+                item.state = "moved".to_string();
                 if let Some((_, list)) = session_items_by_dir
                     .iter_mut()
                     .find(|(d, _)| d == &session_dir)
@@ -392,18 +498,27 @@ pub fn quarantine_paths_with_options(
                 } else {
                     session_items_by_dir.push((session_dir, vec![item.clone()]));
                 }
-                index.items.push(item.clone());
                 moved.push(item);
             }
-            Err(e) => errors.push((orig_str, e)),
+            Err(e) => {
+                if !moved_on_disk {
+                    index.items.retain(|i| i.item_id != item_id);
+                    if let Err(se) = save_index(data_dir, &index) {
+                        errors.push((
+                            orig_str.clone(),
+                            format!("Failed to clean up pending quarantine index entry: {se}"),
+                        ));
+                    }
+                }
+                errors.push((orig_str, e));
+            }
         }
     }
 
     for (dir, items) in &session_items_by_dir {
-        let _ = write_session_manifest(dir, items);
-    }
-    if !moved.is_empty() {
-        save_index(data_dir, &index)?;
+        if let Err(e) = write_session_manifest(dir, items) {
+            errors.push((dir.to_string_lossy().to_string(), e));
+        }
     }
 
     Ok(QuarantineMoveOutcome {
@@ -435,7 +550,12 @@ pub fn list_quarantine_entries(data_dir: &Path, now_unix: Option<u64>) -> Quaran
     let mut total_expired_bytes = 0u64;
 
     for item in index.items {
-        if item.restored {
+        if item.restored || item.state == "restored" {
+            continue;
+        }
+        if item.state == "pending"
+            && fs::symlink_metadata(to_win32_path(Path::new(&item.vault_path))).is_err()
+        {
             continue;
         }
         if item.expires_at_unix <= now {
@@ -463,7 +583,9 @@ pub fn restore_quarantine_item(
     item_id: &str,
 ) -> Result<QuarantineRestoreOutcome, String> {
     verify_audit_writable(data_dir)?;
-    let mut index = load_index(data_dir);
+    let _mem_lock = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = QuarantineFileLock::acquire(data_dir)?;
+    let mut index = load_index_strict(data_dir)?;
     let pos = index
         .items
         .iter()
@@ -527,9 +649,11 @@ pub fn restore_quarantine_item(
     let size_bytes = index.items[pos].size_bytes;
     let orig_str = index.items[pos].original_path.clone();
     index.items[pos].restored = true;
+    index.items[pos].state = "restored".to_string();
     index.items[pos].restored_to = Some(target_str.clone());
     save_index(data_dir, &index)?;
 
+    let mut manifest_err: Option<String> = None;
     if let Some(session_dir) = vault_path.parent() {
         let session_items: Vec<QuarantineItem> = index
             .items
@@ -537,10 +661,12 @@ pub fn restore_quarantine_item(
             .filter(|i| i.session_id == session_id)
             .cloned()
             .collect();
-        let _ = write_session_manifest(session_dir, &session_items);
+        if let Err(e) = write_session_manifest(session_dir, &session_items) {
+            manifest_err = Some(e);
+        }
     }
 
-    let _ = append_record(
+    let journal_err = append_record(
         data_dir,
         &JournalRecord {
             item_id: restore_id,
@@ -556,7 +682,30 @@ pub fn restore_quarantine_item(
             restored_path: Some(target_str.clone()),
             restored_item_id: Some(item_id.to_string()),
         },
-    );
+    )
+    .err();
+
+    match (manifest_err, journal_err) {
+        (Some(me), Some(je)) => {
+            return Err(format!(
+                "Restored item to '{}' and updated quarantine index, but session manifest ({me}) and journal append ({je}) failed",
+                target_str
+            ));
+        }
+        (Some(me), None) => {
+            return Err(format!(
+                "Restored item to '{}' and recorded journal entry, but session manifest update failed: {me}",
+                target_str
+            ));
+        }
+        (None, Some(je)) => {
+            return Err(format!(
+                "Restored item to '{}' and updated quarantine index, but journal append failed: {je}",
+                target_str
+            ));
+        }
+        (None, None) => {}
+    }
 
     Ok(QuarantineRestoreOutcome {
         ok: true,
@@ -589,8 +738,10 @@ pub fn purge_expired_quarantine(
         );
     }
     verify_audit_writable(data_dir)?;
+    let _mem_lock = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = QuarantineFileLock::acquire(data_dir)?;
     let now = now_unix.unwrap_or_else(unix_now_secs);
-    let mut index = load_index(data_dir);
+    let mut index = load_index_strict(data_dir)?;
     let mut purged_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut errors = Vec::new();
@@ -598,7 +749,15 @@ pub fn purge_expired_quarantine(
     let session_id = new_session_id();
 
     for item in index.items.drain(..) {
-        if item.restored || item.expires_at_unix > now {
+        if item.restored || item.state == "restored" || item.expires_at_unix > now {
+            keep.push(item);
+            continue;
+        }
+        if item.state == "pending" {
+            errors.push(format!(
+                "Refusing to purge unresolved pending quarantine record '{}' ('{}'); reconcile or restore first",
+                item.item_id, item.vault_path
+            ));
             keep.push(item);
             continue;
         }
@@ -621,12 +780,26 @@ pub fn purge_expired_quarantine(
             keep.push(item);
             continue;
         }
-        let remove_res = if !vp.exists() {
-            Ok(())
-        } else if fs::symlink_metadata(to_win32_path(vp))
-            .map(|m| crate::platform::is_reparse_or_symlink(&m))
-            .unwrap_or(true)
-        {
+        let meta = match fs::symlink_metadata(to_win32_path(vp)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                errors.push(format!(
+                    "Quarantined payload missing on disk (preserved in index, not counted as freed): '{}'",
+                    item.vault_path
+                ));
+                keep.push(item);
+                continue;
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "Quarantined payload inaccessible (preserved in index): '{}': {e}",
+                    item.vault_path
+                ));
+                keep.push(item);
+                continue;
+            }
+        };
+        let remove_res = if crate::platform::is_reparse_or_symlink(&meta) {
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Refusing to purge symlink or reparse point",
@@ -636,11 +809,16 @@ pub fn purge_expired_quarantine(
         } else {
             fs::remove_file(to_win32_path(vp))
         };
+        let confirmed_bytes = if item.is_dir {
+            item.size_bytes
+        } else {
+            meta.len()
+        };
         match remove_res {
             Ok(()) => {
                 purged_count += 1;
-                freed_bytes = freed_bytes.saturating_add(item.size_bytes);
-                let _ = append_record(
+                freed_bytes = freed_bytes.saturating_add(confirmed_bytes);
+                if let Err(je) = append_record(
                     data_dir,
                     &JournalRecord {
                         item_id: new_item_id(),
@@ -648,7 +826,7 @@ pub fn purge_expired_quarantine(
                         timestamp: now_rfc3339(),
                         action_kind: "quarantine_purge_expired".to_string(),
                         original_path: item.original_path.clone(),
-                        size: item.size_bytes,
+                        size: confirmed_bytes,
                         mtime: None,
                         plan_id: item.plan_id.clone(),
                         result: "ok".to_string(),
@@ -656,7 +834,12 @@ pub fn purge_expired_quarantine(
                         restored_path: None,
                         restored_item_id: None,
                     },
-                );
+                ) {
+                    errors.push(format!(
+                        "Purged '{}', but audit journal append failed: {je}",
+                        item.vault_path
+                    ));
+                }
             }
             Err(e) => {
                 errors.push(format!("{}: {e}", item.vault_path));
@@ -680,11 +863,11 @@ pub fn restore_quarantine_by_id(
     data_dir: &Path,
     item_id: &str,
 ) -> Result<QuarantineRestoreOutcome, String> {
-    let index = load_index(data_dir);
+    let index = load_index_strict(data_dir)?;
     let session_id = index
         .items
         .iter()
-        .find(|i| i.item_id == item_id && !i.restored)
+        .find(|i| i.item_id == item_id && !i.restored && i.state != "restored")
         .map(|i| i.session_id.clone())
         .ok_or_else(|| format!("Active quarantine item '{item_id}' not found"))?;
     restore_quarantine_item(data_dir, &session_id, item_id)
@@ -783,6 +966,69 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(target.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_quarantine_index_is_preserved_and_fails_closed() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let root = temp_root("corrupt_idx");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let idx_file = data_dir.join(QUARANTINE_INDEX_FILENAME);
+        fs::write(&idx_file, b"{corrupt json!!!").unwrap();
+
+        let target = root.join("file.tmp");
+        fs::write(&target, b"keep me").unwrap();
+
+        let err = quarantine_paths_with_options(
+            &data_dir,
+            std::slice::from_ref(&target),
+            14,
+            None,
+            Some(&root.join("vault")),
+        );
+        assert!(err.is_err(), "mutating with corrupt index must fail closed");
+        assert!(target.exists(), "target must not be moved on corrupt index");
+        assert_eq!(
+            fs::read(&idx_file).unwrap(),
+            b"{corrupt json!!!",
+            "corrupt index must be preserved untouched"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_does_not_count_missing_payload_as_freed_and_preserves_record() {
+        let _bin = crate::safety::bin_fixture::capacity(1 << 40);
+        let root = temp_root("purge_missing");
+        let data_dir = root.join("data");
+        let vault_root = root.join("vault");
+        let target = root.join("gone.log");
+        fs::write(&target, b"1234567890").unwrap();
+
+        let out = quarantine_paths_with_options(
+            &data_dir,
+            std::slice::from_ref(&target),
+            7,
+            None,
+            Some(&vault_root),
+        )
+        .unwrap();
+        let item = &out.moved[0];
+        // Simulate missing payload on disk (e.g. disconnected drive or external deletion)
+        fs::remove_file(&item.vault_path).unwrap();
+
+        let purge = purge_expired_quarantine(&data_dir, true, Some(item.expires_at_unix + 10))
+            .unwrap();
+        assert!(!purge.ok);
+        assert_eq!(purge.purged_count, 0);
+        assert_eq!(purge.freed_bytes, 0);
+        assert_eq!(purge.errors.len(), 1);
+        let still_listed = list_quarantine_entries(&data_dir, Some(item.expires_at_unix + 10));
+        assert_eq!(still_listed.expired.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -634,7 +634,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
         "security_issues": sec_issues,
         "critical_issues_total": crit_total,
         "installed_apps": apps["summary"]["total_installed_apps"].as_u64().unwrap_or(0),
-        "winget_updates": apps["summary"]["updates_available_count"].as_u64().unwrap_or(0),
+        "winget_updates": apps["summary"]["updates_available_count"].clone(),
         "avg_cpu_percent": perf["averages"]["cpu_percent"].as_f64().unwrap_or(0.0),
         "avg_ram_percent": avg_ram,
     });
@@ -650,7 +650,7 @@ pub fn collect_classify_and_plan(data_dir: &Path, on_log: &impl Fn(String)) -> R
             "drives_accessible": storage["summary"]["drives_scanned"].as_u64().unwrap_or(0),
             "inaccessible_dirs": storage["summary"]["inaccessible_dirs_count"].as_u64().unwrap_or(0),
             "cloud_only_skipped": storage["summary"]["cloud_only_files_skipped"].as_u64().unwrap_or(0),
-            "admin_elevated": false,
+            "admin_elevated": crate::mft::is_elevated(),
             "limitations_count": health_scores["missing_data_notes"].as_array().map(|a| a.len()).unwrap_or(0),
         },
     });

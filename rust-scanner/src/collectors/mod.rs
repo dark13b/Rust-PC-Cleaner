@@ -9,7 +9,7 @@ mod tools;
 mod tests;
 
 pub use classify::collect_classify_and_plan;
-pub use git_dev::collect_git_and_dev;
+pub use git_dev::{collect_git_and_dev, collect_git_and_dev_cancelable};
 pub use software::collect_software_and_security;
 pub use system::{collect_system_bootstrap, collect_system_full, query_nvidia_smi_live};
 pub use tools::collect_tools_registry;

@@ -6,7 +6,7 @@ use super::primitives::{
 };
 use crate::app::AtlasDesktopApp;
 use crate::backend::{
-    inspect_live_path, is_executable_cleaner_item, is_guided_cli_cleaner_item,
+    inspect_live_path_complete, is_executable_cleaner_item, is_guided_cli_cleaner_item,
     p5_audit_vss_and_wsl, p5_estimate_entropy, p5_execute_sqlite_vacuum, p5_import_winapp2,
     p5_preview_compress_algo, p5_scan_corrupt_files, p5_scan_sqlite_vacuum, p5_wsl_set_sparse,
     CompactAlgo, CLEANER_INITIAL_LIMIT,
@@ -292,7 +292,7 @@ fn trigger_organizer_inspect(
             .background_executor()
             .spawn(async move {
                 catch_unwind(AssertUnwindSafe(|| {
-                    let info = inspect_live_path(&trimmed);
+                    let info = inspect_live_path_complete(&trimmed);
                     if !info.exists || !info.is_dir {
                         return Err(info.error.unwrap_or_else(|| {
                             "Folder not found or not a directory.".to_string()
@@ -303,7 +303,7 @@ fn trigger_organizer_inspect(
                     let mut subdirs = Vec::new();
                     for ch in info.children {
                         if ch.is_dir {
-                            if subdirs.len() < 20 {
+                            if subdirs.len() < 200 {
                                 subdirs.push(ch.path);
                             }
                         } else {
@@ -316,7 +316,7 @@ fn trigger_organizer_inspect(
                         }
                     }
                     for sub in subdirs {
-                        let sub_info = inspect_live_path(&sub);
+                        let sub_info = inspect_live_path_complete(&sub);
                         for entry in sub_info.children {
                             existing_dest_paths.push(entry.path);
                         }
@@ -795,8 +795,9 @@ fn render_safe_cleaners_tab(
             .map(|it| it.size_bytes)
             .sum();
         let is_expanded = app.cleaners_expanded_cats.contains(&cat.cleaner);
+        let expanded_cap = app.cleaner_expanded_limit.max(200);
         let limit = if is_expanded {
-            visible_items.len()
+            visible_items.len().min(expanded_cap)
         } else {
             CLEANER_INITIAL_LIMIT
         };
@@ -1110,38 +1111,60 @@ fn render_safe_cleaners_tab(
         if visible_items.len() > CLEANER_INITIAL_LIMIT {
             let cleaner_name = cat.cleaner.clone();
             let total_vis = visible_items.len();
+            let shown_vis = limit.min(total_vis);
+            let more_in_expanded = is_expanded && total_vis > shown_vis;
             rows = rows.child(
                 rtl_row(is_rtl)
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .pt(px(4.0))
                     .child(
                         div()
                             .text_size(p.text_xs_px())
                             .text_color(p.text_muted)
-                            .child(if is_expanded {
+                            .child(if is_expanded && !more_in_expanded {
                                 format!("Showing all {total_vis} items")
                             } else {
                                 format!(
-                                    "Showing {} of {total_vis} items ({} hidden)",
-                                    CLEANER_INITIAL_LIMIT,
-                                    total_vis.saturating_sub(CLEANER_INITIAL_LIMIT)
+                                    "Showing {shown_vis} of {total_vis} items ({} hidden)",
+                                    total_vis.saturating_sub(shown_vis)
                                 )
                             }),
                     )
                     .child(
-                        secondary_button(
-                            format!("cln-exp-{c_idx}"),
-                            if is_expanded {
-                                t(lang, "common.showLess").to_string()
-                            } else {
-                                format!("{} ({total_vis})", t(lang, "common.showAll"))
-                            },
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_cleaner_category_expanded(&cleaner_name, cx);
-                        })),
+                        rtl_row(is_rtl)
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(more_in_expanded, |el| {
+                                el.child(
+                                    secondary_button(
+                                        format!("cln-more-{c_idx}"),
+                                        "Show more (+200)",
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cleaner_expanded_limit =
+                                            this.cleaner_expanded_limit.saturating_add(200);
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                secondary_button(
+                                    format!("cln-exp-{c_idx}"),
+                                    if is_expanded {
+                                        t(lang, "common.showLess").to_string()
+                                    } else {
+                                        format!("{} ({total_vis})", t(lang, "common.showAll"))
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_cleaner_category_expanded(&cleaner_name, cx);
+                                })),
+                            ),
                     ),
             );
         }
@@ -2064,23 +2087,48 @@ fn trigger_sqlite_vacuum(app: &mut AtlasDesktopApp, cx: &mut Context<AtlasDeskto
             core_p5().sqlite_loading = false;
             match res {
                 Ok(report) => {
-                    core_p5().sqlite_selected.clear();
-                    app.push_toast(
-                        if report.ok {
-                            ToastVariant::Success
-                        } else {
+                    let failed_count = report.items.iter().filter(|i| !i.ok).count();
+                    let vacuumed = report.vacuumed_count;
+                    if vacuumed == 0 && (failed_count > 0 || !report.ok) {
+                        let first_err = report
+                            .items
+                            .iter()
+                            .find(|i| !i.ok)
+                            .and_then(|i| i.error.as_deref())
+                            .unwrap_or("SQLite VACUUM failed for all selected databases.");
+                        app.push_toast(
+                            ToastVariant::Error,
+                            format!("SQLite VACUUM failed ({failed_count} failed): {first_err}"),
+                            cx,
+                        );
+                    } else {
+                        let succeeded_paths: HashSet<String> = report
+                            .items
+                            .iter()
+                            .filter(|i| i.ok)
+                            .map(|i| i.path.to_ascii_lowercase())
+                            .collect();
+                        core_p5()
+                            .sqlite_selected
+                            .retain(|p| !succeeded_paths.contains(&p.to_ascii_lowercase()));
+                        let variant = if failed_count > 0 || !report.ok || vacuumed == 0 {
                             ToastVariant::Warning
-                        },
-                        t_fmt(
+                        } else {
+                            ToastVariant::Success
+                        };
+                        let mut msg = t_fmt(
                             lang,
                             "p5.sqliteDoneToast",
                             &[
-                                ("count", report.vacuumed_count.to_string()),
+                                ("count", vacuumed.to_string()),
                                 ("size", format_bytes(report.reclaimed_bytes)),
                             ],
-                        ),
-                        cx,
-                    );
+                        );
+                        if failed_count > 0 {
+                            msg.push_str(&format!(" ({failed_count} failed)"));
+                        }
+                        app.push_toast(variant, msg, cx);
+                    }
                     trigger_sqlite_scan(cx);
                 }
                 Err(_) => {

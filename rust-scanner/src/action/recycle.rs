@@ -50,12 +50,12 @@ pub fn query_volume_free_bytes(volume_root: &str) -> Option<u64> {
     Some(total_free)
 }
 
-struct ComGuard {
+pub(super) struct ComGuard {
     should_uninit: bool,
 }
 
 impl ComGuard {
-    fn init() -> Result<Self, String> {
+    pub(super) fn init() -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {
             Ok(Self {

@@ -81,11 +81,39 @@ fn fallback_from_storage(
         .collect();
     let mut paths = BTreeSet::new();
 
+    // A36: A partially-indexed drive (e.g. non-elevated scoped watcher covering Desktop/Documents/Downloads)
+    // only owns paths inside its `watched_roots`. Do not suppress storage.json fallback files
+    // outside those watched roots.
+    let path_covered_by_live = |root: &str, path_key: &str| -> bool {
+        if !volumes.contains_key(root) {
+            return false;
+        }
+        match live.coverage.get(root) {
+            Some(cov) if cov.status == "partial" => {
+                if cov.watched_roots.is_empty() {
+                    return false;
+                }
+                cov.watched_roots.iter().any(|wr| {
+                    let wr_low = wr.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+                    path_key == wr_low
+                        || path_key
+                            .strip_prefix(&wr_low)
+                            .is_some_and(|tail| tail.starts_with('\\'))
+                })
+            }
+            _ => true,
+        }
+    };
+
     if let Some(storage) = storage {
         for drive in storage["drives"].as_array().into_iter().flatten() {
             if let Some(root) = drive["drive"].as_str().and_then(drive_key) {
                 let root = root.to_ascii_uppercase();
-                if !volumes.contains_key(&root) && !unavailable(&root) {
+                let is_partial = live
+                    .coverage
+                    .get(&root)
+                    .is_some_and(|c| c.status == "partial");
+                if (!volumes.contains_key(&root) || is_partial) && !unavailable(&root) {
                     roots.insert(root);
                 }
             }
@@ -99,10 +127,13 @@ fn fallback_from_storage(
                     continue;
                 };
                 let root = root.to_ascii_uppercase();
-                if volumes.contains_key(&root) || unavailable(&root) {
+                if unavailable(&root) {
                     continue;
                 }
                 let path_key = path.replace('/', "\\").to_lowercase();
+                if path_covered_by_live(&root, &path_key) {
+                    continue;
+                }
                 if !paths.insert(path_key.clone()) {
                     continue;
                 }
@@ -617,5 +648,31 @@ mod tests {
         assert_eq!(vol_cov["status"], "partial");
         assert_eq!(vol_cov["reason"], "non_elevated_scoped_watch");
         assert!(!vol_cov["watched_roots"].as_array().unwrap().is_empty());
+
+        // A36: Storage fallback on a partially-watched drive must still return files outside
+        // `watched_roots` while suppressing files inside `watched_roots`.
+        let outside_path = format!("{drive}\\OutsideWatched\\big_archive.iso");
+        let inside_path = watch_root.join("tiny_note.txt").to_string_lossy().to_string();
+        let storage = serde_json::json!({
+            "drives": [{ "drive": drive }],
+            "largest_files": [
+                { "path": outside_path, "name": "big_archive.iso", "bytes": 1024, "mtime": 100 },
+                { "path": inside_path, "name": "tiny_note.txt", "bytes": 2, "mtime": 100 }
+            ],
+            "largest_dirs": []
+        });
+        let live = fixture.state.volume_snapshots.read();
+        let mut live_vols = BTreeMap::new();
+        for (d, v) in &live.volumes {
+            live_vols.insert(d.clone(), Arc::new(CachedVolumeIndex::new(Arc::clone(v))));
+        }
+        let fb = fallback_from_storage(Some(&storage), &live_vols, &live);
+        let q_out = SearchQuery::parse("big_archive", "").unwrap();
+        let hits = fb.index.search(&q_out, 0, 10);
+        assert_eq!(hits.items.len(), 1);
+        assert_eq!(hits.items[0].name, "big_archive.iso");
+        let q_in = SearchQuery::parse("tiny_note", "").unwrap();
+        let inside_hits = fb.index.search(&q_in, 0, 10);
+        assert!(inside_hits.items.is_empty());
     }
 }

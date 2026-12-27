@@ -27,6 +27,8 @@ pub(super) struct CleanersPlanRequest {
 pub(super) struct CompressPreviewRequest {
     path: String,
     min_age_days: Option<u64>,
+    #[serde(default)]
+    algorithm: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,14 +61,9 @@ pub(super) async fn api_cleaners_scan(
     }
 }
 
-/// Consistent eligibility check for cleaner plan items: only non-info recycle items
-/// (`recycle_file` / `recycle_dir`) that exist live, are unblocked, and are not excluded.
+/// Consistent eligibility check for cleaner plan items (delegates to shared `crate::action` helper).
 pub(crate) fn is_cleaner_plan_item_actionable(item: &crate::action::PlannedItem) -> bool {
-    item.kind != "info"
-        && matches!(item.kind.as_str(), "recycle_file" | "recycle_dir")
-        && item.exists_live
-        && item.blocked_reason.is_none()
-        && !item.excluded_by_rule
+    crate::action::is_cleaner_plan_item_actionable(item)
 }
 
 pub(super) async fn api_cleaners_plan(
@@ -156,6 +153,14 @@ pub(super) async fn api_cleaners_compress_preview(
     let min_age = req
         .min_age_days
         .unwrap_or(crate::cleaners::compress::DEFAULT_COMPRESS_MIN_AGE_DAYS);
+    let algo = match crate::cleaners::compress::CompactAlgo::parse(
+        req.algorithm.as_deref().unwrap_or("LZX"),
+    ) {
+        Ok(a) => a,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg})));
+        }
+    };
     let path_str = match super::validate_local_fs_path(&req.path) {
         Ok(p) => p,
         Err(msg) => {
@@ -164,12 +169,14 @@ pub(super) async fn api_cleaners_compress_preview(
     };
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let preview = crate::cleaners::compress::preview_compress(
+        let preview = crate::cleaners::compress::preview_compress_with_algo(
             Path::new(&path_str),
             min_age,
             Some(&data_dir),
+            algo,
         )?;
         let plan_id = crate::action::generate_plan_id();
+        let algo_flag = algo.as_cli_flag();
         let item = crate::action::PlannedItem {
             id: "CMP-1".to_string(),
             kind: "compress_folder".to_string(),
@@ -180,11 +187,11 @@ pub(super) async fn api_cleaners_compress_preview(
             target: preview.canonical_path.clone(),
             size_mb: preview.estimated_saved_mb,
             reason: format!(
-                "NTFS LZX compression via `{}` (reversible, zero data loss)",
-                preview.command_preview
+                "NTFS {} compression via `{}` (reversible, zero data loss)",
+                algo_flag, preview.command_preview
             ),
             risk: "safe".to_string(),
-            category: "compress:ntfs_lzx".to_string(),
+            category: format!("compress:ntfs_{}", algo_flag.to_ascii_lowercase()),
             excluded_by_rule: false,
             exists_live: true,
             blocked_reason: None,
@@ -220,6 +227,7 @@ pub(super) async fn api_cleaners_compress_preview(
                     "plan_id": plan_id,
                     "expires_in_seconds": crate::action::PLAN_TTL.as_secs(),
                     "item_id": item.id,
+                    "algorithm": preview.algorithm,
                     "preview": preview,
                 })),
             )

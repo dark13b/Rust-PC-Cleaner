@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-desktop"
-version = "0.1.612"
+version = "0.1.613"
 dependencies = [
  "atlas-scanner",
  "gpui",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-scanner"
-version = "0.1.612"
+version = "0.1.613"
 dependencies = [
  "axum",
  "blake3",
@@ -700,6 +700,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]

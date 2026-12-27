@@ -261,7 +261,7 @@ pub fn render_dry_run_modal(
                                     .bg(p.bg_surface_alt)
                                     .border_1()
                                     .border_color(p.border)
-                                    .children(outcome.logs.iter().map(|entry| {
+                                    .children(outcome.logs.iter().take(app.modal_logs_limit.max(80)).map(|entry| {
                                         div()
                                             .flex()
                                             .flex_row()
@@ -303,7 +303,25 @@ pub fn render_dry_run_modal(
                                                 },
                                                 p,
                                             ))
-                                    })),
+                                    }))
+                                    .when(outcome.logs.len() > app.modal_logs_limit.max(80), |el| {
+                                        let remaining = outcome
+                                            .logs
+                                            .len()
+                                            .saturating_sub(app.modal_logs_limit.max(80));
+                                        el.child(
+                                            secondary_button(
+                                                "modal-logs-show-more",
+                                                format!("Show more logs (+80, {remaining} remaining)"),
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.modal_logs_limit =
+                                                    this.modal_logs_limit.saturating_add(80);
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -332,14 +350,14 @@ pub fn render_dry_run_modal(
                     ),
             )
     } else if let Some(preview) = &app.pending_preview {
+        let preview_cap = app.modal_preview_limit.max(60);
+        let blocked_cap = app.modal_preview_limit.max(40);
         let is_executing = app.recycle_executing;
         let can_confirm = preview.allowed_count > 0 && !is_busy && !is_executing;
-        let remaining_allowed = preview
-            .allowed_count
-            .saturating_sub(preview.preview_paths.len());
-        let remaining_blocked = preview
-            .blocked_count
-            .saturating_sub(preview.blocked_reasons.len());
+        let shown_allowed = preview.preview_paths.len().min(preview_cap);
+        let shown_blocked = preview.blocked_reasons.len().min(blocked_cap);
+        let remaining_allowed = preview.allowed_count.saturating_sub(shown_allowed);
+        let remaining_blocked = preview.blocked_count.saturating_sub(shown_blocked);
 
         div()
             .flex()
@@ -413,25 +431,54 @@ pub fn render_dry_run_modal(
                     .bg(p.bg_surface_alt)
                     .border_1()
                     .border_color(p.border)
-                    .children(preview.preview_paths.iter().map(|path| {
-                        mono_text(p)
-                            .text_color(p.text_primary)
-                            .child(format!("• {path}"))
-                    }))
+                    .children(
+                        preview
+                            .preview_paths
+                            .iter()
+                            .take(preview_cap)
+                            .map(|path| {
+                                mono_text(p)
+                                    .text_color(p.text_primary)
+                                    .child(format!("• {path}"))
+                            }),
+                    )
                     .when(remaining_allowed > 0, |el| {
                         el.child(
-                            div()
-                                .text_size(p.text_xs_px())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_muted)
-                                .child(t_fmt(
-                                    lang,
-                                    "modal.moreEligible",
-                                    &[("count", remaining_allowed.to_string())],
-                                )),
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_muted)
+                                        .child(t_fmt(
+                                            lang,
+                                            "modal.moreEligible",
+                                            &[("count", remaining_allowed.to_string())],
+                                        )),
+                                )
+                                .child(
+                                    secondary_button(
+                                        "modal-preview-show-more",
+                                        "Show more (+60)",
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal_preview_limit =
+                                            this.modal_preview_limit.saturating_add(60);
+                                        cx.notify();
+                                    })),
+                                ),
                         )
                     })
-                    .children(preview.blocked_reasons.iter().map(|reason| {
+                    .children(
+                        preview
+                            .blocked_reasons
+                            .iter()
+                            .take(blocked_cap)
+                            .map(|reason| {
                         let base = div()
                             .px(px(8.0))
                             .py(px(4.0))
@@ -450,15 +497,35 @@ pub fn render_dry_run_modal(
                     }))
                     .when(remaining_blocked > 0, |el| {
                         el.child(
-                            div()
-                                .text_size(p.text_xs_px())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.danger_text)
-                                .child(t_fmt(
-                                    lang,
-                                    "modal.moreBlocked",
-                                    &[("count", remaining_blocked.to_string())],
-                                )),
+                            rtl_row(is_rtl)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(p.text_xs_px())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.danger_text)
+                                        .child(t_fmt(
+                                            lang,
+                                            "modal.moreBlocked",
+                                            &[("count", remaining_blocked.to_string())],
+                                        )),
+                                )
+                                .when(remaining_allowed == 0, |row| {
+                                    row.child(
+                                        secondary_button(
+                                            "modal-blocked-show-more",
+                                            "Show more (+60)",
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modal_preview_limit =
+                                                this.modal_preview_limit.saturating_add(60);
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
                         )
                     }),
             )

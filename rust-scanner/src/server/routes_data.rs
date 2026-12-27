@@ -1,7 +1,7 @@
 use super::routes_actions::system_time_to_iso;
 use super::{round_dp, unix_now_f64, AppState, ScanState, DATASETS, SIMPLE_DATASETS};
 use crate::collectors::{
-    collect_classify_and_plan, collect_git_and_dev, collect_software_and_security,
+    collect_classify_and_plan, collect_git_and_dev_cancelable, collect_software_and_security,
     collect_system_full, collect_tools_registry,
 };
 use crate::paths::safe_read_json;
@@ -938,6 +938,8 @@ pub(super) async fn api_rescan_trigger(
         };
 
         let data_dir = bg_state.data_dir.clone();
+        let peer_aborted = std::sync::atomic::AtomicBool::new(false);
+        let peer_aborted_ref = &peer_aborted;
         let res: Result<(), String> = check_cancel().and_then(|_| match bg_cat.as_str() {
             "tools" => collect_tools_registry(&data_dir, &push_log),
             "system" => collect_system_full(&data_dir, &push_log)
@@ -950,30 +952,116 @@ pub(super) async fn api_rescan_trigger(
             )
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
-            "git" => collect_git_and_dev(&data_dir, &push_log)
-                .and_then(|_| check_cancel())
-                .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
+            "git" => {
+                collect_git_and_dev_cancelable(&data_dir, Some(&bg_state.scan_cancel), &push_log)
+                    .and_then(|_| check_cancel())
+                    .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
+            }
             "software" => collect_software_and_security(&data_dir, &push_log)
                 .and_then(|_| check_cancel())
                 .and_then(|_| collect_classify_and_plan(&data_dir, &push_log)),
             "classify" => collect_classify_and_plan(&data_dir, &push_log),
             "all" => {
                 if run_full_all {
-                    collect_tools_registry(&data_dir, &push_log)
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| collect_system_full(&data_dir, &push_log))
+                    let (tools_res, sys_res, sw_res) = std::thread::scope(|s| {
+                        let h_tools = s.spawn(|| collect_tools_registry(&data_dir, &push_log));
+                        let h_sys = s.spawn(|| collect_system_full(&data_dir, &push_log));
+                        let h_sw = s.spawn(|| collect_software_and_security(&data_dir, &push_log));
+                        (
+                            h_tools
+                                .join()
+                                .unwrap_or_else(|_| Err("tools thread panicked".to_string())),
+                            h_sys
+                                .join()
+                                .unwrap_or_else(|_| Err("system thread panicked".to_string())),
+                            h_sw.join()
+                                .unwrap_or_else(|_| Err("software thread panicked".to_string())),
+                        )
+                    });
+                    tools_res
+                        .and(sys_res)
+                        .and(sw_res)
                         .and_then(|_| check_cancel())
                         .and_then(|_| {
-                            run_storage_scan_with_cancel(
-                                &data_dir,
-                                Some(Arc::clone(&bg_state.scan_cancel)),
-                                push_log,
-                            )
+                            struct PeerAbortOnExit<'a> {
+                                cancel: &'a std::sync::atomic::AtomicBool,
+                                peer_aborted: &'a std::sync::atomic::AtomicBool,
+                                armed: bool,
+                            }
+                            impl Drop for PeerAbortOnExit<'_> {
+                                fn drop(&mut self) {
+                                    if self.armed
+                                        && !self
+                                            .cancel
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                    {
+                                        self.peer_aborted
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        self.cancel
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                            }
+
+                            let cancel_ref = &bg_state.scan_cancel;
+                            let data_dir_ref = &data_dir;
+                            let push_log_ref = &push_log;
+                            let (st_res, git_res) = std::thread::scope(|s| {
+                                let c_st = Arc::clone(cancel_ref);
+                                let h_st = s.spawn(move || {
+                                    let mut guard = PeerAbortOnExit {
+                                        cancel: cancel_ref,
+                                        peer_aborted: peer_aborted_ref,
+                                        armed: true,
+                                    };
+                                    let r = run_storage_scan_with_cancel(
+                                        data_dir_ref,
+                                        Some(c_st),
+                                        push_log_ref,
+                                    );
+                                    if r.is_ok() {
+                                        guard.armed = false;
+                                    }
+                                    r
+                                });
+                                let h_git = s.spawn(move || {
+                                    let mut guard = PeerAbortOnExit {
+                                        cancel: cancel_ref,
+                                        peer_aborted: peer_aborted_ref,
+                                        armed: true,
+                                    };
+                                    let r = collect_git_and_dev_cancelable(
+                                        data_dir_ref,
+                                        Some(cancel_ref),
+                                        push_log_ref,
+                                    );
+                                    if r.is_ok() {
+                                        guard.armed = false;
+                                    }
+                                    r
+                                });
+                                (
+                                    h_st.join().unwrap_or_else(|_| {
+                                        Err("storage thread panicked".to_string())
+                                    }),
+                                    h_git
+                                        .join()
+                                        .unwrap_or_else(|_| Err("git thread panicked".to_string())),
+                                )
+                            });
+                            match (st_res, git_res) {
+                                (Ok(()), Ok(())) => Ok(()),
+                                (Err(st_e), Err(git_e))
+                                    if peer_aborted_ref
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        && st_e.contains("cancelled") =>
+                                {
+                                    Err(git_e)
+                                }
+                                (Err(st_e), _) => Err(st_e),
+                                (Ok(()), Err(git_e)) => Err(git_e),
+                            }
                         })
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| collect_git_and_dev(&data_dir, &push_log))
-                        .and_then(|_| check_cancel())
-                        .and_then(|_| collect_software_and_security(&data_dir, &push_log))
                         .and_then(|_| check_cancel())
                         .and_then(|_| collect_classify_and_plan(&data_dir, &push_log))
                 } else {
@@ -993,7 +1081,8 @@ pub(super) async fn api_rescan_trigger(
             _ => Err("Invalid category".to_string()),
         });
 
-        let was_cancelled = is_cancelled();
+        let was_cancelled =
+            is_cancelled() && !peer_aborted.load(std::sync::atomic::Ordering::Acquire);
         let (rc, last_error) = if was_cancelled {
             push_log(format!("[CANCELLED] Rescan '{}' stopped by user.", bg_cat));
             (130, Some("Scan cancelled by user".to_string()))
