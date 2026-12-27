@@ -886,14 +886,21 @@ fn bulk_dir_ids_match_handle_identity_and_mtime_ns() {
             "Bulk FileId must match BY_HANDLE_FILE_INFORMATION"
         );
         let meta = fs::symlink_metadata(&p).unwrap();
-        assert_eq!(e.size, meta.len(), "EndOfFile logical size must match metadata len");
+        assert_eq!(
+            e.size,
+            meta.len(),
+            "EndOfFile logical size must match metadata len"
+        );
         let std_ns = meta
             .modified()
             .unwrap()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        assert_eq!(e.mtime_ns, std_ns, "100-ns FILETIME conversion must match std Metadata");
+        assert_eq!(
+            e.mtime_ns, std_ns,
+            "100-ns FILETIME conversion must match std Metadata"
+        );
     }
 
     let orig_id = entries
@@ -983,7 +990,10 @@ fn four_kb_head_tail_collision_is_rejected_and_warm_cache_invalidates_on_middle_
 
     let (mut_groups, mut_rec, mut_files) =
         verify_exact_duplicates_with_cache(make_map(), None, Some(&cache_dir), &|_| {});
-    assert!(mut_groups.is_empty(), "mutated file must invalidate warm cache");
+    assert!(
+        mut_groups.is_empty(),
+        "mutated file must invalidate warm cache"
+    );
     assert_eq!(mut_rec, 0);
     assert_eq!(mut_files, 0);
 
@@ -1034,7 +1044,11 @@ fn two_stage_merkle_with_incomplete_parent_still_emits_duplicate_child_subtrees(
     let cache = std::sync::RwLock::new(super::hash_cache::HashCache::default());
     let groups =
         find_duplicate_folders_from_stats_with_options(&fb, &ff, 16, 2, 50, None, Some(&cache));
-    assert_eq!(groups.len(), 1, "child subtrees must still be emitted and matched");
+    assert_eq!(
+        groups.len(),
+        1,
+        "child subtrees must still be emitted and matched"
+    );
     assert_eq!(groups[0].folders.len(), 2);
     assert_eq!(groups[0].total_bytes, child_sz);
 
@@ -1196,7 +1210,10 @@ fn b08_athc_and_athq_cache_magics_reject_cross_loading_and_b06_128bit_key_guard(
     // Swapping files must fail magic verification!
     fs::write(dir.join(CACHE_FILENAME), &quick_bytes).unwrap();
     fs::write(dir.join(QUICK_CACHE_FILENAME), &full_bytes).unwrap();
-    assert!(HashCache::load(&dir).is_empty(), "ATHQ bytes must be rejected by ATHC loader");
+    assert!(
+        HashCache::load(&dir).is_empty(),
+        "ATHQ bytes must be rejected by ATHC loader"
+    );
     assert!(
         HashCache::load_quick(&dir).is_empty(),
         "ATHC bytes must be rejected by ATHQ loader"
@@ -1360,14 +1377,7 @@ fn b02_b03_b08_ntfs_changetime_invalidates_warm_cache_even_after_setfiletime_res
     }
     {
         let hb = fs::OpenOptions::new().write(true).open(&fb).unwrap();
-        let ok = unsafe {
-            SetFileTime(
-                hb.as_raw_handle(),
-                &orig_ctime,
-                &orig_atime,
-                &orig_mtime,
-            )
-        };
+        let ok = unsafe { SetFileTime(hb.as_raw_handle(), &orig_ctime, &orig_atime, &orig_mtime) };
         assert_ne!(ok, 0);
     }
 
@@ -1413,14 +1423,7 @@ fn b02_b03_b08_ntfs_changetime_invalidates_warm_cache_even_after_setfiletime_res
         let flipped = [payload[256 * 1024] ^ 0xFF];
         hb.write_all(&flipped).unwrap();
         hb.flush().unwrap();
-        let ok = unsafe {
-            SetFileTime(
-                hb.as_raw_handle(),
-                &orig_ctime,
-                &orig_atime,
-                &orig_mtime,
-            )
-        };
+        let ok = unsafe { SetFileTime(hb.as_raw_handle(), &orig_ctime, &orig_atime, &orig_mtime) };
         assert_ne!(ok, 0, "SetFileTime must succeed");
     }
 

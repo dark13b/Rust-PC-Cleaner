@@ -9,9 +9,7 @@ use atlas_scanner::action::{
 use atlas_scanner::cleaners::perceptual::{
     find_perceptual_groups, PerceptualConfig, PerceptualGroup,
 };
-use atlas_scanner::cleaners::{
-    build_cleaner_plan, scan_cleaners_with_data_dir, CleanerOptions,
-};
+use atlas_scanner::cleaners::{build_cleaner_plan, scan_cleaners_with_data_dir, CleanerOptions};
 use atlas_scanner::journal::{restore_items, RestoreSummary};
 use atlas_scanner::snapshots::{compute_snapshot_diff, DiffBaseline, SnapshotDiffResponse};
 use atlas_scanner::startup::{
@@ -1034,7 +1032,10 @@ mod tests {
         assert!(!is_planned_item_actionable(item));
         for kind in ["recycle_file", "recycle_dir", "recycle_duplicate"] {
             item.kind = kind.to_string();
-            assert!(is_planned_item_actionable(item), "expected {kind} actionable");
+            assert!(
+                is_planned_item_actionable(item),
+                "expected {kind} actionable"
+            );
         }
         item.blocked_reason = Some("protected".to_string());
         assert!(!is_planned_item_actionable(item));

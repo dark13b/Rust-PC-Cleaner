@@ -431,7 +431,9 @@ async fn api_compress_execute(
             let Some(plan) = plans.get_valid(pid) else {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Compression plan not found or expired; build a new preview" })),
+                    Json(
+                        json!({ "error": "Compression plan not found or expired; build a new preview" }),
+                    ),
                 );
             };
             let Some(item) = plan.items.iter().find(|i| i.kind == "compress_folder") else {
@@ -445,19 +447,25 @@ async fn api_compress_execute(
             if req_norm != plan_norm {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Target path does not match the reviewed compression preview" })),
+                    Json(
+                        json!({ "error": "Target path does not match the reviewed compression preview" }),
+                    ),
                 );
             }
             let Some(plan_algo_str) = item.category.strip_prefix("compress:ntfs_") else {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Stored compression plan is missing an explicit algorithm; build a new preview" })),
+                    Json(
+                        json!({ "error": "Stored compression plan is missing an explicit algorithm; build a new preview" }),
+                    ),
                 );
             };
             let Ok(plan_algo) = CompactAlgo::parse(plan_algo_str) else {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Stored compression plan has invalid algorithm '{plan_algo_str}'; build a new preview") })),
+                    Json(
+                        json!({ "error": format!("Stored compression plan has invalid algorithm '{plan_algo_str}'; build a new preview") }),
+                    ),
                 );
             };
             if req.algorithm.is_some() && plan_algo != algo {
@@ -505,13 +513,9 @@ async fn api_compress_execute(
                 "message": res.message,
             }))
         } else {
-            let res = execute_compress_with_algo(
-                &path,
-                Some(&data_dir),
-                bound_plan_id.as_deref(),
-                algo,
-            )
-            .map_err(|b| b.message)?;
+            let res =
+                execute_compress_with_algo(&path, Some(&data_dir), bound_plan_id.as_deref(), algo)
+                    .map_err(|b| b.message)?;
             Ok(json!({
                 "ok": res.ok,
                 "unchanged": res.unchanged,
@@ -1486,7 +1490,9 @@ mod a05_a12_tests {
 
     #[test]
     fn export_ps1_rejects_mixed_plan_id_and_paths() {
-        assert!(validate_export_ps1_inputs(Some("plan_1"), &[r"C:\Temp\a.tmp".to_string()]).is_err());
+        assert!(
+            validate_export_ps1_inputs(Some("plan_1"), &[r"C:\Temp\a.tmp".to_string()]).is_err()
+        );
         assert!(validate_export_ps1_inputs(Some("plan_1"), &[]).is_ok());
         assert!(validate_export_ps1_inputs(None, &[r"C:\Temp\a.tmp".to_string()]).is_ok());
         assert!(validate_export_ps1_inputs(None, &[]).is_ok());

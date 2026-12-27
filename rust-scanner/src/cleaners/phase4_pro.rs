@@ -257,7 +257,9 @@ fn collect_aged_files_in_dir(
                 stack.push(p);
             } else {
                 let mt = meta.modified().ok().and_then(system_time_to_unix_secs);
-                let age = mt.map(|m| age_days_from_unix_secs(m, now_secs)).unwrap_or(0);
+                let age = mt
+                    .map(|m| age_days_from_unix_secs(m, now_secs))
+                    .unwrap_or(0);
                 if age >= min_age_days && meta.len() > 0 {
                     out.push((p, meta.len(), mt));
                 }

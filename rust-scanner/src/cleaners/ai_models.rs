@@ -916,8 +916,8 @@ fn scan_ai_model_hygiene_with_options(
         }
     }
 
-    let hash_cache = data_dir
-        .map(|d| std::sync::RwLock::new(crate::scanner::hash_cache::HashCache::load(d)));
+    let hash_cache =
+        data_dir.map(|d| std::sync::RwLock::new(crate::scanner::hash_cache::HashCache::load(d)));
 
     // Pre-filter by fast 64 KiB head+tail fingerprint, then full-hash matching pairs in parallel
     // using the persistent HashCache (B06).

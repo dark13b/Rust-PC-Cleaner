@@ -1217,8 +1217,7 @@ impl ScopedWatcher {
                     volume.entries.insert(frn, entry);
                     affected_frns.push(frn);
                     // A36: When a directory is added or renamed into place, index its subtree.
-                    if is_dir
-                        && matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
+                    if is_dir && matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
                     {
                         let mut sub_entries = crate::index::VolumeEntries::default();
                         walk_scoped_root(
@@ -1429,7 +1428,12 @@ async fn run_scoped_watcher(state: Arc<AppState>, roots: Vec<PathBuf>) {
 
                 for (drive, frns_opt) in changed_by_drive {
                     let from_usn = prev_usns.get(&drive).copied().unwrap_or(0);
-                    guard.publish_drive_incremental(&st.volume_snapshots, &drive, from_usn, frns_opt);
+                    guard.publish_drive_incremental(
+                        &st.volume_snapshots,
+                        &drive,
+                        from_usn,
+                        frns_opt,
+                    );
                 }
                 if persist_now {
                     let _ = guard.save_all();

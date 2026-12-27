@@ -388,11 +388,7 @@ pub(super) fn walk_dir(
     );
 }
 
-pub(super) fn walk_dir_with_ntfs_serial(
-    dir: PathBuf,
-    ntfs_serial: Option<u32>,
-    ctx: &WalkCtx,
-) {
+pub(super) fn walk_dir_with_ntfs_serial(dir: PathBuf, ntfs_serial: Option<u32>, ctx: &WalkCtx) {
     walk_dir_inner(dir, 0, None, ntfs_serial, &[], ctx);
 }
 
@@ -425,7 +421,11 @@ fn walk_dir_inner(
     let hardlink_tree = is_hardlink_heavy_dir(&dir_lower_slash);
 
     let perf_trace = crate::scanner::perf_trace_enabled();
-    let t_rd = if perf_trace { Some(Instant::now()) } else { None };
+    let t_rd = if perf_trace {
+        Some(Instant::now())
+    } else {
+        None
+    };
     // Use bulk `FileIdExtdDirectoryInfo` across NTFS volumes (omits 8.3 ShortName lookups so it
     // matches `FindExInfoBasic` speed while eliminating ALL per-file hardlink `CreateFileW` opens
     // and pre-populating `(vol_serial, file_id, mtime_ns)` for `dup_candidates`!).
@@ -558,7 +558,11 @@ fn walk_dir_inner(
                         }
                         if need_alloc && logical_sz >= 65536 {
                             let p = path_cache.get_or_insert_with(|| dir.join(&entry.file_name));
-                            let ta = if perf_trace { Some(Instant::now()) } else { None };
+                            let ta = if perf_trace {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
                             let a = allocated_file_size(p, logical_sz);
                             if let Some(t) = ta {
                                 WALK_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -571,7 +575,11 @@ fn walk_dir_inner(
                         }
                     } else {
                         let p = path_cache.get_or_insert_with(|| dir.join(&entry.file_name));
-                        let th = if perf_trace { Some(Instant::now()) } else { None };
+                        let th = if perf_trace {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         let hl_res = query_hardlink_and_allocated(p, need_alloc, logical_sz);
                         if let Some(t) = th {
                             WALK_HARDLINK_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -600,7 +608,11 @@ fn walk_dir_inner(
                     }
                 } else {
                     let p = path_cache.get_or_insert_with(|| dir.join(&entry.file_name));
-                    let th = if perf_trace { Some(Instant::now()) } else { None };
+                    let th = if perf_trace {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     let hl_res = query_hardlink_and_allocated(p, need_alloc, logical_sz);
                     if let Some(t) = th {
                         WALK_HARDLINK_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -629,7 +641,11 @@ fn walk_dir_inner(
                 }
             } else if need_alloc && logical_sz >= 65536 {
                 let p = path_cache.get_or_insert_with(|| dir.join(&entry.file_name));
-                let ta = if perf_trace { Some(Instant::now()) } else { None };
+                let ta = if perf_trace {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 let a = allocated_file_size(p, logical_sz);
                 if let Some(t) = ta {
                     WALK_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);

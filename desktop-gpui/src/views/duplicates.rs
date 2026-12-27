@@ -1819,7 +1819,8 @@ fn render_perceptual_tab(
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.perceptual_visible_limit = this.perceptual_visible_limit.saturating_add(50);
+                    this.perceptual_visible_limit =
+                        this.perceptual_visible_limit.saturating_add(50);
                     cx.notify();
                 })),
             );

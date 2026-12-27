@@ -1068,11 +1068,8 @@ pub(super) async fn api_restore(
     let session_id = req.session_id;
     let item_ids = req.item_ids;
     let res = tokio::task::spawn_blocking(move || {
-        let summary = crate::journal::restore_items(
-            &data_dir,
-            session_id.as_deref(),
-            item_ids.as_deref(),
-        )?;
+        let summary =
+            crate::journal::restore_items(&data_dir, session_id.as_deref(), item_ids.as_deref())?;
         let restored_paths: Vec<String> = summary
             .results
             .iter()

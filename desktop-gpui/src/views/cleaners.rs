@@ -1144,11 +1144,13 @@ fn render_safe_cleaners_tab(
                                         "Show more (+200)",
                                         p,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cleaner_expanded_limit =
-                                            this.cleaner_expanded_limit.saturating_add(200);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.cleaner_expanded_limit =
+                                                this.cleaner_expanded_limit.saturating_add(200);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .child(
@@ -1161,9 +1163,11 @@ fn render_safe_cleaners_tab(
                                     },
                                     p,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_cleaner_category_expanded(&cleaner_name, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_cleaner_category_expanded(&cleaner_name, cx);
+                                    },
+                                )),
                             ),
                     ),
             );

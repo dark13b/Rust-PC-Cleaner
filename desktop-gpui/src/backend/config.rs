@@ -51,7 +51,10 @@ impl LaunchConfig {
 
         let data_dir = explicit_dir.unwrap_or_else(|| resolve_data_dir_path(portable));
         if let Err(err) = ensure_writable_data_dir(&data_dir) {
-            eprintln!("atlas-desktop: warning: data_dir '{}' is not writable: {err}", data_dir.display());
+            eprintln!(
+                "atlas-desktop: warning: data_dir '{}' is not writable: {err}",
+                data_dir.display()
+            );
         }
 
         let server_url = args

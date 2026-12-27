@@ -304,8 +304,10 @@ pub(crate) fn dir_stats_bounded(dir: &Path, max_entries: usize) -> (u64, Option<
                 stack.push(cur.join(&entry.file_name));
             } else {
                 if entry.mtime_unix > 0 {
-                    newest_file_mtime =
-                        Some(newest_file_mtime.map_or(entry.mtime_unix, |prev| prev.max(entry.mtime_unix)));
+                    newest_file_mtime = Some(
+                        newest_file_mtime
+                            .map_or(entry.mtime_unix, |prev| prev.max(entry.mtime_unix)),
+                    );
                 }
                 file_count += 1;
                 total_bytes = total_bytes.saturating_add(entry.size);
@@ -348,14 +350,16 @@ const CLEANER_CACHE_MAX_ENTRIES: usize = 8;
 static CLEANER_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static CLEANER_SCAN_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<CleanerCacheKey, (std::time::Instant, AllCleanersReport)>>,
+    std::sync::Mutex<
+        std::collections::HashMap<CleanerCacheKey, (std::time::Instant, AllCleanersReport)>,
+    >,
 > = std::sync::OnceLock::new();
 
 /// Clears cached cleaner scan reports and advances the generation counter under the cache mutex
 /// so any in-flight scan started before invalidation cannot race and repopulate stale results (B03).
 pub fn invalidate_cleaner_scan_cache() {
-    let cache = CLEANER_SCAN_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache =
+        CLEANER_SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut g) = cache.lock() {
         CLEANER_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         g.clear();
@@ -631,8 +635,7 @@ pub fn scan_cleaners_with_data_dir(
                 tasks.push(Box::new(|| vec![hygiene::scan_zero_byte_files(opts)]));
                 tasks.push(Box::new(|| vec![perceptual::scan_perceptual_similar(opts)]));
             }
-            let nested: Vec<Vec<CleanerScanReport>> =
-                tasks.into_par_iter().map(|f| f()).collect();
+            let nested: Vec<Vec<CleanerScanReport>> = tasks.into_par_iter().map(|f| f()).collect();
             for batch in nested {
                 reports.extend(batch);
             }
@@ -665,8 +668,8 @@ pub fn scan_cleaners_with_data_dir(
         reports,
     };
 
-    let cache = CLEANER_SCAN_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache =
+        CLEANER_SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
         if CLEANER_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == start_gen {
             guard.retain(|_, (ts, _)| ts.elapsed() < CLEANER_CACHE_TTL);
@@ -702,9 +705,9 @@ pub fn build_cleaner_plan(
     let cached_report = if opts.scan_roots.is_empty() {
         CLEANER_SCAN_CACHE.get().and_then(|cache| {
             cache.lock().ok().and_then(|guard| {
-                guard.get(&cleaner_cache_key(&cat, opts, data_dir)).and_then(|(ts, rep)| {
-                    (ts.elapsed() < CLEANER_CACHE_TTL).then(|| rep.clone())
-                })
+                guard
+                    .get(&cleaner_cache_key(&cat, opts, data_dir))
+                    .and_then(|(ts, rep)| (ts.elapsed() < CLEANER_CACHE_TTL).then(|| rep.clone()))
             })
         })
     } else {
@@ -749,7 +752,7 @@ pub fn build_cleaner_plan_from_report(
                         // B03: Revalidate live age when planning from cached results so freshly
                         // modified (or unreadable-mtime) targets cannot bypass `min_age_days`.
                         let too_fresh = req_min_age > 0
-                            && mtime.map_or(true, |mt| {
+                            && mtime.is_none_or(|mt| {
                                 age_days_from_unix_secs(mt, now_secs) < req_min_age
                             });
                         if too_fresh {

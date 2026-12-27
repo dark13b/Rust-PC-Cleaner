@@ -548,7 +548,8 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
                     (w, h, hash, "image")
                 })
             } else {
-                hash_video_keyframe(&c.path, cfg.algorithm).map(|(w, h, hash)| (w, h, hash, "video"))
+                hash_video_keyframe(&c.path, cfg.algorithm)
+                    .map(|(w, h, hash)| (w, h, hash, "video"))
             };
             let (w, h, hash, kind) = decoded?;
             Some(PerceptualMediaItem {
@@ -579,16 +580,17 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
     // Exact multi-band pigeonhole index for max_distance <= 8 (9 disjoint 7-bit bands cover
     // bits 0..63; any two hashes with Hamming distance <= 8 MUST match on >= 1 band).
     let use_bands = cfg.max_distance <= 8;
-    let mut band_index: [HashMap<(bool, u8), Vec<usize>>; 9] = std::array::from_fn(|_| HashMap::new());
+    let mut band_index: [HashMap<(bool, u8), Vec<usize>>; 9] =
+        std::array::from_fn(|_| HashMap::new());
     let mut raw_clusters: Vec<Vec<PerceptualMediaItem>> = Vec::new();
 
     for item in entries {
         let is_video = item.media_kind == "video";
         let matched_idx = if use_bands {
             let mut best: Option<usize> = None;
-            for band in 0..9usize {
+            for (band, bucket) in band_index.iter().enumerate() {
                 let key = (is_video, ((item.hash >> (band * 7)) & 0x7F) as u8);
-                if let Some(indices) = band_index[band].get(&key) {
+                if let Some(indices) = bucket.get(&key) {
                     for &ci in indices {
                         if best.is_some_and(|b| ci >= b) {
                             continue;
@@ -616,9 +618,9 @@ pub fn find_perceptual_groups(roots: &[PathBuf], cfg: &PerceptualConfig) -> Vec<
         } else {
             let ci = raw_clusters.len();
             if use_bands {
-                for band in 0..9usize {
+                for (band, bucket) in band_index.iter_mut().enumerate() {
                     let key = (is_video, ((item.hash >> (band * 7)) & 0x7F) as u8);
-                    band_index[band].entry(key).or_default().push(ci);
+                    bucket.entry(key).or_default().push(ci);
                 }
             }
             raw_clusters.push(vec![item]);

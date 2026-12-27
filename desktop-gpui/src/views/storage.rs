@@ -57,7 +57,10 @@ fn find_hierarchy_trail<'a>(
 
 /// Builds breadcrumb segments `(label, full_path)` from the matched hierarchy trail plus any
 /// deeper live-drilled path segments beyond depth 4.
-fn build_breadcrumbs(trail: &[&StorageTreeNode], drill_path: Option<&str>) -> Vec<(String, String)> {
+fn build_breadcrumbs(
+    trail: &[&StorageTreeNode],
+    drill_path: Option<&str>,
+) -> Vec<(String, String)> {
     let mut crumbs: Vec<(String, String)> = trail
         .iter()
         .map(|n| (n.name.clone(), normalize_win_path(&n.path)))
@@ -114,9 +117,9 @@ fn build_breadcrumbs(trail: &[&StorageTreeNode], drill_path: Option<&str>) -> Ve
 /// 1. In-memory `snapshot.hierarchy` children when available.
 /// 2. Live children listing (`app.storage_live_children`) for deep folders beyond depth 4.
 /// 3. Fallback to `snapshot.largest_dirs` filtered to the current drive/path.
-pub(crate) fn resolve_current_entries<'a>(
-    app: &'a AtlasDesktopApp,
-) -> (Vec<&'a StorageTreeNode>, Vec<TreemapEntry>) {
+pub(crate) fn resolve_current_entries(
+    app: &AtlasDesktopApp,
+) -> (Vec<&StorageTreeNode>, Vec<TreemapEntry>) {
     let hierarchy = &app.snapshot.hierarchy;
 
     let Some(raw_drill) = app.storage_drill_path.as_deref() else {

@@ -76,9 +76,17 @@ fn classify_planner_action_route(action: &CleanupPlanActionItem) -> PlannerActio
     if title.contains("recycle bin")
         || matches!(
             cat.as_str(),
-            "recycle bin" | "old installers" | "installers" | "old archives" | "archives"
-                | "git worktrees" | "worktrees" | "large files" | "forgotten files"
-                | "security" | "startup"
+            "recycle bin"
+                | "old installers"
+                | "installers"
+                | "old archives"
+                | "archives"
+                | "git worktrees"
+                | "worktrees"
+                | "large files"
+                | "forgotten files"
+                | "security"
+                | "startup"
         )
         || title.contains("old installer")
         || title.contains("old archive")
@@ -107,15 +115,11 @@ fn classify_planner_action_route(action: &CleanupPlanActionItem) -> PlannerActio
         "gaming" | "steam" | "gaming launchers" => {
             PlannerActionRoute::CleanerCategories(&["steam", "gaming_launchers"])
         }
-        "gpu shaders" | "shader caches" => {
-            PlannerActionRoute::CleanerCategories(&["gpu_shaders"])
-        }
+        "gpu shaders" | "shader caches" => PlannerActionRoute::CleanerCategories(&["gpu_shaders"]),
         "electron apps" | "electron" | "messaging caches" => {
             PlannerActionRoute::CleanerCategories(&["electron"])
         }
-        "browser caches" | "browsers" => {
-            PlannerActionRoute::CleanerCategories(&["browsers"])
-        }
+        "browser caches" | "browsers" => PlannerActionRoute::CleanerCategories(&["browsers"]),
         _ => {
             // Structured fallback for legacy localized/free-form category strings
             if cat.contains("duplicate") || title.contains("duplicate") {

@@ -915,7 +915,8 @@ fn render_quick_clean_simple(
     } else {
         0.0
     };
-    let has_safe_junk = !is_first_run && safe_reclaim_gb > 0.001 && !safe_candidate_paths.is_empty();
+    let has_safe_junk =
+        !is_first_run && safe_reclaim_gb > 0.001 && !safe_candidate_paths.is_empty();
 
     let hero_fg = if p.high_contrast {
         p.text_primary

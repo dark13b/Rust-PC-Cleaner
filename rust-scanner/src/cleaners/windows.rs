@@ -53,8 +53,7 @@ fn is_safe_user_temp_root(dir: &Path) -> Option<PathBuf> {
     }
     let canon = fs::canonicalize(dir).ok()?;
     let canon_meta = fs::symlink_metadata(&canon).ok()?;
-    if !canon_meta.is_dir()
-        || (canon_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    if !canon_meta.is_dir() || (canon_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
     {
         return None;
     }
@@ -187,7 +186,12 @@ impl WindowsCleanerRoots {
 }
 
 fn is_windows_file_locked(path: &Path) -> bool {
-    match OpenOptions::new().read(true).write(true).share_mode(0).open(path) {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
         Ok(_) => false,
         Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33) | Some(5)),
     }
@@ -1388,7 +1392,10 @@ Component Store Cleanup Recommended : Yes
 
         // A08: Relative paths and protected/broad system roots must be rejected.
         let unsafe_roots = WindowsCleanerRoots {
-            user_temp_dirs: vec![PathBuf::from("relative\\temp"), PathBuf::from(r"C:\Windows")],
+            user_temp_dirs: vec![
+                PathBuf::from("relative\\temp"),
+                PathBuf::from(r"C:\Windows"),
+            ],
             include_dism: false,
             ..Default::default()
         };

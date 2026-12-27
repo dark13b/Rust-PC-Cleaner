@@ -375,7 +375,7 @@ pub fn scan_package_caches_with_specs(
     let mut items = Vec::new();
     let mut next_id = 1usize;
 
-    for (spec, (roots, matching_dirs)) in specs.iter().zip(per_spec.into_iter()) {
+    for (spec, (roots, matching_dirs)) in specs.iter().zip(per_spec) {
         scanned_roots.extend(roots);
 
         if matching_dirs.is_empty() {

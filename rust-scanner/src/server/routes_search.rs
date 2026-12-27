@@ -652,7 +652,10 @@ mod tests {
         // A36: Storage fallback on a partially-watched drive must still return files outside
         // `watched_roots` while suppressing files inside `watched_roots`.
         let outside_path = format!("{drive}\\OutsideWatched\\big_archive.iso");
-        let inside_path = watch_root.join("tiny_note.txt").to_string_lossy().to_string();
+        let inside_path = watch_root
+            .join("tiny_note.txt")
+            .to_string_lossy()
+            .to_string();
         let storage = serde_json::json!({
             "drives": [{ "drive": drive }],
             "largest_files": [

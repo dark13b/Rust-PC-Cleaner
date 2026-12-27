@@ -1058,7 +1058,10 @@ mod a26_tests {
               <Settings><Enabled>false</Enabled></Settings>
             </Task>
         "#;
-        assert_eq!(scheduled_task_enabled_from_xml(Some(disabled_task)), Some(false));
+        assert_eq!(
+            scheduled_task_enabled_from_xml(Some(disabled_task)),
+            Some(false)
+        );
 
         let omitted_in_settings = r#"
             <Task>

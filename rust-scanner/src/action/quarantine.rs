@@ -1021,8 +1021,8 @@ mod tests {
         // Simulate missing payload on disk (e.g. disconnected drive or external deletion)
         fs::remove_file(&item.vault_path).unwrap();
 
-        let purge = purge_expired_quarantine(&data_dir, true, Some(item.expires_at_unix + 10))
-            .unwrap();
+        let purge =
+            purge_expired_quarantine(&data_dir, true, Some(item.expires_at_unix + 10)).unwrap();
         assert!(!purge.ok);
         assert_eq!(purge.purged_count, 0);
         assert_eq!(purge.freed_bytes, 0);

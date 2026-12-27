@@ -509,8 +509,9 @@ struct ProtectedRootsCacheKey {
     env_fingerprint: Vec<Option<String>>,
 }
 
-static PROTECTED_ROOTS_CACHE: OnceLock<Mutex<HashMap<ProtectedRootsCacheKey, (Instant, Arc<ProtectedRoots>)>>> =
-    OnceLock::new();
+type ProtectedRootsCacheMap = HashMap<ProtectedRootsCacheKey, (Instant, Arc<ProtectedRoots>)>;
+
+static PROTECTED_ROOTS_CACHE: OnceLock<Mutex<ProtectedRootsCacheMap>> = OnceLock::new();
 
 /// Clears the cached protected-root metadata (e.g. after environment or settings changes, B04).
 pub fn invalidate_protected_roots_cache() {

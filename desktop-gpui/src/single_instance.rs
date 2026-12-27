@@ -85,10 +85,7 @@ impl ActivationRequest {
     }
 }
 
-pub(crate) fn enqueue_activation_in_dir(
-    queue_dir: &std::path::Path,
-    req: &ActivationRequest,
-) {
+pub(crate) fn enqueue_activation_in_dir(queue_dir: &std::path::Path, req: &ActivationRequest) {
     let Some(payload) = req.serialize() else {
         return;
     };

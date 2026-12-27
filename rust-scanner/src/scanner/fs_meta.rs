@@ -221,9 +221,10 @@ pub(crate) struct LiveFileIdentity {
     pub(crate) has_basic_info: bool,
 }
 
-/// Queries 128-bit `FileIdInfo` + `FileBasicInfo` (`ChangeTime` / `CreationTime` / `LastWriteTime`)
-/// + `BY_HANDLE_FILE_INFORMATION` from an already-open file handle, returning `None` if the handle
-/// refers to a directory, device, reparse point, or cloud placeholder.
+/// Queries 128-bit `FileIdInfo`, `FileBasicInfo` (`ChangeTime` / `CreationTime` / `LastWriteTime`),
+/// and `BY_HANDLE_FILE_INFORMATION` from an already-open file handle, returning `None` if the
+/// handle refers to a directory, device, reparse point, or cloud placeholder.
+///
 /// Folding NTFS/ReFS `FILE_BASIC_INFO.ChangeTime` into the upper 64 bits of `mtime_ns` guarantees
 /// warm `HashCache` invalidation even when an in-place same-size modification restores `LastWriteTime`
 /// via Win32 `SetFileTime` (`B02`/`B03`/`B08`).
@@ -416,12 +417,7 @@ pub(super) fn query_hardlink_and_allocated(
         CloseHandle(handle);
     }
     let id = id_opt?;
-    Some((
-        id.vol_serial,
-        id.file_id_128,
-        id.n_links,
-        alloc_sz,
-    ))
+    Some((id.vol_serial, id.file_id_128, id.n_links, alloc_sz))
 }
 
 const WIN_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
@@ -559,7 +555,7 @@ struct AlignedDirInfoBuf([u8; 65536]);
 
 thread_local! {
     static DIR_ID_INFO_BUF: std::cell::RefCell<AlignedDirInfoBuf> =
-        std::cell::RefCell::new(AlignedDirInfoBuf([0u8; 65536]));
+        const { std::cell::RefCell::new(AlignedDirInfoBuf([0u8; 65536])) };
 }
 
 struct RawHandleGuard(*mut core::ffi::c_void);
@@ -608,7 +604,7 @@ pub(super) fn parse_file_id_extd_dir_info_buffer(
     let invalid = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
     let mut off = 0usize;
     loop {
-        if off % 8 != 0 {
+        if !off.is_multiple_of(8) {
             return Err(invalid("unaligned FILE_ID_EXTD_DIR_INFO entry offset"));
         }
         let header_end = off
@@ -622,7 +618,7 @@ pub(super) fn parse_file_id_extd_dir_info_buffer(
             std::ptr::read_unaligned(buf.as_ptr().add(off) as *const FileIdExtdDirInfoHeader)
         };
         let next_off = hdr.next_entry_offset as usize;
-        if next_off != 0 && next_off % 8 != 0 {
+        if next_off != 0 && !next_off.is_multiple_of(8) {
             return Err(invalid("unaligned FILE_ID_EXTD_DIR_INFO NextEntryOffset"));
         }
         let record_end = if next_off == 0 {
@@ -632,18 +628,22 @@ pub(super) fn parse_file_id_extd_dir_info_buffer(
                 .ok_or_else(|| invalid("FILE_ID_EXTD_DIR_INFO NextEntryOffset overflow"))?
         };
         if record_end > buf.len() || record_end <= off {
-            return Err(invalid("FILE_ID_EXTD_DIR_INFO NextEntryOffset out of bounds"));
+            return Err(invalid(
+                "FILE_ID_EXTD_DIR_INFO NextEntryOffset out of bounds",
+            ));
         }
 
         let name_bytes = hdr.file_name_length as usize;
-        if name_bytes < 2 || name_bytes % 2 != 0 {
+        if name_bytes < 2 || !name_bytes.is_multiple_of(2) {
             return Err(invalid("invalid FILE_ID_EXTD_DIR_INFO FileNameLength"));
         }
         let name_end = header_end
             .checked_add(name_bytes)
             .ok_or_else(|| invalid("FILE_ID_EXTD_DIR_INFO FileNameLength overflow"))?;
         if name_end > record_end {
-            return Err(invalid("FILE_ID_EXTD_DIR_INFO FileName exceeds record bounds"));
+            return Err(invalid(
+                "FILE_ID_EXTD_DIR_INFO FileName exceeds record bounds",
+            ));
         }
 
         let raw_name = &buf[header_end..name_end];
@@ -651,20 +651,16 @@ pub(super) fn parse_file_id_extd_dir_info_buffer(
         let is_dot = (name_u16_len == 1 && raw_name == [b'.', 0])
             || (name_u16_len == 2 && raw_name == [b'.', 0, b'.', 0]);
         if !is_dot {
+            let (raw_chunks, _) = raw_name.as_chunks::<2>();
             let file_name = if name_u16_len <= 260 {
                 let mut stack_u16 = [0u16; 260];
-                for (dst, chunk) in stack_u16[..name_u16_len]
-                    .iter_mut()
-                    .zip(raw_name.chunks_exact(2))
-                {
-                    *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+                for (dst, chunk) in stack_u16[..name_u16_len].iter_mut().zip(raw_chunks.iter()) {
+                    *dst = u16::from_le_bytes(*chunk);
                 }
                 OsString::from_wide(&stack_u16[..name_u16_len])
             } else {
-                let wide_vec: Vec<u16> = raw_name
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
+                let wide_vec: Vec<u16> =
+                    raw_chunks.iter().map(|c| u16::from_le_bytes(*c)).collect();
                 OsString::from_wide(&wide_vec)
             };
 

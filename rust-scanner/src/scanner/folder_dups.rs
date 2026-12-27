@@ -499,14 +499,16 @@ pub fn find_duplicate_folders_from_stats_with_options(
         .into_iter()
         .filter(|(_, dirs)| dirs.len() >= 2)
         .collect();
-    candidate_buckets.sort_by(|((bytes_a, files_a), dirs_a), ((bytes_b, files_b), dirs_b)| {
-        let rec_a = bytes_a.saturating_mul(dirs_a.len() as u64 - 1);
-        let rec_b = bytes_b.saturating_mul(dirs_b.len() as u64 - 1);
-        rec_b
-            .cmp(&rec_a)
-            .then_with(|| bytes_b.cmp(bytes_a))
-            .then_with(|| files_b.cmp(files_a))
-    });
+    candidate_buckets.sort_by(
+        |((bytes_a, files_a), dirs_a), ((bytes_b, files_b), dirs_b)| {
+            let rec_a = bytes_a.saturating_mul(dirs_a.len() as u64 - 1);
+            let rec_b = bytes_b.saturating_mul(dirs_b.len() as u64 - 1);
+            rec_b
+                .cmp(&rec_a)
+                .then_with(|| bytes_b.cmp(bytes_a))
+                .then_with(|| files_b.cmp(files_a))
+        },
+    );
     candidate_buckets.truncate(max_candidate_buckets);
     MERKLE_CAND_BUCKETS.store(candidate_buckets.len() as u64, Ordering::Relaxed);
 
@@ -540,8 +542,7 @@ pub fn find_duplicate_folders_from_stats_with_options(
                 .filter(|n| {
                     (n.total_files as u64) >= min_files
                         && n.total_bytes >= min_bytes
-                        && candidate_set
-                            .contains(&n.path.to_lowercase().trim_end_matches('\\').to_string())
+                        && candidate_set.contains(n.path.to_lowercase().trim_end_matches('\\'))
                 })
                 .collect::<Vec<_>>()
         })
@@ -593,8 +594,7 @@ pub fn find_duplicate_folders_from_stats_with_options(
                 .filter(|n| {
                     (n.total_files as u64) >= min_files
                         && n.total_bytes >= min_bytes
-                        && surviving_set
-                            .contains(&n.path.to_lowercase().trim_end_matches('\\').to_string())
+                        && surviving_set.contains(n.path.to_lowercase().trim_end_matches('\\'))
                 })
                 .collect::<Vec<_>>()
         })

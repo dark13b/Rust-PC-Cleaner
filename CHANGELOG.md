@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.613] - 2026-12-27
+
+### Performance
+- **Zero-Cheat Sub-30s Deep Storage Scan (`rust-scanner`)**: Cut full `C:\` deep scans (`~3.78M` files / `~737 GB`) from `227.27s` down to `27.23s` warm (`101.33s` cold) with 100% file, hardlink, and BLAKE3 duplicate parity:
+  - Replaced `~1.47M` per-file `CreateFileW` opens with bulk Win32 `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` in `fs_meta.rs` (with bounds- and alignment-checked 88-byte header parsing) and removed `PARALLEL_WALK_MAX_DEPTH = 5` Rayon starvation while preserving tree/rollup depth caps.
+  - Hardened BLAKE3 duplicate verification (`duplicates.rs`, `hash_cache.rs`) with `GetFileAttributesExW` + `FILE_FLAG_OPEN_NO_RECALL` cloud anti-hydration, single-open handles, 3×16 KiB head/mid/tail pre-hashing, LPT parallel BLAKE3, separate `ATHC`/`ATHQ` cache magics, exact-EOF + post-read stability checks, and live 128-bit `FileIdInfo` + NTFS `FILE_BASIC_INFO.ChangeTime` verification (defeating `SetFileTime` mtime restoration).
+  - Replaced blind folder-duplicate hashing with a 2-stage fail-closed structural skeleton -> `ATLAS_DIR_MERKLE_V2` content Merkle (`37.66s` -> `0.86s` warm, bit-for-bit identical groups).
+  - Orchestrated full audits into a race-free 3-phase parallel schedule (`system || software || tools` -> `storage || git` -> `classify`) with panic-safe sibling cancellation and read-only caller `cancel_flag`.
+- **18× Faster Cleaners (`rust-scanner/src/cleaners/`)**: Switched `dir_stats_bounded` to Win32 `read_dir_fast` (`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`) and parallelized `packages`, `windows` (User Temp), and `"all"` cleaner scans with Rayon (`>120s` timeout -> `6.78s–10.19s`).
+- **Eliminated GPUI & Dashboard Lag (`desktop-gpui/`, `dashboard/`)**: Moved settings/prefs/favorites/report-export persistence off the GPUI UI thread with mutex + atomic-revision rollback, removed recursive `StorageTreeNode` cloning on treemap hover, precomputed `Arc<SearchIndexFallbackInputs>` in background `load_snapshot`, cached sorted duplicate groups with full FNV-1a ignored-set keys, added incremental "Show more" pagination for capped lists/modals, enforced a 300ms deadline on `WaitNamedPipeW` health probes, and split startup into fast overview + generation-guarded Phase-2 panels.
+
+### Fixed
+- **Real-Job Execution, Safety & Recovery (`rust-scanner`)**:
+  - **User Temp Cleaner (`A08`)**: Added safety-validated User Temp candidate discovery (`%TEMP%`/`%TMP%`/`%LOCALAPPDATA%\Temp`, rejecting reparse points and protected roots) with `min_age_days` filtering and locked-file reporting.
+  - **Quick Clean, Planner & Batch Approval (`A01/A06/A07/A10/A11/A34`)**: Bound GPUI Quick Clean and cleaner previews strictly to exact scanned/selected candidate IDs, centralized `is_cleaner_plan_item_actionable` so `info`-only rows (`pnpm`/`uv`/`conda`/DISM) never abort recycle batches, replaced substring planner matching with typed `PlannerActionRoute`, enforced `min_age_days` in browser/messaging/AI cleaners, deduplicated overlapping cleaner paths, and propagated active `data_dir`.
+  - **Data-Integrity & Recovery (`A02/A03/A04/A05/A12/A20/A24`)**: Hardened hardlink dedup (write-denying rehash, non-replacing rollback, journal-before-backup-delete), transactional cross-process-locked Quarantine with corrupt-index preservation and fallible purge, SQLite online `VACUUM INTO` + `PRAGMA quick_check` + identity-verified rollback + non-auth browser DB allowlist, and verified recycle-only PowerShell exports rejecting empty/mixed plans.
+  - **Honest Sync, Restore, Compression, Privacy, Startup & Launchers (`A14–A29/A31–A42/B12–B23`)**: Stopped fabricating reclaimed free space on Recycle Bin moves, added `sync_after_restore` and O(depth) ancestor lookup, bound compression algorithm/plan ID across preview and execute, fixed Restart Manager lock-owner reporting, distinguished `Present/Absent/Error` privacy registry reads, parsed `<Settings><Enabled>` in scheduled tasks, fixed Explorer `--check-locks` + queued single-instance activations, discovered `atlas-desktop-windows-x64.exe`, fixed Dashboard `PageSkeleton` refresh race (`A39`) and first-run cleaner trigger (`A40`), and batched incremental scoped FS watcher updates.
+
 ## [0.1.612] - 2026-12-25
 
 ### Added

@@ -398,7 +398,11 @@ pub(super) fn render_files(
 
     // Bulk selection toolbar for visible rows (paginated instead of hardcoded 80-row cap, A38)
     let limit = app.files_visible_limit.max(80);
-    let visible_paths: Vec<String> = filtered.iter().take(limit).map(|f| f.path.clone()).collect();
+    let visible_paths: Vec<String> = filtered
+        .iter()
+        .take(limit)
+        .map(|f| f.path.clone())
+        .collect();
     let bulk_bar = rtl_row(is_rtl)
         .flex_wrap()
         .items_center()
@@ -435,7 +439,8 @@ pub(super) fn render_files(
                     el.child(
                         secondary_button("files-show-more", "Show more (+80)", p).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.files_visible_limit = this.files_visible_limit.saturating_add(80);
+                                this.files_visible_limit =
+                                    this.files_visible_limit.saturating_add(80);
                                 cx.notify();
                             }),
                         ),

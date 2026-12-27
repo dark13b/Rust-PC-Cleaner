@@ -557,7 +557,8 @@ fn link_one_duplicate(
         let rb_res = if !dest_exists {
             move_no_replace_win32(&backup_path, &dup_canon)
         } else if can_remove_dest {
-            fs::remove_file(&dup_canon).and_then(|_| move_no_replace_win32(&backup_path, &dup_canon))
+            fs::remove_file(&dup_canon)
+                .and_then(|_| move_no_replace_win32(&backup_path, &dup_canon))
         } else {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -808,7 +809,9 @@ pub fn undo_hardlink_dedup(
                 restored_item_id: None,
             },
         )
-        .map_err(|e| format!("Hardlink broken into independent copy, but journal append failed: {e}"))?;
+        .map_err(|e| {
+            format!("Hardlink broken into independent copy, but journal append failed: {e}")
+        })?;
     }
 
     Ok(HardlinkUndoResult {
@@ -918,7 +921,10 @@ mod tests {
         fs::write(&b, b"BBBB1111").unwrap();
 
         let rep = execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, None).unwrap();
-        assert!(!rep.ok, "report.ok must be false when all items are blocked");
+        assert!(
+            !rep.ok,
+            "report.ok must be false when all items are blocked"
+        );
         assert_eq!(rep.linked_count, 0);
         assert_eq!(rep.items[0].status, "blocked");
         assert_eq!(fs::read(&b).unwrap(), b"BBBB1111");
@@ -964,12 +970,16 @@ mod tests {
         fs::write(&a, b"same content").unwrap();
         fs::write(&b, b"same content").unwrap();
 
-        let err = execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, Some(&bad_data))
-            .unwrap_err();
+        let err =
+            execute_hardlink_dedup(&a, std::slice::from_ref(&b), true, false, Some(&bad_data))
+                .unwrap_err();
         assert!(err.contains("journal"));
         let a_id = query_identity_handle(&File::open(&a).unwrap()).unwrap();
         let b_id = query_identity_handle(&File::open(&b).unwrap()).unwrap();
-        assert_ne!(a_id.index, b_id.index, "must not mutate when journal unwritable");
+        assert_ne!(
+            a_id.index, b_id.index,
+            "must not mutate when journal unwritable"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

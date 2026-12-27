@@ -215,9 +215,7 @@ fn read_hkcu_dword_state(subkey: &str, value_name: &str) -> RegReadState {
     match key.get_value::<u32>(value_name) {
         Ok(v) => RegReadState::Present(v),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => RegReadState::Absent,
-        Err(e) => RegReadState::Error(format!(
-            "Failed to read HKCU\\{subkey}\\{value_name}: {e}"
-        )),
+        Err(e) => RegReadState::Error(format!("Failed to read HKCU\\{subkey}\\{value_name}: {e}")),
     }
 }
 

@@ -1,6 +1,5 @@
 use crate::backend::{
-    build_local_search_index_from_inputs, can_select_duplicate_copy,
-    disable_explorer_context_menu,
+    build_local_search_index_from_inputs, can_select_duplicate_copy, disable_explorer_context_menu,
     enable_explorer_context_menu, execute_recycle_preview_with_report, export_cleanup_plan_csv,
     export_files_csv, export_organizer_powershell_script, export_reg_key_backup,
     export_snapshot_json, export_standalone_html, generate_ai_metadata_preview,
@@ -1805,13 +1804,7 @@ impl AtlasDesktopApp {
         } else if advanced && self.history_sub_tab == 2 {
             self.history_sub_tab = 0;
         }
-        self.persist_settings_and_prefs_async(
-            prev_settings,
-            next_settings,
-            prev_prefs,
-            prefs,
-            cx,
-        );
+        self.persist_settings_and_prefs_async(prev_settings, next_settings, prev_prefs, prefs, cx);
         let msg = if advanced {
             t(self.lang, "toast.modeAdvanced")
         } else {

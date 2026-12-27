@@ -512,7 +512,9 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
                     let h_sys =
                         s.spawn(|| run_timed("system", &|| collect_system_full(data_dir, &log_cb)));
                     let h_sw = s.spawn(|| {
-                        run_timed("software", &|| collect_software_and_security(data_dir, &log_cb))
+                        run_timed("software", &|| {
+                            collect_software_and_security(data_dir, &log_cb)
+                        })
                     });
                     let h_tools = s.spawn(|| {
                         run_timed("tools", &|| collect_tools_registry(data_dir, &log_cb))
@@ -559,7 +561,7 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
                                     run_storage_scan_with_cancel(
                                         data_dir,
                                         Some(std::sync::Arc::clone(&c_st)),
-                                        &log_cb,
+                                        log_cb,
                                     )
                                 });
                                 if r.is_ok() {
@@ -582,9 +584,8 @@ fn cmd_scan(data_dir: &Path, category: &str, simple: bool, json_mode: bool) -> C
                                 r
                             });
                             (
-                                h_st.join().unwrap_or_else(|_| {
-                                    Err("storage thread panicked".to_string())
-                                }),
+                                h_st.join()
+                                    .unwrap_or_else(|_| Err("storage thread panicked".to_string())),
                                 h_git
                                     .join()
                                     .unwrap_or_else(|_| Err("git thread panicked".to_string())),

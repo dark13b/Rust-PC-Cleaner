@@ -720,8 +720,11 @@ fn vacuum_one_db(
         // and no locks exist; otherwise preserve backup and report uncertain state (A04).
         let current_identity = query_file_identity(&canonical);
         let current_locks = inspect_locking_processes(&canonical);
-        let msg = if !can_safely_rollback(before_identity, current_identity, current_locks.is_empty())
-        {
+        let msg = if !can_safely_rollback(
+            before_identity,
+            current_identity,
+            current_locks.is_empty(),
+        ) {
             format!(
                 "VACUUM failed ({err}); refused automatic rollback because database identity could not be verified as unchanged or is locked — verified backup preserved at '{}'",
                 backup_path.display()

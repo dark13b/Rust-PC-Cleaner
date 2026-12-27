@@ -678,10 +678,11 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
     let full_files_disk = need_full_indices.len();
     let allow_inner_rayon = full_files_disk < rayon::current_num_threads();
 
-    let full_results: Vec<(
+    type FullHashBatchResult = (
         usize,
         Option<(LiveFileIdentity, Option<HashCacheKey>, [u8; 32])>,
-    )> = need_full_indices
+    );
+    let full_results: Vec<FullHashBatchResult> = need_full_indices
         .into_par_iter()
         .map(|idx| {
             if is_cancelled() {
@@ -781,7 +782,8 @@ pub(super) fn verify_exact_duplicates_with_shared_caches(
             for it in raw_fitems {
                 let can_dedup = it.live_id.file_id_128 != 0
                     && (it.live_id.has_extd_id || it.live_id.n_links > 1);
-                if can_dedup && !final_inodes.insert((it.live_id.vol_serial, it.live_id.file_id_128))
+                if can_dedup
+                    && !final_inodes.insert((it.live_id.vol_serial, it.live_id.file_id_128))
                 {
                     continue;
                 }

@@ -431,17 +431,11 @@ pub fn render_dry_run_modal(
                     .bg(p.bg_surface_alt)
                     .border_1()
                     .border_color(p.border)
-                    .children(
-                        preview
-                            .preview_paths
-                            .iter()
-                            .take(preview_cap)
-                            .map(|path| {
-                                mono_text(p)
-                                    .text_color(p.text_primary)
-                                    .child(format!("• {path}"))
-                            }),
-                    )
+                    .children(preview.preview_paths.iter().take(preview_cap).map(|path| {
+                        mono_text(p)
+                            .text_color(p.text_primary)
+                            .child(format!("• {path}"))
+                    }))
                     .when(remaining_allowed > 0, |el| {
                         el.child(
                             rtl_row(is_rtl)
@@ -465,11 +459,13 @@ pub fn render_dry_run_modal(
                                         "Show more (+60)",
                                         p,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.modal_preview_limit =
-                                            this.modal_preview_limit.saturating_add(60);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.modal_preview_limit =
+                                                this.modal_preview_limit.saturating_add(60);
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                     })
@@ -479,22 +475,23 @@ pub fn render_dry_run_modal(
                             .iter()
                             .take(blocked_cap)
                             .map(|reason| {
-                        let base = div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(concentric_radius(10.0, 4.0))
-                            .bg(p.danger_soft)
-                            .border_color(p.danger)
-                            .text_size(p.text_xs_px())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.danger_text)
-                            .child(format!("⚠ BLOCKED: {reason}"));
-                        if is_rtl {
-                            base.border_r_2()
-                        } else {
-                            base.border_l_2()
-                        }
-                    }))
+                                let base = div()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(concentric_radius(10.0, 4.0))
+                                    .bg(p.danger_soft)
+                                    .border_color(p.danger)
+                                    .text_size(p.text_xs_px())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.danger_text)
+                                    .child(format!("⚠ BLOCKED: {reason}"));
+                                if is_rtl {
+                                    base.border_r_2()
+                                } else {
+                                    base.border_l_2()
+                                }
+                            }),
+                    )
                     .when(remaining_blocked > 0, |el| {
                         el.child(
                             rtl_row(is_rtl)
@@ -519,11 +516,13 @@ pub fn render_dry_run_modal(
                                             "Show more (+60)",
                                             p,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.modal_preview_limit =
-                                                this.modal_preview_limit.saturating_add(60);
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.modal_preview_limit =
+                                                    this.modal_preview_limit.saturating_add(60);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                 }),
                         )

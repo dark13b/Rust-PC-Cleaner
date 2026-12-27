@@ -923,10 +923,7 @@ mod tests {
         // A18: sync_after_restore marks datasets for rescan and updates inspected counts.
         let restored_file = dir.join("restored_sample.bin");
         fs::write(&restored_file, vec![0u8; 4096]).unwrap();
-        let restore_sync = sync_after_restore(
-            &[restored_file.to_string_lossy().to_string()],
-            &dir,
-        );
+        let restore_sync = sync_after_restore(&[restored_file.to_string_lossy().to_string()], &dir);
         assert_eq!(restore_sync["restored_paths_count"].as_u64(), Some(1));
         assert_eq!(restore_sync["restored_bytes_synced"].as_u64(), Some(4096));
         let summary_after = safe_read_json(&dir.join("summary.json")).unwrap();

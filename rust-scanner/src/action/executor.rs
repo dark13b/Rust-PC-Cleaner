@@ -181,7 +181,12 @@ pub(super) fn execute_plan_items_with_journal(
     // apartment instead of tearing down and reinitializing COM on every file.
     let _batch_com = items
         .iter()
-        .any(|it| matches!(it.kind.as_str(), "recycle_file" | "recycle_dir" | DUPLICATE_ACTION))
+        .any(|it| {
+            matches!(
+                it.kind.as_str(),
+                "recycle_file" | "recycle_dir" | DUPLICATE_ACTION
+            )
+        })
         .then(super::recycle::ComGuard::init)
         .and_then(Result::ok);
 

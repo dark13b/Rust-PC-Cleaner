@@ -764,8 +764,9 @@ pub fn run_full_storage_scan_cancellable(
         return Err("Scan cancelled after storage phase.".to_string());
     }
     on_log("Classifying findings and updating cleanup plan...".to_string());
-    collect_classify_and_plan(data_dir, &|line| on_log(line))
-        .map_err(|e| format!("Storage scan finished, but classification/plan update failed: {e}"))?;
+    collect_classify_and_plan(data_dir, &|line| on_log(line)).map_err(|e| {
+        format!("Storage scan finished, but classification/plan update failed: {e}")
+    })?;
     Ok("Storage scan completed and datasets refreshed.".to_string())
 }
 
@@ -1146,7 +1147,10 @@ mod tests {
         });
         let inputs = SearchIndexFallbackInputs::from_snapshot(&snap);
         assert_eq!(inputs.rows.len(), 3);
-        assert!(inputs.rows.iter().any(|r| r.path == r"Z:\BigDir" && r.is_dir));
+        assert!(inputs
+            .rows
+            .iter()
+            .any(|r| r.path == r"Z:\BigDir" && r.is_dir));
         assert!(inputs.rows.iter().any(|r| r.path == r"Z:\BigDir\video.mkv"));
         assert!(inputs.rows.iter().any(|r| r.path == r"Z:\dup1.bin"));
     }
